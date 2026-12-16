@@ -480,3 +480,289 @@ fn ffi_dfa_vocab_mask_and_sub_15us_roundtrip_latency() {
         babelea_draft_handle_free(draft);
     }
 }
+
+#[test]
+fn ffi_uninitialized_and_unaligned_output_buffers() {
+    use std::mem::MaybeUninit;
+
+    let tok = O200kTokenizer::new();
+    let s0_text = "Babelea v0.4.0 achieves 0.21 us draft lookup and 0.14 us DFA masking.";
+    let s0_toks = tok.encode_text(s0_text);
+    let prefix = tok.encode_text("Babelea v0.4.0 achieves");
+
+    let draft = babelea_draft_handle_new();
+    assert!(!draft.is_null());
+
+    let span = BabeleaSpanInput {
+        span_id_ptr: b"#s0".as_ptr(),
+        span_id_len: 3,
+        tokens_ptr: s0_toks.as_ptr(),
+        tokens_len: s0_toks.len(),
+        verbatim_ptr: s0_text.as_ptr(),
+        verbatim_len: s0_text.len(),
+    };
+
+    unsafe {
+        assert_eq!(
+            babelea_draft_handle_push_fact(draft, s0_toks.as_ptr(), s0_toks.len()),
+            BABELEA_OK
+        );
+
+        // 1. Uninitialized BabeleaDraftNode output buffer (no pre-initialization).
+        let mut uninit_nodes: [MaybeUninit<BabeleaDraftNode>; BABELEA_MAX_TREE_NODES] =
+            [MaybeUninit::uninit(); BABELEA_MAX_TREE_NODES];
+        let mut written = 0usize;
+        assert_eq!(
+            babelea_draft_propose(
+                draft,
+                prefix.as_ptr(),
+                prefix.len(),
+                ptr::null(),
+                uninit_nodes.as_mut_ptr().cast::<BabeleaDraftNode>(),
+                uninit_nodes.len(),
+                &mut written,
+            ),
+            BABELEA_OK
+        );
+        assert!(written > 0 && written <= BABELEA_MAX_TREE_NODES);
+        for slot in &uninit_nodes[..written] {
+            let node = slot.assume_init();
+            assert_eq!(node.reserved, 0);
+            assert!(node.depth >= 1);
+        }
+
+        // 2. Uninitialized aligned u64 bitmask buffer.
+        let dfa = babelea_dfa_handle_new(&span, 1);
+        assert!(!dfa.is_null());
+
+        let mut uninit_mask: [MaybeUninit<u64>; BABELEA_VOCAB_200K_WORDS] =
+            [MaybeUninit::uninit(); BABELEA_VOCAB_200K_WORDS];
+        assert_eq!(
+            babelea_dfa_vocab_mask(
+                dfa,
+                BABELEA_DFA_SPAN_TAG_CITATION,
+                ptr::null(),
+                0,
+                uninit_mask.as_mut_ptr().cast::<u64>(),
+                uninit_mask.len(),
+            ),
+            BABELEA_OK
+        );
+        let mut aligned_words = [0u64; BABELEA_VOCAB_200K_WORDS];
+        for (dst, src) in aligned_words.iter_mut().zip(uninit_mask.iter()) {
+            *dst = src.assume_init();
+        }
+        let cite_start = tok.encode_text("#s0")[0];
+        assert!(bit_is_set(&aligned_words, cite_start));
+        assert!(!bit_is_set(&aligned_words, O200K_DELIMITER));
+
+        // 3. Uninitialized AND deliberately unaligned (+1 byte) bitmask buffer.
+        const UNALIGNED_BYTES: usize = BABELEA_VOCAB_200K_WORDS * 8 + 16;
+        let mut unaligned_buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); UNALIGNED_BYTES];
+        let base_ptr = unaligned_buf.as_mut_ptr().cast::<u8>();
+        let offset = if (base_ptr as usize) % 8 == 0 { 1 } else { 0 };
+        let unaligned_u64_ptr = base_ptr.add(offset).cast::<u64>();
+        assert_ne!((unaligned_u64_ptr as usize) % 8, 0);
+
+        assert_eq!(
+            babelea_dfa_vocab_mask(
+                dfa,
+                BABELEA_DFA_SPAN_TAG_CITATION,
+                ptr::null(),
+                0,
+                unaligned_u64_ptr,
+                BABELEA_VOCAB_200K_WORDS,
+            ),
+            BABELEA_OK
+        );
+        let mut roundtrip_words = [0u64; BABELEA_VOCAB_200K_WORDS];
+        ptr::copy_nonoverlapping(
+            base_ptr.add(offset),
+            roundtrip_words.as_mut_ptr().cast::<u8>(),
+            BABELEA_VOCAB_200K_WORDS * 8,
+        );
+        assert_eq!(roundtrip_words, aligned_words);
+
+        // 4. Reject slice-length overflows (> isize::MAX / size_of::<T>()).
+        assert_eq!(
+            babelea_draft_handle_push_fact(draft, s0_toks.as_ptr(), usize::MAX),
+            BABELEA_ERR_INVALID_LEN
+        );
+        assert_eq!(
+            babelea_draft_propose(
+                draft,
+                prefix.as_ptr(),
+                usize::MAX,
+                ptr::null(),
+                uninit_nodes.as_mut_ptr().cast::<BabeleaDraftNode>(),
+                uninit_nodes.len(),
+                &mut written,
+            ),
+            BABELEA_ERR_INVALID_LEN
+        );
+        assert_eq!(
+            babelea_dfa_vocab_mask(
+                dfa,
+                BABELEA_DFA_FREE_PROSE,
+                s0_toks.as_ptr(),
+                usize::MAX,
+                uninit_mask.as_mut_ptr().cast::<u64>(),
+                uninit_mask.len(),
+            ),
+            BABELEA_ERR_INVALID_LEN
+        );
+
+        babelea_dfa_handle_free(dfa);
+        babelea_draft_handle_free(draft);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ffi_c_header_links_and_executes_against_cdylib() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib_name = if cfg!(target_os = "macos") {
+        "libbabelea.dylib"
+    } else {
+        "libbabelea.so"
+    };
+
+    // Locate an already-built cdylib near the test binary or in CARGO_TARGET_DIR;
+    // otherwise build `--lib` into a dedicated temp target directory (avoiding Cargo lock).
+    let mut candidate_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(5) {
+            candidate_dirs.push(ancestor.to_path_buf());
+        }
+    }
+    if let Ok(tdir) = std::env::var("CARGO_TARGET_DIR") {
+        candidate_dirs.push(PathBuf::from(&tdir).join("debug"));
+        candidate_dirs.push(PathBuf::from(&tdir).join("release"));
+    }
+
+    let lib_dir = if let Some(found) = candidate_dirs
+        .into_iter()
+        .find(|d| d.join(lib_name).is_file())
+    {
+        found
+    } else {
+        let isolated_target = std::env::temp_dir().join("babelea_cdylib_smoke_target");
+        let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let status = Command::new(&cargo_bin)
+            .args(["build", "--lib"])
+            .current_dir(&manifest_dir)
+            .env("CARGO_TARGET_DIR", &isolated_target)
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .status()
+            .expect("failed to invoke cargo build --lib");
+        assert!(status.success(), "cargo build --lib failed");
+        isolated_target.join("debug")
+    };
+    assert!(
+        lib_dir.join(lib_name).is_file(),
+        "expected cdylib artifact {} in {}",
+        lib_name,
+        lib_dir.display()
+    );
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "babelea_c_ffi_smoke_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).expect("create temp dir");
+
+    let c_src = work_dir.join("smoke.c");
+    let c_bin = work_dir.join("smoke");
+    fs::write(
+        &c_src,
+        r##"
+#include "babelea.h"
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    BabeleaDraftHandle *draft = babelea_draft_handle_new();
+    if (!draft) return 1;
+
+    const uint32_t fact[] = { 101u, 202u, 303u, 404u, 505u, 606u };
+    if (babelea_draft_handle_push_fact(draft, fact, 6) != BABELEA_OK) return 2;
+
+    /* Deliberately uninitialized stack buffers per C-ABI contract */
+    BabeleaDraftNode nodes[BABELEA_MAX_TREE_NODES];
+    size_t written = 0;
+    const uint32_t prefix[] = { 101u, 202u };
+    if (babelea_draft_propose(draft, prefix, 2, NULL, nodes, BABELEA_MAX_TREE_NODES, &written) != BABELEA_OK) {
+        return 3;
+    }
+    if (written == 0 || nodes[0].token != 303u || nodes[0].parent != -1 || nodes[0].depth != 1) {
+        return 4;
+    }
+    babelea_draft_handle_free(draft);
+
+    const char *sid = "#s0";
+    const char *text = "Babelea v0.4.0 achieves 0.21 us lookup.";
+    BabeleaSpanInput span = {
+        (const uint8_t *)sid,
+        strlen(sid),
+        fact,
+        6,
+        (const uint8_t *)text,
+        strlen(text)
+    };
+    BabeleaDfaHandle *dfa = babelea_dfa_handle_new(&span, 1);
+    if (!dfa) return 5;
+
+    uint64_t mask[BABELEA_VOCAB_200K_WORDS];
+    if (babelea_dfa_vocab_mask(dfa, BABELEA_DFA_FREE_PROSE, NULL, 0, mask, BABELEA_VOCAB_200K_WORDS) != BABELEA_OK) {
+        return 6;
+    }
+    if ((mask[101u >> 6] & (1ULL << (101u & 63u))) == 0) {
+        return 7;
+    }
+    babelea_dfa_handle_free(dfa);
+    return 0;
+}
+"##,
+    )
+    .expect("write smoke.c");
+
+    let cc_out = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-Werror")
+        .arg("-I")
+        .arg(manifest_dir.join("include"))
+        .arg(&c_src)
+        .arg("-L")
+        .arg(&lib_dir)
+        .arg("-lbabelea")
+        .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
+        .arg("-o")
+        .arg(&c_bin)
+        .output()
+        .expect("failed to invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "C smoke compilation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cc_out.stdout),
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run_out = Command::new(&c_bin)
+        .output()
+        .expect("failed to execute C smoke binary");
+    let _ = fs::remove_dir_all(&work_dir);
+    assert!(
+        run_out.status.success(),
+        "C smoke binary failed with status {:?}:\nstdout: {}\nstderr: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}
