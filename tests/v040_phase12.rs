@@ -362,3 +362,243 @@ fn issue_85_ten_turn_hook_prefetch_cli_preserves_100pct_prefix_and_metrics() {
         }
     }
 }
+
+#[test]
+fn issue_85_regression_mcp_content_does_not_resend_prefix_on_duplicate_turn() {
+    let tok = O200kTokenizer::new();
+    let (store, index) = build_phase12_store_and_index(&tok);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).expect("open bpack"));
+
+    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"no-resend","budget_tokens":160,"delta_budget_tokens":48}}}"#;
+    let resp1 = parse_json(&handle_rpc_line(&mut eng, &tok, req1).unwrap()).unwrap();
+    let content1 = resp1
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|o| o.get("text"))
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    assert!(
+        content1.contains("5432") || content1.contains("Osaka"),
+        "Turn 1 model-facing content[0].text must include Turn-1 facts, got: {content1:?}"
+    );
+
+    let req2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"no-resend","budget_tokens":160,"delta_budget_tokens":48}}}"#;
+    let resp2 = parse_json(&handle_rpc_line(&mut eng, &tok, req2).unwrap()).unwrap();
+    let content2 = resp2
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|o| o.get("text"))
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    assert!(
+        !content2.contains("5432") && !content2.contains("Osaka"),
+        "Turn 2 duplicate query must NOT resend Turn-1 facts in content[0].text, got: {content2:?}"
+    );
+}
+
+#[test]
+fn issue_85_regression_zero_budget_after_turn1_returns_empty_pack() {
+    let tok = O200kTokenizer::new();
+    let (store, index) = build_phase12_store_and_index(&tok);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).expect("open bpack"));
+
+    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"zero-budget","budget_tokens":160}}}"#;
+    let resp1 = parse_json(&handle_rpc_line(&mut eng, &tok, req1).unwrap()).unwrap();
+    let sc1 = resp1.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    assert!(!sc1.get("pack_text").and_then(JsonVal::as_str).unwrap().is_empty());
+
+    let req2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"zero-budget","budget_tokens":0}}}"#;
+    let resp2 = parse_json(&handle_rpc_line(&mut eng, &tok, req2).unwrap()).unwrap();
+    let sc2 = resp2.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    assert_eq!(sc2.get("passthrough").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(sc2.get("pack_text").and_then(JsonVal::as_str), Some(""));
+    assert_eq!(sc2.get("total_tokens").and_then(JsonVal::as_usize), Some(0));
+}
+
+#[test]
+fn issue_85_regression_session_query_respects_gate_emit_slots_and_reason() {
+    let tok = O200kTokenizer::new();
+    let (store, index) = build_phase12_store_and_index(&tok);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).expect("open bpack"));
+
+    // Unmatched query with gate: true must return [EVIDENCE: INSUFFICIENT] and gated: true.
+    let req_miss = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"What is the lunar rover titanium bolt torque?","session_id":"gated-ops","gate":true,"emit_slots":true,"reason":true}}}"#;
+    let resp_miss = parse_json(&handle_rpc_line(&mut eng, &tok, req_miss).unwrap()).unwrap();
+    let sc_miss = resp_miss.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    assert_eq!(sc_miss.get("gated").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        sc_miss.get("pack_text").and_then(JsonVal::as_str),
+        Some("[EVIDENCE: INSUFFICIENT]")
+    );
+    assert!(sc_miss.get("slots").is_some(), "emit_slots must return slots field");
+    assert_eq!(sc_miss.get("abstain").and_then(JsonVal::as_bool), Some(true));
+
+    // Matched query with emit_slots + reason must populate slots and abstain=false.
+    let req_hit = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"gated-ops","emit_slots":true,"reason":true,"budget_tokens":160}}}"#;
+    let resp_hit = parse_json(&handle_rpc_line(&mut eng, &tok, req_hit).unwrap()).unwrap();
+    let sc_hit = resp_hit.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    let slots = sc_hit.get("slots").and_then(JsonVal::as_arr).expect("slots array");
+    assert!(!slots.is_empty(), "matched query must populate slots");
+    assert!(sc_hit.get("abstain").is_some(), "reason: true must populate abstain");
+}
+
+#[test]
+fn issue_85_regression_supersede_fact_emits_kv_delta_patch() {
+    let tok = O200kTokenizer::new();
+    let (store, index) = build_phase12_store_and_index(&tok);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).expect("open bpack"));
+
+    // Turn 1 pins the PostgreSQL 5432 fact.
+    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"patch-sess","budget_tokens":160,"delta_budget_tokens":80}}}"#;
+    let resp1 = parse_json(&handle_rpc_line(&mut eng, &tok, req1).unwrap()).unwrap();
+    let sc1 = resp1.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    let hits1 = sc1.get("hits").and_then(JsonVal::as_arr).unwrap();
+    let pg_hit = hits1
+        .iter()
+        .find(|h| h.get("text").and_then(JsonVal::as_str).unwrap_or("").contains("5432"))
+        .expect("Turn 1 must pin PostgreSQL 5432");
+    let old_id = pg_hit.get("fact_id").and_then(JsonVal::as_str).unwrap().to_string();
+
+    // Supersede the pinned fact via babelea_upsert.
+    let upsert = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"babelea_upsert","arguments":{{"text":"Production PostgreSQL cluster runs in ap-northeast-3 Osaka on port 6432.","supersede_fact_id":"{old_id}"}}}}}}"#
+    );
+    let u_resp = parse_json(&handle_rpc_line(&mut eng, &tok, &upsert).unwrap()).unwrap();
+    assert_eq!(u_resp.get("result").and_then(|r| r.get("isError")).and_then(JsonVal::as_bool), Some(false));
+
+    // Turn 2 must emit a KvDeltaPatch (patch_count >= 1) and include 6432 in tail_delta_text.
+    let req2 = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"Where does Production PostgreSQL run?","session_id":"patch-sess","budget_tokens":160,"delta_budget_tokens":80}}}"#;
+    let resp2 = parse_json(&handle_rpc_line(&mut eng, &tok, req2).unwrap()).unwrap();
+    let sc2 = resp2.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    assert!(
+        sc2.get("patch_count").and_then(JsonVal::as_usize).unwrap_or(0) >= 1,
+        "Expected patch_count >= 1 after superseding pinned fact, got: {:?}",
+        sc2.get("patch_count")
+    );
+    let delta = sc2.get("tail_delta_text").and_then(JsonVal::as_str).unwrap_or("");
+    assert!(
+        delta.contains("6432"),
+        "Expected updated port 6432 in tail_delta_text, got: {delta:?}"
+    );
+}
+
+#[test]
+fn issue_85_regression_unknown_attribute_notice_in_kv_mode() {
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let raws = vec![
+        RawFact {
+            statement: "決済APIの担当者は高橋である。".to_string(),
+            source_span: (0, 39),
+            title: Some("owner".to_string()),
+            aliases: vec![],
+        },
+        RawFact {
+            statement: "高橋の内線番号は4512番である。".to_string(),
+            source_span: (0, 34),
+            title: Some("ext".to_string()),
+            aliases: vec![],
+        },
+    ];
+    ingest_raw_facts(&mut store, &mut index, &tok, &raws, "ops", 20_400);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).expect("open bpack"));
+
+    let res = eng.kv_delta_session_turn(
+        &tok,
+        "unknown-attr-sess",
+        "決済APIの担当者の自宅住所はどこですか？",
+        160,
+        64,
+        None,
+        16,
+    );
+    assert!(
+        res.unknown_boundary.is_some(),
+        "Expected unknown_boundary for unrecorded home address attribute, delivered={:?}",
+        res.delivered_text
+    );
+    assert!(
+        res.delivered_text.contains(res.unknown_boundary.as_deref().unwrap()),
+        "delivered_text must include the unknown_boundary notice"
+    );
+    // Ephemeral notice must not pollute the locked immutable prefix.
+    assert!(
+        !res.prefix_text.contains(res.unknown_boundary.as_deref().unwrap()),
+        "unknown_boundary must remain ephemeral and not be pinned into prefix_text"
+    );
+    assert!(res.delivered_tokens <= 160);
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_85_regression_ledger_file_has_owner_only_0600_permissions_and_recovers_from_corruption() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tok = O200kTokenizer::new();
+    let tmp = TempDirGuard::new("ledger_perms");
+    let bp = tmp.path.join("private.bpack");
+    let (store, index) = build_phase12_store_and_index(&tok);
+    write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).expect("write bpack");
+    std::fs::set_permissions(&bp, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let out = Command::new(bin)
+        .args([
+            "hook",
+            "prefetch",
+            bp.to_str().unwrap(),
+            "Where does Production PostgreSQL run?",
+            "--session",
+            "secret-sess",
+            "--budget",
+            "160",
+            "--json",
+        ])
+        .output()
+        .expect("run hook prefetch");
+    assert!(out.status.success());
+
+    let sess_dir = tmp.path.join(".babelea_kv_sessions");
+    let dir_mode = std::fs::metadata(&sess_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "session dir must be 0700, got {:o}", dir_mode);
+
+    let ledger_file = std::fs::read_dir(&sess_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("kvledger"))
+        .expect("kvledger file created");
+    let file_mode = std::fs::metadata(&ledger_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(file_mode, 0o600, "kvledger file must be 0600, got {:o}", file_mode);
+
+    // Corrupt the ledger file on disk and verify graceful recovery on next hook turn.
+    std::fs::write(&ledger_file, b"CORRUPT_GARBAGE_BYTES").unwrap();
+    let out2 = Command::new(bin)
+        .args([
+            "hook",
+            "prefetch",
+            bp.to_str().unwrap(),
+            "Where does Production PostgreSQL run?",
+            "--session",
+            "secret-sess",
+            "--budget",
+            "160",
+            "--json",
+        ])
+        .output()
+        .expect("run hook prefetch after corruption");
+    assert!(out2.status.success(), "hook prefetch must recover from corrupt ledger");
+    let j2 = parse_json(String::from_utf8_lossy(&out2.stdout).trim()).unwrap();
+    assert_eq!(j2.get("turn").and_then(JsonVal::as_u64), Some(1));
+    assert_eq!(j2.get("prefix_byte_identical").and_then(JsonVal::as_bool), Some(true));
+}
