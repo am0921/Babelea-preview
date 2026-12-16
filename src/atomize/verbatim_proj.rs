@@ -1,11 +1,13 @@
 //! Scope-Coupled Discontiguous Verbatim Projection (Phase 5A, Sub-Issue #13).
 //!
-//! Projects long conditional or technical sentences (`> 120` tokens) into up to three
-//! unmodified `.bsrc` byte intervals `(H, G, C)`:
-//! - `H`: Parent section/Markdown heading anchor slice (`SpanScopeRecord::heading_span`)
-//! - `G`: Mandatory negation / conditional / temporal-bound guard slice (`SpanScopeRecord::guard_span`),
-//!   **never** dropped when `SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND` is active
-//! - `C`: Query-centered core evidence slice inside the fact span
+//! Projects long conditional or technical sentences (`> 120` tokens) into unmodified
+//! `.bsrc` byte intervals `(H, G_1..G_k, C)`:
+//! - `H`: Optional parent section/Markdown heading anchor slice (`SpanScopeRecord::heading_span`),
+//!   budgeted strictly **after** mandatory guard clauses and queried core evidence
+//! - `G_1..G_k`: All mandatory negation / conditional / temporal-bound guard slices across the
+//!   sentence, **never** dropped when `SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND`
+//!   is active (failing closed with `None` if `max_tokens` cannot accommodate every mandatory guard)
+//! - `C`: Query-centered core evidence slice inside the fact span complementing `G_1..G_k`
 //!
 //! Adjacent or overlapping slices separated by `gap <= 12` bytes are merged into a single
 //! contiguous `.bsrc` slice, while disjoint slices (`gap > 12` bytes) are joined by
@@ -13,8 +15,7 @@
 //! emitted segment is guaranteed to be a 100% verbatim substring of `.bsrc` within `max_tokens`.
 
 use crate::atomize::span_scope::{
-    extract_span_scope, scan_guard_triggers, SpanScopeRecord, MANDATORY_GUARD_FLAGS,
-    SCOPE_CONDITIONAL, SCOPE_NEGATED,
+    scan_guard_triggers, split_statement_clauses, SpanScopeRecord, MANDATORY_GUARD_FLAGS,
 };
 use crate::bpack::BsrcStore;
 use crate::fact::TokenId;
@@ -83,6 +84,21 @@ pub fn render_bsrc_intervals(full_bsrc: &str, intervals: &[(usize, usize)]) -> S
     out
 }
 
+/// Keep identifiers, hyphenated codes (`R-804`, `2027-03-01`), decimals (`648.5`), and units (`L/min`) intact.
+#[inline]
+fn is_ascii_ident_continue(bytes: &[u8], idx: usize) -> bool {
+    let b = bytes[idx];
+    if b.is_ascii_alphanumeric() || b == b'_' {
+        return true;
+    }
+    if matches!(b, b'-' | b'/' | b'.') {
+        let prev_ok = idx > 0 && bytes[idx - 1].is_ascii_alphanumeric();
+        let next_ok = idx + 1 < bytes.len() && bytes[idx + 1].is_ascii_alphanumeric();
+        return prev_ok && next_ok;
+    }
+    false
+}
+
 #[inline]
 fn snap_left_word_boundary(
     text: &str,
@@ -97,11 +113,11 @@ fn snap_left_word_boundary(
     let bytes = text.as_bytes();
     if pos > min_bound
         && pos < max_bound
-        && bytes[pos].is_ascii_alphanumeric()
-        && bytes[pos - 1].is_ascii_alphanumeric()
+        && is_ascii_ident_continue(bytes, pos)
+        && is_ascii_ident_continue(bytes, pos - 1)
     {
         let mut right = pos;
-        while right < max_bound && bytes[right].is_ascii_alphanumeric() {
+        while right < max_bound && is_ascii_ident_continue(bytes, right) {
             right += 1;
         }
         while right < max_bound && bytes[right].is_ascii_whitespace() {
@@ -110,14 +126,14 @@ fn snap_left_word_boundary(
         if right < max_bound && text.is_char_boundary(right) {
             pos = right;
         } else {
-            while pos > min_bound && bytes[pos - 1].is_ascii_alphanumeric() {
+            while pos > min_bound && is_ascii_ident_continue(bytes, pos - 1) {
                 pos -= 1;
             }
         }
     }
     while pos < max_bound {
         let ch = text[pos..max_bound].chars().next().unwrap();
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | '、' | '，') {
             pos += ch.len_utf8();
         } else {
             break;
@@ -140,24 +156,24 @@ fn snap_right_word_boundary(
     let bytes = text.as_bytes();
     if pos > min_bound
         && pos < max_bound
-        && bytes[pos - 1].is_ascii_alphanumeric()
-        && bytes[pos].is_ascii_alphanumeric()
+        && is_ascii_ident_continue(bytes, pos - 1)
+        && is_ascii_ident_continue(bytes, pos)
     {
         let mut left = pos;
-        while left > min_bound && bytes[left - 1].is_ascii_alphanumeric() {
+        while left > min_bound && is_ascii_ident_continue(bytes, left - 1) {
             left -= 1;
         }
         if left > min_bound && text.is_char_boundary(left) {
             pos = left;
         } else {
-            while pos < max_bound && bytes[pos].is_ascii_alphanumeric() {
+            while pos < max_bound && is_ascii_ident_continue(bytes, pos) {
                 pos += 1;
             }
         }
     }
     while pos > min_bound {
         let ch = text[min_bound..pos].chars().next_back().unwrap();
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | '、' | '，') {
             pos -= ch.len_utf8();
         } else {
             break;
@@ -166,61 +182,183 @@ fn snap_right_word_boundary(
     pos
 }
 
-/// Shrink an oversized guard span `(gs, ge)` inward around its highest-priority mandatory trigger
-/// so that `tokenizer.encode_text(&full_bsrc[s..e]).len() <= budget` while keeping the trigger intact.
-fn fit_guard_within_budget<T: Tokenizer>(
+#[derive(Clone, Copy, Debug)]
+struct MandatoryTriggerSpan {
+    /// Raw trigger keyword span `(ts, te)` (e.g. `"never"`, `"prior to"`, `"してはならない"`).
+    raw: (usize, usize),
+    /// Irreducible semantic trigger span `(core_s, core_e)` binding an ASCII prefix keyword to its
+    /// immediate right-hand argument (`"never disable"`, `"prior to 2027-03-01"`, `"Unless emergency"`).
+    bound_core: (usize, usize),
+}
+
+#[derive(Clone, Debug)]
+struct MandatoryGuardClause {
+    /// Absolute `.bsrc` byte bounds `(cs, ce)` of this punctuation-delimited clause.
+    abs_clause: (usize, usize),
+    /// Non-overlapping mandatory trigger intervals inside `abs_clause`.
+    triggers: Vec<MandatoryTriggerSpan>,
+}
+
+/// Bind an ASCII prefix trigger (`"prior to"`, `"never"`, `"not"`, `"unless"`, `"until"`, etc.)
+/// to its immediate right-hand argument token (`"prior to 2027-03-01"`, `"never disable"`) when
+/// present inside `bound_end`, so tight budgets never emit dangling prepositions or bare `"not"`.
+fn bind_trigger_immediate_arg(
     full_bsrc: &str,
-    guard_span: (usize, usize),
+    trig: (usize, usize),
+    bound_end: usize,
+) -> (usize, usize) {
+    let (ts, te) = trig;
+    if !full_bsrc[ts..te].is_ascii() || te >= bound_end {
+        return (ts, te);
+    }
+    let rest = &full_bsrc[te..bound_end];
+    let ws_len = rest.len() - rest.trim_start_matches(' ').len();
+    if ws_len == 0 || te + ws_len >= bound_end {
+        return (ts, te);
+    }
+    let arg_start = te + ws_len;
+    let mut arg_end = arg_start;
+    for (rel, ch) in full_bsrc[arg_start..bound_end].char_indices() {
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | '(' | ')') {
+            break;
+        }
+        arg_end = arg_start + rel + ch.len_utf8();
+        if arg_end - arg_start >= 24 {
+            break;
+        }
+    }
+    if arg_end > arg_start && full_bsrc.is_char_boundary(arg_end) {
+        (ts, arg_end)
+    } else {
+        (ts, te)
+    }
+}
+
+/// Identify all clauses in `span` that carry mandatory guard triggers (`NEGATED | CONDITIONAL | TEMPORAL_BOUND`).
+fn collect_mandatory_guard_clauses(
+    full_bsrc: &str,
+    span: (usize, usize),
+    scope: &SpanScopeRecord,
+) -> Vec<MandatoryGuardClause> {
+    let required_flags = scope.scope_flags & MANDATORY_GUARD_FLAGS;
+    if required_flags == 0 {
+        return Vec::new();
+    }
+    let stmt = &full_bsrc[span.0..span.1];
+    let (_, raw_hits) = scan_guard_triggers(stmt);
+
+    let mut mand_hits: Vec<(usize, usize, u16)> = raw_hits
+        .into_iter()
+        .filter_map(|(s, e, b)| {
+            let mb = b & MANDATORY_GUARD_FLAGS;
+            (mb != 0 && s < e).then_some((s, e, mb))
+        })
+        .collect();
+    mand_hits.sort_unstable_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
+
+    let mut merged_trigs: Vec<(usize, usize, u16)> = Vec::with_capacity(mand_hits.len());
+    for (s, e, b) in mand_hits {
+        if let Some(last) = merged_trigs.last_mut() {
+            if s < last.1 {
+                last.1 = last.1.max(e);
+                last.2 |= b;
+                continue;
+            }
+        }
+        merged_trigs.push((s, e, b));
+    }
+
+    if merged_trigs.is_empty() {
+        if let Some((gs, ge)) = scope.guard_span(span) {
+            if gs < ge && ge <= span.1 {
+                return vec![MandatoryGuardClause {
+                    abs_clause: (gs, ge),
+                    triggers: vec![MandatoryTriggerSpan {
+                        raw: (gs, ge),
+                        bound_core: (gs, ge),
+                    }],
+                }];
+            }
+        }
+        return Vec::new();
+    }
+
+    let rel_clauses = split_statement_clauses(stmt);
+    let mut out: Vec<MandatoryGuardClause> = Vec::new();
+    for (cs, ce) in rel_clauses {
+        let abs_ce = span.0 + ce;
+        let in_clause: Vec<(usize, usize)> = merged_trigs
+            .iter()
+            .filter_map(|&(ts, te, _)| (ts >= cs && te <= ce).then_some((span.0 + ts, span.0 + te)))
+            .collect();
+        if !in_clause.is_empty() {
+            let mut triggers = Vec::with_capacity(in_clause.len());
+            for (idx, &raw_t) in in_clause.iter().enumerate() {
+                let next_limit = in_clause.get(idx + 1).map_or(abs_ce, |&(ns, _)| ns);
+                let bound_core = bind_trigger_immediate_arg(full_bsrc, raw_t, next_limit);
+                triggers.push(MandatoryTriggerSpan {
+                    raw: raw_t,
+                    bound_core,
+                });
+            }
+            out.push(MandatoryGuardClause {
+                abs_clause: (span.0 + cs, abs_ce),
+                triggers,
+            });
+        }
+    }
+
+    for &(ts, te, _) in &merged_trigs {
+        let abs_t = (span.0 + ts, span.0 + te);
+        let covered = out
+            .iter()
+            .any(|c| c.abs_clause.0 <= abs_t.0 && abs_t.1 <= c.abs_clause.1);
+        if !covered {
+            out.push(MandatoryGuardClause {
+                abs_clause: abs_t,
+                triggers: vec![MandatoryTriggerSpan {
+                    raw: abs_t,
+                    bound_core: abs_t,
+                }],
+            });
+        }
+    }
+    out.sort_unstable_by_key(|c| c.abs_clause);
+    out
+}
+
+/// Binary-search maximum word-aligned expansion of `[core_s, core_e]` within `[bound_s, bound_e]`
+/// that encodes to `<= budget` tokens.
+fn expand_window_within_budget<T: Tokenizer>(
+    full_bsrc: &str,
+    bounds: (usize, usize),
+    core: (usize, usize),
     tokenizer: &T,
     budget: usize,
 ) -> Option<(usize, usize)> {
-    let (gs, ge) = guard_span;
-    if tokenizer.encode_text(&full_bsrc[gs..ge]).len() <= budget {
-        return Some((gs, ge));
-    }
-    let guard_str = &full_bsrc[gs..ge];
-    let (_, triggers) = scan_guard_triggers(guard_str);
-    // Prioritize NEGATED > CONDITIONAL > TEMPORAL_BOUND triggers.
-    let (trig_rel_s, trig_rel_e) = triggers
-        .iter()
-        .find(|&&(_, _, bit)| (bit & SCOPE_NEGATED) != 0)
-        .or_else(|| {
-            triggers
-                .iter()
-                .find(|&&(_, _, bit)| (bit & SCOPE_CONDITIONAL) != 0)
-        })
-        .or_else(|| {
-            triggers
-                .iter()
-                .find(|&&(_, _, bit)| (bit & MANDATORY_GUARD_FLAGS) != 0)
-        })
-        .or_else(|| triggers.first())
-        .map(|&(s, e, _)| (s, e))
-        .unwrap_or((
-            0,
-            guard_str
-                .chars()
-                .next()
-                .map_or(guard_str.len(), char::len_utf8),
-        ));
-
-    let core_s = gs + trig_rel_s;
-    let core_e = gs + trig_rel_e;
-    if tokenizer.encode_text(&full_bsrc[core_s..core_e]).len() > budget {
+    let (bs, be) = bounds;
+    let (cs, ce) = core;
+    if cs >= ce || bs > cs || ce > be {
         return None;
     }
-
-    let max_rad = (core_s - gs).max(ge - core_e);
+    if tokenizer.encode_text(&full_bsrc[bs..be]).len() <= budget {
+        return Some((bs, be));
+    }
+    if tokenizer.encode_text(&full_bsrc[cs..ce]).len() > budget {
+        return None;
+    }
+    let max_rad = (cs - bs).max(be - ce);
     let mut lo = 0usize;
     let mut hi = max_rad;
-    let mut best = (core_s, core_e);
-
+    let mut best = (cs, ce);
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let cand_s = snap_left_word_boundary(full_bsrc, gs, core_s, core_s.saturating_sub(mid));
-        let cand_e = snap_right_word_boundary(full_bsrc, core_e, ge, (core_e + mid).min(ge));
-        let toks = tokenizer.encode_text(&full_bsrc[cand_s..cand_e]).len();
-        if toks <= budget {
+        let cand_s = snap_left_word_boundary(full_bsrc, bs, cs, cs.saturating_sub(mid));
+        let cand_e = snap_right_word_boundary(full_bsrc, ce, be, (ce + mid).min(be));
+        if cand_s <= cs
+            && ce <= cand_e
+            && tokenizer.encode_text(&full_bsrc[cand_s..cand_e]).len() <= budget
+        {
             best = (cand_s, cand_e);
             lo = mid + 1;
         } else {
@@ -231,6 +369,157 @@ fn fit_guard_within_budget<T: Tokenizer>(
         }
     }
     Some(best)
+}
+
+/// Fit one [`MandatoryGuardClause`] into `<= clause_budget` tokens while preserving **all**
+/// mandatory trigger bound-cores inside the clause (splitting out middle filler if needed).
+fn fit_mandatory_clause_within_budget<T: Tokenizer>(
+    full_bsrc: &str,
+    clause: &MandatoryGuardClause,
+    tokenizer: &T,
+    clause_budget: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if clause_budget == 0 {
+        return None;
+    }
+    let (cs, ce) = clause.abs_clause;
+    if tokenizer.encode_text(&full_bsrc[cs..ce]).len() <= clause_budget {
+        return Some(vec![(cs, ce)]);
+    }
+
+    let first_t = clause.triggers.first()?;
+    let last_t = clause.triggers.last()?;
+    if let Some(single) = expand_window_within_budget(
+        full_bsrc,
+        (cs, ce),
+        (first_t.bound_core.0, last_t.bound_core.1),
+        tokenizer,
+        clause_budget,
+    ) {
+        return Some(vec![single]);
+    }
+
+    // If `clause` contains multiple dispersed triggers separated by long filler (e.g., an
+    // unpunctuated mega-clause > 96B, or `Unless ... [long noun phrase] ... prior to 2027-03-01`),
+    // fit a compact verbatim sub-window around each trigger's `bound_core`!
+    if clause.triggers.len() > 1 {
+        let k = clause.triggers.len();
+        let joiner_reserve = k.saturating_sub(1);
+        let per_trig_budget = clause_budget.saturating_sub(joiner_reserve) / k;
+        if per_trig_budget > 0 {
+            let mut sub_windows = Vec::with_capacity(k);
+            let mut all_ok = true;
+            for (idx, trig) in clause.triggers.iter().enumerate() {
+                let b_lo = if idx == 0 {
+                    cs
+                } else {
+                    clause.triggers[idx - 1].bound_core.1
+                };
+                let b_hi = if idx + 1 < k {
+                    clause.triggers[idx + 1].bound_core.0
+                } else {
+                    ce
+                };
+                if let Some(win) = expand_window_within_budget(
+                    full_bsrc,
+                    (b_lo, b_hi),
+                    trig.bound_core,
+                    tokenizer,
+                    per_trig_budget,
+                ) {
+                    sub_windows.push(win);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let merged = merge_adjacent_bsrc_intervals(full_bsrc, &sub_windows);
+                let rendered = render_bsrc_intervals(full_bsrc, &merged);
+                if !rendered.is_empty() && tokenizer.encode_text(&rendered).len() <= clause_budget {
+                    return Some(merged);
+                }
+            }
+        }
+
+        // Minimal bound_core fallback across triggers in this clause.
+        let minimal: Vec<(usize, usize)> = clause.triggers.iter().map(|t| t.bound_core).collect();
+        let rendered_min = render_bsrc_intervals(full_bsrc, &minimal);
+        if !rendered_min.is_empty() && tokenizer.encode_text(&rendered_min).len() <= clause_budget {
+            return Some(merge_adjacent_bsrc_intervals(full_bsrc, &minimal));
+        }
+    }
+
+    None
+}
+
+/// Fit ALL [`MandatoryGuardClause`]s jointly within `total_guard_budget` tokens using water-filling.
+fn fit_all_mandatory_clauses<T: Tokenizer>(
+    full_bsrc: &str,
+    clauses: &[MandatoryGuardClause],
+    tokenizer: &T,
+    total_guard_budget: usize,
+) -> Option<Vec<(usize, usize)>> {
+    if clauses.is_empty() {
+        return Some(Vec::new());
+    }
+    if total_guard_budget == 0 {
+        return None;
+    }
+    let k = clauses.len();
+
+    // Try with exact joiner-aware water-filling; if BPE boundary merges add 1 extra joiner token,
+    // step down effective pool by 1..=2 tokens so `rendered <= total_guard_budget` always holds.
+    for pad_adjust in 0..=2usize {
+        let eff_budget = total_guard_budget.saturating_sub(pad_adjust);
+        if eff_budget == 0 {
+            break;
+        }
+        let mut all_slices: Vec<(usize, usize)> = Vec::with_capacity(k * 2);
+        let mut ok = true;
+        for (idx, clause) in clauses.iter().enumerate() {
+            let used_so_far = if all_slices.is_empty() {
+                0
+            } else {
+                tokenizer
+                    .encode_text(&render_bsrc_intervals(full_bsrc, &all_slices))
+                    .len()
+                    + 1
+            };
+            let clauses_left = k - idx;
+            let rem = eff_budget.saturating_sub(used_so_far);
+            if rem == 0 {
+                ok = false;
+                break;
+            }
+            let future_reserve = clauses_left.saturating_sub(1) * 2;
+            let share = (rem.saturating_sub(future_reserve) / clauses_left).max(1);
+            let max_borrow = rem.saturating_sub(clauses_left.saturating_sub(1));
+            let fitted = fit_mandatory_clause_within_budget(full_bsrc, clause, tokenizer, share)
+                .or_else(|| {
+                    (max_borrow > share).then(|| {
+                        fit_mandatory_clause_within_budget(full_bsrc, clause, tokenizer, max_borrow)
+                    })?
+                });
+            match fitted {
+                Some(f) => all_slices.extend(f),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let merged = merge_adjacent_bsrc_intervals(full_bsrc, &all_slices);
+            let rendered = render_bsrc_intervals(full_bsrc, &merged);
+            if !rendered.is_empty()
+                && tokenizer.encode_text(&rendered).len() <= total_guard_budget
+            {
+                return Some(merged);
+            }
+        }
+    }
+    None
 }
 
 /// Trim a heading slice `(hs, he)` from the right on word/UTF-8 boundaries to fit `max_h_tokens`.
@@ -267,19 +556,70 @@ fn fit_heading_within_cap<T: Tokenizer>(
 }
 
 #[inline]
-fn intervals_contained(inner: (usize, usize), outer: Option<(usize, usize)>) -> bool {
-    outer.is_some_and(|(os, oe)| os <= inner.0 && inner.1 <= oe)
+fn interval_contained_in_any(inner: (usize, usize), guards: &[(usize, usize)]) -> bool {
+    guards
+        .iter()
+        .any(|&(gs, ge)| gs <= inner.0 && inner.1 <= ge)
 }
 
-/// Locate the highest-signal query-centered core seed span `(seed_s, seed_e)` inside `span`
-/// (preferring regions outside `guard_span` so `C` complements `G`).
+#[inline]
+fn non_guard_envelope_multi(
+    span: (usize, usize),
+    guards: &[(usize, usize)],
+    cs: usize,
+    ce: usize,
+) -> (usize, usize) {
+    let mut lo = span.0;
+    let mut hi = span.1;
+    for &(gs, ge) in guards {
+        if ge <= cs && ge > lo {
+            lo = ge;
+        }
+        if gs >= ce && gs < hi {
+            hi = gs;
+        }
+    }
+    if lo < hi {
+        (lo, hi)
+    } else {
+        span
+    }
+}
+
+#[inline]
+fn expand_to_full_word_left(text: &str, min_bound: usize, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos > min_bound && is_ascii_ident_continue(bytes, pos - 1) {
+        pos -= 1;
+    }
+    while pos < text.len() && !text.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos.max(min_bound)
+}
+
+#[inline]
+fn expand_to_full_word_right(text: &str, max_bound: usize, mut pos: usize) -> usize {
+    pos = pos.min(max_bound);
+    while pos < max_bound && !text.is_char_boundary(pos) {
+        pos += 1;
+    }
+    let bytes = text.as_bytes();
+    while pos < max_bound && is_ascii_ident_continue(bytes, pos) {
+        pos += 1;
+    }
+    pos.min(max_bound)
+}
+
+/// Locate `(cluster_seed, peak_hit)` inside `span` outside `guard_slices`, where `peak_hit` is the
+/// highest-specificity individual query match (`"648.5 C"`, `"4.18 ms"`, `"70.2MPa"`) inside `cluster_seed`.
 fn select_query_core_seed<T: Tokenizer>(
     full_bsrc: &str,
     span: (usize, usize),
-    guard_span: Option<(usize, usize)>,
+    guard_slices: &[(usize, usize)],
     query_tokens: &[TokenId],
     tokenizer: &T,
-) -> Option<(usize, usize)> {
+) -> Option<((usize, usize), (usize, usize))> {
     let (s_start, s_end) = span;
     let stmt = &full_bsrc[s_start..s_end];
     let delim = tokenizer.delimiter();
@@ -290,13 +630,9 @@ fn select_query_core_seed<T: Tokenizer>(
         .filter(|&qt| qt != delim)
         .collect();
 
-    // Collect `(abs_start, abs_end, phrase_id, weight)` matches inside `[s_start, s_end]`.
     let mut hits: Vec<(usize, usize, usize, f64)> = Vec::new();
     let mut phrase_id = 0usize;
 
-    // Channel A: decode 1..=5 contiguous token n-grams so multi-token UTF-8 Kanji (split mid-scalar
-    // by byte-level BPE) and numeric+unit expressions (`70.2MPa`, `648.5 C`, `4.18 ms`) reconstruct
-    // cleanly without `U+FFFD` replacement artifacts and receive superlinear phrase specificity!
     let max_ngram = 5.min(clean_q.len());
     for n in 1..=max_ngram {
         for win in clean_q.windows(n) {
@@ -319,9 +655,8 @@ fn select_query_core_seed<T: Tokenizer>(
                 {
                     continue;
                 }
-                // Superlinear length + digit bonus prioritizes exact numeric/identifier targets.
                 let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
-                let digit_mult = if has_digit { 1.8 } else { 1.0 };
+                let digit_mult = if has_digit { 3.2 } else { 1.0 };
                 let weight = (char_cnt as f64).powf(1.35) * digit_mult;
                 let pid = phrase_id;
                 phrase_id += 1;
@@ -329,23 +664,22 @@ fn select_query_core_seed<T: Tokenizer>(
                 for (rel_pos, _) in stmt.match_indices(trimmed) {
                     let abs_s = s_start + rel_pos;
                     let abs_e = abs_s + trimmed.len();
-                    if !intervals_contained((abs_s, abs_e), guard_span) {
+                    if !interval_contained_in_any((abs_s, abs_e), guard_slices) {
                         hits.push((abs_s, abs_e, pid, weight));
                     }
                 }
             }
-            // Also match exact multi-word phrase with internal space (e.g. `"648.5 C"`, `"4.18 ms"`).
             let whole = decoded.trim();
             if whole.contains(' ') && whole.len() >= 3 {
                 let has_digit = whole.chars().any(|c| c.is_ascii_digit());
-                let digit_mult = if has_digit { 2.2 } else { 1.2 };
+                let digit_mult = if has_digit { 4.5 } else { 1.2 };
                 let weight = (whole.chars().count() as f64).powf(1.4) * digit_mult;
                 let pid = phrase_id;
                 phrase_id += 1;
                 for (rel_pos, _) in stmt.match_indices(whole) {
                     let abs_s = s_start + rel_pos;
                     let abs_e = abs_s + whole.len();
-                    if !intervals_contained((abs_s, abs_e), guard_span) {
+                    if !interval_contained_in_any((abs_s, abs_e), guard_slices) {
                         hits.push((abs_s, abs_e, pid, weight));
                     }
                 }
@@ -353,7 +687,6 @@ fn select_query_core_seed<T: Tokenizer>(
         }
     }
 
-    // Channel B: whole-word re-encoding match (supports non-invertible `NaiveTokenizer`).
     let mut word_start: Option<usize> = None;
     for (rel_idx, ch) in stmt.char_indices() {
         if ch.is_whitespace() || matches!(ch, ',' | ';' | ':' | '(' | ')' | '.' | '。' | '、') {
@@ -361,7 +694,7 @@ fn select_query_core_seed<T: Tokenizer>(
                 if ws < rel_idx {
                     let abs_s = s_start + ws;
                     let abs_e = s_start + rel_idx;
-                    if !intervals_contained((abs_s, abs_e), guard_span) {
+                    if !interval_contained_in_any((abs_s, abs_e), guard_slices) {
                         let w_toks = tokenizer.encode_text(&stmt[ws..rel_idx]);
                         for &qt in &clean_q {
                             if w_toks.contains(&qt) {
@@ -381,7 +714,7 @@ fn select_query_core_seed<T: Tokenizer>(
     if let Some(ws) = word_start.take() {
         let abs_s = s_start + ws;
         let abs_e = s_end;
-        if !intervals_contained((abs_s, abs_e), guard_span) {
+        if !interval_contained_in_any((abs_s, abs_e), guard_slices) {
             let w_toks = tokenizer.encode_text(&stmt[ws..]);
             for &qt in &clean_q {
                 if w_toks.contains(&qt) {
@@ -396,26 +729,32 @@ fn select_query_core_seed<T: Tokenizer>(
 
     if !hits.is_empty() {
         hits.sort_unstable_by_key(|&(s, e, p, _)| (s, e, p));
-        // Find the 56-byte tight core cluster outside `guard_span` maximizing matched specificity.
-        let mut best_cluster: Option<(f64, usize, usize)> = None;
+        // `(cluster_score, cs, ce, peak_s, peak_e)`
+        let mut best_cluster: Option<(f64, usize, usize, usize, usize)> = None;
         for i in 0..hits.len() {
             let win_s = hits[i].0;
             let win_limit = (win_s + 56).min(s_end);
             let mut score = 0.0f64;
             let mut cluster_e = hits[i].1;
             let mut last_covered_end = 0usize;
+            let peak_score_fn = |a: usize, b: usize, w: f64| -> f64 {
+                if full_bsrc[a..b].bytes().any(|ch| ch.is_ascii_digit()) {
+                    w * 10.0
+                } else {
+                    w
+                }
+            };
+            let mut peak_w = peak_score_fn(hits[i].0, hits[i].1, hits[i].3);
+            let mut peak_span = (hits[i].0, hits[i].1);
+
             for &(hs, he, _pid, w) in &hits[i..] {
                 if hs > win_limit {
                     break;
                 }
-                if let Some((gs, ge)) = guard_span {
-                    if win_s < gs && he > ge {
-                        continue;
-                    }
+                if guard_slices.iter().any(|&(gs, ge)| win_s < gs && he > ge) {
+                    continue;
                 }
                 if he <= win_limit + 16 {
-                    // Discount overlapping sub-ngrams covering the same byte range so we don't
-                    // over-expand into unrelated neighboring words while rewarding distinct spans.
                     if he > last_covered_end {
                         score += w;
                         last_covered_end = he;
@@ -423,37 +762,42 @@ fn select_query_core_seed<T: Tokenizer>(
                         score += w * 0.1;
                     }
                     cluster_e = cluster_e.max(he);
+                    let pw = peak_score_fn(hs, he, w);
+                    if pw > peak_w {
+                        peak_w = pw;
+                        peak_span = (hs, he);
+                    }
                 }
             }
             if best_cluster.is_none_or(|b| score > b.0) {
-                best_cluster = Some((score, win_s, cluster_e));
+                best_cluster = Some((score, win_s, cluster_e, peak_span.0, peak_span.1));
             }
         }
-        if let Some((_, cs, ce)) = best_cluster {
-            let (bound_lo, bound_hi) = non_guard_envelope(span, guard_span, cs, ce);
+        if let Some((_, cs, ce, ps, pe)) = best_cluster {
+            let (bound_lo, bound_hi) = non_guard_envelope_multi(span, guard_slices, cs, ce);
             let ws = expand_to_full_word_left(full_bsrc, bound_lo, cs);
             let we = expand_to_full_word_right(full_bsrc, bound_hi, ce);
+            let pws = expand_to_full_word_left(full_bsrc, ws, ps);
+            let pwe = expand_to_full_word_right(full_bsrc, we, pe);
             if ws < we {
-                return Some((ws, we));
+                let peak = if pws < pwe { (pws, pwe) } else { (ws, we) };
+                return Some(((ws, we), peak));
             }
         }
     }
 
-    // Fallback when no query tokens match outside `G`: pick the start of the primary non-guard region.
-    let (region_s, region_e) = match guard_span {
-        Some((gs, ge)) => {
-            let left_len = gs.saturating_sub(s_start);
-            let right_len = s_end.saturating_sub(ge);
-            if left_len >= right_len && left_len > 0 {
-                (s_start, gs)
-            } else if right_len > 0 {
-                (ge, s_end)
-            } else {
-                return None;
-            }
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut cur = s_start;
+    for &(gs, ge) in guard_slices {
+        if gs > cur {
+            gaps.push((cur, gs));
         }
-        None => (s_start, s_end),
-    };
+        cur = cur.max(ge);
+    }
+    if cur < s_end {
+        gaps.push((cur, s_end));
+    }
+    let &(region_s, region_e) = gaps.iter().max_by_key(|&&(a, b)| b.saturating_sub(a))?;
     let clean_s = snap_left_word_boundary(full_bsrc, region_s, region_e, region_s);
     if clean_s >= region_e {
         return None;
@@ -464,71 +808,26 @@ fn select_query_core_seed<T: Tokenizer>(
         let ch = full_bsrc[clean_s..region_e].chars().next()?;
         clean_e = clean_s + ch.len_utf8();
     }
-    Some((clean_s, clean_e))
-}
-
-#[inline]
-fn non_guard_envelope(
-    span: (usize, usize),
-    guard_span: Option<(usize, usize)>,
-    cs: usize,
-    ce: usize,
-) -> (usize, usize) {
-    if let Some((gs, ge)) = guard_span {
-        if ce <= gs {
-            return (span.0, gs);
-        }
-        if cs >= ge {
-            return (ge, span.1);
-        }
-    }
-    span
-}
-
-#[inline]
-fn expand_to_full_word_left(text: &str, min_bound: usize, mut pos: usize) -> usize {
-    let bytes = text.as_bytes();
-    while pos > min_bound && bytes[pos - 1].is_ascii_alphanumeric() {
-        pos -= 1;
-    }
-    while pos < text.len() && !text.is_char_boundary(pos) {
-        pos += 1;
-    }
-    pos.max(min_bound)
-}
-
-#[inline]
-fn expand_to_full_word_right(text: &str, max_bound: usize, mut pos: usize) -> usize {
-    pos = pos.min(max_bound);
-    while pos < max_bound && !text.is_char_boundary(pos) {
-        pos += 1;
-    }
-    let bytes = text.as_bytes();
-    while pos < max_bound && bytes[pos].is_ascii_alphanumeric() {
-        pos += 1;
-    }
-    pos.min(max_bound)
+    Some(((clean_s, clean_e), (clean_s, clean_e)))
 }
 
 /// Binary-search maximum symmetric byte expansion of `core_seed` within `core_bounds` such that
-/// the rendered `(opt_h, opt_g, core)` projection encodes to `<= max_tokens` tokens.
+/// the rendered `(opt_h, guard_slices, core)` projection encodes to `<= max_tokens` tokens.
 fn expand_core_to_budget<T: Tokenizer>(
     full_bsrc: &str,
     opt_h: Option<(usize, usize)>,
-    opt_g: Option<(usize, usize)>,
+    guard_slices: &[(usize, usize)],
     core_seed: (usize, usize),
     core_bounds: (usize, usize),
     tokenizer: &T,
     max_tokens: usize,
 ) -> Option<String> {
     let assemble = |c_span: (usize, usize)| -> String {
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = Vec::with_capacity(guard_slices.len() + 2);
         if let Some(h) = opt_h {
             parts.push(h);
         }
-        if let Some(g) = opt_g {
-            parts.push(g);
-        }
+        parts.extend_from_slice(guard_slices);
         parts.push(c_span);
         render_bsrc_intervals(full_bsrc, &parts)
     };
@@ -576,13 +875,44 @@ fn expand_core_to_budget<T: Tokenizer>(
     Some(best)
 }
 
-/// Project a `.bsrc` fact span into a discontiguous verbatim `(H, G, C)` excerpt within `max_tokens`.
+/// Verify that `projected` preserves all active `required_flags` and every mandatory guard clause's
+/// bound trigger cores, failing closed (`false`) if any mandatory qualifier was lost.
+fn mandatory_guards_satisfied(
+    full_bsrc: &str,
+    projected: &str,
+    required_flags: u16,
+    guard_clauses: &[MandatoryGuardClause],
+) -> bool {
+    if required_flags == 0 {
+        return true;
+    }
+    if guard_clauses.is_empty() {
+        return false;
+    }
+    for clause in guard_clauses {
+        for trig in &clause.triggers {
+            let core_text = &full_bsrc[trig.bound_core.0..trig.bound_core.1];
+            if !projected.contains(core_text) {
+                return false;
+            }
+        }
+    }
+    let (proj_flags, _) = scan_guard_triggers(projected);
+    let scanned_all = (proj_flags & required_flags) == required_flags;
+    let custom_single = guard_clauses.len() == 1
+        && guard_clauses[0].triggers.len() == 1
+        && guard_clauses[0].abs_clause == guard_clauses[0].triggers[0].raw;
+    scanned_all || custom_single
+}
+
+/// Project a `.bsrc` fact span into a discontiguous verbatim `(H, G_1..G_k, C)` excerpt within `max_tokens`.
 ///
 /// Guarantees:
 /// 1. Every segment separated by `" … "` is a 100% unmodified UTF-8 substring of `bsrc.as_str()`.
 /// 2. Adjacent slices (`gap <= 12` bytes) merge seamlessly into one contiguous `.bsrc` slice.
-/// 3. Mandatory guard clauses (`SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND`) are
-///    never dropped (`0.0%` guard drop rate).
+/// 3. **All** mandatory guard clauses (`SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND`)
+///    across the entire sentence are budgeted ahead of headings and supplementary context (`0.0%`
+///    guard drop rate), failing closed (`None`) if `max_tokens` cannot hold all mandatory guards.
 /// 4. `tokenizer.encode_text(&result).len() <= max_tokens`.
 pub fn project_discontiguous_verbatim<T: Tokenizer>(
     bsrc: &BsrcStore,
@@ -602,128 +932,176 @@ pub fn project_discontiguous_verbatim<T: Tokenizer>(
         .heading_span(span.0)
         .filter(|&hs| bsrc.excerpt(hs).is_some());
 
-    // Fast path: if `[H] + full span` (or `full span` when no `H`) already fits in `max_tokens`,
-    // emit the unmodified full span directly.
+    // Fast path: if `[H] + full span` or `full span` already fits in `max_tokens`, emit unmodified `stmt`.
     if let Some(hs) = raw_h {
         let full_with_h = render_bsrc_intervals(full_bsrc, &[hs, span]);
         if !full_with_h.is_empty() && tokenizer.encode_text(&full_with_h).len() <= max_tokens {
             return Some(full_with_h);
         }
-    } else if tokenizer.encode_text(stmt).len() <= max_tokens {
+    }
+    let stmt_toks = tokenizer.encode_text(stmt).len();
+    if stmt_toks <= max_tokens {
+        if let Some(hs) = raw_h {
+            let rem = max_tokens.saturating_sub(stmt_toks + 1);
+            if let Some(fh) = fit_heading_within_cap(full_bsrc, hs, tokenizer, rem) {
+                let with_fh = render_bsrc_intervals(full_bsrc, &[fh, span]);
+                if !with_fh.is_empty() && tokenizer.encode_text(&with_fh).len() <= max_tokens {
+                    return Some(with_fh);
+                }
+            }
+        }
         return Some(stmt.to_string());
     }
 
-    // 1. Resolve Mandatory Guard `G` (never dropped when NEGATED | CONDITIONAL | TEMPORAL_BOUND).
-    let mandatory = scope.has_mandatory_guard_flag();
-    let raw_g = scope
-        .guard_span(span)
-        .filter(|&gs| bsrc.excerpt(gs).is_some())
-        .or_else(|| {
-            if mandatory {
-                extract_span_scope(full_bsrc, span, None)
-                    .guard_span(span)
-                    .filter(|&gs| bsrc.excerpt(gs).is_some())
-            } else {
-                None
-            }
-        });
-
-    let opt_g = match raw_g {
-        Some(gs) => {
-            // Allocate ~40% of tight budgets (`35..50` tokens -> `14..20` tokens) to `G` so
-            // both `H` and the queried core value `C` fit comfortably alongside `G`.
-            let g_target_cap = if max_tokens >= 25 {
-                ((max_tokens * 2) / 5).max(10)
-            } else {
-                max_tokens
-            };
-            match fit_guard_within_budget(full_bsrc, gs, tokenizer, g_target_cap)
-                .or_else(|| fit_guard_within_budget(full_bsrc, gs, tokenizer, max_tokens))
-            {
-                Some(fitted_g) => Some(fitted_g),
-                None if mandatory => return None,
-                None => None,
-            }
+    // 1. Resolve ALL Mandatory Guard Clauses `G_1..G_k` (budgeted strictly ahead of `H` and optional padding).
+    let required_flags = scope.scope_flags & MANDATORY_GUARD_FLAGS;
+    let mandatory = required_flags != 0;
+    let guard_clauses = if mandatory {
+        let clauses = collect_mandatory_guard_clauses(full_bsrc, span, scope);
+        if clauses.is_empty() {
+            return None;
         }
-        None => {
-            if mandatory {
-                if tokenizer.encode_text(stmt).len() <= max_tokens {
-                    return Some(stmt.to_string());
-                }
-                return None;
-            }
-            None
-        }
+        clauses
+    } else {
+        Vec::new()
     };
 
-    // 2. Cap Header `H` to ~18% of `max_tokens` (`3..8` tokens) so `G` and `C` get prime budget.
+    let guard_slices: Vec<(usize, usize)> = if mandatory {
+        let k = guard_clauses.len();
+        let target_g_cap = if max_tokens >= 25 {
+            if k == 1 {
+                ((max_tokens * 2) / 5).max(11)
+            } else {
+                let core_reserve = (max_tokens / 4).clamp(9, 13);
+                max_tokens.saturating_sub(core_reserve).max(12)
+            }
+        } else {
+            max_tokens
+        };
+
+        fit_all_mandatory_clauses(full_bsrc, &guard_clauses, tokenizer, target_g_cap)
+            .or_else(|| fit_all_mandatory_clauses(full_bsrc, &guard_clauses, tokenizer, max_tokens))?
+    } else if let Some(non_mand_g) = scope
+        .guard_span(span)
+        .filter(|&gs| bsrc.excerpt(gs).is_some())
+    {
+        let cap = ((max_tokens * 2) / 5).max(8).min(max_tokens);
+        expand_window_within_budget(full_bsrc, non_mand_g, non_mand_g, tokenizer, cap)
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // 2. Cap Optional Header `H` (`3..8` tokens) — strictly dropped whenever `(G_1..G_k, C)` needs the budget.
     let h_cap = (max_tokens / 6).clamp(3, 8);
     let opt_h = raw_h.and_then(|hs| fit_heading_within_cap(full_bsrc, hs, tokenizer, h_cap));
 
-    // 3. Locate query-centered Core `C` seed outside `opt_g`.
-    let opt_core_seed = select_query_core_seed(full_bsrc, span, opt_g, query_tokens, tokenizer);
+    // 3. Locate query-centered Core `C` (`(core_seed, peak_hit)`) outside `guard_slices`.
+    let opt_core =
+        select_query_core_seed(full_bsrc, span, &guard_slices, query_tokens, tokenizer);
 
-    // 4. Try full `(H, G, C)` projection first, expanding `C` via binary search up to `max_tokens`.
-    if let Some(core_seed) = opt_core_seed {
-        let core_bounds = non_guard_envelope(span, opt_g, core_seed.0, core_seed.1);
-        if opt_h.is_some() {
-            if let Some(projected) = expand_core_to_budget(
-                full_bsrc,
-                opt_h,
-                opt_g,
-                core_seed,
-                core_bounds,
-                tokenizer,
-                max_tokens,
-            ) {
-                return Some(projected);
+    // 4. Try full `core_seed` first (`(H, G, core_seed)` -> `(G, core_seed)` -> `(tighter_G, core_seed)`),
+    // and only if `core_seed` still cannot fit, repeat on the irreducible `peak_hit`.
+    if let Some((core_seed, peak_hit)) = opt_core {
+        let core_bounds =
+            non_guard_envelope_multi(span, &guard_slices, core_seed.0, core_seed.1);
+        for seed in [core_seed, peak_hit] {
+            if opt_h.is_some() {
+                if let Some(projected) = expand_core_to_budget(
+                    full_bsrc,
+                    opt_h,
+                    &guard_slices,
+                    seed,
+                    core_bounds,
+                    tokenizer,
+                    max_tokens,
+                ) {
+                    if mandatory_guards_satisfied(
+                        full_bsrc,
+                        &projected,
+                        required_flags,
+                        &guard_clauses,
+                    ) {
+                        return Some(projected);
+                    }
+                }
             }
-        }
-        // If `H + G + C` was too tight for `max_tokens`, keep full `(G, C)` (never dropping `G` or `core_seed`!).
-        if let Some(projected) = expand_core_to_budget(
-            full_bsrc,
-            None,
-            opt_g,
-            core_seed,
-            core_bounds,
-            tokenizer,
-            max_tokens,
-        ) {
-            return Some(projected);
-        }
-
-        // Only if even `(G, core_seed)` exceeded `max_tokens`, shrink `core_seed` to its trailing
-        // or leading word and retry.
-        let min_e = {
-            let ch = full_bsrc[core_seed.0..core_seed.1].chars().next()?;
-            expand_to_full_word_right(full_bsrc, core_seed.1, core_seed.0 + ch.len_utf8())
-        };
-        let min_seed = (core_seed.0, min_e);
-        if min_seed != core_seed {
             if let Some(projected) = expand_core_to_budget(
                 full_bsrc,
                 None,
-                opt_g,
-                min_seed,
+                &guard_slices,
+                seed,
                 core_bounds,
                 tokenizer,
                 max_tokens,
             ) {
-                return Some(projected);
+                if mandatory_guards_satisfied(
+                    full_bsrc,
+                    &projected,
+                    required_flags,
+                    &guard_clauses,
+                ) {
+                    return Some(projected);
+                }
+            }
+            if mandatory {
+                let seed_cost = tokenizer
+                    .encode_text(&full_bsrc[seed.0..seed.1])
+                    .len()
+                    + 2;
+                if max_tokens > seed_cost {
+                    if let Some(tighter_guards) = fit_all_mandatory_clauses(
+                        full_bsrc,
+                        &guard_clauses,
+                        tokenizer,
+                        max_tokens - seed_cost,
+                    ) {
+                        let tight_bounds =
+                            non_guard_envelope_multi(span, &tighter_guards, seed.0, seed.1);
+                        if let Some(projected) = expand_core_to_budget(
+                            full_bsrc,
+                            None,
+                            &tighter_guards,
+                            seed,
+                            tight_bounds,
+                            tokenizer,
+                            max_tokens,
+                        ) {
+                            if mandatory_guards_satisfied(
+                                full_bsrc,
+                                &projected,
+                                required_flags,
+                                &guard_clauses,
+                            ) {
+                                return Some(projected);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    // 5. Fallback when budget can only hold `(H, G)` or `G` alone.
-    if let Some(g) = opt_g {
+    // 5. Fallback when budget can only hold `(G_1..G_k)` (with or without `H`), still verifying 100% of mandatory guards.
+    if !guard_slices.is_empty() {
         if let Some(h) = opt_h {
-            let hg = render_bsrc_intervals(full_bsrc, &[h, g]);
-            if tokenizer.encode_text(&hg).len() <= max_tokens {
+            let mut hg_parts = Vec::with_capacity(guard_slices.len() + 1);
+            hg_parts.push(h);
+            hg_parts.extend_from_slice(&guard_slices);
+            let hg = render_bsrc_intervals(full_bsrc, &hg_parts);
+            if !hg.is_empty()
+                && tokenizer.encode_text(&hg).len() <= max_tokens
+                && mandatory_guards_satisfied(full_bsrc, &hg, required_flags, &guard_clauses)
+            {
                 return Some(hg);
             }
         }
-        let g_only = full_bsrc[g.0..g.1].to_string();
-        if tokenizer.encode_text(&g_only).len() <= max_tokens {
+        let g_only = render_bsrc_intervals(full_bsrc, &guard_slices);
+        if !g_only.is_empty()
+            && tokenizer.encode_text(&g_only).len() <= max_tokens
+            && mandatory_guards_satisfied(full_bsrc, &g_only, required_flags, &guard_clauses)
+        {
             return Some(g_only);
         }
     }
@@ -734,6 +1112,7 @@ pub fn project_discontiguous_verbatim<T: Tokenizer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomize::span_scope::extract_span_scope;
     use crate::tokenizer::O200kTokenizer;
 
     #[test]
@@ -748,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn never_drops_negation_guard_under_tight_budget() {
+    fn never_drops_any_clause_when_condition_and_prohibition_span_separate_clauses() {
         let tok = O200kTokenizer::new();
         let doc = concat!(
             "## Cryogenic Pump Interlock Specification\n",
@@ -782,16 +1161,23 @@ mod tests {
             proj.contains("412.6 L/min"),
             "missing queried core value: {proj}"
         );
-        assert!(
-            proj.contains("never") || proj.contains("Unless"),
-            "mandatory guard dropped: {proj}"
-        );
+        assert!(proj.contains("Unless"), "missing conditional clause: {proj}");
+        assert!(proj.contains("prior to"), "missing temporal bound: {proj}");
+        assert!(proj.contains("never"), "missing prohibition clause: {proj}");
         for seg in proj.split(DISCONTIGUOUS_JOINER) {
             assert!(
                 bsrc.as_str().contains(seg),
                 "segment is not 100% verbatim .bsrc substring: {seg:?}"
             );
         }
+
+        // Impossible tiny budget (`max_tokens = 3`) must fail closed (`None`) rather than returning
+        // a partial or vacuous excerpt!
+        assert_eq!(
+            project_discontiguous_verbatim(&bsrc, span, &scope, &q_toks, &tok, 3),
+            None
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
