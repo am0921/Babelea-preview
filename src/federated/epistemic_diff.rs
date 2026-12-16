@@ -8,8 +8,8 @@
 //! 1. [`AddedFact`] (`AddedFacts`)
 //! 2. [`RetractedFact`] (`RetractedFacts`: newly tombstoned, superseded, or missing)
 //! 3. [`ValueAndTemporalShift`] (`ValueAndTemporalShifts`: same subject/relation hash,
-//!    title anchor, or token template where numeric value, token sequence, or
-//!    `valid_from_day..valid_to_day` changed, e.g. `14.82 MPa -> 12.0 MPa`)
+//!    semantic skeleton, or subject+predicate frame template where numeric value, token sequence,
+//!    or `valid_from_day..valid_to_day` changed, e.g. `14.82 MPa -> 12.0 MPa`)
 //! 4. [`TrustPromotion`] (`TrustPromotions`: e.g. `L0 -> L1` via multi-domain corroboration)
 //! 5. [`ContradictionCandidate`] (`ContradictionCandidates`: MUC conflict pairs among
 //!    simultaneously live facts with overlapping validity intervals)
@@ -17,10 +17,17 @@
 use crate::bpack::{Bpack, FactMetaV2, Tombstone};
 use crate::fact::{fnv1a, Day, FactId, TokenId};
 use crate::tokenizer::Tokenizer;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 /// Sentinel stored in `FactMeta` / `FactMetaV2` when a `Day` bound is open (`None`).
 const BPACK_DAY_NONE: i32 = i32::MIN;
+/// Upper bound on unlabeled token-frame bucket fanout to prevent $O(M^2)$ pair storms on
+/// multi-entity corpus templates while preserving $O(N)$ worst-case complexity.
+const MAX_TOKEN_FRAME_BUCKET_FANOUT: usize = 32;
+/// Upper bound on per-bucket pairwise expansion for semantic anchor buckets.
+const MAX_SEMANTIC_BUCKET_FANOUT: usize = 64;
+const U24_WORD_MASK: u32 = 0x00ff_ffff;
 
 /// BMAN v3 Biba epistemic trust lattice (`ColdArchive < L0 < L1 < L2 < L3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -169,6 +176,7 @@ pub enum ShiftKind {
     NumericAndTemporal,
     NumericValue,
     TemporalValidity,
+    TokenAndTemporal,
     TokenSequence,
 }
 
@@ -178,6 +186,7 @@ impl ShiftKind {
             ShiftKind::NumericAndTemporal => "numeric+temporal",
             ShiftKind::NumericValue => "numeric",
             ShiftKind::TemporalValidity => "temporal",
+            ShiftKind::TokenAndTemporal => "token_sequence+temporal",
             ShiftKind::TokenSequence => "token_sequence",
         }
     }
@@ -227,8 +236,8 @@ pub struct RetractedFact {
     pub decoded_text: Option<String>,
 }
 
-/// (3) Fact sharing the same subject/relation hash, title anchor, or token template whose
-/// value, token sequence, or `valid_from_day..valid_to_day` shifted across snapshots.
+/// (3) Fact sharing the same subject/relation hash, semantic skeleton, or subject+predicate
+/// frame template whose value, token sequence, or `valid_from_day..valid_to_day` shifted across snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValueAndTemporalShift {
     pub anchor_hash: u64,
@@ -659,6 +668,7 @@ impl<'a> EpistemicDiffEngine<'a> {
         let mut trust_promotions: Vec<TrustPromotion> = Vec::new();
         let mut unmatched_old: Vec<(u32, FactMetaV2, RetractionKind)> = Vec::new();
         let mut unmatched_new: Vec<(u32, FactMetaV2)> = Vec::new();
+        let mut modified_live_new: Vec<AnalyzedFact> = Vec::new();
 
         let mut i = 0u32;
         let mut j = 0u32;
@@ -742,6 +752,11 @@ impl<'a> EpistemicDiffEngine<'a> {
                                         .explicit_anchor_hash()
                                         .or_else(|| old_sc.explicit_anchor_hash())
                                         .unwrap_or(om.fact_id_hash);
+                                    let title = new_pack
+                                        .fact_title(j)
+                                        .or_else(|| old_pack.fact_title(i))
+                                        .map(str::to_string);
+                                    let new_validity = decode_meta_validity(&nm);
                                     value_and_temporal_shifts.push(ValueAndTemporalShift {
                                         anchor_hash,
                                         shift_kind,
@@ -749,19 +764,26 @@ impl<'a> EpistemicDiffEngine<'a> {
                                         new_fact_id: nm.fact_id_hash,
                                         old_dense_id: i,
                                         new_dense_id: j,
-                                        title: new_pack
-                                            .fact_title(j)
-                                            .or_else(|| old_pack.fact_title(i))
-                                            .map(str::to_string),
+                                        title: title.clone(),
                                         old_numeric_value: old_num,
                                         new_numeric_value: new_num,
                                         old_validity: decode_meta_validity(&om),
-                                        new_validity: decode_meta_validity(&nm),
+                                        new_validity,
                                         old_tokens: old_toks,
-                                        new_tokens: new_toks,
+                                        new_tokens: new_toks.clone(),
                                         old_text: old_txt,
-                                        new_text: new_txt,
+                                        new_text: new_txt.clone(),
                                     });
+                                    modified_live_new.push(AnalyzedFact::build(
+                                        nm.fact_id_hash,
+                                        j,
+                                        new_validity,
+                                        title,
+                                        new_toks,
+                                        new_txt,
+                                        new_sc,
+                                        None,
+                                    ));
                                 } else {
                                     stats.unchanged_live_facts += 1;
                                 }
@@ -883,6 +905,7 @@ impl<'a> EpistemicDiffEngine<'a> {
         classify_unmatched_and_contradictions(
             &old_changed,
             &new_changed,
+            &modified_live_new,
             Some((new_pack, new_tomb, self.new_sidecars)),
             &mut report.added_facts,
             &mut report.retracted_facts,
@@ -932,7 +955,9 @@ impl<'a> EpistemicDiffEngine<'a> {
         let mut trust_promotions = Vec::new();
         let mut old_changed: Vec<AnalyzedFact> = Vec::new();
         let mut new_changed: Vec<AnalyzedFact> = Vec::new();
-        let mut surviving_live: Vec<AnalyzedFact> = Vec::new();
+        let mut modified_live_new: Vec<AnalyzedFact> = Vec::new();
+        let mut surviving_unchanged_raw: Vec<(&'r TypedEpistemicRecord, FactEpistemicSidecar)> =
+            Vec::new();
 
         let mut cur_old = old_iter.next();
         let mut cur_new = new_iter.next();
@@ -1008,17 +1033,8 @@ impl<'a> EpistemicDiffEngine<'a> {
 
                             if toks_eq && val_eq && !promoted {
                                 stats.unchanged_live_facts += 1;
-                                // Zero BPE decode for unchanged surviving record!
-                                surviving_live.push(AnalyzedFact::build(
-                                    n.fact_id,
-                                    n.dense_id,
-                                    n_val,
-                                    n.title.clone(),
-                                    n.tokens.clone(),
-                                    n.text.clone(),
-                                    nsc,
-                                    None,
-                                ));
+                                // Zero BPE decode and zero token-vec clone for unchanged surviving record!
+                                surviving_unchanged_raw.push((n, nsc));
                             } else {
                                 let o_txt = resolve_record_text(o, tokenizer, &mut stats);
                                 let n_txt = if toks_eq && n.text.is_none() {
@@ -1059,8 +1075,19 @@ impl<'a> EpistemicDiffEngine<'a> {
                                         old_text: o_txt,
                                         new_text: n_txt.clone(),
                                     });
+                                    modified_live_new.push(AnalyzedFact::build(
+                                        n.fact_id,
+                                        n.dense_id,
+                                        n_val,
+                                        n.title.clone(),
+                                        n.tokens.clone(),
+                                        n_txt.clone(),
+                                        nsc,
+                                        None,
+                                    ));
                                 } else {
                                     stats.unchanged_live_facts += 1;
+                                    surviving_unchanged_raw.push((n, nsc));
                                 }
                                 if promoted {
                                     trust_promotions.push(TrustPromotion {
@@ -1070,19 +1097,9 @@ impl<'a> EpistemicDiffEngine<'a> {
                                         new_tier: n_tier,
                                         old_domain_bloom: osc.origin_domain_bloom,
                                         new_domain_bloom: nsc.origin_domain_bloom,
-                                        decoded_text: n_txt.clone(),
+                                        decoded_text: n_txt,
                                     });
                                 }
-                                surviving_live.push(AnalyzedFact::build(
-                                    n.fact_id,
-                                    n.dense_id,
-                                    n_val,
-                                    n.title.clone(),
-                                    n.tokens.clone(),
-                                    n_txt,
-                                    nsc,
-                                    None,
-                                ));
                             }
                         }
                     }
@@ -1151,9 +1168,10 @@ impl<'a> EpistemicDiffEngine<'a> {
             stats,
         };
 
-        classify_unmatched_and_contradictions(
+        let mut seen_muc_pairs = classify_unmatched_and_contradictions(
             &old_changed,
             &new_changed,
+            &modified_live_new,
             None,
             &mut report.added_facts,
             &mut report.retracted_facts,
@@ -1162,13 +1180,18 @@ impl<'a> EpistemicDiffEngine<'a> {
             &mut report.contradiction_candidates,
         );
 
-        // Check newly added facts against surviving live typed records without decoding unchanged records.
-        for added in &new_changed {
-            for surv in &surviving_live {
-                if let Some(muc) = detect_pair_contradiction(surv, added) {
-                    push_unique_contradiction(&mut report.contradiction_candidates, muc);
-                }
-            }
+        // $O(N)$ anchor-filtered contradiction check of newly added AND same-ID modified facts
+        // against unchanged surviving typed records (with 0 BPE decodes on unchanged records!).
+        if (!new_changed.is_empty() || !modified_live_new.is_empty())
+            && !surviving_unchanged_raw.is_empty()
+        {
+            probe_typed_survivors_linear(
+                &new_changed,
+                &modified_live_new,
+                &surviving_unchanged_raw,
+                &mut seen_muc_pairs,
+                &mut report.contradiction_candidates,
+            );
         }
 
         sort_report_deterministically(&mut report);
@@ -1202,8 +1225,56 @@ pub struct NumericMention {
     pub unit: String,
 }
 
-/// Extract numeric quantities and optional adjacent measurement units (e.g., `14.82 MPa`, `-40 C`, `3000ms`, `99.9%`).
+#[derive(Clone, Debug)]
+struct SpannedNumericMention {
+    mention: NumericMention,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+/// Scale-invariant floating-point comparison for numeric drift and contradiction checks
+/// (handles arbitrary orders of magnitude from `1e-18` to `1e+24` without absolute-epsilon blindness).
+#[inline]
+pub fn numeric_values_approx_eq(a: f64, b: f64) -> bool {
+    if a == b {
+        return true;
+    }
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
+    let scale = a.abs().max(b.abs());
+    if scale == 0.0 {
+        return true;
+    }
+    (a - b).abs() <= scale * 1e-12
+}
+
+#[inline]
+fn can_precede_unary_sign(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(ch) if ch.is_whitespace() => true,
+        Some(
+            '(' | '[' | '{' | '=' | ':' | ',' | ';' | '<' | '>' | '/' | '~' | '±' | '（' | '「'
+            | '『' | '【' | '：' | '、' | '〜',
+        ) => true,
+        // Japanese Hiragana / Katakana / Kanji particles and words (e.g. `温度は-12 °C`, `閾値が-5 V`)
+        Some(ch) if !ch.is_ascii() && !ch.is_numeric() && ch != '°' && ch != '%' => true,
+        _ => false,
+    }
+}
+
+/// Extract numeric quantities (including 3-digit comma groups like `12,345 kg`, UTF-8-preceded
+/// negative values like `温度は-12 °C`, and scientific notation like `1e-3 A`, `2.5E+6 Pa`)
+/// while skipping hyphenated/alphanumeric identifiers (`Valve-A1`, `pay-gw-02`, `0x1234`, `sha256`).
 pub fn extract_numeric_mentions(text: &str) -> Vec<NumericMention> {
+    extract_numeric_mentions_spanned(text)
+        .into_iter()
+        .map(|s| s.mention)
+        .collect()
+}
+
+fn extract_numeric_mentions_spanned(text: &str) -> Vec<SpannedNumericMention> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
@@ -1211,44 +1282,136 @@ pub fn extract_numeric_mentions(text: &str) -> Vec<NumericMention> {
 
     while idx < len {
         let b = bytes[idx];
+
+        // 1. Skip entire ASCII identifiers (including hyphenated/underscored suffixes like `pay-gw-02`, `Valve-A1`, `L0`).
+        if b.is_ascii_alphabetic() || b == b'_' {
+            idx += 1;
+            while idx < len {
+                let c = bytes[idx];
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    idx += 1;
+                } else if c == b'-' && idx + 1 < len && (bytes[idx + 1].is_ascii_alphanumeric() || bytes[idx + 1] == b'_') {
+                    idx += 2;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // 2. Skip hex/binary/octal literals (`0xdead_beef`, `0b1010`, `0o755`).
+        if b == b'0'
+            && idx + 2 <= len
+            && idx + 1 < len
+            && matches!(bytes[idx + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+        {
+            idx += 2;
+            while idx < len && (bytes[idx].is_ascii_hexdigit() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            continue;
+        }
+
+        let prev_char = text[..idx].chars().next_back();
         let is_signed_num = (b == b'-' || b == b'+')
             && idx + 1 < len
             && bytes[idx + 1].is_ascii_digit()
-            && (idx == 0 || bytes[idx - 1].is_ascii_whitespace() || bytes[idx - 1] == b'(');
+            && can_precede_unary_sign(prev_char);
+
         if !b.is_ascii_digit() && !is_signed_num {
-            idx += 1;
+            let step = text[idx..].chars().next().map_or(1, char::len_utf8);
+            idx += step;
             continue;
         }
-        // Skip alphanumeric identifiers like `Valve-A1`, `pay-gw-02`, `L0`, `sha256`.
-        if b.is_ascii_digit() && idx > 0 {
-            let prev = bytes[idx - 1];
-            if prev.is_ascii_alphabetic() || prev == b'_' || prev == b'-' {
+
+        // Guard against digits glued immediately after an identifier/hyphen if reached directly.
+        if b.is_ascii_digit()
+            && matches!(prev_char, Some(c) if c.is_ascii_alphabetic() || c == '_')
+        {
+            while idx < len && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
                 idx += 1;
-                continue;
             }
+            continue;
         }
 
         let start = idx;
         if b == b'-' || b == b'+' {
             idx += 1;
         }
+
+        let first_group_start = idx;
         while idx < len && bytes[idx].is_ascii_digit() {
             idx += 1;
         }
+        let first_group_len = idx - first_group_start;
+
+        // Consume canonical 3-digit thousands groups (`12,345`, `1,234,567`) without merging
+        // ordinary comma-separated lists (`1, 2`, `12,34`, `1234,567`, `12,3456`).
+        if (1..=3).contains(&first_group_len) {
+            while idx + 4 <= len
+                && bytes[idx] == b','
+                && bytes[idx + 1].is_ascii_digit()
+                && bytes[idx + 2].is_ascii_digit()
+                && bytes[idx + 3].is_ascii_digit()
+                && (idx + 4 == len || !bytes[idx + 4].is_ascii_digit())
+            {
+                idx += 4;
+            }
+        }
+
+        // Optional fractional digits (`.82`).
         if idx + 1 < len && bytes[idx] == b'.' && bytes[idx + 1].is_ascii_digit() {
             idx += 1;
             while idx < len && bytes[idx].is_ascii_digit() {
                 idx += 1;
             }
         }
+
+        // Optional scientific/exponential notation (`1e-3`, `2.5E+6`, `1e3`).
+        if idx < len && (bytes[idx] == b'e' || bytes[idx] == b'E') {
+            let mut e_idx = idx + 1;
+            let has_exp_sign = if e_idx < len && (bytes[e_idx] == b'+' || bytes[e_idx] == b'-') {
+                e_idx += 1;
+                true
+            } else {
+                false
+            };
+            let exp_digits_start = e_idx;
+            while e_idx < len && bytes[e_idx].is_ascii_digit() {
+                e_idx += 1;
+            }
+            if e_idx > exp_digits_start {
+                let clean_boundary = has_exp_sign
+                    || e_idx == len
+                    || (!bytes[e_idx].is_ascii_alphanumeric() && bytes[e_idx] != b'_');
+                if clean_boundary {
+                    idx = e_idx;
+                }
+            }
+        }
+
         let num_end = idx;
-        // Skip identifier suffixes like `0x1234` or `12ab_cd` unless it is a clean unit.
+        // Skip digit-prefixed identifiers like `3d_model` or `2fa_token`.
+        if num_end < len && bytes[num_end] == b'_' {
+            idx = num_end + 1;
+            while idx < len && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
+                idx += 1;
+            }
+            continue;
+        }
+
         let num_str = &text[start..num_end];
-        let Ok(value) = num_str.parse::<f64>() else {
+        let clean_num: Cow<'_, str> = if num_str.contains(',') {
+            Cow::Owned(num_str.chars().filter(|&c| c != ',').collect())
+        } else {
+            Cow::Borrowed(num_str)
+        };
+        let Ok(value) = clean_num.parse::<f64>() else {
             continue;
         };
 
-        // Parse optional unit (either immediately attached like `3000ms`, `99.9%`, or after 1 space like `14.82 MPa`).
+        // Parse optional measurement unit (`14.82 MPa`, `-12 °C`, `3000ms`, `99.9%`, `1e-3 A`),
+        // strictly excluding trailing CJK/Japanese prose (`°Cです` -> unit `°C`).
         let mut unit_start = num_end;
         while unit_start < len && bytes[unit_start] == b' ' {
             unit_start += 1;
@@ -1260,11 +1423,29 @@ pub fn extract_numeric_mentions(text: &str) -> Vec<NumericMention> {
             } else {
                 let tail = &text[unit_start..];
                 for ch in tail.chars() {
-                    if ch.is_alphabetic() || ch == '/' || ch == '°' || ch == 'μ' || ch == 'µ' {
+                    if ch.is_ascii_alphabetic()
+                        || matches!(ch, '/' | '°' | 'μ' | 'µ' | 'Ω' | 'Ω' | '℃' | '℉')
+                    {
                         unit_end += ch.len_utf8();
                     } else {
                         break;
                     }
+                }
+                // Do not treat the prefix of an identifier like `10 node_1` or `3d_model` as a unit.
+                if unit_end < len
+                    && (bytes[unit_end].is_ascii_digit() || bytes[unit_end] == b'_')
+                {
+                    if unit_start == num_end {
+                        // Attached digit+letters+digit/underscore (`3d_model`, `12ab34`) -> skip whole token!
+                        idx = unit_end + 1;
+                        while idx < len
+                            && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_')
+                        {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    unit_end = unit_start;
                 }
             }
         }
@@ -1280,19 +1461,31 @@ pub fn extract_numeric_mentions(text: &str) -> Vec<NumericMention> {
             ""
         };
 
-        let (raw, unit) = if !candidate_unit.is_empty() {
+        let (raw, unit, final_end) = if !candidate_unit.is_empty() {
             idx = unit_end;
-            (text[start..unit_end].trim().to_string(), candidate_unit.to_string())
+            (
+                text[start..unit_end].trim().to_string(),
+                candidate_unit.to_string(),
+                unit_end,
+            )
         } else {
-            (num_str.to_string(), String::new())
+            (num_str.to_string(), String::new(), num_end)
         };
 
-        out.push(NumericMention { raw, value, unit });
+        out.push(SpannedNumericMention {
+            mention: NumericMention { raw, value, unit },
+            byte_start: start,
+            byte_end: final_end,
+        });
     }
     out
 }
 
 fn is_stopword_non_unit(word: &str) -> bool {
+    // Uppercase `A` is SI Ampere (`1e-3 A`, `312.5 A`), whereas lowercase `a` is the English article.
+    if word == "A" {
+        return false;
+    }
     matches!(
         word.to_ascii_lowercase().as_str(),
         "is"
@@ -1317,6 +1510,11 @@ fn is_stopword_non_unit(word: &str) -> bool {
             | "the"
             | "not"
             | "no"
+            | "under"
+            | "over"
+            | "while"
+            | "during"
+            | "days"
     )
 }
 
@@ -1339,36 +1537,45 @@ pub fn primary_numeric_mention_display(text: &str) -> Option<String> {
 
 /// Detect negation / prohibition polarity markers in English or Japanese fact statements.
 pub fn has_negation_marker(text: &str) -> bool {
-    let low = text.to_ascii_lowercase();
-    for w in low.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
-        if matches!(
-            w,
-            "not"
-                | "never"
-                | "no"
-                | "none"
-                | "cannot"
-                | "can't"
-                | "mustn't"
-                | "shouldn't"
-                | "won't"
-                | "don't"
-                | "doesn't"
-                | "didn't"
-                | "isn't"
-                | "aren't"
-                | "wasn't"
-                | "weren't"
-                | "prohibited"
-                | "forbidden"
-                | "disabled"
-        ) {
+    for w in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'') {
+        if w.len() >= 2
+            && (w.eq_ignore_ascii_case("not")
+                || w.eq_ignore_ascii_case("never")
+                || w.eq_ignore_ascii_case("no")
+                || w.eq_ignore_ascii_case("none")
+                || w.eq_ignore_ascii_case("cannot")
+                || w.eq_ignore_ascii_case("can't")
+                || w.eq_ignore_ascii_case("mustn't")
+                || w.eq_ignore_ascii_case("shouldn't")
+                || w.eq_ignore_ascii_case("won't")
+                || w.eq_ignore_ascii_case("don't")
+                || w.eq_ignore_ascii_case("doesn't")
+                || w.eq_ignore_ascii_case("didn't")
+                || w.eq_ignore_ascii_case("isn't")
+                || w.eq_ignore_ascii_case("aren't")
+                || w.eq_ignore_ascii_case("wasn't")
+                || w.eq_ignore_ascii_case("weren't")
+                || w.eq_ignore_ascii_case("prohibited")
+                || w.eq_ignore_ascii_case("forbidden")
+                || w.eq_ignore_ascii_case("disabled"))
+        {
             return true;
         }
     }
-    for ja_neg in ["ではない", "でない", "ません", "禁止", "不可", "無効", "してはならない"] {
-        if text.contains(ja_neg) {
-            return true;
+    if !text.is_ascii() {
+        for ja_neg in [
+            "ではない",
+            "でない",
+            "ません",
+            "禁止",
+            "不可",
+            "無効",
+            "してはならない",
+            "せず",
+        ] {
+            if text.contains(ja_neg) {
+                return true;
+            }
         }
     }
     false
@@ -1404,54 +1611,61 @@ pub fn intersect_intervals(
     (start, end)
 }
 
+/// Scope generic single-word section subjects (e.g. `"status"`, `"limit"`) to their document title,
+/// while keeping self-identifying multi-word / entity subjects independent of filename revisions.
+fn anchor_title_scope(title: Option<&str>, subject_norm: &str) -> String {
+    let is_self_identifying = subject_norm.split_whitespace().count() >= 2
+        || subject_norm.chars().any(|c| c.is_ascii_digit() || c == '-' || c == '_')
+        || (!subject_norm.is_ascii() && subject_norm.chars().count() >= 2);
+    if is_self_identifying {
+        String::new()
+    } else {
+        title.unwrap_or("").trim().to_lowercase()
+    }
+}
+
 /// Canonical semantic anchor skeleton computed from decoded fact text + optional title:
-/// 1. `numeric_skeleton_hash`: statement with numbers/units normalized to `<num>` and negation tokens stripped
-///    (pairs `"Valve-A pressure is 14.82 MPa."` with `"Valve-A pressure is 12.0 MPa."`, and
-///    `"Valve-A is pressurized."` with `"Valve-A is not pressurized."`).
-/// 2. `lhs_copula_hash`: `(subject_lhs, relation_copula)` hash before `" is "`, `" was "`, `" = "`, `" -> "`, `"は"`
-///    (pairs `"The capital of Gondor is Osgiliath."` with `"The capital of Gondor is Minas Tirith."`).
-pub(crate) fn compute_decoded_anchors(
+/// 1. `numeric_skeleton_hash`: statement with numbers/units normalized to `<num>` and negation tokens stripped.
+/// 2. `lhs_copula_hash`: UTF-8-safe `(subject_lhs, relation_copula)` hash before ASCII copula markers
+///    (located via 1-to-1 byte-preserving `to_ascii_lowercase()` so multi-byte casing like `'İ'`
+///    never shifts UTF-8 slice boundaries!) or Japanese `'は'`.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedAnchorInfo {
+    pub numeric_skeleton_hash: u64,
+    pub lhs_copula_hash: Option<u64>,
+    pub rhs_object: Option<String>,
+    pub min_lhs_plus_copula_tokens: usize,
+    pub rhs_has_numeric_or_negation: bool,
+}
+
+fn compute_decoded_anchors_with_spanned(
     title: Option<&str>,
     text: &str,
-) -> (u64, Option<u64>, Option<String>) {
-    let mut norm = text.to_lowercase();
-    for ja_neg in ["ではない", "でない", "禁止", "してはならない"] {
-        norm = norm.replace(ja_neg, " ");
-    }
-
-    // Replace numeric mentions in descending byte position order with `<num>`.
-    let mentions = extract_numeric_mentions(text);
-    let mut masked = text.to_string();
-    for m in mentions.iter().rev() {
-        if let Some(pos) = masked.rfind(&m.raw) {
-            masked.replace_range(pos..pos + m.raw.len(), " <num> ");
-        }
-    }
-
-    let mut skel_words: Vec<String> = Vec::new();
-    for raw_tok in masked.split(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | '!' | '?' | '。' | '、')) {
-        if raw_tok.is_empty() {
-            continue;
-        }
-        let low = raw_tok.to_lowercase();
-        if matches!(
-            low.as_str(),
-            "not" | "never" | "no" | "cannot" | "isn't" | "aren't" | "wasn't" | "weren't" | "mustn't"
-        ) {
-            continue;
-        }
-        skel_words.push(low);
-    }
-    let title_prefix = title.unwrap_or("").trim().to_lowercase();
-    let skel_joined = format!("{}||{}", title_prefix, skel_words.join(" "));
-    let numeric_skeleton_hash = fnv1a(skel_joined.as_bytes());
-
-    // LHS subject+relation copula split for single-valued object shifts/conflicts.
-    let low_clean = text.trim().trim_end_matches(['.', '!', '?', '。']);
-    let low_ascii = low_clean.to_lowercase();
+    spanned: &[SpannedNumericMention],
+) -> DecodedAnchorInfo {
+    // 1. UTF-8 safe LHS subject+relation copula split FIRST so numbers inside the LHS subject
+    //    (e.g. `Valve 1`, `Commentary note 0`) are never erased into `<num>`!
+    //    `to_ascii_lowercase()` preserves exact 1-to-1 UTF-8 byte lengths and char boundaries
+    //    for all multi-byte codepoints (including Turkish `İ`, CJK, etc.).
+    let is_ascii_text = text.is_ascii();
+    let leading_ws = text.len() - text.trim_start().len();
+    let clean = if is_ascii_text {
+        text.trim().trim_end_matches(['.', '!', '?'])
+    } else {
+        text.trim().trim_end_matches(['.', '!', '?', '。'])
+    };
+    let ascii_low = clean.to_ascii_lowercase();
     let mut lhs_copula_hash = None;
     let mut rhs_object = None;
-    for marker in [
+    let mut rhs_byte_start_in_text: usize = 0;
+    let mut min_lhs_plus_copula_tokens: usize = 0;
+
+    let has_is = ascii_low.contains(" is ");
+    let has_was = ascii_low.contains(" was ");
+    let has_has = ascii_low.contains(" has ");
+    let has_routes = ascii_low.contains(" routes ");
+
+    let candidate_markers: &[&str] = &[
         " is located in ",
         " was born in ",
         " died in ",
@@ -1463,6 +1677,7 @@ pub(crate) fn compute_decoded_anchors(
         " routes outbound traffic to ",
         " routes to ",
         " connects to ",
+        " must not exceed ",
         " equals ",
         " costs ",
         " is ",
@@ -1470,35 +1685,137 @@ pub(crate) fn compute_decoded_anchors(
         " = ",
         " -> ",
         ": ",
-    ] {
-        if let Some(pos) = low_ascii.find(marker) {
-            let lhs = low_ascii[..pos].trim();
-            let rhs = low_clean[pos + marker.len()..].trim();
-            if lhs.len() >= 2 && !rhs.is_empty() {
-                let lhs_key = format!("{}||{}||{}", title_prefix, lhs, marker.trim());
+    ];
+
+    for &marker in candidate_markers {
+        if (marker.starts_with(" is ") && !has_is)
+            || (marker.starts_with(" was ") && !has_was)
+            || (marker.starts_with(" has ") && !has_has)
+            || (marker.starts_with(" routes ") && !has_routes)
+        {
+            continue;
+        }
+        if let Some(pos) = ascii_low.find(marker) {
+            let raw_lhs = clean[..pos].trim();
+            let rhs = clean[pos + marker.len()..].trim();
+            if raw_lhs.chars().count() >= 2 && !rhs.is_empty() {
+                let lhs_norm = if is_ascii_text {
+                    ascii_low[..pos].trim().to_string()
+                } else {
+                    raw_lhs.to_lowercase()
+                };
+                let scope = anchor_title_scope(title, &lhs_norm);
+                let lhs_key = format!("{scope}||{lhs_norm}||{}", marker.trim());
                 lhs_copula_hash = Some(fnv1a(lhs_key.as_bytes()));
                 rhs_object = Some(rhs.to_string());
+                rhs_byte_start_in_text = leading_ws + pos + marker.len();
+                let marker_words = marker.split_whitespace().count().max(1);
+                min_lhs_plus_copula_tokens = raw_lhs.split_whitespace().count() + marker_words;
                 break;
             }
         }
     }
-    if lhs_copula_hash.is_none() {
-        if let Some(pos) = low_clean.find('は') {
-            let lhs = low_clean[..pos].trim();
-            let rhs = low_clean[pos + 'は'.len_utf8()..]
+    if !is_ascii_text && lhs_copula_hash.is_none() {
+        if let Some(pos) = clean.find('は') {
+            let raw_lhs = clean[..pos].trim();
+            let rhs = clean[pos + 'は'.len_utf8()..]
                 .trim()
                 .trim_end_matches("である")
                 .trim_end_matches("です")
                 .trim();
-            if lhs.chars().count() >= 2 && !rhs.is_empty() {
-                let lhs_key = format!("{title_prefix}||{lhs}||は");
+            if raw_lhs.chars().count() >= 2 && !rhs.is_empty() {
+                let lhs_norm = raw_lhs.to_lowercase();
+                let scope = anchor_title_scope(title, &lhs_norm);
+                let lhs_key = format!("{scope}||{lhs_norm}||は");
                 lhs_copula_hash = Some(fnv1a(lhs_key.as_bytes()));
                 rhs_object = Some(rhs.to_string());
+                rhs_byte_start_in_text = leading_ws + pos + 'は'.len_utf8();
+                min_lhs_plus_copula_tokens = 2;
             }
         }
     }
 
-    (numeric_skeleton_hash, lhs_copula_hash, rhs_object)
+    // 2. Build `<num>` / negation-stripped skeleton in a single contiguous buffer (0 per-word String allocations!).
+    let rhs_has_numeric = spanned
+        .iter()
+        .any(|sm| sm.byte_start >= rhs_byte_start_in_text);
+    let rhs_has_neg = rhs_object.as_deref().is_some_and(has_negation_marker);
+
+    let mut masked: Cow<'_, str> = if rhs_has_numeric {
+        let mut s = text.to_string();
+        for sm in spanned.iter().rev() {
+            if sm.byte_start >= rhs_byte_start_in_text {
+                s.replace_range(sm.byte_start..sm.byte_end, " <num> ");
+            }
+        }
+        Cow::Owned(s)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if !is_ascii_text {
+        for ja_neg in ["してはならない", "ではない", "でない", "ません", "禁止", "不可", "せず"] {
+            if masked.contains(ja_neg) {
+                masked = Cow::Owned(masked.replace(ja_neg, " "));
+            }
+        }
+    }
+
+    let mut skel_body = String::with_capacity(masked.len());
+    let mut word_count = 0usize;
+    for raw_tok in masked.split(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | ',' | ';' | '!' | '?' | '。' | '、')
+    }) {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        if raw_tok.eq_ignore_ascii_case("not")
+            || raw_tok.eq_ignore_ascii_case("never")
+            || raw_tok.eq_ignore_ascii_case("no")
+            || raw_tok.eq_ignore_ascii_case("cannot")
+            || raw_tok.eq_ignore_ascii_case("isn't")
+            || raw_tok.eq_ignore_ascii_case("aren't")
+            || raw_tok.eq_ignore_ascii_case("wasn't")
+            || raw_tok.eq_ignore_ascii_case("weren't")
+            || raw_tok.eq_ignore_ascii_case("mustn't")
+            || raw_tok.eq_ignore_ascii_case("don't")
+            || raw_tok.eq_ignore_ascii_case("doesn't")
+            || raw_tok.eq_ignore_ascii_case("didn't")
+        {
+            continue;
+        }
+        if word_count > 0 {
+            skel_body.push(' ');
+        }
+        word_count += 1;
+        if raw_tok.is_ascii() {
+            for b in raw_tok.bytes() {
+                skel_body.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            for ch in raw_tok.chars().flat_map(char::to_lowercase) {
+                skel_body.push(ch);
+            }
+        }
+    }
+
+    let numeric_skeleton_hash = if word_count >= 4 {
+        let mut h_buf = String::with_capacity(2 + skel_body.len());
+        h_buf.push_str("||");
+        h_buf.push_str(&skel_body);
+        fnv1a(h_buf.as_bytes())
+    } else {
+        let skel_scope = title.unwrap_or("").trim().to_lowercase();
+        let skel_joined = format!("{skel_scope}||{skel_body}");
+        fnv1a(skel_joined.as_bytes())
+    };
+
+    DecodedAnchorInfo {
+        numeric_skeleton_hash,
+        lhs_copula_hash,
+        rhs_object,
+        min_lhs_plus_copula_tokens,
+        rhs_has_numeric_or_negation: rhs_has_numeric || rhs_has_neg,
+    }
 }
 
 /// Token-space Longest Common Prefix (`lcp`) and non-overlapping Longest Common Suffix (`lcs`).
@@ -1518,13 +1835,16 @@ pub(crate) fn token_lcp_lcs(a: &[TokenId], b: &[TokenId]) -> (usize, usize) {
 }
 
 /// Returns `true` when two distinct token sequences share a dominant subject+frame template
-/// around a localized interior value edit (enabling `0`-decode binary shift/conflict detection).
+/// around a non-empty localized interior value edit (enabling `0`-decode binary shift/conflict detection).
 #[inline]
 pub(crate) fn tokens_share_subject_frame_template(a: &[TokenId], b: &[TokenId]) -> bool {
     if a == b || a.len() < 4 || b.len() < 4 {
         return false;
     }
     let (lcp, lcs) = token_lcp_lcs(a, b);
+    if lcp + lcs >= a.len() || lcp + lcs >= b.len() {
+        return false;
+    }
     let max_len = a.len().max(b.len());
     lcp >= 2 && (lcp + lcs) * 2 >= max_len && (lcp + lcs) >= 3
 }
@@ -1546,6 +1866,8 @@ pub(crate) struct AnalyzedFact {
     pub skeleton_anchor: Option<u64>,
     pub lhs_copula_anchor: Option<u64>,
     pub rhs_object: Option<String>,
+    pub min_lhs_plus_copula_tokens: usize,
+    pub rhs_has_numeric_or_negation: bool,
     pub retraction_reason: Option<RetractionKind>,
 }
 
@@ -1566,16 +1888,46 @@ impl AnalyzedFact {
             .filter(|t| !t.trim().is_empty())
             .map(|t| fnv1a(t.trim().to_lowercase().as_bytes()));
         let explicit_anchor = sidecar.explicit_anchor_hash();
-        let (numeric_mentions, numeric_display, negated, skeleton_anchor, lhs_copula_anchor, rhs_object) =
-            if let Some(ref txt) = text {
-                let mentions = extract_numeric_mentions(txt);
-                let num_disp = primary_numeric_mention_display(txt);
-                let neg = has_negation_marker(txt);
-                let (skel, lhs, rhs) = compute_decoded_anchors(title.as_deref(), txt);
-                (mentions, num_disp, neg, Some(skel), lhs, rhs)
+        let (
+            numeric_mentions,
+            numeric_display,
+            negated,
+            skeleton_anchor,
+            lhs_copula_anchor,
+            rhs_object,
+            min_lhs_plus_copula_tokens,
+            rhs_has_numeric_or_negation,
+        ) = if let Some(ref txt) = text {
+            let spanned = extract_numeric_mentions_spanned(txt);
+            let info = compute_decoded_anchors_with_spanned(title.as_deref(), txt, &spanned);
+            let mentions: Vec<NumericMention> = spanned.into_iter().map(|s| s.mention).collect();
+            let num_disp = if mentions.is_empty() {
+                None
+            } else if mentions.len() == 1 {
+                Some(mentions[0].raw.clone())
             } else {
-                (Vec::new(), None, false, None, None, None)
+                Some(
+                    mentions
+                        .iter()
+                        .map(|m| m.raw.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
             };
+            let neg = has_negation_marker(txt);
+            (
+                mentions,
+                num_disp,
+                neg,
+                Some(info.numeric_skeleton_hash),
+                info.lhs_copula_hash,
+                info.rhs_object,
+                info.min_lhs_plus_copula_tokens,
+                info.rhs_has_numeric_or_negation,
+            )
+        } else {
+            (Vec::new(), None, false, None, None, None, 0, false)
+        };
 
         Self {
             fact_id,
@@ -1593,49 +1945,73 @@ impl AnalyzedFact {
             skeleton_anchor,
             lhs_copula_anchor,
             rhs_object,
+            min_lhs_plus_copula_tokens,
+            rhs_has_numeric_or_negation,
             retraction_reason,
         }
     }
+}
 
+fn ascii_digit_signature(s: &str) -> Vec<char> {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
 /// Score whether an unmatched `old` fact and an unmatched `new` fact represent the same
 /// anchored subject+relation undergoing a `ValueAndTemporalShift`.
+///
+/// Document `title` is used ONLY as a tie-breaking corroborator — never as a standalone match,
+/// and never overriding disagreeing explicit or decoded `(subject, relation)` anchors.
 pub(crate) fn match_shift_anchor(old: &AnalyzedFact, new: &AnalyzedFact) -> Option<(u8, u64)> {
     if !old.sidecar.single_valued || !new.sidecar.single_valued {
         return None;
     }
-    // Tier 4 (strongest): explicit `(subject_hash, relation_hash)` sidecar match.
-    if let (Some(oa), Some(na)) = (old.explicit_anchor, new.explicit_anchor) {
-        if oa == na {
-            return Some((4, oa));
-        }
+    let same_title = match (old.title_hash, new.title_hash) {
+        (Some(ot), Some(nt)) => ot == nt,
+        _ => false,
+    };
+
+    // Tier 6 (strongest): explicit `(subject_hash, relation_hash)` sidecar match.
+    // If both sides declare explicit anchors and they differ, veto weaker fallbacks immediately.
+    match (old.explicit_anchor, new.explicit_anchor) {
+        (Some(oa), Some(na)) if oa == na => return Some((6, oa)),
+        (Some(_), Some(_)) => return None,
+        _ => {}
     }
-    // Tier 3: identical `<num>` / negation-stripped semantic skeleton hash.
+
+    // Tier 5/4: identical `<num>` / negation-stripped semantic skeleton hash.
     if let (Some(os), Some(ns)) = (old.skeleton_anchor, new.skeleton_anchor) {
         if os == ns {
-            return Some((3, os));
+            return Some((if same_title { 5 } else { 4 }, os));
         }
     }
-    // Tier 2: identical `(subject_lhs, relation_copula)` anchor (e.g. `"The capital of X is Y"`).
-    if let (Some(ol), Some(nl)) = (old.lhs_copula_anchor, new.lhs_copula_anchor) {
-        if ol == nl {
-            return Some((2, ol));
+
+    // Tier 3/2: identical `(subject_lhs, relation_copula)` anchor (e.g. `"The capital of X is Y"`).
+    // If both sides parse explicit `(subject_lhs, copula)` and they disagree, do not fall back!
+    match (old.lhs_copula_anchor, new.lhs_copula_anchor) {
+        (Some(ol), Some(nl)) if ol == nl => {
+            return Some((if same_title { 3 } else { 2 }, ol));
         }
+        (Some(_), Some(_)) => return None,
+        _ => {}
     }
-    // Tier 1: identical non-empty source title anchor OR token-space prefix+suffix frame template.
-    if let (Some(ot), Some(nt)) = (old.title_hash, new.title_hash) {
-        if ot == nt {
-            return Some((1, ot));
-        }
-    }
+
+    // Tier 1: token-space prefix+suffix subject-frame template (used primarily for binary 0-decode mode;
+    // when both sides are decoded without copulas/numbers, guard against distinct entity IDs like `node_01` vs `node_02`).
     if tokens_share_subject_frame_template(&old.tokens, &new.tokens) {
+        if let (Some(ref ot), Some(ref nt)) = (&old.text, &new.text) {
+            if old.numeric_mentions.is_empty()
+                && new.numeric_mentions.is_empty()
+                && ascii_digit_signature(ot) != ascii_digit_signature(nt)
+            {
+                return None;
+            }
+        }
         let (lcp, _) = token_lcp_lcs(&old.tokens, &new.tokens);
         let mut buf = Vec::with_capacity(lcp * 4);
         for &t in &old.tokens[..lcp] {
             buf.extend_from_slice(&t.to_le_bytes());
         }
-        return Some((1, fnv1a(&buf)));
+        return Some((if same_title { 2 } else { 1 }, fnv1a(&buf)));
     }
     None
 }
@@ -1661,37 +2037,50 @@ pub(crate) fn detect_pair_contradiction(
     let overlap = intersect_intervals(a.validity, b.validity);
 
     // 1. Explicit single-valued `(subject_hash, relation_hash)` sidecar collision.
-    if let (Some(la), Some(ra)) = (a.explicit_anchor, b.explicit_anchor) {
-        if la == ra && a.tokens != b.tokens {
-            let kind = if a.negated != b.negated {
-                ContradictionKind::NegationPolarityConflict
-            } else if a.numeric_display.is_some()
-                && b.numeric_display.is_some()
-                && a.numeric_display != b.numeric_display
-            {
-                ContradictionKind::NumericValueConflict
-            } else {
-                ContradictionKind::SingleValuedAnchorConflict
-            };
-            return Some(ContradictionCandidate {
-                anchor_hash: la,
-                kind,
-                left_fact_id: a.fact_id,
-                right_fact_id: b.fact_id,
-                left_dense_id: a.dense_id,
-                right_dense_id: b.dense_id,
-                overlap_validity: overlap,
-                left_value: a
-                    .numeric_display
-                    .clone()
-                    .or_else(|| a.rhs_object.clone()),
-                right_value: b
-                    .numeric_display
-                    .clone()
-                    .or_else(|| b.rhs_object.clone()),
-                left_text: a.text.clone(),
-                right_text: b.text.clone(),
-            });
+    match (a.explicit_anchor, b.explicit_anchor) {
+        (Some(la), Some(ra)) if la == ra => {
+            if a.tokens != b.tokens {
+                let kind = if a.negated != b.negated {
+                    ContradictionKind::NegationPolarityConflict
+                } else if a.numeric_display.is_some()
+                    && b.numeric_display.is_some()
+                    && a.numeric_display != b.numeric_display
+                {
+                    ContradictionKind::NumericValueConflict
+                } else {
+                    ContradictionKind::SingleValuedAnchorConflict
+                };
+                return Some(ContradictionCandidate {
+                    anchor_hash: la,
+                    kind,
+                    left_fact_id: a.fact_id,
+                    right_fact_id: b.fact_id,
+                    left_dense_id: a.dense_id,
+                    right_dense_id: b.dense_id,
+                    overlap_validity: overlap,
+                    left_value: a
+                        .numeric_display
+                        .clone()
+                        .or_else(|| a.rhs_object.clone()),
+                    right_value: b
+                        .numeric_display
+                        .clone()
+                        .or_else(|| b.rhs_object.clone()),
+                    left_text: a.text.clone(),
+                    right_text: b.text.clone(),
+                });
+            }
+            return None;
+        }
+        (Some(_), Some(_)) => return None,
+        _ => {}
+    }
+
+    // Veto if both statements parsed explicit `(subject_lhs, copula)` anchors and they DISAGREE
+    // (e.g. `Valve 1 pressure is 10 MPa` vs `Valve 2 pressure is 10 MPa`, or `Note 0: ...` vs `Note 1: ...`).
+    if let (Some(ll), Some(rl)) = (a.lhs_copula_anchor, b.lhs_copula_anchor) {
+        if ll != rl {
+            return None;
         }
     }
 
@@ -1718,7 +2107,7 @@ pub(crate) fn detect_pair_contradiction(
                 && a.numeric_mentions
                     .iter()
                     .zip(b.numeric_mentions.iter())
-                    .any(|(x, y)| (x.value - y.value).abs() > 1e-9 || x.unit != y.unit)
+                    .any(|(x, y)| !numeric_values_approx_eq(x.value, y.value) || x.unit != y.unit)
             {
                 return Some(ContradictionCandidate {
                     anchor_hash: ls,
@@ -1742,6 +2131,18 @@ pub(crate) fn detect_pair_contradiction(
         if ll == rl {
             if let (Some(ref lo), Some(ref ro)) = (&a.rhs_object, &b.rhs_object) {
                 if !lo.eq_ignore_ascii_case(ro) {
+                    // Do not flag equivalent numeric representations (e.g. `12 MPa` vs `12.0 MPa` if identical text absent).
+                    if !a.numeric_mentions.is_empty()
+                        && a.numeric_mentions.len() == b.numeric_mentions.len()
+                        && a.negated == b.negated
+                        && a.numeric_mentions
+                            .iter()
+                            .zip(b.numeric_mentions.iter())
+                            .all(|(x, y)| numeric_values_approx_eq(x.value, y.value) && x.unit == y.unit)
+                        && lo.trim() == ro.trim()
+                    {
+                        return None;
+                    }
                     let kind = if a.negated != b.negated {
                         ContradictionKind::NegationPolarityConflict
                     } else if a.numeric_display.is_some()
@@ -1771,10 +2172,54 @@ pub(crate) fn detect_pair_contradiction(
     }
 
     // 4. Pure token-space template fallback (detects conflicts with 0 BPE decodes on surviving peers!).
-    if tokens_share_subject_frame_template(&a.tokens, &b.tokens) {
+    if (a.text.is_none() || b.text.is_none())
+        && a.tokens != b.tokens
+        && a.tokens.len() >= 3
+        && b.tokens.len() >= 3
+    {
         let (lcp, lcs) = token_lcp_lcs(&a.tokens, &b.tokens);
-        // Require a strong prefix anchor (`lcp >= 3`) when at least one side is undecoded.
-        if lcp >= 3 && (a.text.is_none() || b.text.is_none()) {
+        let decoded_side = if a.text.is_some() {
+            Some(a)
+        } else if b.text.is_some() {
+            Some(b)
+        } else {
+            None
+        };
+        if let Some(dec) = decoded_side {
+            if dec.explicit_anchor.is_none()
+                && dec.lhs_copula_anchor.is_none()
+                && dec.numeric_mentions.is_empty()
+                && !dec.negated
+            {
+                return None;
+            }
+            // Ensure the shared prefix `lcp` covers the entire decoded LHS subject + copula
+            // (so differences inside the subject like `Commentary note 0: ...` vs `Commentary note 12: ...`
+            // are never mistaken for conflicting RHS values!).
+            if dec.min_lhs_plus_copula_tokens > 0 && lcp < dec.min_lhs_plus_copula_tokens {
+                return None;
+            }
+            if let Some(ref rhs) = dec.rhs_object {
+                let rhs_words = rhs.split_whitespace().count();
+                if !dec.rhs_has_numeric_or_negation && rhs_words > 6 && lcs >= rhs_words {
+                    return None;
+                }
+            }
+        }
+
+        let non_empty_mid = lcp + lcs < a.tokens.len() && lcp + lcs < b.tokens.len();
+        let min_len = a.tokens.len().min(b.tokens.len());
+        let max_len = a.tokens.len().max(b.tokens.len());
+        let has_decoded_assertion = decoded_side.is_some_and(|d| {
+            d.lhs_copula_anchor.is_some() || !d.numeric_mentions.is_empty() || d.negated
+        });
+
+        let frame_ok = non_empty_mid
+            && ((lcp >= 3 && (lcp + lcs) * 2 >= max_len)
+                || (lcp >= 4 && lcs >= 1 && lcp + lcs + 3 >= min_len && has_decoded_assertion)
+                || (min_len == 3 && max_len == 3 && lcp == 2 && has_decoded_assertion));
+
+        if frame_ok {
             let mut buf = Vec::with_capacity(lcp * 4);
             for &t in &a.tokens[..lcp] {
                 buf.extend_from_slice(&t.to_le_bytes());
@@ -1807,121 +2252,278 @@ pub(crate) fn detect_pair_contradiction(
     None
 }
 
+// ============================================================================
+// $O(N)$ Anchor Bucket Indexing for Shifts & Contradiction Probing
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AnchorKey {
+    Explicit(u64),
+    Skeleton(u64),
+    LhsCopula(u64),
+    TokenPrefix3(TokenId, TokenId, TokenId),
+    TokenPre2Suf1(TokenId, TokenId, TokenId),
+    TokenShort3Pre2(TokenId, TokenId),
+}
+
+impl AnchorKey {
+    #[inline]
+    fn max_fanout(self) -> usize {
+        match self {
+            AnchorKey::Explicit(_) | AnchorKey::Skeleton(_) | AnchorKey::LhsCopula(_) => {
+                MAX_SEMANTIC_BUCKET_FANOUT
+            }
+            AnchorKey::TokenPrefix3(..)
+            | AnchorKey::TokenPre2Suf1(..)
+            | AnchorKey::TokenShort3Pre2(..) => MAX_TOKEN_FRAME_BUCKET_FANOUT,
+        }
+    }
+}
+
+fn emit_anchor_keys(f: &AnalyzedFact, include_token_frames: bool, out: &mut Vec<AnchorKey>) {
+    out.clear();
+    if let Some(h) = f.explicit_anchor {
+        out.push(AnchorKey::Explicit(h));
+    }
+    if let Some(h) = f.skeleton_anchor {
+        out.push(AnchorKey::Skeleton(h));
+    }
+    if let Some(h) = f.lhs_copula_anchor {
+        out.push(AnchorKey::LhsCopula(h));
+    }
+    if include_token_frames {
+        if f.tokens.len() >= 4 {
+            out.push(AnchorKey::TokenPrefix3(f.tokens[0], f.tokens[1], f.tokens[2]));
+            let last = *f.tokens.last().unwrap();
+            let k2 = AnchorKey::TokenPre2Suf1(f.tokens[0], f.tokens[1], last);
+            out.push(k2);
+        } else if f.tokens.len() == 3 {
+            out.push(AnchorKey::TokenShort3Pre2(f.tokens[0], f.tokens[1]));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_unmatched_and_contradictions(
     old_changed: &[AnalyzedFact],
     new_changed: &[AnalyzedFact],
+    modified_live_new: &[AnalyzedFact],
     surviving_bpack: Option<(&Bpack, Option<&Tombstone>, Option<&EpistemicSidecarMap>)>,
     added_out: &mut Vec<AddedFact>,
     retracted_out: &mut Vec<RetractedFact>,
     shifts_out: &mut Vec<ValueAndTemporalShift>,
     promotions_out: &mut Vec<TrustPromotion>,
     contradictions_out: &mut Vec<ContradictionCandidate>,
-) {
-    // 1. Check intra-`new_changed` contradictions FIRST: if two newly added facts contradict
-    // each other simultaneously, flag the MUC pair and avoid collapsing both onto one old shift.
-    for idx in 0..new_changed.len() {
-        for jdx in (idx + 1)..new_changed.len() {
-            if let Some(muc) = detect_pair_contradiction(&new_changed[idx], &new_changed[jdx]) {
-                push_unique_contradiction(contradictions_out, muc);
+) -> HashSet<(FactId, FactId)> {
+    let mut seen_muc_pairs: HashSet<(FactId, FactId)> = HashSet::new();
+    let mut key_buf: Vec<AnchorKey> = Vec::with_capacity(6);
+
+    // 1. $O(M)$ Anchor-bucketed intra-delta contradiction detection across `new_changed` and
+    // `modified_live_new` (no $O(M^2)$ all-pairs scan!).
+    let any_undecoded_delta = new_changed.iter().any(|f| f.text.is_none())
+        || modified_live_new.iter().any(|f| f.text.is_none());
+    let total_deltas = new_changed.len() + modified_live_new.len();
+    if total_deltas >= 2 {
+        let mut delta_buckets: HashMap<AnchorKey, Vec<usize>> =
+            HashMap::with_capacity(total_deltas * 2);
+        let get_delta = |idx: usize| -> &AnalyzedFact {
+            if idx < new_changed.len() {
+                &new_changed[idx]
+            } else {
+                &modified_live_new[idx - new_changed.len()]
+            }
+        };
+
+        for idx in 0..total_deltas {
+            emit_anchor_keys(get_delta(idx), any_undecoded_delta, &mut key_buf);
+            for &k in &key_buf {
+                let bucket = delta_buckets.entry(k).or_default();
+                if bucket.len() < k.max_fanout() {
+                    bucket.push(idx);
+                } else if bucket.len() == k.max_fanout()
+                    && matches!(
+                        k,
+                        AnchorKey::TokenPrefix3(..)
+                            | AnchorKey::TokenPre2Suf1(..)
+                            | AnchorKey::TokenShort3Pre2(..)
+                    )
+                {
+                    // Sentinel marking overflowed unlabeled token-frame template bucket.
+                    bucket.push(usize::MAX);
+                }
+            }
+        }
+
+        for (k, indices) in &delta_buckets {
+            if indices.len() < 2 || indices.last() == Some(&usize::MAX) {
+                continue;
+            }
+            let cap = indices.len().min(k.max_fanout());
+            for a_pos in 0..cap {
+                let fa = get_delta(indices[a_pos]);
+                for &b_idx in &indices[(a_pos + 1)..cap] {
+                    let fb = get_delta(b_idx);
+                    if let Some(muc) = detect_pair_contradiction(fa, fb) {
+                        push_unique_contradiction(contradictions_out, &mut seen_muc_pairs, muc);
+                    }
+                }
             }
         }
     }
 
-    // 2. Greedy highest-tier 1-to-1 pairing between `old_changed` and `new_changed` for shifts.
-    let mut candidate_pairs: Vec<(u8, usize, usize, u64)> = Vec::new();
-    for (oi, o) in old_changed.iter().enumerate() {
+    // 2. $O(M_{\text{old}} + M_{\text{new}})$ Anchor-bucketed greedy highest-tier 1-to-1 pairing
+    // between `old_changed` and `new_changed` for `ValueAndTemporalShifts`.
+    if !old_changed.is_empty() && !new_changed.is_empty() {
+        let mut new_shift_buckets: HashMap<AnchorKey, Vec<usize>> =
+            HashMap::with_capacity(new_changed.len() * 3);
         for (ni, n) in new_changed.iter().enumerate() {
-            if let Some((tier, anchor)) = match_shift_anchor(o, n) {
-                candidate_pairs.push((tier, oi, ni, anchor));
+            emit_anchor_keys(n, true, &mut key_buf);
+            for &k in &key_buf {
+                let bucket = new_shift_buckets.entry(k).or_default();
+                if bucket.len() < k.max_fanout() {
+                    bucket.push(ni);
+                } else if bucket.len() == k.max_fanout()
+                    && matches!(
+                        k,
+                        AnchorKey::TokenPrefix3(..)
+                            | AnchorKey::TokenPre2Suf1(..)
+                            | AnchorKey::TokenShort3Pre2(..)
+                    )
+                {
+                    bucket.push(usize::MAX);
+                }
             }
         }
-    }
-    // Highest tier first, deterministic tie-break by (old_fact_id, new_fact_id).
-    candidate_pairs.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| old_changed[a.1].fact_id.cmp(&old_changed[b.1].fact_id))
-            .then_with(|| new_changed[a.2].fact_id.cmp(&new_changed[b.2].fact_id))
-    });
 
-    let mut used_old = vec![false; old_changed.len()];
-    let mut used_new = vec![false; new_changed.len()];
-
-    for (_tier, oi, ni, anchor_hash) in candidate_pairs {
-        if used_old[oi] || used_new[ni] {
-            continue;
+        let mut candidate_pairs: Vec<(u8, usize, usize, u64)> = Vec::new();
+        let mut visited_ni: HashSet<usize> = HashSet::new();
+        for (oi, o) in old_changed.iter().enumerate() {
+            visited_ni.clear();
+            emit_anchor_keys(o, true, &mut key_buf);
+            for &k in &key_buf {
+                let Some(bucket) = new_shift_buckets.get(&k) else {
+                    continue;
+                };
+                if bucket.last() == Some(&usize::MAX) {
+                    continue;
+                }
+                for &ni in bucket {
+                    if !visited_ni.insert(ni) {
+                        continue;
+                    }
+                    if let Some((tier, anchor)) = match_shift_anchor(o, &new_changed[ni]) {
+                        candidate_pairs.push((tier, oi, ni, anchor));
+                    }
+                }
+            }
         }
-        used_old[oi] = true;
-        used_new[ni] = true;
 
-        let o = &old_changed[oi];
-        let n = &new_changed[ni];
-        let val_changed = o.validity != n.validity;
-        let tok_changed = o.tokens != n.tokens;
-        let shift_kind = classify_shift_kind(
-            tok_changed,
-            o.numeric_display.as_deref(),
-            n.numeric_display.as_deref(),
-            val_changed,
-        );
-
-        shifts_out.push(ValueAndTemporalShift {
-            anchor_hash,
-            shift_kind,
-            old_fact_id: o.fact_id,
-            new_fact_id: n.fact_id,
-            old_dense_id: o.dense_id,
-            new_dense_id: n.dense_id,
-            title: n.title.clone().or_else(|| o.title.clone()),
-            old_numeric_value: o.numeric_display.clone(),
-            new_numeric_value: n.numeric_display.clone(),
-            old_validity: o.validity,
-            new_validity: n.validity,
-            old_tokens: o.tokens.clone(),
-            new_tokens: n.tokens.clone(),
-            old_text: o.text.clone(),
-            new_text: n.text.clone(),
+        // Highest tier first, deterministic tie-break by (old_fact_id, new_fact_id).
+        candidate_pairs.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| old_changed[a.1].fact_id.cmp(&old_changed[b.1].fact_id))
+                .then_with(|| new_changed[a.2].fact_id.cmp(&new_changed[b.2].fact_id))
         });
 
-        let o_tier = o.sidecar.effective_trust_tier();
-        let n_tier = n.sidecar.effective_trust_tier();
-        if n_tier > o_tier {
-            promotions_out.push(TrustPromotion {
+        let mut used_old = vec![false; old_changed.len()];
+        let mut used_new = vec![false; new_changed.len()];
+
+        for (_tier, oi, ni, anchor_hash) in candidate_pairs {
+            if used_old[oi] || used_new[ni] {
+                continue;
+            }
+            used_old[oi] = true;
+            used_new[ni] = true;
+
+            let o = &old_changed[oi];
+            let n = &new_changed[ni];
+            let val_changed = o.validity != n.validity;
+            let tok_changed = o.tokens != n.tokens;
+            let shift_kind = classify_shift_kind(
+                tok_changed,
+                o.numeric_display.as_deref(),
+                n.numeric_display.as_deref(),
+                val_changed,
+            );
+
+            shifts_out.push(ValueAndTemporalShift {
+                anchor_hash,
+                shift_kind,
                 old_fact_id: o.fact_id,
                 new_fact_id: n.fact_id,
-                old_tier: o_tier,
-                new_tier: n_tier,
-                old_domain_bloom: o.sidecar.origin_domain_bloom,
-                new_domain_bloom: n.sidecar.origin_domain_bloom,
-                decoded_text: n.text.clone(),
+                old_dense_id: o.dense_id,
+                new_dense_id: n.dense_id,
+                title: n.title.clone().or_else(|| o.title.clone()),
+                old_numeric_value: o.numeric_display.clone(),
+                new_numeric_value: n.numeric_display.clone(),
+                old_validity: o.validity,
+                new_validity: n.validity,
+                old_tokens: o.tokens.clone(),
+                new_tokens: n.tokens.clone(),
+                old_text: o.text.clone(),
+                new_text: n.text.clone(),
+            });
+
+            let o_tier = o.sidecar.effective_trust_tier();
+            let n_tier = n.sidecar.effective_trust_tier();
+            if n_tier > o_tier {
+                promotions_out.push(TrustPromotion {
+                    old_fact_id: o.fact_id,
+                    new_fact_id: n.fact_id,
+                    old_tier: o_tier,
+                    new_tier: n_tier,
+                    old_domain_bloom: o.sidecar.origin_domain_bloom,
+                    new_domain_bloom: n.sidecar.origin_domain_bloom,
+                    decoded_text: n.text.clone(),
+                });
+            }
+        }
+
+        // 3. Remaining unmatched `old_changed` -> `RetractedFacts`.
+        for (oi, o) in old_changed.iter().enumerate() {
+            if !used_old[oi] {
+                retracted_out.push(RetractedFact {
+                    fact_id: o.fact_id,
+                    old_dense_id: o.dense_id,
+                    reason: o.retraction_reason.unwrap_or(RetractionKind::Missing),
+                    valid_from_day: o.validity.0,
+                    valid_to_day: o.validity.1,
+                    title: o.title.clone(),
+                    tokens: o.tokens.clone(),
+                    decoded_text: o.text.clone(),
+                });
+            }
+        }
+
+        // 4. Remaining unmatched `new_changed` -> `AddedFacts`.
+        for (ni, n) in new_changed.iter().enumerate() {
+            if !used_new[ni] {
+                added_out.push(AddedFact {
+                    fact_id: n.fact_id,
+                    new_dense_id: n.dense_id,
+                    valid_from_day: n.validity.0,
+                    valid_to_day: n.validity.1,
+                    trust_tier: n.sidecar.effective_trust_tier(),
+                    title: n.title.clone(),
+                    tokens: n.tokens.clone(),
+                    decoded_text: n.text.clone(),
+                });
+            }
+        }
+    } else {
+        for o in old_changed {
+            retracted_out.push(RetractedFact {
+                fact_id: o.fact_id,
+                old_dense_id: o.dense_id,
+                reason: o.retraction_reason.unwrap_or(RetractionKind::Missing),
+                valid_from_day: o.validity.0,
+                valid_to_day: o.validity.1,
+                title: o.title.clone(),
+                tokens: o.tokens.clone(),
+                decoded_text: o.text.clone(),
             });
         }
-    }
-
-    // 3. Remaining unmatched `old_changed` -> `RetractedFacts`.
-    for (oi, o) in old_changed.iter().enumerate() {
-        if used_old[oi] {
-            continue;
-        }
-        retracted_out.push(RetractedFact {
-            fact_id: o.fact_id,
-            old_dense_id: o.dense_id,
-            reason: o.retraction_reason.unwrap_or(RetractionKind::Missing),
-            valid_from_day: o.validity.0,
-            valid_to_day: o.validity.1,
-            title: o.title.clone(),
-            tokens: o.tokens.clone(),
-            decoded_text: o.text.clone(),
-        });
-    }
-
-    // 4. Remaining unmatched `new_changed` -> `AddedFacts` + $O(\log N)$ Block-Max WAND
-    // contradiction probe against surviving unchanged facts in `new_pack` (with 0 BPE decodes!).
-    let changed_new_ids: std::collections::HashSet<FactId> =
-        new_changed.iter().map(|n| n.fact_id).collect();
-
-    for (ni, n) in new_changed.iter().enumerate() {
-        if !used_new[ni] {
+        for n in new_changed {
             added_out.push(AddedFact {
                 fact_id: n.fact_id,
                 new_dense_id: n.dense_id,
@@ -1933,42 +2535,316 @@ fn classify_unmatched_and_contradictions(
                 decoded_text: n.text.clone(),
             });
         }
+    }
 
-        if let Some((new_pack, new_tomb, new_sidecars)) = surviving_bpack {
-            let probe_len = n.tokens.len().min(8);
-            if probe_len > 0 {
-                let (hits, _) =
-                    new_pack.search_block_max_wand(&n.tokens[..probe_len], None, new_tomb, 8);
-                for hit in hits {
-                    if changed_new_ids.contains(&hit.fact_id) {
-                        continue;
-                    }
-                    let Some(pmeta) = new_pack.fact_meta_v2(hit.dense_id) else {
-                        continue;
-                    };
-                    let peer_validity = decode_meta_validity(&pmeta);
-                    if !intervals_overlap(n.validity, peer_validity) {
-                        continue;
-                    }
-                    let peer_sc = new_sidecars
-                        .and_then(|m| m.get(&hit.fact_id).copied())
-                        .unwrap_or_default();
-                    let peer_tokens = new_pack.fact_tokens(hit.dense_id);
-                    // Zero BPE decode on unchanged surviving fact (`text = None`)!
-                    let peer = AnalyzedFact::build(
-                        hit.fact_id,
-                        hit.dense_id,
-                        peer_validity,
-                        new_pack.fact_title(hit.dense_id).map(str::to_string),
-                        peer_tokens,
-                        None,
-                        peer_sc,
-                        None,
-                    );
-                    if let Some(muc) = detect_pair_contradiction(&peer, n) {
-                        push_unique_contradiction(contradictions_out, muc);
+    // 5. $O(N)$ Zero-Decode Survivor Contradiction Probe against unchanged surviving facts in `new_pack`
+    // for BOTH `new_changed` AND same-ID `modified_live_new` (never truncated by fixed top-8 BM25 rank!).
+    if let Some((new_pack, new_tomb, new_sidecars)) = surviving_bpack {
+        if !new_changed.is_empty() || !modified_live_new.is_empty() {
+            probe_bpack_survivors_zero_decode(
+                new_pack,
+                new_tomb,
+                new_sidecars,
+                new_changed,
+                modified_live_new,
+                &mut seen_muc_pairs,
+                contradictions_out,
+            );
+        }
+    }
+
+    seen_muc_pairs
+}
+
+/// Fast zero-allocation read of the first two `TokenId`s (`(t0, t1)`) directly from `Bpack`'s raw `TokenArena`.
+#[inline]
+fn peek_bpack_first_two_tokens(pack: &Bpack, meta: &FactMetaV2) -> Option<(TokenId, TokenId)> {
+    if meta.block_len < 2 {
+        return None;
+    }
+    let off = usize::try_from(meta.block_offset()).ok()?;
+    let arena = pack.raw_token_arena_slice();
+    if pack.is_u24_arena() {
+        let start = off.checked_mul(3)?;
+        let end = start.checked_add(6)?;
+        if end > arena.len() {
+            return None;
+        }
+        let t0 = u32::from_le_bytes([arena[start], arena[start + 1], arena[start + 2], 0])
+            & U24_WORD_MASK;
+        let t1 = u32::from_le_bytes([arena[start + 3], arena[start + 4], arena[start + 5], 0])
+            & U24_WORD_MASK;
+        Some((t0, t1))
+    } else {
+        let start = off.checked_mul(4)?;
+        let end = start.checked_add(8)?;
+        if end > arena.len() {
+            return None;
+        }
+        let t0 = u32::from_le_bytes([
+            arena[start],
+            arena[start + 1],
+            arena[start + 2],
+            arena[start + 3],
+        ]);
+        let t1 = u32::from_le_bytes([
+            arena[start + 4],
+            arena[start + 5],
+            arena[start + 6],
+            arena[start + 7],
+        ]);
+        Some((t0, t1))
+    }
+}
+
+/// Exact $O(N)$ anchor-indexed probe of `new_changed` + `modified_live_new` against unchanged
+/// surviving live facts in `new_pack` with **0 BPE decodes**, **0 `Vec` allocations** on
+/// non-matching survivors, and **0 fixed-top-K BM25 truncation**.
+fn probe_bpack_survivors_zero_decode(
+    new_pack: &Bpack,
+    new_tomb: Option<&Tombstone>,
+    new_sidecars: Option<&EpistemicSidecarMap>,
+    new_changed: &[AnalyzedFact],
+    modified_live_new: &[AnalyzedFact],
+    seen_muc_pairs: &mut HashSet<(FactId, FactId)>,
+    contradictions_out: &mut Vec<ContradictionCandidate>,
+) {
+    let total_probes = new_changed.len() + modified_live_new.len();
+    let mut delta_ids: HashSet<FactId> = HashSet::with_capacity(total_probes);
+    let mut wanted_explicit: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut wanted_pre2: HashMap<(TokenId, TokenId), Vec<usize>> = HashMap::new();
+
+    let get_probe = |idx: usize| -> &AnalyzedFact {
+        if idx < new_changed.len() {
+            &new_changed[idx]
+        } else {
+            &modified_live_new[idx - new_changed.len()]
+        }
+    };
+
+    for idx in 0..total_probes {
+        let p = get_probe(idx);
+        delta_ids.insert(p.fact_id);
+        if !p.sidecar.single_valued {
+            continue;
+        }
+        if let Some(ea) = p.explicit_anchor {
+            let b = wanted_explicit.entry(ea).or_default();
+            if b.len() < MAX_SEMANTIC_BUCKET_FANOUT {
+                b.push(idx);
+            }
+        }
+        if p.tokens.len() >= 3 {
+            let b = wanted_pre2
+                .entry((p.tokens[0], p.tokens[1]))
+                .or_default();
+            if b.len() < MAX_TOKEN_FRAME_BUCKET_FANOUT {
+                b.push(idx);
+            } else if b.len() == MAX_TOKEN_FRAME_BUCKET_FANOUT {
+                b.push(usize::MAX);
+            }
+        }
+    }
+
+    if wanted_explicit.is_empty() && wanted_pre2.is_empty() {
+        return;
+    }
+
+    let mut matched_probe_indices: Vec<usize> = Vec::new();
+    for d in 0..new_pack.num_facts() {
+        let Some(pmeta) = new_pack.fact_meta_v2(d) else {
+            continue;
+        };
+        if !is_bpack_fact_live(&pmeta, new_tomb, d) || delta_ids.contains(&pmeta.fact_id_hash) {
+            continue;
+        }
+
+        let peer_sc = new_sidecars
+            .and_then(|m| m.get(&pmeta.fact_id_hash).copied())
+            .unwrap_or_default();
+        if !peer_sc.single_valued {
+            continue;
+        }
+
+        matched_probe_indices.clear();
+        if let Some(ea) = peer_sc.explicit_anchor_hash() {
+            if let Some(list) = wanted_explicit.get(&ea) {
+                matched_probe_indices.extend_from_slice(list);
+            }
+        }
+        if pmeta.block_len >= 3 {
+            if let Some(pre2) = peek_bpack_first_two_tokens(new_pack, &pmeta) {
+                if let Some(list) = wanted_pre2.get(&pre2) {
+                    if list.last() != Some(&usize::MAX) {
+                        matched_probe_indices.extend_from_slice(list);
                     }
                 }
+            }
+        }
+
+        if matched_probe_indices.is_empty() {
+            continue;
+        }
+        matched_probe_indices.sort_unstable();
+        matched_probe_indices.dedup();
+
+        let peer_validity = decode_meta_validity(&pmeta);
+        if !matched_probe_indices
+            .iter()
+            .any(|&idx| intervals_overlap(peer_validity, get_probe(idx).validity))
+        {
+            continue;
+        }
+
+        // Materialize tokens ONLY for matching candidate survivors; `text = None` guarantees 0 BPE decodes!
+        let peer = AnalyzedFact::build(
+            pmeta.fact_id_hash,
+            d,
+            peer_validity,
+            new_pack.fact_title(d).map(str::to_string),
+            new_pack.fact_tokens(d),
+            None,
+            peer_sc,
+            None,
+        );
+        for &idx in &matched_probe_indices {
+            if let Some(muc) = detect_pair_contradiction(&peer, get_probe(idx)) {
+                push_unique_contradiction(contradictions_out, seen_muc_pairs, muc);
+            }
+        }
+    }
+}
+
+/// $O(N)$ anchor-indexed probe of `new_changed` + `modified_live_new` against unchanged surviving
+/// typed records (with 0 BPE decodes and 0 `AnalyzedFact` builds on non-matching records).
+fn probe_typed_survivors_linear(
+    new_changed: &[AnalyzedFact],
+    modified_live_new: &[AnalyzedFact],
+    surviving_raw: &[(&TypedEpistemicRecord, FactEpistemicSidecar)],
+    seen_muc_pairs: &mut HashSet<(FactId, FactId)>,
+    contradictions_out: &mut Vec<ContradictionCandidate>,
+) {
+    let total_probes = new_changed.len() + modified_live_new.len();
+    let get_probe = |idx: usize| -> &AnalyzedFact {
+        if idx < new_changed.len() {
+            &new_changed[idx]
+        } else {
+            &modified_live_new[idx - new_changed.len()]
+        }
+    };
+
+    let mut probe_buckets: HashMap<AnchorKey, Vec<usize>> =
+        HashMap::with_capacity(total_probes * 3);
+    let mut probe_pre2: HashMap<(TokenId, TokenId), Vec<usize>> = HashMap::new();
+    let mut key_buf: Vec<AnchorKey> = Vec::with_capacity(6);
+
+    for idx in 0..total_probes {
+        let p = get_probe(idx);
+        if !p.sidecar.single_valued {
+            continue;
+        }
+        emit_anchor_keys(p, true, &mut key_buf);
+        for &k in &key_buf {
+            let b = probe_buckets.entry(k).or_default();
+            if b.len() < k.max_fanout() {
+                b.push(idx);
+            } else if b.len() == k.max_fanout()
+                && matches!(
+                    k,
+                    AnchorKey::TokenPrefix3(..)
+                        | AnchorKey::TokenPre2Suf1(..)
+                        | AnchorKey::TokenShort3Pre2(..)
+                )
+            {
+                b.push(usize::MAX);
+            }
+        }
+        if p.tokens.len() >= 3 {
+            let b = probe_pre2.entry((p.tokens[0], p.tokens[1])).or_default();
+            if b.len() < MAX_TOKEN_FRAME_BUCKET_FANOUT {
+                b.push(idx);
+            } else if b.len() == MAX_TOKEN_FRAME_BUCKET_FANOUT {
+                b.push(usize::MAX);
+            }
+        }
+    }
+
+    if probe_buckets.is_empty() && probe_pre2.is_empty() {
+        return;
+    }
+
+    let mut matched: Vec<usize> = Vec::new();
+    for &(rec, sc) in surviving_raw {
+        if !sc.single_valued {
+            continue;
+        }
+        matched.clear();
+        if let Some(ea) = sc.explicit_anchor_hash() {
+            if let Some(list) = probe_buckets.get(&AnchorKey::Explicit(ea)) {
+                matched.extend_from_slice(list);
+            }
+        }
+        if rec.tokens.len() >= 3 {
+            if let Some(list) = probe_pre2.get(&(rec.tokens[0], rec.tokens[1])) {
+                if list.last() != Some(&usize::MAX) {
+                    matched.extend_from_slice(list);
+                }
+            }
+        }
+        // Only if the surviving record already carried pre-populated `.text` (0 BPE decodes!),
+        // check decoded semantic skeleton/copula anchors too.
+        let mut built_peer: Option<AnalyzedFact> = None;
+        if rec.text.is_some() {
+            let peer = AnalyzedFact::build(
+                rec.fact_id,
+                rec.dense_id,
+                (rec.valid_from_day, rec.valid_to_day),
+                rec.title.clone(),
+                rec.tokens.clone(),
+                rec.text.clone(),
+                sc,
+                None,
+            );
+            emit_anchor_keys(&peer, false, &mut key_buf);
+            for &k in &key_buf {
+                if let Some(list) = probe_buckets.get(&k) {
+                    if list.last() != Some(&usize::MAX) {
+                        matched.extend_from_slice(list);
+                    }
+                }
+            }
+            built_peer = Some(peer);
+        }
+
+        if matched.is_empty() {
+            continue;
+        }
+        matched.sort_unstable();
+        matched.dedup();
+
+        let surv_val = (rec.valid_from_day, rec.valid_to_day);
+        if !matched
+            .iter()
+            .any(|&idx| intervals_overlap(surv_val, get_probe(idx).validity))
+        {
+            continue;
+        }
+
+        let peer = built_peer.unwrap_or_else(|| {
+            AnalyzedFact::build(
+                rec.fact_id,
+                rec.dense_id,
+                surv_val,
+                rec.title.clone(),
+                rec.tokens.clone(),
+                None,
+                sc,
+                None,
+            )
+        });
+        for &idx in &matched {
+            if let Some(muc) = detect_pair_contradiction(&peer, get_probe(idx)) {
+                push_unique_contradiction(contradictions_out, seen_muc_pairs, muc);
             }
         }
     }
@@ -1976,12 +2852,10 @@ fn classify_unmatched_and_contradictions(
 
 fn push_unique_contradiction(
     list: &mut Vec<ContradictionCandidate>,
+    seen: &mut HashSet<(FactId, FactId)>,
     cand: ContradictionCandidate,
 ) {
-    if !list
-        .iter()
-        .any(|x| x.left_fact_id == cand.left_fact_id && x.right_fact_id == cand.right_fact_id)
-    {
+    if seen.insert((cand.left_fact_id, cand.right_fact_id)) {
         list.push(cand);
     }
 }
@@ -1994,13 +2868,14 @@ fn classify_shift_kind(
 ) -> ShiftKind {
     let num_changed = match (old_num, new_num) {
         (Some(a), Some(b)) => a != b,
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (None, None) => false,
     };
     match (num_changed, val_changed, tok_changed) {
         (true, true, _) => ShiftKind::NumericAndTemporal,
         (true, false, _) => ShiftKind::NumericValue,
         (false, true, false) => ShiftKind::TemporalValidity,
-        (false, true, true) => ShiftKind::NumericAndTemporal,
+        (false, true, true) => ShiftKind::TokenAndTemporal,
         (false, false, _) => ShiftKind::TokenSequence,
     }
 }
@@ -2208,6 +3083,38 @@ mod tests {
         assert_eq!(mentions[0].raw, "14.82 MPa");
         assert!((mentions[0].value - 14.82).abs() < 1e-9);
         assert_eq!(mentions[0].unit, "MPa");
+    }
+
+    #[test]
+    fn numeric_extraction_handles_comma_groups_japanese_negatives_exponents_and_hyphen_ids() {
+        // 3-digit comma groups vs non-3-digit comma lists
+        let grouped = extract_numeric_mentions("Capacity is 12,345 kg.");
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].raw, "12,345 kg");
+        assert!((grouped[0].value - 12_345.0).abs() < 1e-9);
+        assert_eq!(grouped[0].unit, "kg");
+
+        let list = extract_numeric_mentions("Active channels are 1, 2.");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].value, 1.0);
+        assert_eq!(list[1].value, 2.0);
+
+        // Japanese particle + negative signed quantity + hyphenated ID exclusion
+        let ja = extract_numeric_mentions("ゲートウェイ pay-gw-02 の冷却水の温度は-12 °Cです。");
+        assert_eq!(ja.len(), 1);
+        assert_eq!(ja[0].raw, "-12 °C");
+        assert_eq!(ja[0].value, -12.0);
+        assert_eq!(ja[0].unit, "°C");
+
+        // Scientific / exponential notation
+        let sci = extract_numeric_mentions("Leakage threshold is 1e-3 A under 2.5E+6 Pa.");
+        assert_eq!(sci.len(), 2);
+        assert_eq!(sci[0].raw, "1e-3 A");
+        assert!(numeric_values_approx_eq(sci[0].value, 1e-3));
+        assert_eq!(sci[0].unit, "A");
+        assert_eq!(sci[1].raw, "2.5E+6 Pa");
+        assert!(numeric_values_approx_eq(sci[1].value, 2.5e6));
+        assert_eq!(sci[1].unit, "Pa");
     }
 
     #[test]
