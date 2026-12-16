@@ -15,9 +15,14 @@
 //! - `babelea mem-index <repo_dir>`
 //! - `babelea diff <old.bpack> <new.bpack> [--json]`
 //! - `babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]`
+//! - `babelea what-if <file.bpack> --change <expr|signature> [--json]`
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
+use babelea::code::what_if::{
+    analyze_counterfactual_what_if_with_tokenizer, CounterfactualWorkspace, HypotheticalChange,
+    WhatIfConfig,
+};
 use babelea::code::{
     atomize_source_auto, call_edges_to_raw_facts, extract_call_edges, SyncManifest,
 };
@@ -1681,6 +1686,42 @@ fn run_merge_cmd(
     }
 }
 
+fn run_what_if_cmd(pack_path: &str, change_raw: &str, budget: usize, as_json: bool) {
+    let pack = Bpack::open(Path::new(pack_path)).unwrap_or_else(|e| {
+        eprintln!("cannot open {pack_path}: {e}");
+        std::process::exit(1);
+    });
+    let hypothetical_id = pack.num_facts().saturating_add(1);
+    let change = HypotheticalChange::parse_cli_change(hypothetical_id, change_raw);
+    let cfg = WhatIfConfig {
+        budget_tokens: budget,
+        ..WhatIfConfig::default()
+    };
+
+    let use_naive = pack.verify_tokenizer(&NaiveTokenizer);
+    let report = if use_naive {
+        let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
+        analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
+    } else {
+        match O200kTokenizer::try_new() {
+            Some(tok) => {
+                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &tok);
+                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &tok)
+            }
+            None => {
+                let ws = CounterfactualWorkspace::from_bpack_with_tokenizer(&pack, &NaiveTokenizer);
+                analyze_counterfactual_what_if_with_tokenizer(&ws, &change, &cfg, &NaiveTokenizer)
+            }
+        }
+    };
+
+    if as_json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_markdown());
+    }
+}
+
 const USAGE_TEXT: &str = "usage:\n  \
      babelea --version | -V\n  \
      babelea --help | -h\n  \
@@ -1701,7 +1742,8 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea mem-decay <repo_dir> [--today YYYY-MM-DD]\n  \
      babelea mem-index <repo_dir>\n  \
      babelea diff <old.bpack> <new.bpack> [--json]\n  \
-     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]";
+     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]\n  \
+     babelea what-if <file.bpack> --change <expr|signature> [--budget N] [--json]";
 
 fn usage() -> ! {
     eprintln!("{USAGE_TEXT}");
@@ -2656,6 +2698,45 @@ fn main() {
                 usage();
             };
             run_merge_cmd(&base_path, &ours_path, &theirs_path, &out_p, as_json);
+        }
+        "what-if" => {
+            if args.len() < 4 {
+                usage();
+            }
+            let pack_path = expand_tilde_path(require_positional(&args, 1));
+            let mut change_raw: Option<String> = None;
+            let mut budget = WhatIfConfig::default().budget_tokens;
+            let mut as_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--change" => {
+                        let Some(val) = args.get(i + 1) else {
+                            usage();
+                        };
+                        if val.is_empty() {
+                            usage();
+                        }
+                        change_raw = Some(val.clone());
+                        i += 2;
+                    }
+                    "--budget" => {
+                        budget = require_flag_value(&args, i)
+                            .parse()
+                            .unwrap_or_else(|_| usage());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let Some(ch) = change_raw else {
+                usage();
+            };
+            run_what_if_cmd(&pack_path, &ch, budget, as_json);
         }
         "run" => {
             if args.len() < 3 {
