@@ -392,3 +392,283 @@ fn simd_gallop_skip_u32_equivalence_across_1000_plus_lengths_alignments_and_unsi
     }
     assert!(total_queries >= 4_000);
 }
+
+// ============================================================================
+// Sub-Issue #38: 4KiB PagedCacheBacking, <300KB wasm32 Budget & FNV-1a Tests
+// ============================================================================
+
+use babelea::tokenizer::paged_backing::{
+    as_corrupt_page_error, compute_page_fnv1a_list, PageFetcher, PagedCacheBacking,
+    VirtualByteFetcher, DEFAULT_WASM32_CACHE_PAGES, PAGE_SIZE,
+};
+use std::borrow::Cow;
+use std::io;
+
+#[test]
+fn paged_backing_4mib_virtual_bpack_bsrc_fetches_only_touched_4kib_pages_under_300kb_budget() {
+    // 4 MiB + 1,337 bytes = 4,195,641 bytes = 1,025 4KiB pages (1,024 full + 1 partial 1,337B tail page)
+    let total_len = 4 * 1024 * 1024 + 1337;
+    let mut virtual_image = vec![0u8; total_len];
+    for (idx, b) in virtual_image.iter_mut().enumerate() {
+        *b = ((idx.wrapping_mul(73) ^ (idx >> 9)) & 0xFF) as u8;
+    }
+
+    // Stamp realistic virtual .bpack v2 header + section directory in page 0
+    let fact_meta_off: usize = PAGE_SIZE * 128 - 28; // straddles pages 127 and 128 (64B record)
+    let postings_off: usize = PAGE_SIZE * 512 + 64; // inside page 512
+    let bsrc_span_off: usize = PAGE_SIZE * 900 - 45; // straddles pages 899, 900, 901
+    let verbatim_text = "Babelea Σ Phase 8B: 4KiB PagedCacheBacking オンデマンド省メモリ検証 (wasm32 < 300KB) — ".repeat(60);
+    let bsrc_span_len = verbatim_text.len();
+    assert!(bsrc_span_len > PAGE_SIZE && bsrc_span_len < PAGE_SIZE * 2);
+
+    virtual_image[0..8].copy_from_slice(b"BPACK\x00\x02\x00");
+    virtual_image[8..16].copy_from_slice(&(fact_meta_off as u64).to_le_bytes());
+    virtual_image[16..24].copy_from_slice(&(postings_off as u64).to_le_bytes());
+    virtual_image[24..32].copy_from_slice(&(bsrc_span_off as u64).to_le_bytes());
+    virtual_image[32..40].copy_from_slice(&(bsrc_span_len as u64).to_le_bytes());
+
+    let mut expected_meta = [0u8; 64];
+    for (i, slot) in expected_meta.iter_mut().enumerate() {
+        *slot = (0xA0 + i as u8) ^ 0x3C;
+    }
+    virtual_image[fact_meta_off..fact_meta_off + 64].copy_from_slice(&expected_meta);
+
+    let expected_posting_hdr = [0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x00, 0x10, 0x20, 0x99, 0x88, 0x77, 0x66];
+    virtual_image[postings_off..postings_off + 12].copy_from_slice(&expected_posting_hdr);
+    virtual_image[bsrc_span_off..bsrc_span_off + bsrc_span_len]
+        .copy_from_slice(verbatim_text.as_bytes());
+    virtual_image[total_len - 8..total_len].copy_from_slice(b"BSRC_END");
+
+    let page_hashes = compute_page_fnv1a_list(&virtual_image);
+    assert_eq!(page_hashes.len(), 1025);
+
+    let backing = PagedCacheBacking::with_wasm32_budget(
+        VirtualByteFetcher::new(virtual_image.clone()),
+        page_hashes,
+    )
+    .expect("construct wasm32-budget PagedCacheBacking");
+
+    // Verify strict < 300KB wasm32 cache memory budget
+    assert_eq!(backing.max_pages(), DEFAULT_WASM32_CACHE_PAGES);
+    assert!(
+        backing.max_cache_bytes() < 300 * 1024,
+        "max_cache_bytes={} exceeded 300KB",
+        backing.max_cache_bytes()
+    );
+    assert_eq!(backing.pages_fetched(), 0);
+
+    // Zero-length read must touch 0 pages
+    let empty = backing.read_range(PAGE_SIZE * 300, 0).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(backing.pages_fetched(), 0);
+
+    // 1. Cold-open header & section directory (touches page 0 -> 1 page)
+    let hdr = backing.read_range(0, 64).unwrap();
+    assert_eq!(&hdr[0..8], b"BPACK\x00\x02\x00");
+    let parsed_meta_off = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+    let parsed_post_off = u64::from_le_bytes(hdr[16..24].try_into().unwrap()) as usize;
+    let parsed_bsrc_off = u64::from_le_bytes(hdr[24..32].try_into().unwrap()) as usize;
+    let parsed_bsrc_len = u64::from_le_bytes(hdr[32..40].try_into().unwrap()) as usize;
+    assert_eq!(backing.pages_fetched(), 1);
+
+    // 2. Read 12B BlockSkipEntry in page 512 (+1 = 2 pages)
+    let post = backing.read_range(parsed_post_off, 12).unwrap();
+    assert_eq!(&post[..], &expected_posting_hdr);
+    assert_eq!(backing.pages_fetched(), 2);
+
+    // 3. Read 64B FactMetaV2 straddling 4KiB boundary between pages 127 & 128 (+2 = 4 pages)
+    let meta = backing.read_range(parsed_meta_off, 64).unwrap();
+    assert_eq!(&meta[..], &expected_meta);
+    assert_eq!(backing.pages_fetched(), 4);
+
+    // 4. Promote 3-page cross-boundary .bsrc verbatim UTF-8 span (pages 899, 900, 901 -> +3 = 7 pages)
+    let bsrc_bytes = backing.read_range(parsed_bsrc_off, parsed_bsrc_len).unwrap();
+    assert_eq!(std::str::from_utf8(&bsrc_bytes).unwrap(), verbatim_text);
+    assert_eq!(backing.pages_fetched(), 7);
+
+    // 5. Read final partial tail page 1024 (+1 = 8 pages total out of 1,025 pages!)
+    let tail = backing.read_range(total_len - 8, 8).unwrap();
+    assert_eq!(&tail[..], b"BSRC_END");
+    assert_eq!(backing.pages_fetched(), 8);
+    assert!(backing.resident_cache_bytes() <= 8 * PAGE_SIZE);
+    assert!(backing.resident_cache_bytes() < 300 * 1024);
+
+    // 6. Repeat full query sequence: must incur ZERO new physical page fetches!
+    let hits_before = backing.cache_hits();
+    assert_eq!(&backing.read_range(0, 64).unwrap()[0..8], b"BPACK\x00\x02\x00");
+    assert_eq!(&backing.read_range(parsed_meta_off, 64).unwrap()[..], &expected_meta);
+    assert_eq!(
+        std::str::from_utf8(&backing.read_range(parsed_bsrc_off, parsed_bsrc_len).unwrap())
+            .unwrap(),
+        verbatim_text
+    );
+    assert_eq!(backing.pages_fetched(), 8);
+    assert!(backing.cache_hits() >= hits_before + 6);
+    assert_eq!(
+        backing.fetcher().fetch_history(),
+        vec![0, 512, 127, 128, 899, 900, 901, 1024]
+    );
+}
+
+#[test]
+fn paged_backing_bounded_clock_eviction_cross_boundary_sweeps_and_single_bit_flip_errors() {
+    let total_len = PAGE_SIZE * 24 + 777;
+    let raw: Vec<u8> = (0..total_len)
+        .map(|i| ((i.wrapping_mul(197) + 17) & 0xFF) as u8)
+        .collect();
+    let hashes = compute_page_fnv1a_list(&raw);
+
+    // Small 4-page Clock cache (16 KiB) exercising continuous eviction and cross-4KiB stitching
+    let mut backing = PagedCacheBacking::new(
+        VirtualByteFetcher::new(raw.clone()),
+        4,
+        Some(hashes.clone()),
+    )
+    .unwrap();
+
+    let spans: &[(usize, usize)] = &[
+        (0, 1),
+        (0, PAGE_SIZE),
+        (1, PAGE_SIZE - 1),
+        (PAGE_SIZE - 1, 2),                 // 2-byte straddle across page 0..1
+        (PAGE_SIZE * 2 - 17, PAGE_SIZE + 39), // 3-page straddle across pages 1..=3
+        (PAGE_SIZE * 5, PAGE_SIZE * 3),     // exact 3-page aligned read (exceeds 4-page cache with prior)
+        (PAGE_SIZE * 10 - 1, PAGE_SIZE * 4 + 2), // 6-page span! Larger than cache capacity (4 pages)!
+        (PAGE_SIZE * 23 + 500, PAGE_SIZE - 500 + 777), // straddles page 23 into partial tail page 24
+        (total_len, 0),                     // empty slice at exact EOF
+    ];
+
+    for &(off, len) in spans {
+        let got = backing.read_range(off, len).unwrap();
+        assert_eq!(&got[..], &raw[off..off + len], "mismatch on span ({off}, {len})");
+        assert!(backing.resident_pages() <= 4);
+        assert!(backing.resident_cache_bytes() <= 4 * PAGE_SIZE);
+    }
+    assert!(backing.cache_evictions() > 0);
+
+    // Verify read_range_mut zero-copy Borrowed vs cross-page Owned
+    {
+        let single = backing.read_range_mut(PAGE_SIZE * 3 + 12, 100).unwrap();
+        assert!(matches!(single, Cow::Borrowed(_)));
+        assert_eq!(&single[..], &raw[PAGE_SIZE * 3 + 12..PAGE_SIZE * 3 + 112]);
+    }
+    {
+        let cross = backing.read_range_mut(PAGE_SIZE * 4 - 8, 24).unwrap();
+        assert!(matches!(cross, Cow::Owned(_)));
+        assert_eq!(&cross[..], &raw[PAGE_SIZE * 4 - 8..PAGE_SIZE * 4 + 16]);
+    }
+
+    // Out-of-bounds and usize::MAX overflow guards
+    assert_eq!(
+        backing.read_range(total_len + 1, 1).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        backing.read_range(total_len - 4, 5).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        backing.read_range(16, usize::MAX).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+
+    // Exhaustive single-bit flip detection across all 8 bit positions (0..8), interior & tail pages
+    for bit in 0u8..8u8 {
+        for &corrupt_offset in &[
+            PAGE_SIZE * 7,                   // first byte of page 7
+            PAGE_SIZE * 14 + 2047,           // midpoint of page 14
+            PAGE_SIZE * 19 + PAGE_SIZE - 1,  // last byte of page 19
+            PAGE_SIZE * 24 + 776,            // final byte of partial tail page 24
+        ] {
+            let expected_page = corrupt_offset / PAGE_SIZE;
+            let mut fetcher = VirtualByteFetcher::new(raw.clone());
+            fetcher.flip_bit(corrupt_offset, bit);
+            let verifier =
+                PagedCacheBacking::new(fetcher, 4, Some(hashes.clone())).unwrap();
+
+            // Read a cross-boundary range that touches `expected_page`
+            let probe_start = corrupt_offset.saturating_sub(32);
+            let probe_len = (total_len - probe_start).min(64);
+            let err = verifier.read_range(probe_start, probe_len).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let cpe = as_corrupt_page_error(&err).expect("must wrap CorruptPageError");
+            assert_eq!(cpe.page_index, expected_page);
+            assert_eq!(cpe.expected_fnv1a, hashes[expected_page]);
+            assert_ne!(cpe.actual_fnv1a, cpe.expected_fnv1a);
+            assert!(
+                !verifier.is_page_resident(expected_page),
+                "corrupt page {expected_page} must never enter resident cache"
+            );
+        }
+    }
+}
+
+#[test]
+fn phase8b_end_to_end_paged_bvocab_simd_bloom40_and_wand_gallop_pipeline() {
+    // Build a compact pure-Rust .bvocab codec, embed it alongside sorted posting skip IDs and
+    // 40-bit content Bloom masks inside a multi-megabyte virtual pack, and query only touched 4KiB pages.
+    let mut entries: Vec<(Vec<u8>, u32)> = (0u32..=255u32).map(|b| (vec![b as u8], b)).collect();
+    entries.push((b"Babelea".to_vec(), 256));
+    entries.push((b" Sigma".to_vec(), 257));
+    entries.push((b" Paged".to_vec(), 258));
+    let codec = BvocabCodec::try_from_rank_entries(&entries, 999)
+        .unwrap()
+        .with_id("sigma-e2e:1");
+    let bvocab_bytes = codec.to_bvocab_bytes();
+
+    let total_len = 2 * 1024 * 1024; // 2 MiB = 512 x 4KiB pages
+    let mut image = vec![0u8; total_len];
+
+    // Place .bvocab across page boundary at page 40 (offset 40 * 4096 - 300)
+    let vocab_off = PAGE_SIZE * 40 - 300;
+    image[vocab_off..vocab_off + bvocab_bytes.len()].copy_from_slice(&bvocab_bytes);
+
+    // Place 64 sorted u32 WAND block last_doc IDs + 64 u64 40-bit Bloom masks at page 300
+    let skip_off = PAGE_SIZE * 300 + 128;
+    for k in 0u32..64u32 {
+        let doc_id = (k + 1) * 128 - 1;
+        let off = skip_off + (k as usize) * 4;
+        image[off..off + 4].copy_from_slice(&doc_id.to_le_bytes());
+    }
+    let bloom_off = skip_off + 64 * 4;
+    for k in 0u64..64u64 {
+        let b40 = ((1u64 << (k % 40)) | (1u64 << ((k * 7 + 3) % 40))) & BLOOM40_MASK;
+        let off = bloom_off + (k as usize) * 8;
+        image[off..off + 8].copy_from_slice(&b40.to_le_bytes());
+    }
+
+    let hashes = compute_page_fnv1a_list(&image);
+    let backing = PagedCacheBacking::with_wasm32_budget(VirtualByteFetcher::new(image), hashes)
+        .expect("valid 2MiB PagedCacheBacking");
+
+    // 1. Fetch & mount zero-copy BvocabView from cross-page slice
+    let vocab_slice = backing.read_range(vocab_off, bvocab_bytes.len()).unwrap();
+    let view = BvocabView::from_bytes(&vocab_slice).unwrap();
+    let q_tokens = view.encode_text("Babelea Sigma Paged");
+    assert_eq!(q_tokens, vec![256, 257, 258]);
+    assert_eq!(view.decode_tokens(&q_tokens), "Babelea Sigma Paged");
+
+    // 2. Fetch WAND skip list & Bloom40 block from page 300 and run SIMD kernels
+    let skip_bytes = backing.read_range(skip_off, 64 * 4 + 64 * 8).unwrap();
+    let skip_ids: Vec<u32> = skip_bytes[..64 * 4]
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let blooms: Vec<u64> = skip_bytes[64 * 4..]
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+
+    let block_idx = gallop_skip_u32(&skip_ids, 2000);
+    assert_eq!(block_idx, 15); // (15 + 1) * 128 - 1 = 2047 >= 2000, while block 14 ends at 1919
+
+    let mut gains = vec![0u8; blooms.len()];
+    batch_bloom40_marginal_gains((1u64 << 15) | (1u64 << 28), &blooms, &mut gains);
+    assert_eq!(gains[15], 2);
+
+    // Only touched the handful of pages holding .bvocab and page 300 out of 512 total pages!
+    assert!(backing.pages_fetched() <= 4);
+    assert!(backing.resident_cache_bytes() < 300 * 1024);
+    assert_eq!(backing.total_pages(), 512);
+    let _ = PageFetcher::total_len(backing.fetcher());
+}
