@@ -98,6 +98,34 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
     assert!((merged[1].val_hi - 353.15).abs() < 1e-2);
 }
 
+#[test]
+fn issue25_review_audit_regressions() {
+    let a_ge = compile_constraint_atoms(100, "pressure is no less than 5 MPa")[0];
+    let a_ref = compile_constraint_atoms(101, "pressure >= 5 MPa")[0];
+    assert_eq!(a_ge.op(), ConstraintOp::Ge);
+    assert!(!a_ge.is_strict_lo());
+    assert_eq!(a_ge.subj_hash32, a_ref.subj_hash32);
+    assert_eq!(a_ge.prop_id, a_ref.prop_id);
+
+    let l_verbal = compile_constraint_atoms(102, "latency is at most 5 ms")[0];
+    let l_sym = compile_constraint_atoms(103, "latency <= 5 ms")[0];
+    assert_eq!(l_verbal.subj_hash32, l_sym.subj_hash32);
+    assert_eq!(l_verbal.prop_id, l_sym.prop_id);
+
+    let rng = compile_constraint_atoms(104, "timeout = 2000..2100 ms");
+    assert_eq!(rng.len(), 1);
+    assert_eq!(rng[0].op(), ConstraintOp::Between);
+    assert!((rng[0].val_lo - 2.0).abs() < 1e-6);
+    assert!((rng[0].val_hi - 2.1).abs() < 1e-6);
+
+    let diff_c = compile_constraint_atoms(105, "probe - ambient <= 5 °C")[0];
+    assert_eq!(diff_c.val_hi, 5.0);
+    let strict_diff = compile_constraint_atoms(106, "a - b < 1 s")[0];
+    assert_eq!(strict_diff.val_hi, 1.0);
+    assert!(strict_diff.is_strict_hi());
+    assert!(compile_constraint_atoms(107, "pressure <= 10 psi").is_empty());
+}
+
 // ============================================================================
 // Sub-Issue #26 Integration Tests: Bellman-Ford & Allen Interval UNSAT Engine
 // ============================================================================
@@ -191,4 +219,51 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
         avg_ns < 250_000,
         "unexpectedly slow unoptimized neighborhood check: {avg_ns} ns"
     );
+}
+
+#[test]
+fn issue26_review_audit_regressions() {
+    // 1) Dotted property operands in DiffLe connect to unary property bounds
+    let dotted_unsat = compile_batch_constraint_atoms(&[
+        (1, "timer.start >= 100 ms"),
+        (2, "timer.end <= 110 ms"),
+        (3, "timer.end - timer.start >= 25 ms"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&dotted_unsat, &[]).is_unsat());
+
+    // 2) Property bound `timer.delay` never leaks onto bare `timer`
+    let isolated_sat = compile_batch_constraint_atoms(&[
+        (4, "timer.delay <= 20 ms"),
+        (5, "timer >= 100 ms"),
+        (6, "timer - reference <= 10 ms"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&isolated_sat, &[]).is_sat());
+
+    // 3) Temperature difference °C / °F / K end-to-end with absolute °C bounds
+    let temp_sat = compile_batch_constraint_atoms(&[
+        (7, "hot == 30 °C"),
+        (8, "cold == 20 °C"),
+        (9, "hot - cold >= 5 °C"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&temp_sat, &[]).is_sat());
+
+    let temp_unsat = compile_batch_constraint_atoms(&[
+        (10, "hot == 30 °C"),
+        (11, "cold == 20 °C"),
+        (12, "hot - cold >= 15 °C"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&temp_unsat, &[]).is_unsat());
+
+    // 4) Distinct representable f32 bounds (`14_820_000 Pa` vs `14_820_001 Pa`) stay SAT
+    let exact_pa_sat = compile_batch_constraint_atoms(&[
+        (13, "Valve.pressure > 14_820_000 Pa"),
+        (14, "Valve.pressure <= 14_820_001 Pa"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&exact_pa_sat, &[]).is_sat());
+
+    let exact_ne_sat = compile_batch_constraint_atoms(&[
+        (15, "Valve.pressure == 14_820_000 Pa"),
+        (16, "Valve.pressure != 14_820_001 Pa"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&exact_ne_sat, &[]).is_sat());
 }
