@@ -282,3 +282,80 @@ fn issue_11_bwt_mem_multilingual_arabic_thai_japanese_rust_chem_sub_millisecond(
     let fused = fuse_wand_and_bwt_mem_hits(&wand_stub, &rust_mem_hits, 0.75, 4);
     assert_eq!(fused[0].0, 3);
 }
+
+#[test]
+fn issue_12_tag_span_scope_16b_multilingual_guards_and_kway_merge_compat() {
+    use babelea::atomize::span_scope::{
+        decode_scope_record_at, decode_scope_section, encode_scope_section,
+        extract_span_scopes_batch, remap_raw_scope_sections_for_merge,
+        remap_scope_records_for_merge, SpanScopeRecord, SCOPE_CONDITIONAL, SCOPE_DEPRECATED,
+        SCOPE_NEGATED, SCOPE_TEMPORAL_BOUND, TAG_SPAN_SCOPE,
+    };
+
+    assert_eq!(TAG_SPAN_SCOPE, 15);
+    assert_eq!(std::mem::size_of::<SpanScopeRecord>(), 16);
+
+    let doc = concat!(
+        "## Reactor-7 Thermal Interlock Policy\n",
+        "Unless emergency maintenance override is engaged prior to 2027-01, operators must never bypass sensor T-409.\n",
+        "### 日本語運用規定\n",
+        "ただし緊急冷却モードを除く通常運転時は2026年以前のプロトコルを使用してはならない。\n",
+        "Legacy v1 telemetry frames are deprecated except when replaying historical archives."
+    );
+
+    let s0_start = doc.find("Unless emergency").unwrap();
+    let s0_end = doc[s0_start..].find('\n').unwrap() + s0_start;
+    let s1_start = doc.find("ただし緊急").unwrap();
+    let s1_end = doc[s1_start..].find('\n').unwrap() + s1_start;
+    let s2_start = doc.find("Legacy v1").unwrap();
+    let s2_end = doc.len();
+
+    let spans = [(s0_start, s0_end), (s1_start, s1_end), (s2_start, s2_end)];
+    let records = extract_span_scopes_batch(doc, &spans, None);
+    assert_eq!(records.len(), 3);
+
+    // Record 0: EN conditional + temporal + negated under "Reactor-7 Thermal Interlock Policy".
+    let r0 = records[0];
+    assert_ne!(r0.scope_flags & SCOPE_CONDITIONAL, 0);
+    assert_ne!(r0.scope_flags & SCOPE_TEMPORAL_BOUND, 0);
+    assert_ne!(r0.scope_flags & SCOPE_NEGATED, 0);
+    let h0 = r0.heading_span(s0_start).unwrap();
+    assert_eq!(&doc[h0.0..h0.1], "Reactor-7 Thermal Interlock Policy");
+    let g0 = r0.guard_span(spans[0]).unwrap();
+    assert!(doc.is_char_boundary(g0.0) && doc.is_char_boundary(g0.1));
+    assert!(!doc[g0.0..g0.1].is_empty());
+
+    // Record 1: JA conditional (`ただし`, `除く`) + temporal (`以前`) + negated (`してはならない`) under "日本語運用規定".
+    let r1 = records[1];
+    assert_ne!(r1.scope_flags & SCOPE_CONDITIONAL, 0);
+    assert_ne!(r1.scope_flags & SCOPE_TEMPORAL_BOUND, 0);
+    assert_ne!(r1.scope_flags & SCOPE_NEGATED, 0);
+    let h1 = r1.heading_span(s1_start).unwrap();
+    assert_eq!(&doc[h1.0..h1.1], "日本語運用規定");
+    let g1 = r1.guard_span(spans[1]).unwrap();
+    assert!(doc.is_char_boundary(g1.0) && doc.is_char_boundary(g1.1));
+
+    // Record 2: Deprecated + conditional (`except when`).
+    let r2 = records[2];
+    assert_ne!(r2.scope_flags & SCOPE_DEPRECATED, 0);
+    assert_ne!(r2.scope_flags & SCOPE_CONDITIONAL, 0);
+
+    // Legacy v1/v2 backward compatibility: empty TAG_SPAN_SCOPE slice decodes cleanly.
+    assert!(decode_scope_section(&[]).unwrap().is_empty());
+    assert_eq!(decode_scope_record_at(&[], 0), None);
+
+    // K-way merge permutation across Shard 0 (has TAG_SPAN_SCOPE) and Shard 1 (legacy v2 without TAG_SPAN_SCOPE):
+    let shard0_bytes = encode_scope_section(&records);
+    let shard1_bytes: &[u8] = &[];
+    let merge_plan = [(0usize, 2u32), (1usize, 0u32), (0usize, 0u32), (0usize, 1u32)];
+
+    let remapped_structs =
+        remap_scope_records_for_merge(&[&records, &[]], &merge_plan);
+    let remapped_raw =
+        remap_raw_scope_sections_for_merge(&[&shard0_bytes, shard1_bytes], &merge_plan);
+    assert_eq!(encode_scope_section(&remapped_structs), remapped_raw);
+    assert_eq!(
+        remapped_structs,
+        vec![r2, SpanScopeRecord::default(), r0, r1]
+    );
+}
