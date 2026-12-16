@@ -21,6 +21,11 @@
 //!   9. `FacetTable` (`(bit, pack_name)` entries indexed by 32-bit `source_pack_id`)
 //!  10. `PhoneticIndex` (v2 write-time Katakana & ASCII consonant-skeleton CSR + postings)
 
+use crate::atomize::span_scope::{
+    build_scope_record_from_decoded_fact, decode_scope_record_at, encode_scope_section,
+    extract_span_scopes_batch, parse_heading_line_rel, SpanScopeRecord, SPAN_SCOPE_RECORD_BYTES,
+    TAG_SPAN_SCOPE,
+};
 use crate::fact::{fnv1a, Day, Fact, FactId, FactKind, RelationKind, TokenId};
 use crate::index::Index;
 use crate::reasoning::PhoneticToken;
@@ -770,6 +775,9 @@ pub struct Bpack {
     facet_names: Vec<(u8, String)>,
 }
 
+/// Alias for [`Bpack`] zero-copy view.
+pub type BpackView = Bpack;
+
 /// Encode a `u32` using unsigned LEB128 varint.
 #[inline]
 fn write_varint(mut v: u32, out: &mut Vec<u8>) {
@@ -1459,7 +1467,26 @@ pub fn compile_to_bytes<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
 ) -> Vec<u8> {
-    compile_to_bytes_with_version(store, index, tokenizer, opts, BPACK_VERSION)
+    compile_to_bytes_with_version(store, index, tokenizer, opts, BPACK_VERSION, None)
+}
+
+/// Compile an in-memory `Store` + `Index` paired with its verbatim `source_text` into `.bpack` v2 bytes,
+/// extracting exact `.bsrc`-aligned parent headings and `<= 96B` guard spans into `TAG_SPAN_SCOPE`.
+pub fn compile_to_bytes_with_source<T: Tokenizer>(
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    opts: &BuildOptions,
+    source_text: &str,
+) -> Vec<u8> {
+    compile_to_bytes_with_version(
+        store,
+        index,
+        tokenizer,
+        opts,
+        BPACK_VERSION,
+        Some(source_text),
+    )
 }
 
 /// Compile an in-memory `Store` + `Index` into legacy `.bpack` v1 bytes (for backward-compatibility tests).
@@ -1469,7 +1496,7 @@ pub fn compile_to_bytes_v1<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
 ) -> Vec<u8> {
-    compile_to_bytes_with_version(store, index, tokenizer, opts, BPACK_VERSION_V1)
+    compile_to_bytes_with_version(store, index, tokenizer, opts, BPACK_VERSION_V1, None)
 }
 
 fn compile_to_bytes_with_version<T: Tokenizer>(
@@ -1478,6 +1505,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
     format_version: u32,
+    source_text: Option<&str>,
 ) -> Vec<u8> {
     let is_v2 = format_version >= BPACK_VERSION;
 
@@ -1524,6 +1552,103 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
 
     let mut kata_phon_map: HashMap<String, Vec<u32>> = HashMap::new();
     let mut ascii_phon_map: HashMap<String, Vec<u32>> = HashMap::new();
+
+    // Pre-decode v2 fact token blocks once so content_bloom40, PhoneticIndex, and TAG_SPAN_SCOPE
+    // share the decoded text with zero extra BPE decode calls.
+    let decoded_v2_stmts: Vec<String> = if is_v2 {
+        facts
+            .iter()
+            .map(|f| {
+                if f.block.tokens.is_empty() {
+                    String::new()
+                } else {
+                    tokenizer.decode(&f.block.tokens)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let scope_records: Vec<SpanScopeRecord> = if is_v2 {
+        if let Some(src) = source_text {
+            let spans: Vec<(usize, usize)> = facts.iter().map(|f| f.source.span).collect();
+            let subj_hints: Vec<Option<&str>> =
+                facts.iter().map(|f| f.subject.as_deref()).collect();
+            let mut batch = extract_span_scopes_batch(src, &spans, Some(&subj_hints));
+            for (idx, f) in facts.iter().enumerate() {
+                let (s, e) = f.source.span;
+                let valid_in_src =
+                    s < e && e <= src.len() && src.is_char_boundary(s) && src.is_char_boundary(e);
+                if !valid_in_src {
+                    batch[idx] = build_scope_record_from_decoded_fact(
+                        &decoded_v2_stmts[idx],
+                        (0, 0),
+                        None,
+                        f.subject.as_deref(),
+                    );
+                }
+            }
+            batch
+        } else {
+            // Infer per-pack `.bsrc` heading spans when all non-empty direct spans in a pack form
+            // a single disjoint coordinate space (as produced by `SentenceAtomizer` / `babelea export`).
+            let num_packs = pack_names.len();
+            let mut pack_direct_spans: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_packs];
+            let mut pack_headings: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_packs];
+            for (idx, f) in facts.iter().enumerate() {
+                let Some(&pid) = pack_to_id.get(&f.source.pack) else {
+                    continue;
+                };
+                let p = pid as usize;
+                let (s, e) = f.source.span;
+                if f.derived_from.is_empty() && s < e {
+                    pack_direct_spans[p].push((s, e));
+                    let dec = &decoded_v2_stmts[idx];
+                    if dec.len() == e - s {
+                        if let Some((rel_hs, rel_he)) = parse_heading_line_rel(dec) {
+                            pack_headings[p].push((s + rel_hs, s + rel_he));
+                        }
+                    }
+                }
+            }
+            let mut valid_pack_headings: Vec<Option<Vec<(usize, usize)>>> =
+                Vec::with_capacity(num_packs);
+            for p in 0..num_packs {
+                let spans = &mut pack_direct_spans[p];
+                spans.sort_unstable();
+                spans.dedup();
+                let disjoint = spans.windows(2).all(|w| w[0].1 <= w[1].0);
+                if disjoint && !pack_headings[p].is_empty() {
+                    let mut hs = std::mem::take(&mut pack_headings[p]);
+                    hs.sort_unstable();
+                    hs.dedup();
+                    valid_pack_headings.push(Some(hs));
+                } else {
+                    valid_pack_headings.push(None);
+                }
+            }
+
+            facts
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let pid = pack_to_id.get(&f.source.pack).copied().unwrap_or(0) as usize;
+                    let headings = valid_pack_headings
+                        .get(pid)
+                        .and_then(|opt| opt.as_deref());
+                    build_scope_record_from_decoded_fact(
+                        &decoded_v2_stmts[idx],
+                        f.source.span,
+                        headings,
+                        f.subject.as_deref(),
+                    )
+                })
+                .collect()
+        }
+    } else {
+        Vec::new()
+    };
 
     for (dense_idx, f) in facts.iter().enumerate() {
         let dense_id = dense_idx as u32;
@@ -1572,9 +1697,9 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
 
         if is_v2 {
             let content_bloom40 = if !f.block.tokens.is_empty() {
-                let decoded = tokenizer.decode(&f.block.tokens);
+                let decoded = &decoded_v2_stmts[dense_idx];
                 if f.superseded_by.is_none() {
-                    for pt in crate::reasoning::extract_phonetic_tokens(&decoded) {
+                    for pt in crate::reasoning::extract_phonetic_tokens(decoded) {
                         if pt.is_katakana {
                             kata_phon_map.entry(pt.skeleton).or_default().push(dense_id);
                         } else {
@@ -1582,7 +1707,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                         }
                     }
                 }
-                let mut bmask = crate::reasoning::compute_fact_content_bloom40(&decoded);
+                let mut bmask = crate::reasoning::compute_fact_content_bloom40(decoded);
                 for ent in &f.entities {
                     for seq in &ent.alias_token_seqs {
                         if !seq.is_empty() {
@@ -1825,6 +1950,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
             encode_phonetic_section(&kata_phon_map, &ascii_phon_map),
         ));
         sections_data.push((TAG_SHARD_BLOOM, shard_bloom));
+        sections_data.push((TAG_SPAN_SCOPE, encode_scope_section(&scope_records)));
     }
 
     let num_sections = sections_data.len() as u32;
@@ -1900,6 +2026,21 @@ pub fn write_bpack<T: Tokenizer>(
     opts: &BuildOptions,
 ) -> io::Result<usize> {
     let bytes = compile_to_bytes(store, index, tokenizer, opts);
+    write_atomic_bytes(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Write a compiled `.bpack` v2 file paired with verbatim `source_text` atomically to disk,
+/// populating `TAG_SPAN_SCOPE` directly from `source_text` spans and headings.
+pub fn write_bpack_with_source<T: Tokenizer>(
+    path: &Path,
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    opts: &BuildOptions,
+    source_text: &str,
+) -> io::Result<usize> {
+    let bytes = compile_to_bytes_with_source(store, index, tokenizer, opts, source_text);
     write_atomic_bytes(path, &bytes)?;
     Ok(bytes.len())
 }
@@ -1996,6 +2137,22 @@ impl Bpack {
                 ));
             }
             sections.insert(tag, (off, len));
+        }
+
+        if let Some(&(_off, len)) = sections.get(&TAG_SPAN_SCOPE) {
+            let expected_len = (header.num_facts as usize)
+                .checked_mul(SPAN_SCOPE_RECORD_BYTES)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "TAG_SPAN_SCOPE length overflow")
+                })?;
+            if len != expected_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "TAG_SPAN_SCOPE length {len} != num_facts * {SPAN_SCOPE_RECORD_BYTES} ({expected_len})"
+                    ),
+                ));
+            }
         }
 
         // Parse facet table for human-readable inspection and facet_mask lookup.
@@ -2099,6 +2256,46 @@ impl Bpack {
     #[inline]
     pub fn has_shard_bloom(&self) -> bool {
         self.section_slice(TAG_SHARD_BLOOM).len() >= SHARD_BLOOM_BYTES
+    }
+
+    /// Returns `true` if this pack carries a `TAG_SPAN_SCOPE` (`tag = 15`) section.
+    #[inline]
+    pub fn has_span_scope(&self) -> bool {
+        self.sections.contains_key(&TAG_SPAN_SCOPE)
+    }
+
+    /// Raw zero-copy slice of the `TAG_SPAN_SCOPE` section (`&[]` on legacy v1/v2 shards without tag 15).
+    #[inline]
+    pub fn raw_span_scope_slice(&self) -> &[u8] {
+        self.section_slice(TAG_SPAN_SCOPE)
+    }
+
+    /// $O(1)$ zero-heap lookup of a fact's 16-byte [`SpanScopeRecord`] from `TAG_SPAN_SCOPE`.
+    /// Returns `None` if `dense_id >= num_facts` or if this shard predates `TAG_SPAN_SCOPE`.
+    #[inline]
+    pub fn fact_span_scope(&self, dense_id: u32) -> Option<SpanScopeRecord> {
+        if dense_id >= self.header.num_facts {
+            return None;
+        }
+        decode_scope_record_at(self.section_slice(TAG_SPAN_SCOPE), dense_id)
+    }
+
+    /// $O(1)$ lookup of a fact's [`SpanScopeRecord`], returning `SpanScopeRecord::default()`
+    /// transparently for legacy v1/v2 shards without `TAG_SPAN_SCOPE`.
+    #[inline]
+    pub fn fact_span_scope_or_default(&self, dense_id: u32) -> SpanScopeRecord {
+        self.fact_span_scope(dense_id).unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn raw_span_scope_record_bytes(&self, dense_id: u32) -> Option<&[u8]> {
+        if dense_id >= self.header.num_facts {
+            return None;
+        }
+        let sec = self.section_slice(TAG_SPAN_SCOPE);
+        let s = (dense_id as usize).checked_mul(SPAN_SCOPE_RECORD_BYTES)?;
+        let e = s.checked_add(SPAN_SCOPE_RECORD_BYTES)?;
+        sec.get(s..e)
     }
 
     /// $O(1)$ zero-false-negative check whether `token` may exist in this shard's `TokenDict`.
@@ -4058,6 +4255,7 @@ fn merge_bpacks_core(
     let mut string_pool: Vec<u8> = Vec::new();
     let mut token_arena: Vec<u8> = Vec::new();
     let mut fact_metas: Vec<u8> = Vec::new();
+    let mut span_scope_bytes: Vec<u8> = Vec::new();
     let mut fact_kind_weights: Vec<f32> = Vec::new();
     let mut alias_offsets: Vec<u64> = Vec::new();
     let mut alias_payload: Vec<u8> = Vec::new();
@@ -4113,6 +4311,12 @@ fn merge_bpacks_core(
         let src_pack = inputs[winner.shard_idx].0;
         let wm = winner.meta;
         fact_kind_weights.push(kind_weight(wm.kind()) as f32);
+
+        // Stream-copy 16B TAG_SPAN_SCOPE record (or safe 16B zero default for legacy v1/v2 shards).
+        match src_pack.raw_span_scope_record_bytes(winner.dense_id) {
+            Some(rec_bytes) => span_scope_bytes.extend_from_slice(rec_bytes),
+            None => span_scope_bytes.extend_from_slice(&[0u8; SPAN_SCOPE_RECORD_BYTES]),
+        }
 
         // Direct binary copy of TokenArena slice (zero BPE decode).
         let block_off64 = token_word_offset.min(U48_MAX);
@@ -4446,6 +4650,7 @@ fn merge_bpacks_core(
         sections_data.push((TAG_PHONETIC_INDEX, sec));
     }
     sections_data.push((TAG_SHARD_BLOOM, shard_bloom));
+    sections_data.push((TAG_SPAN_SCOPE, span_scope_bytes));
 
     let num_sections = sections_data.len() as u32;
     let dir_end = 64 + sections_data.len() * 24;
@@ -5292,6 +5497,50 @@ mod u3_tests {
         assert!(text.contains("14.82 MPa"), "verbatim excerpt should be promoted, got: {text}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_tag_span_scope_length_is_rejected_on_open() {
+        let tok = O200kTokenizer::new();
+        let mut store = Store::new();
+        let mut index = Index::new();
+        crate::ingest::ingest_raw_facts(
+            &mut store,
+            &mut index,
+            &tok,
+            &[crate::ingest::RawFact {
+                statement: "Unless disabled, node retries.".to_string(),
+                source_span: (0, 30),
+                aliases: vec![],
+                title: None,
+            }],
+            "spec",
+            20000,
+        );
+        let mut bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+        assert!(Bpack::from_bytes(bytes.clone()).is_ok());
+
+        // Locate TAG_SPAN_SCOPE (tag = 15) in the section directory, shrink its length by 1 byte,
+        // and recompute both v2 checksums so only the record-count check triggers.
+        let num_sec = read_u32_le(&bytes, 32) as usize;
+        let dir_end = 64 + num_sec * 24;
+        let mut found = false;
+        for i in 0..num_sec {
+            let base = 64 + i * 24;
+            if read_u32_le(&bytes, base) == TAG_SPAN_SCOPE {
+                let len = read_u64_le(&bytes, base + 16);
+                assert_eq!(len, 16);
+                bytes[base + 16..base + 24].copy_from_slice(&15u64.to_le_bytes());
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "TAG_SPAN_SCOPE must be emitted in v2 compile_to_bytes");
+        let hdr_crc = compute_v2_header_checksum(&bytes, dir_end);
+        let pay_crc = compute_v2_payload_checksum(&bytes, dir_end);
+        bytes[48..56].copy_from_slice(&hdr_crc.to_le_bytes());
+        bytes[56..64].copy_from_slice(&pay_crc.to_le_bytes());
+        assert!(Bpack::from_bytes(bytes).is_err());
     }
 
     #[test]
