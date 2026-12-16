@@ -127,10 +127,11 @@ struct ClockCacheState {
 }
 
 impl ClockCacheState {
-    fn with_capacity(max_pages: usize) -> Self {
+    fn with_capacity(max_pages: usize, total_pages: usize) -> Self {
+        let initial_cap = max_pages.min(total_pages).min(1024);
         Self {
-            slots: Vec::with_capacity(max_pages),
-            page_to_slot: HashMap::with_capacity(max_pages * 2),
+            slots: Vec::with_capacity(initial_cap),
+            page_to_slot: HashMap::with_capacity(initial_cap.saturating_mul(2)),
             clock_hand: 0,
             pages_fetched: 0,
             cache_hits: 0,
@@ -185,7 +186,7 @@ impl<F: PageFetcher> PagedCacheBacking<F> {
             total_pages,
             max_pages,
             expected_page_hashes,
-            state: Mutex::new(ClockCacheState::with_capacity(max_pages)),
+            state: Mutex::new(ClockCacheState::with_capacity(max_pages, total_pages)),
         })
     }
 
@@ -224,9 +225,9 @@ impl<F: PageFetcher> PagedCacheBacking<F> {
         self.max_pages
     }
 
-    /// Upper bound on resident page payload bytes (`max_pages * 4096`).
+    /// Upper bound on resident page payload bytes (`max_pages.saturating_mul(4096)`).
     pub fn max_cache_bytes(&self) -> usize {
-        self.max_pages * PAGE_SIZE
+        self.max_pages.saturating_mul(PAGE_SIZE)
     }
 
     /// Exact cumulative count of physical 4KiB page fetches issued to the underlying [`PageFetcher`].
