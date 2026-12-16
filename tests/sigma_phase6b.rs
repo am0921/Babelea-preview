@@ -161,12 +161,16 @@ fn issue_21_reflex_falls_back_on_conflicts_ambiguity_and_compositional_queries()
     assert_eq!(dec, ReflexDecision::FallbackToFrame);
     assert_eq!(reason, Some(ReflexFallbackReason::ActiveConflict));
 
-    // 2. Comparative / DIFF and AGGREGATE queries must always fall back to frame packing.
+    // 2. Comparative / DIFF, AGGREGATE, range-temporal, and multi-attribute conjunction queries
+    // must always fall back safely to frame packing.
     for non_reflex_query in [
         "Compare the port of AuroraCache before and after the migration",
         "AuroraCacheのポート番号の変更点と差分を教えてください",
         "How many ports does AuroraCache expose in total?",
         "What is the port and timeout of AuroraCache?",
+        "AuroraCacheのポート番号とタイムアウトは何ですか？",
+        "Who was the CEO of HeliosDB before 2025?",
+        "2025年より前のAuroraCacheのポート番号は何ですか？",
         "Why does AuroraCache listen on port 6380?",
     ] {
         let (d, r) = try_reflex_short_circuit_detailed(
@@ -182,7 +186,7 @@ fn issue_21_reflex_falls_back_on_conflicts_ambiguity_and_compositional_queries()
         assert_eq!(r, Some(ReflexFallbackReason::NonSingleAttributeModality));
     }
 
-    // 3. Attribute mismatch on same subject ("timeout" asked, only "port" candidate present).
+    // 3. Attribute mismatch on same subject — including when both attributes share Numeric type!
     let (d_attr, r_attr) = try_reflex_short_circuit_detailed(
         "What is the timeout of AuroraCache?",
         std::slice::from_ref(&fact_a),
@@ -190,6 +194,44 @@ fn issue_21_reflex_falls_back_on_conflicts_ambiguity_and_compositional_queries()
     );
     assert_eq!(d_attr, ReflexDecision::FallbackToFrame);
     assert_eq!(r_attr, Some(ReflexFallbackReason::InterrogativeMismatch));
+
+    let timeout_numeric = make_l3_candidate(
+        303,
+        9.8,
+        "AuroraCache",
+        "timeout",
+        ReflexAttributeKind::Numeric,
+        "AuroraCache uses a 30s timeout.",
+        "30",
+    );
+    let (d_port_vs_timeout, r_port_vs_timeout) = try_reflex_short_circuit_detailed(
+        "What port does AuroraCache use?",
+        &[timeout_numeric],
+        &cfg,
+    );
+    assert_eq!(d_port_vs_timeout, ReflexDecision::FallbackToFrame);
+    assert_eq!(
+        r_port_vs_timeout,
+        Some(ReflexFallbackReason::InterrogativeMismatch)
+    );
+
+    // 4. Partial subject name overlap ("Papua New Guinea" vs "Guinea") must never certify!
+    let guinea_capital = make_l3_candidate(
+        304,
+        9.6,
+        "Guinea",
+        "capital",
+        ReflexAttributeKind::Location,
+        "Conakry is the capital of Guinea.",
+        "Conakry",
+    );
+    let (d_png, r_png) = try_reflex_short_circuit_detailed(
+        "What is the capital of Papua New Guinea?",
+        &[guinea_capital],
+        &cfg,
+    );
+    assert_eq!(d_png, ReflexDecision::FallbackToFrame);
+    assert_eq!(r_png, Some(ReflexFallbackReason::InterrogativeMismatch));
 }
 
 #[test]
