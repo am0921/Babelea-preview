@@ -1,6 +1,13 @@
 //! Integration tests for Babelea Sigma Phase 8B:
 //! - Sub-Issue #36: Pure-Rust zero-dependency `no_std + alloc`-compatible `.bvocab` BPE codec (`BvocabCodec` & `BvocabView<'a>`)
+//! - Sub-Issue #37: Hardware-adaptive AVX2 / NEON / WASM128 bit-parallel SIMD kernels (`simd_kernels`)
 
+use babelea::atomize::SentenceAtomizer;
+use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
+use babelea::fact::fnv1a;
+use babelea::index::Index;
+use babelea::ingest::ingest;
+use babelea::store::Store;
 use babelea::tokenizer::bvocab::{
     BvocabCodec, BvocabError, BvocabView, PreTokenizerMode, BVOCAB_MAGIC,
 };
@@ -30,6 +37,29 @@ fn extract_cl100k_rank_entries() -> Vec<(Vec<u8>, u32)> {
     entries
 }
 
+fn restamp_bvocab_checksums(bin: &mut [u8]) {
+    let hdr_crc = fnv1a(&bin[0..48]);
+    let pay_crc = fnv1a(&bin[64..]);
+    bin[48..56].copy_from_slice(&hdr_crc.to_le_bytes());
+    bin[56..64].copy_from_slice(&pay_crc.to_le_bytes());
+}
+
+fn compile_single_fact_pack<T: Tokenizer>(tok: &T, fact: &str) -> Bpack {
+    let mut store = Store::new();
+    let mut index = Index::new();
+    ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        tok,
+        fact,
+        "phase8b-audit",
+        20_000,
+    );
+    let bytes = compile_to_bytes(&store, &index, tok, &BuildOptions::default());
+    Bpack::from_bytes(bytes).expect("valid compiled .bpack")
+}
+
 #[test]
 fn bvocab_o200k_exact_encode_and_decode_parity_across_ascii_japanese_code_and_numbers() {
     let entries = extract_o200k_rank_entries();
@@ -38,6 +68,7 @@ fn bvocab_o200k_exact_encode_and_decode_parity_across_ascii_japanese_code_and_nu
 
     assert_eq!(codec.vocab_size(), 199_998);
     assert_eq!(codec.delimiter(), O200K_DELIMITER);
+    assert_eq!(codec.id(), reference.id());
     // All 199,998 - 256 = 199,742 multi-byte tokens in o200k_base have canonical binary merge rules.
     assert_eq!(codec.merge_rules().len(), 199_998 - 256);
 
@@ -46,6 +77,30 @@ fn bvocab_o200k_exact_encode_and_decode_parity_across_ascii_japanese_code_and_nu
     let view = BvocabView::from_bytes(&bin).expect("valid zero-copy BvocabView");
     assert_eq!(view.num_pieces(), 199_998);
     assert_eq!(view.num_merges(), 199_998 - 256);
+    assert_eq!(view.id(), reference.id());
+
+    // Verify bidirectional .bpack verify_tokenizer compatibility with genuine O200kTokenizer
+    let ref_pack = compile_single_fact_pack(&reference, "Babelea Sigma Phase 8B pack parity.");
+    assert!(ref_pack.verify_tokenizer(&codec));
+    assert!(ref_pack.verify_tokenizer(&view));
+    let codec_pack = compile_single_fact_pack(&codec, "Babelea Sigma Phase 8B pack parity.");
+    assert!(codec_pack.verify_tokenizer(&reference));
+
+    // Swapping 'a' and 'b' inside the 199,998-entry vocabulary MUST revoke o200k_base:1 identity!
+    let mut tampered_o200k = entries.clone();
+    let idx_a = tampered_o200k.iter().position(|(p, _)| p == b"a").unwrap();
+    let idx_b = tampered_o200k.iter().position(|(p, _)| p == b"b").unwrap();
+    let rank_a = tampered_o200k[idx_a].1;
+    tampered_o200k[idx_a].1 = tampered_o200k[idx_b].1;
+    tampered_o200k[idx_b].1 = rank_a;
+    let tampered_codec = BvocabCodec::try_from_rank_entries(&tampered_o200k, O200K_DELIMITER).unwrap();
+    assert_ne!(tampered_codec.id(), reference.id());
+    assert!(!ref_pack.verify_tokenizer(&tampered_codec));
+
+    // Changing pre-tokenizer mode on genuine o200k vocabulary MUST also revoke o200k_base:1 identity!
+    let o200k_raw = codec.clone().with_pre_tokenizer(PreTokenizerMode::RawBytes);
+    assert_ne!(o200k_raw.id(), reference.id());
+    assert!(!ref_pack.verify_tokenizer(&o200k_raw));
 
     let corpus: &[&str] = &[
         "",
@@ -117,6 +172,7 @@ fn bvocab_cl100k_mode_parity_and_sparse_high_ranks_and_corruption_guards() {
     let cl_codec = BvocabCodec::from_rank_entries(&cl_entries, cl_ref.delimiter())
         .with_id("cl100k_base:bvocab-1")
         .with_pre_tokenizer(PreTokenizerMode::Cl100k);
+    assert_eq!(cl_codec.id(), "cl100k_base:bvocab-1");
     let cl_bytes = cl_codec.to_bvocab_bytes();
     let cl_view = BvocabView::from_bytes(&cl_bytes).unwrap();
 
@@ -160,6 +216,164 @@ fn bvocab_cl100k_mode_parity_and_sparse_high_ranks_and_corruption_guards() {
         BvocabView::from_bytes(&bad_payload),
         Err(BvocabError::PayloadChecksumMismatch { .. })
     ));
+}
+
+#[test]
+fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_guards() {
+    let base_entries: Vec<(Vec<u8>, u32)> = (0u32..=255u32).map(|b| (vec![b as u8], b)).collect();
+    let mut swapped_entries = base_entries.clone();
+    swapped_entries[b'a' as usize].1 = b'b' as u32;
+    swapped_entries[b'b' as usize].1 = b'a' as u32;
+
+    let codec_a = BvocabCodec::try_from_rank_entries(&base_entries, 500).unwrap();
+    let codec_swapped = BvocabCodec::try_from_rank_entries(&swapped_entries, 500).unwrap();
+    let codec_delim = BvocabCodec::try_from_rank_entries(&base_entries, 501).unwrap();
+    let codec_cl100k = codec_a.clone().with_pre_tokenizer(PreTokenizerMode::Cl100k);
+    let codec_raw = codec_a.clone().with_pre_tokenizer(PreTokenizerMode::RawBytes);
+
+    assert_ne!(codec_a.id(), codec_swapped.id());
+    assert_ne!(codec_a.id(), codec_delim.id());
+    assert_ne!(codec_a.id(), codec_cl100k.id());
+    assert_ne!(codec_a.id(), codec_raw.id());
+    assert_ne!(codec_cl100k.id(), codec_raw.id());
+
+    let pack_a = compile_single_fact_pack(&codec_a, "alpha beta fact");
+    assert!(pack_a.verify_tokenizer(&codec_a));
+    assert!(!pack_a.verify_tokenizer(&codec_swapped));
+    assert!(!pack_a.verify_tokenizer(&codec_delim));
+    assert!(!pack_a.verify_tokenizer(&codec_cl100k));
+    assert!(!pack_a.verify_tokenizer(&codec_raw));
+
+    let reloaded_a = BvocabCodec::from_bvocab_bytes(&codec_a.to_bvocab_bytes()).unwrap();
+    assert_eq!(reloaded_a.id(), codec_a.id());
+    let reloaded_raw = reloaded_a.with_pre_tokenizer(PreTokenizerMode::RawBytes);
+    assert_eq!(reloaded_raw.id(), codec_raw.id());
+    assert!(!pack_a.verify_tokenizer(&reloaded_raw));
+
+    let ascii_entries: Vec<(Vec<u8>, u32)> =
+        (0u32..=127u32).map(|b| (vec![b as u8], b)).collect();
+    assert_eq!(
+        BvocabCodec::try_from_rank_entries(&ascii_entries, 999).unwrap_err(),
+        BvocabError::IncompleteByteCoverage(0x80)
+    );
+    for missing in [0x00u8, 0x41, 0x7F, 0xC3, 0xFF] {
+        let incomplete: Vec<(Vec<u8>, u32)> = (0u32..=255u32)
+            .filter(|&b| b as u8 != missing)
+            .map(|b| (vec![b as u8], b))
+            .collect();
+        assert_eq!(
+            BvocabCodec::try_from_rank_entries(&incomplete, 999).unwrap_err(),
+            BvocabError::IncompleteByteCoverage(missing)
+        );
+    }
+
+    let partial = BvocabCodec::try_from_partial_rank_entries(&ascii_entries, 999).unwrap();
+    assert_eq!(
+        partial.try_encode_text("caf").unwrap(),
+        vec![b'c' as u32, b'a' as u32, b'f' as u32]
+    );
+    assert_eq!(
+        partial.try_encode_text("café").unwrap_err(),
+        BvocabError::UnencodableByte(0xC3)
+    );
+
+    let valid_dense_bin = codec_a.to_bvocab_bytes();
+    let id_len = u16::from_le_bytes([valid_dense_bin[28], valid_dense_bin[29]]) as usize;
+    let delim_len = u16::from_le_bytes([valid_dense_bin[30], valid_dense_bin[31]]) as usize;
+    let meta_padded = (id_len + delim_len + 3) & !3;
+    let num_pieces = 256usize;
+    let blob_padded = (256 + 3) & !3;
+    let dense_decode_off =
+        64 + meta_padded + 257 * 4 + (num_pieces + 1) * 4 + num_pieces * 4 + blob_padded;
+
+    {
+        let mut crafted = valid_dense_bin.clone();
+        crafted[dense_decode_off..dense_decode_off + 4].copy_from_slice(&9999u32.to_le_bytes());
+        restamp_bvocab_checksums(&mut crafted);
+        assert!(matches!(
+            BvocabView::from_bytes(&crafted),
+            Err(BvocabError::MalformedSection(_))
+        ));
+        assert!(matches!(
+            BvocabCodec::from_bvocab_bytes(&crafted),
+            Err(BvocabError::MalformedSection(_))
+        ));
+    }
+
+    {
+        let mut crafted = valid_dense_bin.clone();
+        crafted[dense_decode_off..dense_decode_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        restamp_bvocab_checksums(&mut crafted);
+        assert!(matches!(
+            BvocabView::from_bytes(&crafted),
+            Err(BvocabError::MalformedSection(_))
+        ));
+    }
+
+    {
+        let mut crafted = valid_dense_bin.clone();
+        let off = dense_decode_off + 42 * 4;
+        crafted[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        restamp_bvocab_checksums(&mut crafted);
+        assert!(matches!(
+            BvocabView::from_bytes(&crafted),
+            Err(BvocabError::MalformedSection(_))
+        ));
+    }
+
+    let mut sparse_entries: Vec<(Vec<u8>, u32)> =
+        (0u32..=255u32).map(|b| (vec![b as u8], b * 10_000 + 3)).collect();
+    sparse_entries.push((b"ab".to_vec(), 4_000_000));
+    let sparse_codec = BvocabCodec::try_from_rank_entries(&sparse_entries, u32::MAX).unwrap();
+    let valid_sparse_bin = sparse_codec.to_bvocab_bytes();
+    let s_id_len = u16::from_le_bytes([valid_sparse_bin[28], valid_sparse_bin[29]]) as usize;
+    let s_delim_len = u16::from_le_bytes([valid_sparse_bin[30], valid_sparse_bin[31]]) as usize;
+    let s_meta_padded = (s_id_len + s_delim_len + 3) & !3;
+    let s_num_pieces = 257usize;
+    let s_blob_len = u32::from_le_bytes(valid_sparse_bin[36..40].try_into().unwrap()) as usize;
+    let s_blob_padded = (s_blob_len + 3) & !3;
+    let sparse_decode_off = 64
+        + s_meta_padded
+        + 257 * 4
+        + (s_num_pieces + 1) * 4
+        + s_num_pieces * 4
+        + s_blob_padded;
+
+    {
+        let mut crafted = valid_sparse_bin.clone();
+        crafted[sparse_decode_off + 4..sparse_decode_off + 8]
+            .copy_from_slice(&500u32.to_le_bytes());
+        restamp_bvocab_checksums(&mut crafted);
+        assert!(matches!(
+            BvocabCodec::from_bvocab_bytes(&crafted),
+            Err(BvocabError::MalformedSection(_))
+        ));
+    }
+
+    {
+        let mut crafted = valid_sparse_bin.clone();
+        let mut p0 = [0u8; 8];
+        let mut p1 = [0u8; 8];
+        p0.copy_from_slice(&crafted[sparse_decode_off..sparse_decode_off + 8]);
+        p1.copy_from_slice(&crafted[sparse_decode_off + 8..sparse_decode_off + 16]);
+        crafted[sparse_decode_off..sparse_decode_off + 8].copy_from_slice(&p1);
+        crafted[sparse_decode_off + 8..sparse_decode_off + 16].copy_from_slice(&p0);
+        restamp_bvocab_checksums(&mut crafted);
+        assert!(matches!(
+            BvocabCodec::from_bvocab_bytes(&crafted),
+            Err(BvocabError::MalformedSection(_))
+        ));
+    }
+
+    {
+        let mut crafted = valid_dense_bin;
+        crafted[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+        restamp_bvocab_checksums(&mut crafted);
+        assert_eq!(
+            BvocabView::from_bytes(&crafted).unwrap_err(),
+            BvocabError::UnsupportedFlags(0x10)
+        );
+    }
 }
 
 // ============================================================================
@@ -206,7 +420,6 @@ fn simd_rank_popcnt_64b_and_batch_wavelet_bitplane_equivalence_over_1500_cases()
 
     let mut cases_checked = 0usize;
     for blk in &patterns {
-        // Test every byte_limit 0..=80 (32 * 81 = 2,592 cases)
         for byte_limit in 0..=80 {
             let got = rank_popcnt_64b(blk, byte_limit);
             let exp = rank_popcnt_64b_scalar(blk, byte_limit);
@@ -216,7 +429,6 @@ fn simd_rank_popcnt_64b_and_batch_wavelet_bitplane_equivalence_over_1500_cases()
             );
             cases_checked += 1;
         }
-        // Test sub-byte Wavelet Matrix bit_limit 0..=528
         for bit_limit in (0..=528).step_by(3) {
             assert_eq!(
                 rank_bit_512(blk, bit_limit),
@@ -227,7 +439,6 @@ fn simd_rank_popcnt_64b_and_batch_wavelet_bitplane_equivalence_over_1500_cases()
         }
     }
 
-    // Batch bitplane Wavelet Matrix sweep across varying batch lengths 0..=64
     let limits: Vec<usize> = (0..patterns.len()).map(|i| (i * 7) % 70).collect();
     for len in 0..=patterns.len() {
         let mut got = vec![0u32; len];
@@ -243,10 +454,8 @@ fn simd_rank_popcnt_64b_and_batch_wavelet_bitplane_equivalence_over_1500_cases()
 #[test]
 fn simd_batch_bloom40_marginal_gains_equivalence_across_lengths_and_alignments() {
     let mut rng = SplitMix64(0x2026_1216_0037_0002);
-    // Oversized backing buffer so we slice across unaligned offsets 0..=15
     let mut arena = vec![0u64; 320];
     for slot in &mut arena {
-        // Deliberately include arbitrary noisy bits in upper 24 bits (40..64) to verify 40-bit masking
         *slot = rng.next_u64();
     }
 
@@ -255,7 +464,7 @@ fn simd_batch_bloom40_marginal_gains_equivalence_across_lengths_and_alignments()
         1,
         1u64 << 39,
         BLOOM40_MASK,
-        u64::MAX, // upper 24 bits set: must still clamp to 40-bit Bloom domain (max count <= 40)
+        u64::MAX,
         0xDEAD_BEEF_CAFE_BABE,
         0x0000_00AA_55AA_55AA,
         0xFFFF_FF80_0000_0001,
@@ -293,7 +502,6 @@ fn simd_batch_bloom40_marginal_gains_equivalence_across_lengths_and_alignments()
 fn simd_gallop_skip_u32_equivalence_across_1000_plus_lengths_alignments_and_unsigned_edges() {
     let mut rng = SplitMix64(0x2026_1216_0037_0003);
 
-    // 1. Unsigned 32-bit MSB sign-bit boundary regression array (0x7FFF_FFFF -> 0x8000_0000 -> u32::MAX)
     let boundary_docs: &[u32] = &[
         0,
         0,
@@ -342,11 +550,9 @@ fn simd_gallop_skip_u32_equivalence_across_1000_plus_lengths_alignments_and_unsi
         }
     }
 
-    // 2. Exhaustive lengths (0..=265) and alignments (0..8) with duplicates + full u32 spectrum
     let mut arena = vec![0u32; 600];
     let mut acc = 0u64;
     for slot in &mut arena {
-        // Step spans full 32-bit unsigned space including >= 0x8000_0000 and occasional 0-step duplicates
         let delta = match rng.next_u64() & 7 {
             0 => 0,
             1..=4 => (rng.next_u64() % 37) + 1,
@@ -363,7 +569,6 @@ fn simd_gallop_skip_u32_equivalence_across_1000_plus_lengths_alignments_and_unsi
             127, 128, 129, 191, 255, 256, 257, 384, 511, 512, 513,
         ] {
             let slice = &arena[align..align + len];
-            // Probe below min, exact hits, mid-gaps, and above max
             for k in 0..16usize {
                 let target = if len == 0 {
                     (k as u32) * 100
@@ -391,4 +596,53 @@ fn simd_gallop_skip_u32_equivalence_across_1000_plus_lengths_alignments_and_unsi
         }
     }
     assert!(total_queries >= 4_000);
+}
+
+#[test]
+fn simd_adversarial_mismatched_buffers_usize_max_limits_and_uniform_duplicate_runs() {
+    // 1. usize::MAX byte_limit / bit_limit clamping without overflow
+    let ones = [0xFFu8; 64];
+    assert_eq!(rank_popcnt_64b(&ones, usize::MAX), 512);
+    assert_eq!(rank_bit_512(&ones, usize::MAX), 512);
+    assert_eq!(rank_popcnt_64b(&ones, 0), 0);
+    assert_eq!(rank_bit_512(&ones, 0), 0);
+
+    // 2. Mismatched input/output slice lengths in batch_rank_popcnt_64b & batch_bloom40_marginal_gains
+    //    must clamp safely to `min(len)` and NEVER overwrite trailing sentinel slots!
+    let blocks = [[0xAAu8; 64]; 9];
+    let short_limits = [8usize, 16, 64];
+    let mut rank_out = [0xDEAD_BEEFu32; 7];
+    let mut rank_exp = [0xDEAD_BEEFu32; 7];
+    batch_rank_popcnt_64b(&blocks, &short_limits, &mut rank_out);
+    batch_rank_popcnt_64b_scalar(&blocks, &short_limits, &mut rank_exp);
+    assert_eq!(rank_out, rank_exp);
+    assert_eq!(&rank_out[3..], &[0xDEAD_BEEF; 4]);
+
+    let cands = [u64::MAX; 19];
+    let mut bloom_out = [0x7Eu8; 25];
+    let mut bloom_exp = [0x7Eu8; 25];
+    batch_bloom40_marginal_gains(u64::MAX, &cands, &mut bloom_out);
+    batch_bloom40_marginal_gains_scalar(u64::MAX, &cands, &mut bloom_exp);
+    assert_eq!(bloom_out, bloom_exp);
+    assert!(bloom_out[..19].iter().all(|&c| c == 40));
+    assert!(bloom_out[19..].iter().all(|&c| c == 0x7E));
+
+    // Shorter out_counts than candidates (exercises exact AVX2 8-wide + 4-wide + 3-tail cutoff)
+    let mut short_out = [0x5Au8; 15];
+    batch_bloom40_marginal_gains(0, &cands, &mut short_out);
+    assert!(short_out.iter().all(|&c| c == 0));
+
+    // 3. Uniform duplicate runs at unsigned boundaries in gallop_skip_u32
+    for &val in &[0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 73] {
+            let run = vec![val; len];
+            for &t in &[0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+                assert_eq!(
+                    gallop_skip_u32(&run, t),
+                    run.partition_point(|&x| x < t),
+                    "uniform run failed for val={val}, len={len}, target={t}"
+                );
+            }
+        }
+    }
 }

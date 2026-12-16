@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -48,6 +49,14 @@ pub const BVOCAB_VERSION: u32 = 1;
 const HEADER_SIZE: usize = 64;
 const DENSE_RANK_CAP: u32 = 1_048_576;
 const STACK_BPE_CAP: usize = 128;
+const NO_RANK: u64 = u64::MAX;
+
+/// Canonical 128-bit `(fp_a, fp_b)` rank-table fingerprint of OpenAI's genuine 199,998-entry
+/// `o200k_base` ordinary BPE vocabulary (`delimiter = 199_999`, `PreTokenizerMode::O200k`).
+const O200K_GENUINE_NUM_PIECES: usize = 199_998;
+const O200K_GENUINE_DELIMITER: TokenId = 199_999;
+const O200K_RANK_FP_A: u64 = 0x45fb_a2b6_182a_5e74;
+const O200K_RANK_FP_B: u64 = 0x9b8d_c1d8_f92f_347d;
 
 /// Pre-tokenization splitting strategy applied before greedy BPE pair merging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +72,19 @@ pub enum PreTokenizerMode {
 
 impl PreTokenizerMode {
     fn from_flags(flags: u32) -> Result<Self, BvocabError> {
-        match flags & 0x0f {
+        match flags {
             0 => Ok(Self::O200k),
             1 => Ok(Self::Cl100k),
             2 => Ok(Self::RawBytes),
             other => Err(BvocabError::UnsupportedFlags(other)),
+        }
+    }
+
+    fn id_tag(self) -> &'static str {
+        match self {
+            Self::O200k => "o200k",
+            Self::Cl100k => "cl100k",
+            Self::RawBytes => "raw",
         }
     }
 }
@@ -80,7 +97,7 @@ pub struct MergeRule {
     pub merged: TokenId,
 }
 
-/// Errors returned while constructing, parsing, or validating `.bvocab` artifacts.
+/// Errors returned while constructing, parsing, validating, or fallibly encoding `.bvocab` artifacts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BvocabError {
     EmptyVocabulary,
@@ -88,6 +105,8 @@ pub enum BvocabError {
     DuplicateTokenPiece,
     DuplicateTokenRank(TokenId),
     DelimiterCollidesWithRank(TokenId),
+    IncompleteByteCoverage(u8),
+    UnencodableByte(u8),
     InvalidBase64Line(usize),
     InvalidRankLine(usize),
     Truncated,
@@ -110,6 +129,14 @@ impl fmt::Display for BvocabError {
             Self::DelimiterCollidesWithRank(r) => {
                 write!(f, "delimiter token {r} collides with an ordinary BPE rank")
             }
+            Self::IncompleteByteCoverage(b) => write!(
+                f,
+                "bvocab missing required single-byte fallback token for 0x{b:02x}"
+            ),
+            Self::UnencodableByte(b) => write!(
+                f,
+                "partial bvocab vocabulary cannot encode unmapped byte 0x{b:02x}"
+            ),
             Self::InvalidBase64Line(line) => write!(f, "invalid base64 at line {line}"),
             Self::InvalidRankLine(line) => write!(f, "invalid rank integer at line {line}"),
             Self::Truncated => write!(f, "truncated .bvocab binary image"),
@@ -132,10 +159,104 @@ impl fmt::Display for BvocabError {
 
 impl core::error::Error for BvocabError {}
 
+/// Compute a deterministic 128-bit fingerprint over the canonically sorted `(piece_bytes, rank)` table.
+pub fn compute_rank_table_fingerprint(
+    sorted_offsets: &[u32],
+    sorted_ranks: &[TokenId],
+    piece_blob: &[u8],
+) -> (u64, u64) {
+    const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_OFFSET_B: u64 = 0x8422_2325_cbf2_9ce4;
+    const FNV_PRIME_A: u64 = 0x0000_0100_0000_01b3;
+    const FNV_PRIME_B: u64 = 0x0000_0100_0000_01d9;
+
+    #[inline]
+    fn feed(h_a: &mut u64, h_b: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h_a ^= b as u64;
+            *h_a = h_a.wrapping_mul(FNV_PRIME_A);
+            *h_b = h_b.wrapping_mul(FNV_PRIME_B) ^ (b as u64);
+        }
+    }
+
+    let mut h_a = FNV_OFFSET_A;
+    let mut h_b = FNV_OFFSET_B;
+    let n = sorted_ranks.len() as u64;
+    feed(&mut h_a, &mut h_b, &n.to_le_bytes());
+    for (i, &rank_val) in sorted_ranks.iter().enumerate() {
+        let s = sorted_offsets[i] as usize;
+        let e = sorted_offsets[i + 1] as usize;
+        let piece = &piece_blob[s..e];
+        let plen = (piece.len() as u32).to_le_bytes();
+        let rank = rank_val.to_le_bytes();
+        feed(&mut h_a, &mut h_b, &plen);
+        feed(&mut h_a, &mut h_b, piece);
+        feed(&mut h_a, &mut h_b, &rank);
+    }
+    (h_a, h_b)
+}
+
+fn verify_full_single_byte_coverage(sorted_entries: &[(Vec<u8>, u32)]) -> Result<(), BvocabError> {
+    let mut covered = [false; 256];
+    for (piece, _) in sorted_entries {
+        if piece.len() == 1 {
+            covered[piece[0] as usize] = true;
+        }
+    }
+    for (byte_val, &ok) in covered.iter().enumerate() {
+        if !ok {
+            return Err(BvocabError::IncompleteByteCoverage(byte_val as u8));
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_sort_entries(
+    entries: &[(Vec<u8>, u32)],
+    delimiter: TokenId,
+    require_full_byte_coverage: bool,
+) -> Result<Vec<(Vec<u8>, u32)>, BvocabError> {
+    if entries.is_empty() {
+        return Err(BvocabError::EmptyVocabulary);
+    }
+    let mut sorted: Vec<(Vec<u8>, u32)> = Vec::with_capacity(entries.len());
+    for (piece, rank) in entries {
+        if piece.is_empty() {
+            return Err(BvocabError::EmptyTokenPiece);
+        }
+        if *rank == delimiter {
+            return Err(BvocabError::DelimiterCollidesWithRank(*rank));
+        }
+        sorted.push((piece.clone(), *rank));
+    }
+    sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for w in sorted.windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(BvocabError::DuplicateTokenPiece);
+        }
+    }
+    let mut ranks_check: Vec<u32> = sorted.iter().map(|e| e.1).collect();
+    ranks_check.sort_unstable();
+    for w in ranks_check.windows(2) {
+        if w[0] == w[1] {
+            return Err(BvocabError::DuplicateTokenRank(w[0]));
+        }
+    }
+    if require_full_byte_coverage {
+        verify_full_single_byte_coverage(&sorted)?;
+    }
+    Ok(sorted)
+}
+
 /// Owned pure-Rust, zero-external-crate Byte-Level BPE encoder & decoder.
+///
+/// Enforces full 256 single-byte fallback coverage (`0x00..=0xFF`) so [`Tokenizer::encode_text`]
+/// and [`Tokenizer::encode_fact`] are total and lossless across arbitrary UTF-8 inputs.
 #[derive(Clone, Debug)]
 pub struct BvocabCodec {
     id_str: String,
+    has_custom_id: bool,
+    rank_fingerprint: (u64, u64),
     delimiter: TokenId,
     delimiter_text: String,
     pre_tokenizer: PreTokenizerMode,
@@ -157,11 +278,20 @@ pub struct BvocabCodec {
 impl BvocabCodec {
     /// Construct a `BvocabCodec` from `(byte_piece, rank)` entries and a pack `delimiter` token ID.
     ///
-    /// Empty pieces or entries colliding with `delimiter` are ignored if duplicated; for strict
-    /// validation returning [`BvocabError`], use [`Self::try_from_rank_entries`].
+    /// Empty pieces or duplicate entries colliding with `delimiter` are deduplicated (first-seen
+    /// piece/rank wins), while full 256 single-byte coverage (`0x00..=0xFF`) is strictly required
+    /// (panicking if any single-byte fallback token is missing; use [`Self::try_from_rank_entries`]
+    /// for non-panicking validation or [`Self::try_from_partial_rank_entries`] for partial vocabs).
     pub fn from_rank_entries(entries: &[(Vec<u8>, u32)], delimiter: TokenId) -> Self {
         match Self::try_from_rank_entries(entries, delimiter) {
             Ok(codec) => codec,
+            Err(BvocabError::IncompleteByteCoverage(b)) => panic!(
+                "BvocabCodec::from_rank_entries requires all 256 single-byte tokens (missing 0x{b:02x}); \
+                 use try_from_rank_entries or try_from_partial_rank_entries"
+            ),
+            Err(BvocabError::EmptyVocabulary) => panic!(
+                "BvocabCodec::from_rank_entries requires a non-empty 256-byte BPE vocabulary"
+            ),
             Err(_) => {
                 // Sanitize duplicates / empty pieces deterministically (first-seen piece/rank wins).
                 let mut cleaned: Vec<(Vec<u8>, u32)> = entries
@@ -173,13 +303,18 @@ impl BvocabCodec {
                 cleaned.dedup_by(|a, b| a.1 == b.1);
                 cleaned.sort_by(|a, b| a.0.cmp(&b.0));
                 cleaned.dedup_by(|a, b| a.0 == b.0);
-                if cleaned.is_empty() {
-                    cleaned.push((vec![0u8], if delimiter == 0 { 1 } else { 0 }));
+                if let Err(BvocabError::IncompleteByteCoverage(b)) =
+                    verify_full_single_byte_coverage(&cleaned)
+                {
+                    panic!(
+                        "BvocabCodec::from_rank_entries requires all 256 single-byte tokens (missing 0x{b:02x}); \
+                         use try_from_rank_entries or try_from_partial_rank_entries"
+                    );
                 }
                 Self::build_validated(
                     cleaned,
                     delimiter,
-                    Self::default_id_for(entries.len(), delimiter),
+                    None,
                     "<|endoftext|>".to_string(),
                     PreTokenizerMode::O200k,
                 )
@@ -187,44 +322,29 @@ impl BvocabCodec {
         }
     }
 
-    /// Strictly validate and build a `BvocabCodec` from `(byte_piece, rank)` entries.
+    /// Strictly validate (including full `0x00..=0xFF` single-byte coverage) and build a `BvocabCodec`.
     pub fn try_from_rank_entries(
         entries: &[(Vec<u8>, u32)],
         delimiter: TokenId,
     ) -> Result<Self, BvocabError> {
-        if entries.is_empty() {
-            return Err(BvocabError::EmptyVocabulary);
-        }
-        let mut sorted: Vec<(Vec<u8>, u32)> = Vec::with_capacity(entries.len());
-        for (piece, rank) in entries {
-            if piece.is_empty() {
-                return Err(BvocabError::EmptyTokenPiece);
-            }
-            if *rank == delimiter {
-                return Err(BvocabError::DelimiterCollidesWithRank(*rank));
-            }
-            sorted.push((piece.clone(), *rank));
-        }
-        sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for w in sorted.windows(2) {
-            if w[0].0 == w[1].0 {
-                return Err(BvocabError::DuplicateTokenPiece);
-            }
-        }
-        let mut ranks_check: Vec<u32> = sorted.iter().map(|e| e.1).collect();
-        ranks_check.sort_unstable();
-        for w in ranks_check.windows(2) {
-            if w[0] == w[1] {
-                return Err(BvocabError::DuplicateTokenRank(w[0]));
-            }
-        }
+        let sorted = validate_and_sort_entries(entries, delimiter, true)?;
         Ok(Self::build_validated(
             sorted,
             delimiter,
-            Self::default_id_for(entries.len(), delimiter),
+            None,
             "<|endoftext|>".to_string(),
             PreTokenizerMode::O200k,
         ))
+    }
+
+    /// Build a [`PartialBvocabCodec`] from a vocabulary that may omit some single-byte fallback
+    /// tokens, providing fallible [`PartialBvocabCodec::try_encode_text`] /
+    /// [`PartialBvocabCodec::try_encode_bytes`] without implementing infallible [`Tokenizer`].
+    pub fn try_from_partial_rank_entries(
+        entries: &[(Vec<u8>, u32)],
+        delimiter: TokenId,
+    ) -> Result<PartialBvocabCodec, BvocabError> {
+        PartialBvocabCodec::try_from_rank_entries(entries, delimiter)
     }
 
     /// Parse a `.tiktoken` text vocabulary (`<base64_piece> <rank>` per line) with zero external crates.
@@ -252,18 +372,33 @@ impl BvocabCodec {
         Ok(Self::try_from_rank_entries(&entries, delimiter)?.with_id(id))
     }
 
-    fn default_id_for(len: usize, delimiter: TokenId) -> String {
-        if len == 199_998 && delimiter == 199_999 {
-            "o200k_base:bvocab-1".to_string()
+    fn default_id_for_fingerprint(
+        num_pieces: usize,
+        delimiter: TokenId,
+        pre_tokenizer: PreTokenizerMode,
+        fp: (u64, u64),
+    ) -> String {
+        if num_pieces == O200K_GENUINE_NUM_PIECES
+            && delimiter == O200K_GENUINE_DELIMITER
+            && pre_tokenizer == PreTokenizerMode::O200k
+            && fp == (O200K_RANK_FP_A, O200K_RANK_FP_B)
+        {
+            "o200k_base:1".to_string()
         } else {
-            "bvocab:1".to_string()
+            format!(
+                "bvocab:1:{}:{}:{:016x}{:016x}",
+                pre_tokenizer.id_tag(),
+                delimiter,
+                fp.0,
+                fp.1
+            )
         }
     }
 
     fn build_validated(
         sorted_entries: Vec<(Vec<u8>, u32)>,
         delimiter: TokenId,
-        id_str: String,
+        explicit_id: Option<String>,
         delimiter_text: String,
         pre_tokenizer: PreTokenizerMode,
     ) -> Self {
@@ -296,6 +431,21 @@ impl BvocabCodec {
         }
         sorted_offsets.push(piece_blob.len() as u32);
 
+        let rank_fingerprint =
+            compute_rank_table_fingerprint(&sorted_offsets, &sorted_ranks, &piece_blob);
+        let (id_str, has_custom_id) = match explicit_id {
+            Some(custom) => (custom, true),
+            None => (
+                Self::default_id_for_fingerprint(
+                    num_pieces,
+                    delimiter,
+                    pre_tokenizer,
+                    rank_fingerprint,
+                ),
+                false,
+            ),
+        };
+
         let (hash_slots, hash_mask) =
             Self::build_hash_table(num_pieces, &sorted_offsets, &piece_blob);
 
@@ -317,6 +467,8 @@ impl BvocabCodec {
 
         let mut codec = Self {
             id_str,
+            has_custom_id,
+            rank_fingerprint,
             delimiter,
             delimiter_text,
             pre_tokenizer,
@@ -380,9 +532,15 @@ impl BvocabCodec {
         rules
     }
 
-    /// Override the tokenizer identifier string reported by [`Tokenizer::id`].
+    /// Return the deterministic 128-bit `(fp_a, fp_b)` fingerprint of this codec's rank table.
+    pub fn rank_table_fingerprint(&self) -> (u64, u64) {
+        self.rank_fingerprint
+    }
+
+    /// Override and pin the tokenizer identifier string reported by [`Tokenizer::id`].
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id_str = id.into();
+        self.has_custom_id = true;
         self
     }
 
@@ -392,9 +550,18 @@ impl BvocabCodec {
         self
     }
 
-    /// Configure the pre-tokenization mode (`O200k` by default).
+    /// Configure the pre-tokenization mode (`O200k` by default), updating the content-bound
+    /// default [`Tokenizer::id`] unless an explicit ID was pinned via [`Self::with_id`].
     pub fn with_pre_tokenizer(mut self, mode: PreTokenizerMode) -> Self {
         self.pre_tokenizer = mode;
+        if !self.has_custom_id {
+            self.id_str = Self::default_id_for_fingerprint(
+                self.sorted_ranks.len(),
+                self.delimiter,
+                self.pre_tokenizer,
+                self.rank_fingerprint,
+            );
+        }
         self
     }
 
@@ -464,9 +631,12 @@ impl BvocabCodec {
                 .ok()?;
             self.sparse_rank_to_sorted[pos].1 as usize
         };
+        if sorted_idx >= self.sorted_ranks.len() {
+            return None;
+        }
         let s = self.sorted_offsets[sorted_idx] as usize;
         let e = self.sorted_offsets[sorted_idx + 1] as usize;
-        Some(&self.piece_blob[s..e])
+        self.piece_blob.get(s..e)
     }
 
     /// Encode UTF-8 text into BPE token IDs using the configured pre-tokenizer and greedy lowest-rank merges.
@@ -503,12 +673,25 @@ impl BvocabCodec {
         }
     }
 
-    /// Serialize this vocabulary into the compact `.bvocab` v1 binary format (`BVOC\x00\x01\x00\x00`).
-    pub fn to_bvocab_bytes(&self) -> Vec<u8> {
+    /// Fallibly serialize this vocabulary into `.bvocab` v1 bytes, checking format size limits.
+    pub fn try_to_bvocab_bytes(&self) -> Result<Vec<u8>, BvocabError> {
         let num_pieces = self.sorted_ranks.len();
         let num_merges = self.merge_rules.len();
         let id_bytes = self.id_str.as_bytes();
         let delim_bytes = self.delimiter_text.as_bytes();
+        if id_bytes.len() > u16::MAX as usize || delim_bytes.len() > u16::MAX as usize {
+            return Err(BvocabError::MalformedSection(
+                "metadata string exceeds u16::MAX bytes",
+            ));
+        }
+        if num_pieces > u32::MAX as usize
+            || num_merges > u32::MAX as usize
+            || self.piece_blob.len() > u32::MAX as usize
+        {
+            return Err(BvocabError::MalformedSection(
+                "vocabulary section exceeds u32::MAX limit",
+            ));
+        }
         let dense_limit = self.dense_rank_to_sorted.len();
 
         let meta_unpadded = id_bytes.len() + delim_bytes.len();
@@ -594,7 +777,13 @@ impl BvocabCodec {
         out[48..56].copy_from_slice(&header_crc.to_le_bytes());
         out[56..64].copy_from_slice(&payload_crc.to_le_bytes());
 
-        out
+        Ok(out)
+    }
+
+    /// Serialize this vocabulary into the compact `.bvocab` v1 binary format (`BVOC\x00\x01\x00\x00`).
+    pub fn to_bvocab_bytes(&self) -> Vec<u8> {
+        self.try_to_bvocab_bytes()
+            .expect(".bvocab metadata and section sizes fit v1 wire limits")
     }
 
     /// Deserialize an owned `BvocabCodec` (including O(1) hash lookup table) from `.bvocab` bytes.
@@ -628,6 +817,81 @@ impl Tokenizer for BvocabCodec {
     }
 }
 
+/// Explicit partial-vocabulary BPE codec for callers working with restricted byte subsets
+/// (e.g. ASCII-only vocabularies). Deliberately does **not** implement infallible [`Tokenizer`];
+/// unmapped bytes are reported explicitly as [`BvocabError::UnencodableByte`].
+#[derive(Clone, Debug)]
+pub struct PartialBvocabCodec {
+    inner: BvocabCodec,
+}
+
+impl PartialBvocabCodec {
+    /// Validate non-empty, duplicate-free `(byte_piece, rank)` entries without requiring full
+    /// 256-byte fallback coverage.
+    pub fn try_from_rank_entries(
+        entries: &[(Vec<u8>, u32)],
+        delimiter: TokenId,
+    ) -> Result<Self, BvocabError> {
+        let sorted = validate_and_sort_entries(entries, delimiter, false)?;
+        Ok(Self {
+            inner: BvocabCodec::build_validated(
+                sorted,
+                delimiter,
+                None,
+                "<|endoftext|>".to_string(),
+                PreTokenizerMode::O200k,
+            ),
+        })
+    }
+
+    /// Configure the pre-tokenization mode (`O200k` by default).
+    pub fn with_pre_tokenizer(mut self, mode: PreTokenizerMode) -> Self {
+        self.inner = self.inner.with_pre_tokenizer(mode);
+        self
+    }
+
+    /// Number of byte pieces in this partial vocabulary.
+    pub fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    /// Pack delimiter token ID.
+    pub fn delimiter(&self) -> TokenId {
+        self.inner.delimiter()
+    }
+
+    /// Content-bound identifier string for this partial vocabulary.
+    pub fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    /// Fallibly encode UTF-8 text into BPE token IDs, returning [`BvocabError::UnencodableByte`]
+    /// if any unmerged byte lacks a token in this partial vocabulary.
+    pub fn try_encode_text(&self, text: &str) -> Result<Vec<TokenId>, BvocabError> {
+        try_encode_with_lookup(text, self.inner.pre_tokenizer, |piece| {
+            self.inner.lookup_piece(piece)
+        })
+    }
+
+    /// Fallibly encode raw bytes with greedy lowest-rank BPE merges, returning
+    /// [`BvocabError::UnencodableByte`] if any unmerged byte lacks a token.
+    pub fn try_encode_bytes(&self, bytes: &[u8]) -> Result<Vec<TokenId>, BvocabError> {
+        let mut out = Vec::new();
+        try_bpe_encode_piece(bytes, &mut out, |piece| self.inner.lookup_piece(piece))?;
+        Ok(out)
+    }
+
+    /// Decode token IDs back into raw bytes.
+    pub fn decode_bytes(&self, tokens: &[TokenId]) -> Vec<u8> {
+        self.inner.decode_bytes(tokens)
+    }
+
+    /// Decode token IDs back into UTF-8 text (lossy fallback on incomplete UTF-8 sequences).
+    pub fn decode_tokens(&self, tokens: &[TokenId]) -> String {
+        self.inner.decode_tokens(tokens)
+    }
+}
+
 /// Zero-copy `.bvocab` slice view performing BPE encoding and decoding directly over `&'a [u8]`.
 #[derive(Clone, Copy, Debug)]
 pub struct BvocabView<'a> {
@@ -647,8 +911,9 @@ pub struct BvocabView<'a> {
 }
 
 impl<'a> BvocabView<'a> {
-    /// Validate `.bvocab` magic, header/payload FNV-1a checksums, and section bounds, returning a
-    /// zero-copy `BvocabView<'a>` with zero heap allocations.
+    /// Validate `.bvocab` magic, header/payload FNV-1a checksums, section bounds, full 256-byte
+    /// fallback coverage, and bijective decode-table integrity, returning a zero-copy
+    /// `BvocabView<'a>` with zero heap allocations.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, BvocabError> {
         if bytes.len() < HEADER_SIZE {
             return Err(BvocabError::Truncated);
@@ -679,6 +944,9 @@ impl<'a> BvocabView<'a> {
 
         let flags = read_u32_le(bytes, 12);
         let pre_tokenizer = PreTokenizerMode::from_flags(flags)?;
+        if read_u64_le(bytes, 40) != 0 {
+            return Err(BvocabError::MalformedSection("non-zero reserved header field"));
+        }
         let delimiter = read_u32_le(bytes, 16);
         let num_pieces = read_u32_le(bytes, 20) as usize;
         let num_merges = read_u32_le(bytes, 24) as usize;
@@ -753,7 +1021,7 @@ impl<'a> BvocabView<'a> {
 
         let merge_rules_bytes = &bytes[cur..cur + merges_len];
 
-        // Verify structural boundary invariants
+        // 1. Verify structural boundary endpoints
         if read_u32_le(first_byte_bounds_bytes, 0) != 0
             || read_u32_le(first_byte_bounds_bytes, 256 * 4) as usize != num_pieces
         {
@@ -763,6 +1031,33 @@ impl<'a> BvocabView<'a> {
             || read_u32_le(sorted_offsets_bytes, num_pieces * 4) as usize != piece_blob_len
         {
             return Err(BvocabError::MalformedSection("sorted_offsets endpoints"));
+        }
+
+        // 2. Verify strictly increasing piece offsets, strict lexicographical piece order,
+        //    and delimiter non-collision across all `num_pieces` entries.
+        let mut prev_off = 0usize;
+        let mut prev_piece: Option<&[u8]> = None;
+        for i in 0..num_pieces {
+            let next_off = read_u32_le(sorted_offsets_bytes, (i + 1) * 4) as usize;
+            if next_off <= prev_off || next_off > piece_blob_len {
+                return Err(BvocabError::MalformedSection(
+                    "non-increasing or out-of-range piece offsets",
+                ));
+            }
+            let piece = &piece_blob[prev_off..next_off];
+            if let Some(pp) = prev_piece {
+                if piece <= pp {
+                    return Err(BvocabError::MalformedSection(
+                        "pieces not strictly sorted lexicographically",
+                    ));
+                }
+            }
+            let rank = read_u32_le(sorted_ranks_bytes, i * 4);
+            if rank == delimiter {
+                return Err(BvocabError::DelimiterCollidesWithRank(delimiter));
+            }
+            prev_piece = Some(piece);
+            prev_off = next_off;
         }
 
         let view = Self {
@@ -781,7 +1076,8 @@ impl<'a> BvocabView<'a> {
             merge_rules_bytes,
         };
 
-        // Verify monotonic first_byte_bounds and merge-rule ordering
+        // 3. Verify monotonic first_byte_bounds, bucket byte-prefix alignment, and full 256
+        //    single-byte fallback coverage (`0x00..=0xFF`).
         let mut prev_bound = 0u32;
         for b in 0..=256 {
             let v = read_u32_le(first_byte_bounds_bytes, b * 4);
@@ -790,6 +1086,73 @@ impl<'a> BvocabView<'a> {
             }
             prev_bound = v;
         }
+        for b in 0..256usize {
+            let lo = read_u32_le(first_byte_bounds_bytes, b * 4) as usize;
+            let hi = read_u32_le(first_byte_bounds_bytes, (b + 1) * 4) as usize;
+            if lo < hi {
+                let first_piece = view
+                    .piece_at_sorted(lo)
+                    .ok_or(BvocabError::MalformedSection("bucket start out of bounds"))?;
+                let last_piece = view
+                    .piece_at_sorted(hi - 1)
+                    .ok_or(BvocabError::MalformedSection("bucket end out of bounds"))?;
+                if first_piece[0] != b as u8 || last_piece[0] != b as u8 {
+                    return Err(BvocabError::MalformedSection(
+                        "first_byte_bounds bucket prefix mismatch",
+                    ));
+                }
+            }
+            if lo >= hi || view.piece_at_sorted(lo) != Some(&[b as u8]) {
+                return Err(BvocabError::IncompleteByteCoverage(b as u8));
+            }
+        }
+
+        // 4. Verify bijective decode-table integrity (dense or sparse) with zero heap allocations
+        //    so `BvocabCodec::token_bytes` and `BvocabView::token_bytes` are identical and panic-free.
+        if dense_rank_limit > 0 {
+            for t in 0..dense_rank_limit {
+                let idx = read_u32_le(decode_index_bytes, t * 4);
+                if idx != u32::MAX {
+                    let sorted_idx = idx as usize;
+                    if sorted_idx >= num_pieces || view.rank_at_sorted(sorted_idx) != (t as u32) {
+                        return Err(BvocabError::MalformedSection(
+                            "dense decode entry out of bounds or rank mismatch",
+                        ));
+                    }
+                }
+            }
+            for sorted_idx in 0..num_pieces {
+                let r = view.rank_at_sorted(sorted_idx) as usize;
+                if r >= dense_rank_limit
+                    || read_u32_le(decode_index_bytes, r * 4) != (sorted_idx as u32)
+                {
+                    return Err(BvocabError::MalformedSection(
+                        "dense decode table missing or duplicate rank mapping",
+                    ));
+                }
+            }
+        } else {
+            let mut prev_rank: Option<u32> = None;
+            for i in 0..num_pieces {
+                let r = read_u32_le(decode_index_bytes, i * 8);
+                let idx = read_u32_le(decode_index_bytes, i * 8 + 4) as usize;
+                if let Some(pr) = prev_rank {
+                    if r <= pr {
+                        return Err(BvocabError::MalformedSection(
+                            "sparse decode table not strictly sorted or has duplicate rank",
+                        ));
+                    }
+                }
+                if idx >= num_pieces || view.rank_at_sorted(idx) != r {
+                    return Err(BvocabError::MalformedSection(
+                        "sparse decode entry out of bounds or rank mismatch",
+                    ));
+                }
+                prev_rank = Some(r);
+            }
+        }
+
+        // 5. Verify merge-rule rank ordering and valid token references
         let mut prev_merged = None;
         for m in 0..num_merges {
             let rule = view
@@ -802,38 +1165,45 @@ impl<'a> BvocabView<'a> {
                     ));
                 }
             }
+            if view.token_bytes(rule.left).is_none()
+                || view.token_bytes(rule.right).is_none()
+                || view.token_bytes(rule.merged).is_none()
+            {
+                return Err(BvocabError::MalformedSection(
+                    "merge rule references unknown token rank",
+                ));
+            }
             prev_merged = Some(rule.merged);
         }
 
         Ok(view)
     }
 
-    /// Materialize an owned [`BvocabCodec`] (building the O(1) hash table) from this view.
+    /// Materialize an owned [`BvocabCodec`] (building the O(1) hash table) from this validated view.
     pub fn to_owned_codec(&self) -> Result<BvocabCodec, BvocabError> {
         let mut first_byte_bounds = [0u32; 257];
         for (b, slot) in first_byte_bounds.iter_mut().enumerate() {
             *slot = read_u32_le(self.first_byte_bounds_bytes, b * 4);
         }
         let mut sorted_offsets = Vec::with_capacity(self.num_pieces + 1);
-        let mut prev_off = 0u32;
         for i in 0..=self.num_pieces {
-            let off = read_u32_le(self.sorted_offsets_bytes, i * 4);
-            if i > 0 && off <= prev_off {
-                return Err(BvocabError::MalformedSection(
-                    "non-increasing piece offsets",
-                ));
-            }
-            if (off as usize) > self.piece_blob.len() {
-                return Err(BvocabError::MalformedSection("piece offset out of range"));
-            }
-            prev_off = off;
-            sorted_offsets.push(off);
+            sorted_offsets.push(read_u32_le(self.sorted_offsets_bytes, i * 4));
         }
         let mut sorted_ranks = Vec::with_capacity(self.num_pieces);
         for i in 0..self.num_pieces {
             sorted_ranks.push(read_u32_le(self.sorted_ranks_bytes, i * 4));
         }
         let piece_blob = self.piece_blob.to_vec();
+        let rank_fingerprint =
+            compute_rank_table_fingerprint(&sorted_offsets, &sorted_ranks, &piece_blob);
+        let auto_id = BvocabCodec::default_id_for_fingerprint(
+            self.num_pieces,
+            self.delimiter,
+            self.pre_tokenizer,
+            rank_fingerprint,
+        );
+        let has_custom_id = self.id_str != auto_id;
+
         let (hash_slots, hash_mask) =
             BvocabCodec::build_hash_table(self.num_pieces, &sorted_offsets, &piece_blob);
 
@@ -862,6 +1232,8 @@ impl<'a> BvocabView<'a> {
 
         Ok(BvocabCodec {
             id_str: self.id_str.to_string(),
+            has_custom_id,
+            rank_fingerprint,
             delimiter: self.delimiter,
             delimiter_text: self.delimiter_text.to_string(),
             pre_tokenizer: self.pre_tokenizer,
@@ -1137,8 +1509,20 @@ fn encode_with_lookup<F>(text: &str, mode: PreTokenizerMode, lookup: F) -> Vec<T
 where
     F: Fn(&[u8]) -> Option<TokenId>,
 {
+    try_encode_with_lookup(text, mode, lookup)
+        .expect("complete 256-byte BvocabCodec guarantees every single byte is encodable")
+}
+
+fn try_encode_with_lookup<F>(
+    text: &str,
+    mode: PreTokenizerMode,
+    lookup: F,
+) -> Result<Vec<TokenId>, BvocabError>
+where
+    F: Fn(&[u8]) -> Option<TokenId>,
+{
     if text.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(text.len() / 2 + 1);
     match mode {
@@ -1150,7 +1534,7 @@ where
                 if let Some(tok) = lookup(piece) {
                     out.push(tok);
                 } else {
-                    bpe_encode_piece(piece, &mut out, &lookup);
+                    try_bpe_encode_piece(piece, &mut out, &lookup)?;
                 }
                 pos = end;
             }
@@ -1163,7 +1547,7 @@ where
                 if let Some(tok) = lookup(piece) {
                     out.push(tok);
                 } else {
-                    bpe_encode_piece(piece, &mut out, &lookup);
+                    try_bpe_encode_piece(piece, &mut out, &lookup)?;
                 }
                 pos = end;
             }
@@ -1173,66 +1557,80 @@ where
             if let Some(tok) = lookup(bytes) {
                 out.push(tok);
             } else {
-                bpe_encode_piece(bytes, &mut out, &lookup);
+                try_bpe_encode_piece(bytes, &mut out, &lookup)?;
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// Exact `tiktoken` `_byte_pair_merge` greedy lowest-rank left-biased pair merging.
-/// Uses a zero-heap-allocation stack buffer for pieces up to 128 bytes.
 fn bpe_encode_piece<F>(piece: &[u8], out: &mut Vec<TokenId>, lookup: F)
 where
     F: Fn(&[u8]) -> Option<TokenId>,
 {
+    try_bpe_encode_piece(piece, out, lookup)
+        .expect("complete 256-byte BvocabCodec guarantees every single byte is encodable");
+}
+
+/// Exact `tiktoken` `_byte_pair_merge` greedy lowest-rank left-biased pair merging.
+/// Uses `NO_RANK = u64::MAX` so all 32-bit `TokenId`s (`0..=u32::MAX`) merge without sentinel
+/// collision, and returns `Err(BvocabError::UnencodableByte(b))` if an unmerged byte is absent.
+fn try_bpe_encode_piece<F>(
+    piece: &[u8],
+    out: &mut Vec<TokenId>,
+    lookup: F,
+) -> Result<(), BvocabError>
+where
+    F: Fn(&[u8]) -> Option<TokenId>,
+{
     if piece.is_empty() {
-        return;
+        return Ok(());
     }
     if piece.len() == 1 {
-        if let Some(id) = lookup(piece) {
-            out.push(id);
-        }
-        return;
+        let id = lookup(piece).ok_or(BvocabError::UnencodableByte(piece[0]))?;
+        out.push(id);
+        return Ok(());
     }
+    let lookup_u64 = |sub: &[u8]| -> u64 { lookup(sub).map_or(NO_RANK, |r| r as u64) };
+
     if piece.len() <= STACK_BPE_CAP {
-        let mut parts = [(0u16, u32::MAX); STACK_BPE_CAP + 2];
+        let mut parts = [(0u16, NO_RANK); STACK_BPE_CAP + 2];
         let mut len = piece.len() + 1;
-        let mut min_rank = u32::MAX;
+        let mut min_rank = NO_RANK;
         let mut min_idx = usize::MAX;
         for i in 0..(piece.len() - 1) {
-            let r = lookup(&piece[i..i + 2]).unwrap_or(u32::MAX);
+            let r = lookup_u64(&piece[i..i + 2]);
             if r < min_rank {
                 min_rank = r;
                 min_idx = i;
             }
             parts[i] = (i as u16, r);
         }
-        parts[piece.len() - 1] = ((piece.len() - 1) as u16, u32::MAX);
-        parts[piece.len()] = (piece.len() as u16, u32::MAX);
+        parts[piece.len() - 1] = ((piece.len() - 1) as u16, NO_RANK);
+        parts[piece.len()] = (piece.len() as u16, NO_RANK);
 
-        while min_rank != u32::MAX {
+        while min_rank != NO_RANK {
             let i = min_idx;
             if i > 0 {
                 parts[i - 1].1 = if i + 2 < len {
                     let s = parts[i - 1].0 as usize;
                     let e = parts[i + 2].0 as usize;
-                    lookup(&piece[s..e]).unwrap_or(u32::MAX)
+                    lookup_u64(&piece[s..e])
                 } else {
-                    u32::MAX
+                    NO_RANK
                 };
             }
             parts[i].1 = if i + 3 < len {
                 let s = parts[i].0 as usize;
                 let e = parts[i + 3].0 as usize;
-                lookup(&piece[s..e]).unwrap_or(u32::MAX)
+                lookup_u64(&piece[s..e])
             } else {
-                u32::MAX
+                NO_RANK
             };
             parts.copy_within((i + 2)..len, i + 1);
             len -= 1;
 
-            min_rank = u32::MAX;
+            min_rank = NO_RANK;
             min_idx = usize::MAX;
             for (j, &(_, r)) in parts[..(len - 1)].iter().enumerate() {
                 if r < min_rank {
@@ -1245,45 +1643,45 @@ where
         for w in parts[..len].windows(2) {
             let s = w[0].0 as usize;
             let e = w[1].0 as usize;
-            if let Some(id) = lookup(&piece[s..e]) {
-                out.push(id);
-            }
+            let sub = &piece[s..e];
+            let id = lookup(sub).ok_or(BvocabError::UnencodableByte(sub[0]))?;
+            out.push(id);
         }
-        return;
+        return Ok(());
     }
 
     // Heap path for long pieces (> 128 bytes)
-    let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
-    let mut min_rank = u32::MAX;
+    let mut parts: Vec<(usize, u64)> = Vec::with_capacity(piece.len() + 1);
+    let mut min_rank = NO_RANK;
     let mut min_idx = usize::MAX;
     for i in 0..(piece.len() - 1) {
-        let r = lookup(&piece[i..i + 2]).unwrap_or(u32::MAX);
+        let r = lookup_u64(&piece[i..i + 2]);
         if r < min_rank {
             min_rank = r;
             min_idx = i;
         }
         parts.push((i, r));
     }
-    parts.push((piece.len() - 1, u32::MAX));
-    parts.push((piece.len(), u32::MAX));
+    parts.push((piece.len() - 1, NO_RANK));
+    parts.push((piece.len(), NO_RANK));
 
-    while min_rank != u32::MAX {
+    while min_rank != NO_RANK {
         let i = min_idx;
         if i > 0 {
             parts[i - 1].1 = if i + 2 < parts.len() {
-                lookup(&piece[parts[i - 1].0..parts[i + 2].0]).unwrap_or(u32::MAX)
+                lookup_u64(&piece[parts[i - 1].0..parts[i + 2].0])
             } else {
-                u32::MAX
+                NO_RANK
             };
         }
         parts[i].1 = if i + 3 < parts.len() {
-            lookup(&piece[parts[i].0..parts[i + 3].0]).unwrap_or(u32::MAX)
+            lookup_u64(&piece[parts[i].0..parts[i + 3].0])
         } else {
-            u32::MAX
+            NO_RANK
         };
         parts.remove(i + 1);
 
-        min_rank = u32::MAX;
+        min_rank = NO_RANK;
         min_idx = usize::MAX;
         for (j, &(_, r)) in parts[..(parts.len() - 1)].iter().enumerate() {
             if r < min_rank {
@@ -1294,10 +1692,11 @@ where
     }
 
     for w in parts.windows(2) {
-        if let Some(id) = lookup(&piece[w[0].0..w[1].0]) {
-            out.push(id);
-        }
+        let sub = &piece[w[0].0..w[1].0];
+        let id = lookup(sub).ok_or(BvocabError::UnencodableByte(sub[0]))?;
+        out.push(id);
     }
+    Ok(())
 }
 
 /// Decompose a multi-byte vocabulary piece of rank `target_rank` into the canonical `(left, right)`
@@ -1310,25 +1709,25 @@ fn bpe_decompose_pair<F>(
 where
     F: Fn(&[u8]) -> Option<TokenId>,
 {
-    let lookup_below = |sub: &[u8]| -> u32 {
+    let lookup_below = |sub: &[u8]| -> u64 {
         match lookup(sub) {
-            Some(r) if r < target_rank => r,
-            _ => u32::MAX,
+            Some(r) if r < target_rank => r as u64,
+            _ => NO_RANK,
         }
     };
     if piece.len() == 2 {
         let l = lookup_below(&piece[0..1]);
         let r = lookup_below(&piece[1..2]);
-        return if l != u32::MAX && r != u32::MAX {
-            Some((l, r))
+        return if l != NO_RANK && r != NO_RANK {
+            Some((l as TokenId, r as TokenId))
         } else {
             None
         };
     }
     if piece.len() <= STACK_BPE_CAP {
-        let mut parts = [(0u16, u32::MAX); STACK_BPE_CAP + 2];
+        let mut parts = [(0u16, NO_RANK); STACK_BPE_CAP + 2];
         let mut len = piece.len() + 1;
-        let mut min_rank = u32::MAX;
+        let mut min_rank = NO_RANK;
         let mut min_idx = usize::MAX;
         for i in 0..(piece.len() - 1) {
             let r = lookup_below(&piece[i..i + 2]);
@@ -1338,27 +1737,27 @@ where
             }
             parts[i] = (i as u16, r);
         }
-        parts[piece.len() - 1] = ((piece.len() - 1) as u16, u32::MAX);
-        parts[piece.len()] = (piece.len() as u16, u32::MAX);
+        parts[piece.len() - 1] = ((piece.len() - 1) as u16, NO_RANK);
+        parts[piece.len()] = (piece.len() as u16, NO_RANK);
 
-        while min_rank != u32::MAX {
+        while min_rank != NO_RANK {
             let i = min_idx;
             if i > 0 {
                 parts[i - 1].1 = if i + 2 < len {
                     lookup_below(&piece[(parts[i - 1].0 as usize)..(parts[i + 2].0 as usize)])
                 } else {
-                    u32::MAX
+                    NO_RANK
                 };
             }
             parts[i].1 = if i + 3 < len {
                 lookup_below(&piece[(parts[i].0 as usize)..(parts[i + 3].0 as usize)])
             } else {
-                u32::MAX
+                NO_RANK
             };
             parts.copy_within((i + 2)..len, i + 1);
             len -= 1;
 
-            min_rank = u32::MAX;
+            min_rank = NO_RANK;
             min_idx = usize::MAX;
             for (j, &(_, r)) in parts[..(len - 1)].iter().enumerate() {
                 if r < min_rank {
@@ -1372,19 +1771,21 @@ where
             let p1 = parts[1].0 as usize;
             let l = lookup_below(&piece[0..p1]);
             let r = lookup_below(&piece[p1..piece.len()]);
-            if l != u32::MAX && r != u32::MAX {
-                return Some((l, r));
+            if l != NO_RANK && r != NO_RANK {
+                return Some((l as TokenId, r as TokenId));
             }
         }
         return None;
     }
 
     let mut out = Vec::new();
-    bpe_encode_piece(piece, &mut out, |sub| match lookup(sub) {
+    if try_bpe_encode_piece(piece, &mut out, |sub| match lookup(sub) {
         Some(r) if r < target_rank => Some(r),
         _ => None,
-    });
-    if out.len() == 2 {
+    })
+    .is_ok()
+        && out.len() == 2
+    {
         Some((out[0], out[1]))
     } else {
         None
@@ -1946,5 +2347,35 @@ mod tests {
             BvocabView::from_bytes(&bad_pay),
             Err(BvocabError::PayloadChecksumMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn bvocab_rejects_partial_byte_coverage_and_supports_fallible_partial_codec() {
+        let ascii_only: Vec<(Vec<u8>, u32)> =
+            (0u32..=127u32).map(|b| (vec![b as u8], b)).collect();
+        assert_eq!(
+            BvocabCodec::try_from_rank_entries(&ascii_only, 999).unwrap_err(),
+            BvocabError::IncompleteByteCoverage(0x80)
+        );
+
+        let partial = BvocabCodec::try_from_partial_rank_entries(&ascii_only, 999).unwrap();
+        assert_eq!(partial.try_encode_text("caf").unwrap(), vec![b'c' as u32, b'a' as u32, b'f' as u32]);
+        assert_eq!(
+            partial.try_encode_text("café").unwrap_err(),
+            BvocabError::UnencodableByte(0xC3)
+        );
+    }
+
+    #[test]
+    fn bvocab_u32_max_rank_merges_without_sentinel_collision() {
+        let mut entries: Vec<(Vec<u8>, u32)> =
+            (0u32..=255u32).map(|b| (vec![b as u8], b + 1)).collect();
+        entries.push((b"ab".to_vec(), u32::MAX));
+        let codec = BvocabCodec::try_from_rank_entries(&entries, 0)
+            .unwrap()
+            .with_pre_tokenizer(PreTokenizerMode::RawBytes);
+        assert_eq!(codec.encode_text("ab"), vec![u32::MAX]);
+        assert_eq!(codec.encode_text("abc"), vec![u32::MAX, (b'c' as u32) + 1]);
+        assert_eq!(codec.decode_tokens(&[u32::MAX, (b'c' as u32) + 1]), "abc");
     }
 }
