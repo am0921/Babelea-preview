@@ -3474,3 +3474,4 @@ mod tests {
 
 pub mod concept_csr;
 pub mod multi_phonetic;
+pub mod ppmi_csr;

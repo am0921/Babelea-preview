@@ -371,3 +371,124 @@ fn issue_15_cross_script_convergence_across_katakana_latin_cyrillic_hangul() {
     assert_eq!(extracted[2].script, PhoneticScript::Cyrillic);
     assert_eq!(extracted[3].script, PhoneticScript::Hangul);
 }
+
+// ============================================================================
+// Sub-Issue #16: `TAG_PPMI_CSR = 16` Bounded Sketch, Merge & Zero-Alloc PRF
+// ============================================================================
+
+#[test]
+fn issue_16_bounded_ppmi_sketch_cap_parenthetical_discovery_merge_and_csr_wire() {
+    use babelea::reasoning::ppmi_csr::{
+        bpe_token_assoc_id_u24, concept_assoc_id_u24, extract_ppmi_term_ids, merge_ppmi_sketches,
+        term_assoc_id_u24, BoundedPpmiSketch, PpmiAssocEntry, PpmiCsrError, PpmiCsrIndex,
+        MAX_PPMI_ROW_BYTES, MAX_PPMI_SKETCH_BYTES, PPMI_TOP_K, TAG_PPMI_CSR,
+    };
+
+    assert_eq!(TAG_PPMI_CSR, 16);
+    assert_eq!(PPMI_TOP_K, 16);
+    assert_eq!(MAX_PPMI_ROW_BYTES, 64);
+    assert_eq!(MAX_PPMI_SKETCH_BYTES, 16 * 1024 * 1024);
+
+    // 1. Verify strict 16 MiB ceiling even if caller requests 128 MiB, plus strict sub-budget cap.
+    let max_sketch = BoundedPpmiSketch::new(128 * 1024 * 1024);
+    assert_eq!(max_sketch.max_budget_bytes(), MAX_PPMI_SKETCH_BYTES);
+    assert!(max_sketch.memory_usage_bytes() <= MAX_PPMI_SKETCH_BYTES);
+    drop(max_sketch);
+
+    let fst = ConceptPivotFst::builtin();
+    let mut shard_a = BoundedPpmiSketch::new(128 * 1024);
+    let mut shard_b = BoundedPpmiSketch::new(128 * 1024);
+
+    // Shard A: Bilingual parenthetical pair `自己回帰 (Autoregressive)` + adjacent sentence link.
+    shard_a.observe_document_spans(
+        &[
+            "自己回帰 (Autoregressive) デコーダは次トークンを逐次生成する。",
+            "このデコーダはデータベース暗号化監査ログにも適用される。",
+            "通常のバッチジョブは夜間に実行される。",
+        ],
+        Some(&fst),
+    );
+
+    // Shard B: Acronym definition `State Space Model (SSM)` + zero-retokenize BPE token stream
+    // + 30 distinct co-occurring terms to verify Top-16 (64B/term) truncation.
+    shard_b.observe_document_spans(
+        &[
+            "State Space Model (SSM) achieves linear scaling on long sequences.",
+            "状態空間モデル (SSM) は高速な系列推論を実現する。",
+        ],
+        Some(&fst),
+    );
+    let hub_bpe = bpe_token_assoc_id_u24(42_000);
+    for neighbor in 1..=30u32 {
+        let nb_id = bpe_token_assoc_id_u24(50_000 + neighbor);
+        for _ in 0..(31 - neighbor) {
+            shard_b.observe_id_span(&[hub_bpe, nb_id]);
+        }
+    }
+
+    assert!(shard_a.memory_usage_bytes() <= 128 * 1024);
+    assert!(shard_b.memory_usage_bytes() <= 128 * 1024);
+
+    // 2. Streaming K-way sketch merge without re-tokenization.
+    let merged = merge_ppmi_sketches(&[&shard_a, &shard_b], 256 * 1024);
+    assert!(merged.memory_usage_bytes() <= 256 * 1024);
+    let csr = merged.build_csr();
+
+    // Every row in CSR must contain <= 16 entries (<= 64 bytes/term).
+    let hub_row = csr.associations_for(hub_bpe);
+    assert_eq!(hub_row.len(), PPMI_TOP_K, "hub term must cap at Top-16 entries");
+    for w in hub_row.windows(2) {
+        assert!(w[0].weight_q8 >= w[1].weight_q8, "Top-16 row must be sorted by weight_q8 desc");
+    }
+
+    // 3. Monolingual query expansion discovers bilingual parenthetical & acronym counterparts + ConceptId!
+    let mut prf = [PpmiAssocEntry::default(); 24];
+    let q_auto = extract_ppmi_term_ids("Autoregressive", None);
+    let n_auto = csr.expand_query_terms(&q_auto, &mut prf);
+    let ja_autoregressive_id = term_assoc_id_u24("自己回帰");
+    assert!(
+        prf[..n_auto]
+            .iter()
+            .any(|e| e.assoc_id_u24 == ja_autoregressive_id),
+        "English query 'Autoregressive' must expand to Japanese '自己回帰'"
+    );
+
+    let q_ja = extract_ppmi_term_ids("自己回帰", None);
+    let n_ja = csr.expand_query_terms(&q_ja, &mut prf);
+    let en_auto_id = extract_ppmi_term_ids("Autoregressive", None)[0];
+    assert!(
+        prf[..n_ja].iter().any(|e| e.assoc_id_u24 == en_auto_id),
+        "Japanese query '自己回帰' must expand to English 'Autoregressive'"
+    );
+
+    // ConceptId co-occurrence across adjacent sentences:
+    let enc_cid = concept_assoc_id_u24(concepts::ENCRYPTION);
+    let enc_row = csr.associations_for(enc_cid);
+    assert!(!enc_row.is_empty(), "ConceptId pivot must participate in PPMI CSR");
+
+    // Acronym 'SSM' expands to both English ('space'/'model') and Japanese ('状態空間')!
+    let q_ssm = extract_ppmi_term_ids("SSM", None);
+    let n_ssm = csr.expand_query_terms(&q_ssm, &mut prf);
+    let ja_ssm = term_assoc_id_u24("状態空間");
+    let en_space = extract_ppmi_term_ids("Space", None)[0];
+    assert!(prf[..n_ssm].iter().any(|e| e.assoc_id_u24 == ja_ssm));
+    assert!(prf[..n_ssm].iter().any(|e| e.assoc_id_u24 == en_space));
+
+    // Lowercase 2-char acronym query (`"db"` vs `"DB"`) & order-independent 1-slot PRF check.
+    assert_eq!(
+        extract_ppmi_term_ids("db", None),
+        extract_ppmi_term_ids("DB", None)
+    );
+
+    // 4. Compact binary CSR roundtrip & corruption rejection.
+    let bytes = csr.to_bytes();
+    let restored = PpmiCsrIndex::from_bytes(&bytes).expect("valid TAG_PPMI_CSR bytes");
+    assert_eq!(csr, restored);
+
+    let mut bad_tag = bytes.clone();
+    bad_tag[8..12].copy_from_slice(&17u32.to_le_bytes());
+    assert_eq!(
+        PpmiCsrIndex::from_bytes(&bad_tag),
+        Err(PpmiCsrError::UnexpectedTag(17))
+    );
+}
