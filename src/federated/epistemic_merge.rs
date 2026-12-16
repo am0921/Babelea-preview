@@ -5,31 +5,42 @@
 //! - **Zero BPE Re-Tokenization**: Surviving base facts and branch additions are copied directly
 //!   from `.bpack` `TokenArena` slices via [`crate::bpack::merge_bpacks_to_bytes`] (`0` BPE
 //!   `encode_fact` / `encode_text` calls, and `0` BPE `decode` calls on surviving base facts).
-//! - **Clean Single-Sided Convergence**: `ours`-only and `theirs`-only additions and retractions
-//!   relative to `base` fast-forward cleanly without data loss or zombie resurrection.
+//! - **Exact Per-Fact Source Isolation**: Each surviving `FactId` is assigned deterministically to
+//!   its winning live source shard (`Ours` or `Theirs` — honoring single-sided search-alias,
+//!   posting, or validity updates relative to `base`), compacted into disjoint intermediate `.bpack`
+//!   shards so mutual `FLAG_SUPERSEDED` records or tombstoned copies can never shadow live facts.
 //! - **Distributed Multi-Node Corroboration (`L0 -> L1`)**: Unions `origin_domain_bloom` bitmasks
 //!   across branches; facts reaching `origin_domain_bloom.count_ones() >= 2` auto-promote
 //!   [`TrustTier::L0`] to [`TrustTier::L1`].
-//! - **Lossless `DISPUTED_BY` Conflict Forking**: When `ours` and `theirs` make divergent
-//!   single-valued updates to the same `base` subject+relation (or introduce conflicting
-//!   single-valued assertions), **both** branch facts are preserved losslessly in the merged
-//!   `.bpack` while emitting an explicit [`MergeConflictFork`] (`{ base_fact, ours_fact, theirs_fact }`).
+//! - **Lossless `DISPUTED_BY` Conflict Forking**: When `ours` and `theirs` make divergent,
+//!   genuinely contradicting single-valued updates to the same `base` subject+relation (or
+//!   introduce conflicting single-valued assertions), **both** branch facts are preserved
+//!   losslessly in the merged `.bpack` while emitting an explicit [`MergeConflictFork`].
 
 use crate::bpack::{
     merge_bpacks_to_bytes, merge_bpacks_to_bytes_with_tokenizer, Bpack, BuildOptions, FactMetaV2,
-    Tombstone,
+    Tombstone, BLOCK_SIZE, FLAG_SUPERSEDED,
 };
-use crate::fact::{Day, FactId, TokenId};
+use crate::fact::{fnv1a, Day, FactId, TokenId};
 use crate::federated::epistemic_diff::{
-    decode_meta_validity, detect_pair_contradiction, intervals_overlap, is_bpack_fact_live,
-    match_shift_anchor, AnalyzedFact, EpistemicSidecarMap, FactEpistemicSidecar, TrustPromotion,
-    TrustTier,
+    decode_meta_validity, detect_pair_contradiction, is_bpack_fact_live, match_shift_anchor,
+    AnalyzedFact, EpistemicSidecarMap, FactEpistemicSidecar, TrustPromotion, TrustTier,
 };
 use crate::tokenizer::Tokenizer;
+use std::collections::HashMap;
 use std::io;
 
 /// Canonical marker attached to unresolved 3-way MUC conflict forks (Issue #34).
 pub const DISPUTED_BY_TAG: &str = "DISPUTED_BY";
+
+const V2_TAG_FACT_META: u32 = 1;
+const V2_TAG_TOKEN_DICT: u32 = 3;
+const V2_TAG_TOKEN_POSTINGS: u32 = 4;
+const V2_TAG_WORD_DICT: u32 = 5;
+const V2_TAG_WORD_POSTINGS: u32 = 6;
+const V2_TAG_ENTITY_DICT: u32 = 7;
+const V2_TAG_ENTITY_POSTINGS: u32 = 8;
+const V2_TAG_RELATION_CSR: u32 = 10;
 
 /// One branch input (`base`, `ours`, or `theirs`) into [`three_way_merge_epistemic`].
 #[derive(Clone, Copy)]
@@ -134,6 +145,28 @@ pub struct EpistemicMergeResult {
     pub stats: MergeExecutionStats,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChosenSource {
+    Ours,
+    Theirs,
+}
+
+#[derive(Clone, Copy)]
+struct SharedLiveCandidate {
+    base_slot: Option<(u32, FactMetaV2)>,
+    ours_slot: (u32, FactMetaV2),
+    theirs_slot: (u32, FactMetaV2),
+}
+
+/// Per-fact zero-decode structural, metadata, alias, and inverted-posting fingerprint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FactIndexFingerprint {
+    meta_and_alias_hash: u64,
+    posting_hash: u64,
+    posting_term_count: u32,
+    alias_byte_len: usize,
+}
+
 /// Zero-retokenize 3-way epistemic `.bpack` merge (pure token/binary space, `0` BPE calls).
 pub fn three_way_merge_epistemic(
     base: EpistemicBranchInput<'_>,
@@ -160,10 +193,12 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
     let n_ours = ours.pack.num_facts();
     let n_theirs = theirs.pack.num_facts();
 
-    // Effective tombstones controlling exact 3-way set selection inside `merge_bpacks_to_bytes`.
-    let mut eff_base_tomb = clone_or_new_tombstone(base.tombstone, n_base);
-    let mut eff_ours_tomb = clone_or_new_tombstone(ours.tombstone, n_ours);
-    let mut eff_theirs_tomb = clone_or_new_tombstone(theirs.tombstone, n_theirs);
+    // Start all branch selection masks with every dense_id marked dead, then revive ONLY the
+    // exact live dense_ids assigned to `Ours` vs `Theirs`. Compacting each branch independently
+    // guarantees 100% disjoint `fact_id_hash` sets with zero `FLAG_SUPERSEDED` or tombstone shadowing!
+    let base_all_dead_tomb = new_all_dead_tombstone(n_base);
+    let mut ours_select_tomb = new_all_dead_tombstone(n_ours);
+    let mut theirs_select_tomb = new_all_dead_tombstone(n_theirs);
 
     let mut stats = MergeExecutionStats::default();
     let mut merged_sidecars = EpistemicSidecarMap::new();
@@ -173,8 +208,10 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
     let mut retired_base_both: Vec<(u32, FactMetaV2)> = Vec::new();
     let mut ours_only_added_raw: Vec<(u32, FactMetaV2)> = Vec::new();
     let mut theirs_only_added_raw: Vec<(u32, FactMetaV2)> = Vec::new();
-    // Track whether a live base fact was revived on one branch while remaining physical-dead on a newer shard.
-    let mut has_superseded_shadow_hazard = false;
+
+    // Deferred shared-live decisions `(fid, Option<(bd, bm)>, (od, om), (td, tm))` resolved once
+    // zero-decode posting/alias fingerprints are computed if any shared live FactIds exist.
+    let mut shared_live_decisions: Vec<SharedLiveCandidate> = Vec::new();
 
     let mut ib = 0u32;
     let mut io_idx = 0u32;
@@ -242,10 +279,11 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
         let o_live = o_slot.is_some_and(|(_, _, l)| l);
         let t_live = t_slot.is_some_and(|(_, _, l)| l);
 
-        let keep_live = match (b_live, o_live, t_live) {
-            // Unchanged surviving base fact: live across all three branches (0 BPE decodes, 0 re-encodes!).
+        match (b_live, o_live, t_live) {
+            // Surviving base fact live across all three branches (0 BPE decodes, 0 re-encodes!).
             (true, true, true) => {
                 stats.surviving_base_facts += 1;
+                stats.merged_live_facts += 1;
                 let b_sc = base.sidecar_for(fid);
                 let o_sc = ours.sidecar_for(fid);
                 let t_sc = theirs.sidecar_for(fid);
@@ -265,17 +303,18 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                     });
                 }
                 insert_nondefault_sidecar(&mut merged_sidecars, fid, merged_sc);
-                true
+                let (bd, bm, _) = b_slot.unwrap();
+                let (od, om, _) = o_slot.unwrap();
+                let (td, tm, _) = t_slot.unwrap();
+                shared_live_decisions.push(SharedLiveCandidate { base_slot: Some((bd, bm)), ours_slot: (od, om), theirs_slot: (td, tm) });
             }
             // Single-sided retraction by `theirs` (`base` had it, `ours` unchanged, `theirs` deleted/tombstoned).
             (true, true, false) => {
                 stats.single_sided_retractions += 1;
-                false
             }
             // Single-sided retraction by `ours` (`base` had it, `ours` deleted/tombstoned, `theirs` unchanged).
             (true, false, true) => {
                 stats.single_sided_retractions += 1;
-                false
             }
             // Both `ours` and `theirs` retired `fid` (either bilateral deletion or divergent value update!).
             (true, false, false) => {
@@ -283,12 +322,13 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                 if let Some((bd, bm, _)) = b_slot {
                     retired_base_both.push((bd, bm));
                 }
-                false
             }
-            // `ours`-only addition relative to `base`.
+            // `ours`-only live fact (new addition OR revival on `ours` while dead/superseded/absent on `base` & `theirs`).
             (false, true, false) => {
                 stats.ours_additions += 1;
+                stats.merged_live_facts += 1;
                 if let Some((od, om, _)) = o_slot {
+                    ours_select_tomb.revive(od);
                     ours_only_added_raw.push((od, om));
                 }
                 let o_sc = ours.sidecar_for(fid);
@@ -297,12 +337,13 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                     ..o_sc
                 };
                 insert_nondefault_sidecar(&mut merged_sidecars, fid, eff_sc);
-                true
             }
-            // `theirs`-only addition relative to `base`.
+            // `theirs`-only live fact (new addition OR revival on `theirs` while dead/superseded/absent on `base` & `ours`).
             (false, false, true) => {
                 stats.theirs_additions += 1;
+                stats.merged_live_facts += 1;
                 if let Some((td, tm, _)) = t_slot {
+                    theirs_select_tomb.revive(td);
                     theirs_only_added_raw.push((td, tm));
                 }
                 let t_sc = theirs.sidecar_for(fid);
@@ -311,11 +352,11 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                     ..t_sc
                 };
                 insert_nondefault_sidecar(&mut merged_sidecars, fid, eff_sc);
-                true
             }
-            // Convergent independent addition of identical `FactId` on both `ours` and `theirs`!
+            // Convergent independent addition/revival of identical `FactId` on both `ours` and `theirs`!
             (false, true, true) => {
                 stats.convergent_additions += 1;
+                stats.merged_live_facts += 1;
                 let o_sc = ours.sidecar_for(fid);
                 let t_sc = theirs.sidecar_for(fid);
                 let prior_max_tier = o_sc
@@ -336,32 +377,55 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                     });
                 }
                 insert_nondefault_sidecar(&mut merged_sidecars, fid, merged_sc);
-                true
+                let (od, om, _) = o_slot.unwrap();
+                let (td, tm, _) = t_slot.unwrap();
+                shared_live_decisions.push(SharedLiveCandidate { base_slot: None, ours_slot: (od, om), theirs_slot: (td, tm) });
             }
-            (false, false, false) => false,
-        };
+            (false, false, false) => {}
+        }
+    }
 
-        if keep_live {
-            stats.merged_live_facts += 1;
-            // Ensure no physical-dead copy in `theirs` (`shard 2`) shadows a live revival in `ours` (`shard 1`).
-            if o_live && !t_live {
-                if let Some((td, tm, _)) = t_slot {
-                    if tm.is_superseded() {
-                        has_superseded_shadow_hazard = true;
-                    } else {
-                        eff_theirs_tomb.revive(td);
+    // Resolve winning branch (`Ours` vs `Theirs`) for every `FactId` that is live on both branches,
+    // comparing zero-decode metadata + AliasCsr + inverted posting fingerprints relative to `base`
+    // so single-sided search alias or metadata additions are never overwritten!
+    if !shared_live_decisions.is_empty() {
+        let base_post_fps = compute_branch_posting_fingerprints(&base)?;
+        let ours_post_fps = compute_branch_posting_fingerprints(&ours)?;
+        let theirs_post_fps = compute_branch_posting_fingerprints(&theirs)?;
+
+        for SharedLiveCandidate { base_slot: b_opt, ours_slot: (od, om), theirs_slot: (td, tm) } in shared_live_decisions {
+            let o_fp = build_fact_index_fingerprint(&ours, od, &om, &ours_post_fps);
+            let t_fp = build_fact_index_fingerprint(&theirs, td, &tm, &theirs_post_fps);
+
+            let winner = if let Some((bd, bm)) = b_opt {
+                let b_fp = build_fact_index_fingerprint(&base, bd, &bm, &base_post_fps);
+                let o_changed = o_fp != b_fp;
+                let t_changed = t_fp != b_fp;
+                match (o_changed, t_changed) {
+                    (true, false) => ChosenSource::Ours,
+                    (false, true) => ChosenSource::Theirs,
+                    (false, false) => ChosenSource::Theirs,
+                    (true, true) => {
+                        if (o_fp.alias_byte_len, o_fp.posting_term_count)
+                            > (t_fp.alias_byte_len, t_fp.posting_term_count)
+                        {
+                            ChosenSource::Ours
+                        } else {
+                            ChosenSource::Theirs
+                        }
                     }
                 }
-            }
-        } else {
-            if let Some((bd, _, _)) = b_slot {
-                eff_base_tomb.mark_dead(bd);
-            }
-            if let Some((od, _, _)) = o_slot {
-                eff_ours_tomb.mark_dead(od);
-            }
-            if let Some((td, _, _)) = t_slot {
-                eff_theirs_tomb.mark_dead(td);
+            } else if (o_fp.alias_byte_len, o_fp.posting_term_count)
+                > (t_fp.alias_byte_len, t_fp.posting_term_count)
+            {
+                ChosenSource::Ours
+            } else {
+                ChosenSource::Theirs
+            };
+
+            match winner {
+                ChosenSource::Ours => ours_select_tomb.revive(od),
+                ChosenSource::Theirs => theirs_select_tomb.revive(td),
             }
         }
     }
@@ -410,7 +474,9 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
         let mut used_ours = vec![false; ours_analyzed.len()];
         let mut used_theirs = vec![false; theirs_analyzed.len()];
 
-        // 1. Divergent updates anchored on a shared retired `base` fact (`base_fact: Some(...)`).
+        // 1. Divergent updates anchored on a shared retired `base` fact (`base_fact: Some(...)`),
+        //    requiring verified pairwise contradiction (`detect_pair_contradiction(of, tf)`) so
+        //    unrelated facts from the same document title never trigger a false conflict!
         for bf in &base_retired_analyzed {
             let best_ours = ours_analyzed
                 .iter()
@@ -419,7 +485,9 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                 .filter_map(|(idx, of)| {
                     match_shift_anchor(bf, of).map(|(tier, anchor)| (tier, idx, anchor))
                 })
-                .max_by_key(|(tier, idx, _)| (*tier, std::cmp::Reverse(ours_analyzed[*idx].fact_id)));
+                .max_by_key(|(tier, idx, _)| {
+                    (*tier, std::cmp::Reverse(ours_analyzed[*idx].fact_id))
+                });
 
             let best_theirs = theirs_analyzed
                 .iter()
@@ -435,11 +503,15 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
             if let (Some((_, oi, o_anchor)), Some((_, ti, _t_anchor))) = (best_ours, best_theirs) {
                 let of = &ours_analyzed[oi];
                 let tf = &theirs_analyzed[ti];
-                if of.fact_id != tf.fact_id && intervals_overlap(of.validity, tf.validity) {
+                if let Some(muc) = detect_pair_contradiction(of, tf) {
                     used_ours[oi] = true;
                     used_theirs[ti] = true;
                     conflict_forks.push(MergeConflictFork {
-                        anchor_hash: o_anchor,
+                        anchor_hash: if o_anchor != 0 {
+                            o_anchor
+                        } else {
+                            muc.anchor_hash
+                        },
                         disputed_tag: DISPUTED_BY_TAG,
                         base_fact: Some(ConflictBranchFact::from_analyzed(bf)),
                         ours_fact: ConflictBranchFact::from_analyzed(of),
@@ -478,28 +550,28 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
     trust_promotions.sort_by_key(|p| (p.old_fact_id, p.new_fact_id));
     stats.conflict_forks = conflict_forks.len();
 
-    // Order shards for zero-retokenize K-way binary merge; swap `(theirs, ours)` only in the rare
-    // case where `theirs` has an immutable `FLAG_SUPERSEDED` record shadowing a live revival in `ours`.
-    let merge_inputs: [(&Bpack, Option<&Tombstone>); 3] = if has_superseded_shadow_hazard {
-        [
-            (base.pack, Some(&eff_base_tomb)),
-            (theirs.pack, Some(&eff_theirs_tomb)),
-            (ours.pack, Some(&eff_ours_tomb)),
-        ]
-    } else {
-        [
-            (base.pack, Some(&eff_base_tomb)),
-            (ours.pack, Some(&eff_ours_tomb)),
-            (theirs.pack, Some(&eff_theirs_tomb)),
-        ]
-    };
+    let all_v2 =
+        base.pack.version() >= 2 && ours.pack.version() >= 2 && theirs.pack.version() >= 2;
 
-    let all_v2 = base.pack.version() >= 2 && ours.pack.version() >= 2 && theirs.pack.version() >= 2;
+    // Compact `base` (0 selected facts, preserving facet table & tokenizer hash), `ours` (strictly
+    // `Ours`-assigned live facts), and `theirs` (strictly `Theirs`-assigned live facts) into
+    // disjoint intermediate `.bpack`s, then merge them losslessly with 0 BPE re-tokenizations!
+    let base_filtered = compact_single_shard(base.pack, &base_all_dead_tomb, tokenizer, all_v2, opts)?;
+    let ours_filtered = compact_single_shard(ours.pack, &ours_select_tomb, tokenizer, all_v2, opts)?;
+    let theirs_filtered =
+        compact_single_shard(theirs.pack, &theirs_select_tomb, tokenizer, all_v2, opts)?;
+
+    let disjoint_inputs: [(&Bpack, Option<&Tombstone>); 3] = [
+        (&base_filtered, None),
+        (&ours_filtered, None),
+        (&theirs_filtered, None),
+    ];
+
     let merged_bpack_bytes = if all_v2 {
         // Guaranteed 0 tokenizer calls on `.bpack` v2 shards!
-        merge_bpacks_to_bytes(&merge_inputs, opts)?
+        merge_bpacks_to_bytes(&disjoint_inputs, opts)?
     } else {
-        merge_bpacks_to_bytes_with_tokenizer(&merge_inputs, tokenizer, opts)?
+        merge_bpacks_to_bytes_with_tokenizer(&disjoint_inputs, tokenizer, opts)?
     };
     let merged_bpack = Bpack::from_bytes(merged_bpack_bytes.clone())?;
 
@@ -513,16 +585,261 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
     })
 }
 
-fn clone_or_new_tombstone(src: Option<&Tombstone>, num_facts: u32) -> Tombstone {
+fn new_all_dead_tombstone(num_facts: u32) -> Tombstone {
     let mut t = Tombstone::new(num_facts);
-    if let Some(s) = src {
-        for d in 0..num_facts {
-            if s.is_dead(d) {
-                t.mark_dead(d);
+    for d in 0..num_facts {
+        t.mark_dead(d);
+    }
+    t
+}
+
+fn compact_single_shard<T: Tokenizer>(
+    pack: &Bpack,
+    tomb: &Tombstone,
+    tokenizer: Option<&T>,
+    all_v2: bool,
+    opts: &BuildOptions,
+) -> io::Result<Bpack> {
+    let input = [(pack, Some(tomb))];
+    let bytes = if all_v2 {
+        merge_bpacks_to_bytes(&input, opts)?
+    } else {
+        merge_bpacks_to_bytes_with_tokenizer(&input, tokenizer, opts)?
+    };
+    Bpack::from_bytes(bytes)
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn read_u64_le(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+#[inline]
+fn read_varint_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    while *pos < buf.len() {
+        let byte = buf[*pos];
+        *pos += 1;
+        result |= ((byte & 0x7f) as u32) << shift;
+        if (byte & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+        if shift >= 35 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Zero-decode linear scan over a branch's live v2 postings (`Token`, `Word`, `Entity`, and `RelationCsr`)
+/// returning `FactId -> (posting_hash, posting_term_count)`. Independent of `dense_id` numbering
+/// and corpus-wide `df` changes caused by unrelated additions/deletions on the branch!
+fn compute_branch_posting_fingerprints(
+    branch: &EpistemicBranchInput<'_>,
+) -> io::Result<HashMap<FactId, (u64, u32)>> {
+    let v2_bytes = merge_bpacks_to_bytes(
+        &[(branch.pack, branch.tombstone)],
+        &BuildOptions::default(),
+    )?;
+    if v2_bytes.len() < 64 {
+        return Ok(HashMap::new());
+    }
+    let num_facts = read_u32_le(&v2_bytes, 24) as usize;
+    if num_facts == 0 {
+        return Ok(HashMap::new());
+    }
+    let num_sections = read_u32_le(&v2_bytes, 32) as usize;
+    let dir_end = 64usize.saturating_add(num_sections.saturating_mul(24));
+    if dir_end > v2_bytes.len() {
+        return Ok(HashMap::new());
+    }
+
+    let mut sec_map: HashMap<u32, &[u8]> = HashMap::with_capacity(num_sections);
+    for i in 0..num_sections {
+        let base = 64 + i * 24;
+        let tag = read_u32_le(&v2_bytes, base);
+        let Ok(off) = usize::try_from(read_u64_le(&v2_bytes, base + 8)) else {
+            continue;
+        };
+        let Ok(len) = usize::try_from(read_u64_le(&v2_bytes, base + 16)) else {
+            continue;
+        };
+        if let Some(end) = off.checked_add(len) {
+            if end <= v2_bytes.len() {
+                sec_map.insert(tag, &v2_bytes[off..end]);
             }
         }
     }
-    t
+
+    let mut hashes = vec![0u64; num_facts];
+    let mut counts = vec![0u32; num_facts];
+
+    for (dict_tag, post_tag) in [
+        (V2_TAG_TOKEN_DICT, V2_TAG_TOKEN_POSTINGS),
+        (V2_TAG_WORD_DICT, V2_TAG_WORD_POSTINGS),
+        (V2_TAG_ENTITY_DICT, V2_TAG_ENTITY_POSTINGS),
+    ] {
+        let (Some(&dict), Some(&post)) = (sec_map.get(&dict_tag), sec_map.get(&post_tag)) else {
+            continue;
+        };
+        let n_entries = dict.len() / 40;
+        let ch_seed = (dict_tag as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        for e in 0..n_entries {
+            let eb = e * 40;
+            let key = read_u64_le(dict, eb);
+            let Ok(p_off) = usize::try_from(read_u64_le(dict, eb + 8)) else {
+                continue;
+            };
+            let Ok(p_len) = usize::try_from(read_u64_le(dict, eb + 16)) else {
+                continue;
+            };
+            let df = read_u32_le(dict, eb + 24) as usize;
+            let num_blocks = read_u32_le(dict, eb + 28) as usize;
+            let Some(p_end) = p_off.checked_add(p_len) else {
+                continue;
+            };
+            if df == 0 || num_blocks == 0 || p_end > post.len() {
+                continue;
+            }
+            let data = &post[p_off..p_end];
+            let Some(skip_bytes) = num_blocks.checked_mul(12) else {
+                continue;
+            };
+            if skip_bytes > data.len() {
+                continue;
+            }
+            let term_mix = splitmix64(key ^ ch_seed);
+            for b in 0..num_blocks {
+                let rel_start = if b == 0 {
+                    0usize
+                } else {
+                    read_u32_le(data, (b - 1) * 12 + 8) as usize
+                };
+                let rel_end = read_u32_le(data, b * 12 + 8) as usize;
+                let (Some(abs_start), Some(abs_end)) = (
+                    skip_bytes.checked_add(rel_start),
+                    skip_bytes.checked_add(rel_end),
+                ) else {
+                    break;
+                };
+                if abs_start > abs_end || abs_end > data.len() {
+                    break;
+                }
+                let payload = &data[abs_start..abs_end];
+                let expected = if b + 1 < num_blocks {
+                    BLOCK_SIZE
+                } else {
+                    df.saturating_sub(b * BLOCK_SIZE).min(BLOCK_SIZE)
+                };
+                let mut pos = 0usize;
+                let mut prev = 0u32;
+                let mut idx = 0usize;
+                while pos < payload.len() && (expected == 0 || idx < expected) {
+                    let Some(delta) = read_varint_u32(payload, &mut pos) else {
+                        break;
+                    };
+                    let doc = if idx == 0 {
+                        delta
+                    } else {
+                        prev.saturating_add(delta)
+                    };
+                    prev = doc;
+                    idx += 1;
+                    if let Some(slot) = hashes.get_mut(doc as usize) {
+                        *slot = slot.wrapping_add(term_mix);
+                        counts[doc as usize] = counts[doc as usize].saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(&rel_sec) = sec_map.get(&V2_TAG_RELATION_CSR) {
+        let n_rel = rel_sec.len() / 24;
+        for r in 0..n_rel {
+            let rb = r * 24;
+            let src_h = read_u64_le(rel_sec, rb);
+            let dst_h = read_u64_le(rel_sec, rb + 8);
+            let doc = read_u32_le(rel_sec, rb + 16) as usize;
+            let rk = rel_sec[rb + 20] as u64;
+            let dir = rel_sec[rb + 21] as u64;
+            if let Some(slot) = hashes.get_mut(doc) {
+                let r_mix = splitmix64(src_h ^ dst_h.rotate_left(17) ^ (rk << 8) ^ dir);
+                *slot = slot.wrapping_add(r_mix);
+                counts[doc] = counts[doc].saturating_add(1);
+            }
+        }
+    }
+
+    let mut out = HashMap::with_capacity(num_facts);
+    if let Some(&meta_sec) = sec_map.get(&V2_TAG_FACT_META) {
+        for d in 0..num_facts {
+            let mb = d * 64;
+            if mb + 8 <= meta_sec.len() {
+                let fid = read_u64_le(meta_sec, mb);
+                out.insert(fid, (hashes[d], counts[d]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_fact_index_fingerprint(
+    branch: &EpistemicBranchInput<'_>,
+    dense_id: u32,
+    meta: &FactMetaV2,
+    post_fps: &HashMap<FactId, (u64, u32)>,
+) -> FactIndexFingerprint {
+    let raw_aliases = branch.pack.raw_alias_payload_slice(dense_id);
+    let raw_title = branch.pack.raw_title_bytes(meta);
+    let pack_name = branch.pack.fact_pack_name(dense_id).unwrap_or("");
+
+    let mut buf = Vec::with_capacity(32 + raw_title.len() + pack_name.len() + raw_aliases.len());
+    buf.extend_from_slice(&(meta.kind_flags & !FLAG_SUPERSEDED).to_le_bytes());
+    buf.extend_from_slice(&meta.valid_from.to_le_bytes());
+    buf.extend_from_slice(&meta.valid_to.to_le_bytes());
+    buf.extend_from_slice(&meta.content_bloom40().to_le_bytes());
+    buf.extend_from_slice(&raw_title.len().to_le_bytes());
+    buf.extend_from_slice(raw_title);
+    buf.extend_from_slice(&pack_name.len().to_le_bytes());
+    buf.extend_from_slice(pack_name.as_bytes());
+    buf.extend_from_slice(raw_aliases);
+
+    let (posting_hash, posting_term_count) = post_fps
+        .get(&meta.fact_id_hash)
+        .copied()
+        .unwrap_or((0, 0));
+
+    FactIndexFingerprint {
+        meta_and_alias_hash: fnv1a(&buf),
+        posting_hash,
+        posting_term_count,
+        alias_byte_len: raw_aliases.len(),
+    }
 }
 
 fn merge_sidecars(items: &[FactEpistemicSidecar]) -> FactEpistemicSidecar {

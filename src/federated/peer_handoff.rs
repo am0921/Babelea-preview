@@ -8,18 +8,20 @@
 //!
 //! Receivers resolve every [`SpanCoordinateRef`] directly against the peer's immutable
 //! `.bpack` / [`BsrcStore`], verifying:
-//! 1. Shard identity (`shard_hash32`) and `dense_id` bounds + `FactId` binding,
+//! 1. Shard identity (`shard_hash32`), `dense_id` bounds, valid scope mode, and `FactId` binding,
 //! 2. Live non-tombstoned, non-superseded status against the peer's active [`Tombstone`],
 //! 3. Exact byte-span bounds and 64-bit FNV-1a slice digest (`slice_fnv1a64`),
-//! 4. Zero numeric, unit, or negation-polarity drift on any optional sender claim annotation.
+//! 4. Zero numeric (including scientific notation), unit, clause-bound negation polarity, or
+//!    ungrounded lexical assertion drift on any optional sender claim annotation.
 
 use crate::bpack::{Bpack, BsrcStore, Tombstone};
 use crate::fact::{fnv1a, FactId, TokenId};
 use crate::federated::epistemic_diff::{
-    extract_numeric_mentions, has_negation_marker, is_bpack_fact_live, NumericMention, TrustTier,
+    extract_numeric_mentions, has_negation_marker, is_bpack_fact_live, numeric_values_approx_eq,
+    NumericMention, TrustTier,
 };
 use crate::tokenizer::Tokenizer;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Wire magic for binary [`VerifiedPeerEnvelope`] multi-agent IPC packets.
 const PEER_ENV_MAGIC: [u8; 8] = *b"BPENV\x00\x01\x00";
@@ -89,8 +91,8 @@ pub struct PeerSpanProof {
     pub slice_fnv1a64: u64,
     pub trust_tier: TrustTier,
     /// Optional agent annotation/claim text. Never ingested directly; if present and it drifts
-    /// in numeric values, units, negation polarity, or lexical grounding from the resolved
-    /// immutable `.bpack`/`.bsrc` slice, the handoff is rejected immediately!
+    /// in numeric values, units, clause-bound negation polarity, or 100% lexical grounding from
+    /// the resolved immutable `.bpack`/`.bsrc` slice, the handoff is rejected immediately!
     pub claimed_paraphrase: Option<String>,
 }
 
@@ -185,6 +187,15 @@ pub struct HandoffDriftMetrics {
     pub negation_drifted_spans: usize,
     pub numeric_drift_rate: f64,
     pub negation_drift_rate: f64,
+}
+
+#[inline]
+fn utf8_safe_prefix_len(s: &str, max_bytes: usize) -> usize {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 impl VerifiedPeerEnvelope {
@@ -377,13 +388,13 @@ impl VerifiedPeerEnvelope {
 
     /// Serialize this envelope into a compact deterministic binary wire packet.
     pub fn encode_wire(&self) -> Vec<u8> {
-        let sender_bytes = self.sender_agent_id.as_bytes();
-        let sender_len = sender_bytes.len().min(u16::MAX as usize);
+        let sender_len = utf8_safe_prefix_len(&self.sender_agent_id, u16::MAX as usize);
+        let sender_bytes = &self.sender_agent_id.as_bytes()[..sender_len];
         let mut out = Vec::with_capacity(16 + sender_len + self.proofs.len() * 36);
         out.extend_from_slice(&PEER_ENV_MAGIC);
         out.extend_from_slice(&self.hop_depth.to_le_bytes());
         out.extend_from_slice(&(sender_len as u16).to_le_bytes());
-        out.extend_from_slice(&sender_bytes[..sender_len]);
+        out.extend_from_slice(sender_bytes);
         out.extend_from_slice(&(self.proofs.len() as u32).to_le_bytes());
         for p in &self.proofs {
             out.extend_from_slice(&p.coord.to_le_bytes());
@@ -396,10 +407,9 @@ impl VerifiedPeerEnvelope {
                 }
                 Some(claim) => {
                     out.push(1);
-                    let cb = claim.as_bytes();
-                    let clen = cb.len().min(u16::MAX as usize);
+                    let clen = utf8_safe_prefix_len(claim, u16::MAX as usize);
                     out.extend_from_slice(&(clen as u16).to_le_bytes());
-                    out.extend_from_slice(&cb[..clen]);
+                    out.extend_from_slice(&claim.as_bytes()[..clen]);
                 }
             }
         }
@@ -608,7 +618,8 @@ impl<'a> PeerShardRegistry<'a> {
                 });
             }
 
-            if coord.byte_len == 0 {
+            let mode_bits = coord.scope_flags & (SCOPE_VERBATIM_BSRC | SCOPE_CANONICAL_FACT);
+            if coord.byte_len == 0 || mode_bits == (SCOPE_VERBATIM_BSRC | SCOPE_CANONICAL_FACT) {
                 return Err(HandoffRejectReason::InvalidSpanBounds {
                     byte_start: coord.byte_start,
                     byte_len: coord.byte_len,
@@ -696,8 +707,341 @@ impl<'a> PeerShardRegistry<'a> {
     }
 }
 
+// ============================================================================
+// Clause-Bound Zero-Drift Claim Verifier (Numeric + Scoped Negation + 100% Grounding)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct ClauseAnalysis {
+    clause_neg_parity: bool,
+    /// `(normalized_content_token, clause_neg_parity, under_local_negation)`
+    scoped_tokens: Vec<(String, bool, bool)>,
+    content_set: HashSet<String>,
+}
+
+fn mask_verified_numeric_mentions(text: &str, mentions: &[NumericMention]) -> String {
+    if mentions.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for m in mentions {
+        if !m.raw.is_empty() {
+            if let Some(rel) = text[cursor..].find(&m.raw) {
+                let abs = cursor + rel;
+                out.push_str(&text[cursor..abs]);
+                out.push(' ');
+                cursor = abs + m.raw.len();
+            }
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+#[inline]
+fn is_english_negation_word(w: &str) -> bool {
+    matches!(
+        w,
+        "not"
+            | "never"
+            | "no"
+            | "none"
+            | "cannot"
+            | "can't"
+            | "mustn't"
+            | "shouldn't"
+            | "won't"
+            | "don't"
+            | "doesn't"
+            | "didn't"
+            | "isn't"
+            | "aren't"
+            | "wasn't"
+            | "weren't"
+            | "without"
+            | "prohibited"
+            | "forbidden"
+    )
+}
+
+#[inline]
+fn is_english_function_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "are"
+            | "was"
+            | "were"
+            | "is"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "will"
+            | "would"
+            | "shall"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+            | "can"
+            | "could"
+            | "into"
+            | "onto"
+            | "upon"
+            | "under"
+            | "over"
+            | "while"
+            | "during"
+            | "than"
+            | "per"
+            | "to"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "of"
+            | "or"
+            | "as"
+            | "an"
+            | "a"
+    )
+}
+
+#[inline]
+fn is_clause_verb_hint(w: &str) -> bool {
+    is_english_negation_word(w)
+        || matches!(
+            w,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "do"
+                | "does"
+                | "did"
+                | "must"
+                | "can"
+                | "should"
+                | "will"
+                | "enable"
+                | "disable"
+                | "allow"
+                | "deny"
+                | "open"
+                | "close"
+                | "start"
+                | "stop"
+                | "keep"
+                | "set"
+                | "use"
+        )
+}
+
+#[inline]
+fn is_cjk_content_char(ch: char) -> bool {
+    let u = ch as u32;
+    // CJK Unified Ideographs + Katakana (substantive Japanese/Chinese content terms).
+    (0x4E00..=0x9FFF).contains(&u)
+        || (0x3400..=0x4DBF).contains(&u)
+        || (0x30A0..=0x30FF).contains(&u)
+}
+
+fn split_into_atomic_clauses(masked_text: &str) -> Vec<String> {
+    let mut primary_chunks: Vec<&str> = Vec::new();
+    for part in masked_text.split([';', ',', '.', '!', '?', ':', '\n', '。', '、', '；']) {
+        let t = part.trim();
+        if !t.is_empty() {
+            primary_chunks.push(t);
+        }
+    }
+
+    // Further split on coordinating/subordinating clause conjunctions (`while`, `but`, `unless`,
+    // `whereas`, and verb-bearing `and` / `or` clauses such as `"Enable A and do not disable B"`).
+    let mut out: Vec<String> = Vec::new();
+    for chunk in primary_chunks {
+        split_conjunction_clauses(chunk, &mut out);
+    }
+    out
+}
+
+fn split_conjunction_clauses(chunk: &str, out: &mut Vec<String>) {
+    let ascii_low = chunk.to_ascii_lowercase();
+    for conj in [" while ", " whereas ", " unless ", " except ", " but "] {
+        if let Some(pos) = ascii_low.find(conj) {
+            let left = chunk[..pos].trim();
+            let right = chunk[pos + conj.len()..].trim();
+            if !left.is_empty() && !right.is_empty() {
+                split_conjunction_clauses(left, out);
+                split_conjunction_clauses(right, out);
+                return;
+            }
+        }
+    }
+    for conj in [" and ", " or "] {
+        if let Some(pos) = ascii_low.find(conj) {
+            let left = chunk[..pos].trim();
+            let right = chunk[pos + conj.len()..].trim();
+            let left_has_verb = left
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                .any(|w| is_clause_verb_hint(&w.to_ascii_lowercase()));
+            let right_has_verb = right
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                .any(|w| is_clause_verb_hint(&w.to_ascii_lowercase()));
+            if left_has_verb && right_has_verb {
+                split_conjunction_clauses(left, out);
+                split_conjunction_clauses(right, out);
+                return;
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        out.push(chunk.to_string());
+    }
+}
+
+fn analyze_clauses(masked_text: &str) -> Vec<ClauseAnalysis> {
+    let raw_clauses = split_into_atomic_clauses(masked_text);
+    let mut analyses = Vec::with_capacity(raw_clauses.len());
+
+    for clause in raw_clauses {
+        let mut neg_count = 0usize;
+        let mut ordered_items: Vec<(String, bool)> = Vec::new(); // `(token, is_neg_marker)`
+
+        // 1. Extract ASCII/Latin words & single-letter entity designators (`Pump A` -> `A`), preserving order.
+        for raw_w in clause.split(|c: char| {
+            !c.is_alphanumeric() && c != '_' && c != '-' && c != '\''
+        }) {
+            let clean = raw_w.trim_matches(['\'', '-', '_']);
+            if clean.is_empty() {
+                continue;
+            }
+            if clean.is_ascii() {
+                let low = clean.to_ascii_lowercase();
+                if is_english_negation_word(&low) {
+                    neg_count += 1;
+                    ordered_items.push((low, true));
+                    continue;
+                }
+                if is_english_function_stopword(&low) {
+                    continue;
+                }
+                // Keep content words (`len >= 3`), single uppercase designators (`Pump A`, `Valve B`),
+                // or 2+ char alphanumeric technical tokens (`OK`, `DC`, `AC`, `L2`).
+                let keep = clean.len() >= 3
+                    || (clean.len() == 1 && clean.chars().all(|c| c.is_ascii_uppercase()))
+                    || (clean.len() == 2 && clean.chars().any(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+                if keep {
+                    ordered_items.push((low, false));
+                }
+            } else {
+                // Non-ASCII segment: detect Japanese negation markers and extract CJK content runs (`>= 2` chars)
+                // or non-ASCII alphabetic words (`>= 2` chars).
+                let mut rem = clean;
+                for ja_neg in [
+                    "してはならない",
+                    "ではない",
+                    "でない",
+                    "ません",
+                    "禁止",
+                    "不可",
+                    "せず",
+                ] {
+                    if rem.contains(ja_neg) {
+                        neg_count += 1;
+                    }
+                }
+                let mut cjk_run = String::new();
+                let mut other_run = String::new();
+                for ch in clean.chars() {
+                    if is_cjk_content_char(ch) {
+                        if other_run.chars().count() >= 2 {
+                            ordered_items.push((other_run.to_lowercase(), false));
+                        }
+                        other_run.clear();
+                        cjk_run.push(ch);
+                    } else {
+                        if cjk_run.chars().count() >= 2
+                            && !matches!(cjk_run.as_str(), "禁止" | "不可")
+                        {
+                            ordered_items.push((cjk_run.clone(), false));
+                        }
+                        cjk_run.clear();
+                        if ch.is_alphabetic() && !is_cjk_content_char(ch) {
+                            // Exclude Hiragana grammatical particles unless part of non-CJK script (e.g. Turkish/Cyrillic).
+                            let u = ch as u32;
+                            if !(0x3040..=0x309F).contains(&u) {
+                                other_run.push(ch);
+                            }
+                        }
+                    }
+                }
+                if cjk_run.chars().count() >= 2 && !matches!(cjk_run.as_str(), "禁止" | "不可")
+                {
+                    ordered_items.push((cjk_run, false));
+                }
+                if other_run.chars().count() >= 2 {
+                    ordered_items.push((other_run.to_lowercase(), false));
+                }
+                // Check Japanese suffixal `ない` (`有効にしない`) when not already counted via `ではない`/`でない`.
+                if rem.contains("ない")
+                    && !rem.contains("ではない")
+                    && !rem.contains("でない")
+                    && !rem.contains("してはならない")
+                {
+                    neg_count += 1;
+                    rem = "";
+                }
+                let _ = rem;
+            }
+        }
+
+        let clause_neg_parity = (neg_count % 2) == 1;
+        let has_english_neg = ordered_items.iter().any(|(_, is_neg)| *is_neg);
+        let mut seen_neg = false;
+        let mut scoped_tokens = Vec::new();
+        let mut content_set = HashSet::new();
+
+        for (tok, is_neg) in ordered_items {
+            if is_neg {
+                seen_neg = !seen_neg;
+            } else {
+                // In English, negation scopes forward within the clause (`Give access to Alice not Bob`);
+                // in Japanese suffixal negation (`警告を有効にせず`), negation scopes over the whole clause.
+                let under_local_neg = if has_english_neg {
+                    seen_neg
+                } else {
+                    clause_neg_parity
+                };
+                content_set.insert(tok.clone());
+                scoped_tokens.push((tok, clause_neg_parity, under_local_neg));
+            }
+        }
+
+        analyses.push(ClauseAnalysis {
+            clause_neg_parity,
+            scoped_tokens,
+            content_set,
+        });
+    }
+
+    analyses
+}
+
 /// Audit an optional sender prose annotation against the immutable source slice, rejecting any
-/// numeric value/unit alteration, negation polarity flip, or ungrounded hallucination.
+/// numeric value/unit alteration (including scientific notation), clause-local negation polarity
+/// inversion, or ungrounded added assertion.
 fn verify_claim_zero_drift(source_slice: &str, claim: &str) -> Result<(), HandoffRejectReason> {
     let trimmed = claim.trim();
     if trimmed.is_empty() {
@@ -707,6 +1051,12 @@ fn verify_claim_zero_drift(source_slice: &str, claim: &str) -> Result<(), Handof
         });
     }
 
+    // Fast-path: exact verbatim quote (`"5 V"`, `"正常"`, `"OK"`, full sentence) has 0.0% drift!
+    if trimmed == source_slice.trim() {
+        return Ok(());
+    }
+
+    // 1. Exact numeric + unit verification (including 3-digit comma groups & scientific notation `1e-3 A`).
     let src_nums = extract_numeric_mentions(source_slice);
     let clm_nums = extract_numeric_mentions(trimmed);
     if !numeric_mentions_exact_eq(&src_nums, &clm_nums) {
@@ -716,6 +1066,7 @@ fn verify_claim_zero_drift(source_slice: &str, claim: &str) -> Result<(), Handof
         });
     }
 
+    // 2. Global negation marker parity check.
     let src_neg = has_negation_marker(source_slice);
     let clm_neg = has_negation_marker(trimmed);
     if src_neg != clm_neg {
@@ -725,27 +1076,73 @@ fn verify_claim_zero_drift(source_slice: &str, claim: &str) -> Result<(), Handof
         });
     }
 
-    // Require substantive content-word grounding against `source_slice` so unrelated prose cannot ride on a valid coordinate.
-    let src_low = source_slice.to_lowercase();
-    let mut content_words = 0usize;
-    let mut grounded_words = 0usize;
-    for w in trimmed.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
-        if w.chars().count() < 3 {
-            continue;
-        }
-        let wl = w.to_lowercase();
-        if matches!(
-            wl.as_str(),
-            "the" | "and" | "for" | "with" | "that" | "this" | "from" | "are" | "was" | "not"
-        ) {
-            continue;
-        }
-        content_words += 1;
-        if src_low.contains(&wl) {
-            grounded_words += 1;
+    // 3. Mask verified numeric mentions so equivalent notations (`0.001 A` for `1e-3 A` or `12345 kg`
+    //    for `12,345 kg`) neither split clauses on `.`/`,` nor trigger false lexical ungrounded errors.
+    let src_masked = mask_verified_numeric_mentions(source_slice, &src_nums);
+    let clm_masked = mask_verified_numeric_mentions(trimmed, &clm_nums);
+
+    let src_clauses = analyze_clauses(&src_masked);
+    let clm_clauses = analyze_clauses(&clm_masked);
+
+    let mut all_src_words: HashSet<&str> = HashSet::new();
+    let mut all_src_scoped: HashSet<(&str, bool, bool)> = HashSet::new();
+    for sc in &src_clauses {
+        for (w, c_neg, l_neg) in &sc.scoped_tokens {
+            all_src_words.insert(w.as_str());
+            all_src_scoped.insert((w.as_str(), *c_neg, *l_neg));
         }
     }
-    if content_words == 0 || grounded_words * 2 < content_words {
+
+    let mut total_claim_content_words = 0usize;
+    for cc in &clm_clauses {
+        for (w, c_neg, l_neg) in &cc.scoped_tokens {
+            total_claim_content_words += 1;
+            // Require 100% of substantive content words in `claim` to be grounded in `source_slice`
+            // (rejecting hallucinated additions like `"The pump is operational and certified."`).
+            if !all_src_words.contains(w.as_str()) {
+                return Err(HandoffRejectReason::UngroundedParaphraseDetected {
+                    source_slice: source_slice.to_string(),
+                    claimed_paraphrase: claim.to_string(),
+                });
+            }
+            // Require exact clause-level and local forward negation polarity alignment
+            // (rejecting target swaps like `"Enable alerts; do not disable backups."` ->
+            // `"Do not enable alerts; disable backups."` or `"Give access to Alice not Bob"` ->
+            // `"Give access to Bob not Alice"`!).
+            if !all_src_scoped.contains(&(w.as_str(), *c_neg, *l_neg)) {
+                return Err(HandoffRejectReason::NegationDriftDetected {
+                    source_slice: source_slice.to_string(),
+                    claimed_paraphrase: claim.to_string(),
+                });
+            }
+        }
+
+        // Verify clause-level content co-occurrence so cross-clause subject/predicate swaps
+        // (e.g. `"Pump A is operational, and Pump B is offline"` -> `"Pump A is offline, and Pump B is operational"`)
+        // cannot pass even without negation markers!
+        if cc.content_set.len() >= 2
+            && !src_clauses.iter().any(|sc| {
+                sc.clause_neg_parity == cc.clause_neg_parity
+                    && cc.content_set.is_subset(&sc.content_set)
+            })
+        {
+            let has_any_neg = src_neg || clm_neg || cc.clause_neg_parity;
+            return if has_any_neg {
+                Err(HandoffRejectReason::NegationDriftDetected {
+                    source_slice: source_slice.to_string(),
+                    claimed_paraphrase: claim.to_string(),
+                })
+            } else {
+                Err(HandoffRejectReason::UngroundedParaphraseDetected {
+                    source_slice: source_slice.to_string(),
+                    claimed_paraphrase: claim.to_string(),
+                })
+            };
+        }
+    }
+
+    // If `claim` had no verified numeric mentions AND zero substantive content words (e.g. pure stopwords `"the is"`), reject!
+    if total_claim_content_words == 0 && clm_nums.is_empty() {
         return Err(HandoffRejectReason::UngroundedParaphraseDetected {
             source_slice: source_slice.to_string(),
             claimed_paraphrase: claim.to_string(),
@@ -759,9 +1156,9 @@ fn numeric_mentions_exact_eq(a: &[NumericMention], b: &[NumericMention]) -> bool
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b.iter()).all(|(x, y)| {
-        (x.value - y.value).abs() <= 1e-12 && x.unit == y.unit
-    })
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| numeric_values_approx_eq(x.value, y.value) && x.unit == y.unit)
 }
 
 /// Compute end-to-end numeric and negation drift rates between ground-truth origin slices
@@ -798,6 +1195,7 @@ pub fn audit_serial_chain_drift(
             negation_drifted += 1;
         }
     }
+
     let missing = total_spans - paired;
     numeric_drifted += missing;
     negation_drifted += missing;
@@ -828,5 +1226,66 @@ mod tests {
         let bytes = c.to_le_bytes();
         assert_eq!(bytes.len(), 16);
         assert_eq!(SpanCoordinateRef::from_le_bytes(bytes), c);
+    }
+
+    #[test]
+    fn unit_verify_claim_zero_drift_catches_exponent_negation_swap_and_added_assertions() {
+        // (1) Scientific notation: different exponent rejected, equivalent notation accepted!
+        assert!(matches!(
+            verify_claim_zero_drift("The threshold is 1e-3 A.", "The threshold is 1e-4 A."),
+            Err(HandoffRejectReason::NumericDriftDetected { .. })
+        ));
+        assert!(matches!(
+            verify_claim_zero_drift("Leakage is 1e-15 A.", "Leakage is 1e-16 A."),
+            Err(HandoffRejectReason::NumericDriftDetected { .. })
+        ));
+        assert_eq!(
+            verify_claim_zero_drift("The threshold is 1e-3 A.", "The threshold is 0.001 A."),
+            Ok(())
+        );
+
+        // (2) Clause-bound & forward-scoped negation target inversion rejected!
+        assert!(matches!(
+            verify_claim_zero_drift(
+                "Enable alerts; do not disable backups.",
+                "Do not enable alerts; disable backups."
+            ),
+            Err(HandoffRejectReason::NegationDriftDetected { .. })
+        ));
+        assert!(matches!(
+            verify_claim_zero_drift(
+                "Give access to Alice not Bob.",
+                "Give access to Bob not Alice."
+            ),
+            Err(HandoffRejectReason::NegationDriftDetected { .. })
+        ));
+        assert!(matches!(
+            verify_claim_zero_drift(
+                "警告を有効にし、バックアップを無効にしないこと。",
+                "警告を有効にせず、バックアップを無効にすること。"
+            ),
+            Err(HandoffRejectReason::NegationDriftDetected { .. })
+        ));
+
+        // (3) Short exact verbatim quotes (`"5 V"`, `"正常"`) pass immediately!
+        assert_eq!(verify_claim_zero_drift("5 V", "5 V"), Ok(()));
+        assert_eq!(verify_claim_zero_drift("正常", "正常"), Ok(()));
+
+        // (4) Ungrounded added assertion (`"and certified"`) rejected even when >= 50% words match!
+        assert!(matches!(
+            verify_claim_zero_drift(
+                "The pump is operational.",
+                "The pump is operational and certified."
+            ),
+            Err(HandoffRejectReason::UngroundedParaphraseDetected { .. })
+        ));
+        // Cross-clause affirmative state swap rejected!
+        assert!(matches!(
+            verify_claim_zero_drift(
+                "Pump A is operational, and Pump B is offline.",
+                "Pump A is offline, and Pump B is operational."
+            ),
+            Err(HandoffRejectReason::UngroundedParaphraseDetected { .. })
+        ));
     }
 }
