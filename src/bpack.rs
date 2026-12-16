@@ -753,16 +753,16 @@ pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     Ok(Backing::Mmap { ptr, len })
 }
 
-#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+#[cfg(all(not(unix), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     Ok(Backing::Owned(std::fs::read(path)?))
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) fn mmap_readonly(_path: &Path) -> io::Result<Backing> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "filesystem mmap is not available on wasm32; use PagedBpackEdgeView or Bpack::from_bytes",
+        "filesystem mmap is not available on wasm32-unknown-unknown; use PagedBpackEdgeView or Bpack::from_bytes",
     ))
 }
 

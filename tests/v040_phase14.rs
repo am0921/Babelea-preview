@@ -635,6 +635,9 @@ fn edge_paged_bproof_excerpt_verification_without_filesystem() {
         report.valid,
         "edge paged bproof verification failed: {:?}",
         report.reject_reason
+    );
+}
+
 #[test]
 fn ffi_uninitialized_and_unaligned_output_buffers() {
     use std::mem::MaybeUninit;
@@ -918,5 +921,106 @@ int main(void) {
         run_out.status.code(),
         String::from_utf8_lossy(&run_out.stdout),
         String::from_utf8_lossy(&run_out.stderr)
+    );
+}
+
+#[test]
+fn wasm32_runtime_bproof_excerpt_valid_and_invalid_without_panic() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    // Require `node` to execute the compiled wasm32-unknown-unknown binary.
+    let node_ok = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !node_ok {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut wasm_candidates = Vec::new();
+    if let Ok(tdir) = std::env::var("CARGO_TARGET_DIR") {
+        wasm_candidates.push(
+            PathBuf::from(&tdir)
+                .join("wasm32-unknown-unknown")
+                .join("debug")
+                .join("babelea.wasm"),
+        );
+        wasm_candidates.push(
+            PathBuf::from(&tdir)
+                .join("wasm32-unknown-unknown")
+                .join("release")
+                .join("babelea.wasm"),
+        );
+    }
+
+    let wasm_path = if let Some(found) = wasm_candidates.into_iter().find(|p| p.is_file()) {
+        found
+    } else {
+        let isolated_target = std::env::temp_dir().join("babelea_wasm32_selftest_target");
+        let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let out = Command::new(&cargo_bin)
+            .args([
+                "build",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--lib",
+                "--no-default-features",
+            ])
+            .current_dir(&manifest_dir)
+            .env("CARGO_TARGET_DIR", &isolated_target)
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .output()
+            .expect("failed to invoke cargo build for wasm32-unknown-unknown");
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // Skip cleanly only if wasm32-unknown-unknown target is not installed on this host.
+            if stderr.contains("target may not be installed")
+                || stderr.contains("can't find crate for `core`")
+            {
+                return;
+            }
+            panic!("wasm32-unknown-unknown build failed:\n{stderr}");
+        }
+        isolated_target
+            .join("wasm32-unknown-unknown")
+            .join("debug")
+            .join("babelea.wasm")
+    };
+
+    let js = r#"
+const fs = require("fs");
+const bytes = fs.readFileSync(process.argv[1]);
+WebAssembly.instantiate(bytes).then(({ instance }) => {
+    const fn = instance.exports.babelea_wasm_verify_bproof_selftest;
+    if (typeof fn !== "function") {
+        console.error("missing babelea_wasm_verify_bproof_selftest export");
+        process.exit(99);
+    }
+    const rc = fn();
+    if (rc !== 0) {
+        console.error("babelea_wasm_verify_bproof_selftest failed with rc=" + rc);
+        process.exit(rc < 0 ? -rc : rc);
+    }
+}).catch((err) => {
+    console.error(err);
+    process.exit(100);
+});
+"#;
+
+    let run = Command::new("node")
+        .arg("-e")
+        .arg(js)
+        .arg(&wasm_path)
+        .output()
+        .expect("failed to execute node WebAssembly runtime");
+    assert!(
+        run.status.success(),
+        "wasm32 runtime .bproof selftest failed (status {:?}):\nstdout: {}\nstderr: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
     );
 }
