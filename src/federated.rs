@@ -1496,3 +1496,4 @@ mod tests {
 }
 
 pub mod epistemic_diff;
+pub mod epistemic_merge;
