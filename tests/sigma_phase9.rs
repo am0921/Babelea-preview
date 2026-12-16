@@ -687,3 +687,98 @@ fn issue_40_jsonrpc_stdio_preserves_16_mcp_tools_and_enforces_bound_path_confine
     let _ = std::fs::remove_dir_all(&base_dir);
     let _ = std::fs::remove_dir_all(&outside_dir);
 }
+
+// ===========================================================================
+// Sub-Issue #41: 7-Dimensional Babelea Sigma Benchmark Suite (sigma-bench)
+// ===========================================================================
+
+use babelea::serve::sigma_bench::run_sigma_benchmark_suite;
+
+#[test]
+fn issue_41_seven_dimensional_sigma_benchmark_suite_passes_and_is_deterministic() {
+    let seed = 0x516A_2026_1216;
+    let rep1 = run_sigma_benchmark_suite(seed);
+    let rep2 = run_sigma_benchmark_suite(seed);
+    let rep_other = run_sigma_benchmark_suite(seed ^ 0xDEAD_BEEF);
+
+    assert_eq!(rep1.dimensions.len(), 7);
+    assert_eq!(rep1.corpus_digest_hex, rep2.corpus_digest_hex);
+    assert_ne!(rep1.corpus_digest_hex, rep_other.corpus_digest_hex);
+
+    for (d1, d2) in rep1.dimensions.iter().zip(rep2.dimensions.iter()) {
+        assert_eq!(d1.id, d2.id);
+        assert_eq!(d1.key, d2.key);
+        assert!(
+            (d1.score - d2.score).abs() < 1e-12,
+            "non-deterministic score on dim {}: {} vs {}",
+            d1.key,
+            d1.score,
+            d2.score
+        );
+        assert!(
+            d1.passed,
+            "dimension {} ({}) failed: score={} < threshold={}, details={:?}",
+            d1.id,
+            d1.title,
+            d1.score,
+            d1.target_threshold,
+            d1.details
+        );
+    }
+    assert!(rep1.all_passed);
+    assert!(
+        rep1.bproof_median_verify_us < 100.0,
+        "expected < 100us median bproof verify in dim 7, got {}us",
+        rep1.bproof_median_verify_us
+    );
+    assert_eq!(rep1.bproof_tamper_rejection_rate, 1.0);
+
+    // Structured JsonVal roundtrip & Markdown table validation.
+    let as_json = rep1.to_json();
+    let reparsed = parse_json(&as_json.to_json_string()).expect("valid report JSON");
+    assert_eq!(
+        reparsed.get("num_dimensions").and_then(JsonVal::as_u64),
+        Some(7)
+    );
+    assert_eq!(
+        reparsed.get("all_passed").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    let md = rep1.to_markdown_table();
+    assert!(md.contains("| 1 | Budget 100/250/500 Tok Answer & Scope Survival |"));
+    assert!(md.contains("| 2 | Multilingual & Synthetic-DSL Exact Recall (EN/JA/ZH/Code) |"));
+    assert!(md.contains("| 3 | Temporal Update & Contradiction Detection Accuracy |"));
+    assert!(md.contains("| 4 | Prefix Stability & Multi-Turn Delta Efficiency |"));
+    assert!(md.contains("| 5 | Multi-Source Independence & Summary-Drift Immunity |"));
+    assert!(md.contains("| 6 | Snapshot Diff & Merge Determinism |"));
+    assert!(md.contains("| 7 | Sub-100us Bproof Offline Audit & Tamper Rejection |"));
+    assert!(md.contains("ALL 7 PASSED"));
+}
+
+#[test]
+fn issue_41_sigma_bench_jsonrpc_returns_full_7d_report() {
+    let tok = NaiveTokenizer;
+    let store = Store::new();
+    let index = Index::new();
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut engine = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).unwrap());
+
+    let resp = parse_json(
+        &handle_rpc_line(
+            &mut engine,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":41,"method":"babelea/sigma_bench","params":{"seed":414141}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let res = resp.get("result").expect("sigma_bench result");
+    assert_eq!(res.get("num_dimensions").and_then(JsonVal::as_u64), Some(7));
+    assert_eq!(res.get("all_passed").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        res.get("bproof_tamper_rejection_rate")
+            .and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+}

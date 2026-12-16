@@ -955,64 +955,11 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     .as_u64()
                     .ok_or_else(|| "invalid 'seed': expected unsigned 64-bit integer".to_string())?,
             };
-            Ok(run_bproof_audit_smoke_json(seed))
+            Ok(super::sigma_bench::run_sigma_benchmark_suite(seed).to_json())
         }
 
         other => Err(format!("unknown Sigma RPC method '{other}'")),
     }
-}
-
-/// Deterministic Phase 9 bproof audit smoke benchmark (upgraded to full 7D suite in `#41`).
-fn run_bproof_audit_smoke_json(seed: u64) -> JsonVal {
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    let mut synthetic = Vec::with_capacity(BPROOF_PAGE_SIZE * 2);
-    for _ in 0..(BPROOF_PAGE_SIZE * 2) {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        synthetic.push(b'a' + ((z & 0xff) as u8 % 26));
-    }
-    let tree = BsrcMerkleTree::build(&synthetic);
-    let cert = BproofCertificate::issue(
-        &tree,
-        BproofIssueParams::default(),
-        &[BproofSpanInput {
-            fact_id: seed | 1,
-            byte_start: 128,
-            byte_len: 96,
-            trust_tier: TRUST_TIER_L1_CORROBORATED,
-        }],
-    )
-    .expect("valid synthetic span");
-
-    let ctx = BproofVerifyContext {
-        expected_merkle_root: Some(tree.root()),
-        required_min_trust_tier: TRUST_TIER_L1_CORROBORATED,
-        ..BproofVerifyContext::default()
-    };
-    let _warmup = verify_bproof_offline(&cert, &synthetic, &ctx);
-    let ok_rep = verify_bproof_offline(&cert, &synthetic, &ctx);
-
-    let mut tampered = synthetic.clone();
-    tampered[140] ^= 0x01;
-    let bad_rep = verify_bproof_offline(&cert, &tampered, &BproofVerifyContext::default());
-    let tamper_rejected = !bad_rep.valid;
-    let passed = ok_rep.valid && tamper_rejected && ok_rep.elapsed_us() < 100.0;
-    let lat_us = (ok_rep.elapsed_us() * 1000.0).round() / 1000.0;
-    let md = format!(
-        "| Dimension | Score | Latency (us) | Status |\n| --- | --- | --- | --- |\n| Bproof Offline Audit & Tamper Rejection | 100.0% | {lat_us:.3} | {} |\n",
-        if passed { "PASS" } else { "FAIL" }
-    );
-
-    obj(vec![
-        ("seed", JsonVal::UInt(seed)),
-        ("all_passed", JsonVal::Bool(passed)),
-        ("verify_elapsed_us", JsonVal::Num(lat_us)),
-        ("tamper_rejection_rate", JsonVal::Num(if tamper_rejected { 1.0 } else { 0.0 })),
-        ("markdown_table", JsonVal::Str(md)),
-    ])
 }
 
 #[cfg(test)]

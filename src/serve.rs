@@ -2393,3 +2393,4 @@ mod tests {
 
 pub mod bproof;
 pub mod sigma_rpc;
+pub mod sigma_bench;
