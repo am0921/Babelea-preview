@@ -61,7 +61,10 @@ impl Bucket {
     ) {
         if !ev_turns.is_empty() {
             self.n_turn_q += 1;
-            let hit = ev_turns.iter().filter(|t| recalled_turns.contains(*t)).count();
+            let hit = ev_turns
+                .iter()
+                .filter(|t| recalled_turns.contains(*t))
+                .count();
             if hit == ev_turns.len() {
                 self.turn_full_hits += 1;
             }
@@ -116,7 +119,10 @@ fn split_csv(s: &str) -> Vec<String> {
     if s.is_empty() {
         Vec::new()
     } else {
-        s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect()
+        s.split(',')
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect()
     }
 }
 
@@ -229,7 +235,11 @@ fn load_lme(path: &str) -> Vec<LmeInst> {
     insts
 }
 
-fn run_locomo(tok: &O200kTokenizer, convs: &[LocoConv], cfg: &MemoryConfig) -> (Bucket, BTreeMap<usize, Bucket>) {
+fn run_locomo(
+    tok: &O200kTokenizer,
+    convs: &[LocoConv],
+    cfg: &MemoryConfig,
+) -> (Bucket, BTreeMap<usize, Bucket>) {
     let t0 = Instant::now();
     let overall = Mutex::new(Bucket::default());
     let by_cat: Mutex<BTreeMap<usize, Bucket>> = Mutex::new(BTreeMap::new());
@@ -252,8 +262,10 @@ fn run_locomo(tok: &O200kTokenizer, convs: &[LocoConv], cfg: &MemoryConfig) -> (
                 for qa in &conv.qas {
                     let pack = mem.retrieve_and_pack(tok, &qa.question, cfg);
                     assert!(pack.total_tokens <= cfg.budget_tokens);
-                    let r_turns: HashSet<String> = pack.hits.iter().map(|h| h.turn_id.clone()).collect();
-                    let r_sess: HashSet<String> = pack.hits.iter().map(|h| h.session_id.clone()).collect();
+                    let r_turns: HashSet<String> =
+                        pack.hits.iter().map(|h| h.turn_id.clone()).collect();
+                    let r_sess: HashSet<String> =
+                        pack.hits.iter().map(|h| h.session_id.clone()).collect();
                     local_overall.record(&qa.ev_turns, &qa.ev_sessions, &r_turns, &r_sess);
                     local_cats.entry(qa.cat).or_default().record(
                         &qa.ev_turns,
@@ -284,7 +296,11 @@ fn run_locomo(tok: &O200kTokenizer, convs: &[LocoConv], cfg: &MemoryConfig) -> (
     (ov, cats)
 }
 
-fn run_lme(tok: &O200kTokenizer, insts: &[LmeInst], cfg: &MemoryConfig) -> (Bucket, BTreeMap<String, Bucket>) {
+fn run_lme(
+    tok: &O200kTokenizer,
+    insts: &[LmeInst],
+    cfg: &MemoryConfig,
+) -> (Bucket, BTreeMap<String, Bucket>) {
     let t0 = Instant::now();
     let overall = Mutex::new(Bucket::default());
     let by_type: Mutex<BTreeMap<String, Bucket>> = Mutex::new(BTreeMap::new());
@@ -305,8 +321,10 @@ fn run_lme(tok: &O200kTokenizer, insts: &[LmeInst], cfg: &MemoryConfig) -> (Buck
                 }
                 let pack = mem.retrieve_and_pack_at(tok, &inst.question, Some(inst.qday), cfg);
                 assert!(pack.total_tokens <= cfg.budget_tokens);
-                let r_turns: HashSet<String> = pack.hits.iter().map(|h| h.turn_id.clone()).collect();
-                let r_sess: HashSet<String> = pack.hits.iter().map(|h| h.session_id.clone()).collect();
+                let r_turns: HashSet<String> =
+                    pack.hits.iter().map(|h| h.turn_id.clone()).collect();
+                let r_sess: HashSet<String> =
+                    pack.hits.iter().map(|h| h.session_id.clone()).collect();
                 let mut b = Bucket::default();
                 b.record(&inst.ev_turns, &inst.ev_sessions, &r_turns, &r_sess);
 
@@ -320,7 +338,11 @@ fn run_lme(tok: &O200kTokenizer, insts: &[LmeInst], cfg: &MemoryConfig) -> (Buck
 
                 let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if d % 100 == 0 || d == insts.len() {
-                    eprintln!("  LME progress: {d}/{} ({:.1}s)", insts.len(), t0.elapsed().as_secs_f64());
+                    eprintln!(
+                        "  LME progress: {d}/{} ({:.1}s)",
+                        insts.len(),
+                        t0.elapsed().as_secs_f64()
+                    );
                 }
             });
         }

@@ -186,7 +186,6 @@ impl Tokenizer for NaiveTokenizer {
     }
 }
 
-
 /// Pluggable BPE tokenizer supporting any `.tiktoken`-format vocabulary file
 /// (e.g., Qwen, Llama-3, cl100k_base, or custom domain BPE tables) with zero
 /// extra crate dependencies (B5).
@@ -229,8 +228,8 @@ impl PluggableBpeTokenizer {
             let rank_str = parts
                 .next()
                 .ok_or_else(|| format!("line {}: missing rank", lineno + 1))?;
-            let bytes = decode_base64(b64)
-                .ok_or_else(|| format!("line {}: invalid base64", lineno + 1))?;
+            let bytes =
+                decode_base64(b64).ok_or_else(|| format!("line {}: invalid base64", lineno + 1))?;
             let rank: tiktoken_rs::Rank = rank_str
                 .parse()
                 .map_err(|_| format!("line {}: invalid rank '{rank_str}'", lineno + 1))?;
@@ -246,8 +245,12 @@ impl PluggableBpeTokenizer {
         }
         let mut special = std::collections::HashMap::new();
         special.insert(delimiter_token.to_string(), max_rank);
-        let bpe = tiktoken_rs::CoreBPE::new(encoder.into_iter().collect(), special.into_iter().collect(), pattern)
-            .map_err(|e| format!("CoreBPE::new failed: {e}"))?;
+        let bpe = tiktoken_rs::CoreBPE::new(
+            encoder.into_iter().collect(),
+            special.into_iter().collect(),
+            pattern,
+        )
+        .map_err(|e| format!("CoreBPE::new failed: {e}"))?;
         Ok(Self {
             id_str: id.into(),
             bpe,
@@ -287,7 +290,8 @@ impl Tokenizer for PluggableBpeTokenizer {
     }
 
     fn decode(&self, tokens: &[TokenId]) -> String {
-        let ranks: Vec<tiktoken_rs::Rank> = tokens.iter().map(|&t| t as tiktoken_rs::Rank).collect();
+        let ranks: Vec<tiktoken_rs::Rank> =
+            tokens.iter().map(|&t| t as tiktoken_rs::Rank).collect();
         decode_bpe_lossy(&self.bpe, ranks)
     }
 

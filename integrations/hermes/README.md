@@ -2,6 +2,8 @@
 
 Native `MemoryProvider` plugin connecting **Babelea** (`0` neural weights, `0` helper-LLM or embedding calls, sub-millisecond `mmap` `.bpack` + `.bwal` + 3-layer `Neveremem`) to [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
+This preview adapts the [upstream Babelea provider](https://github.com/Babelea/Babelea) via [deshihito/Babelea-preview](https://github.com/deshihito/Babelea-preview).
+
 ## Features
 
 - **Automatic Pre-Turn Recall (`prefetch` + `queue_prefetch`)**: Injects unlabeled pre-existing world-state memories via `babelea_session_turn` (preserving 100% LLM KV-cache prefix stability) or multi-shard `babelea_stigmergy` when peer `.bpack` shards are mounted.
@@ -12,16 +14,16 @@ Native `MemoryProvider` plugin connecting **Babelea** (`0` neural weights, `0` h
 
 ## Quick Setup
 
-1. **Install `babelea`** (single static Rust executable):
+1. **Install `babelea`** (Rust executable):
 
 ```bash
-cargo install --git https://github.com/Babelea/Babelea
+cargo install --locked --git https://github.com/am0921/Babelea-preview
 ```
 
 2. **Install & activate the Hermes Memory Provider plugin**:
 
 ```bash
-hermes plugins install Babelea/Babelea#integrations/hermes --enable
+hermes plugins install am0921/Babelea-preview#integrations/hermes --enable
 hermes config set memory.provider babelea
 ```
 
@@ -42,6 +44,7 @@ By default, storage is strictly isolated per Hermes profile at `$HERMES_HOME/bab
   "budget_tokens": 256,
   "store_dir": "~/.babelea",
   "auto_compact": 2048,
+  "rpc_timeout": 30.0,
   "mounts": [
     "code:project=~/.babelea/project_code.bpack"
   ]
@@ -63,3 +66,9 @@ You can tune or safely fall back multi-wave / mount routing without downgrading 
 - `prefetch_mode`: `"auto"` (default; uses `babelea_stigmergy` when `mounts` are configured, otherwise `babelea_session_turn`), `"session_turn"` (always stay on single-store `babelea_session_turn` during `prefetch`), or `"stigmergy"`.
 - `stigmergy_max_waves`: `1..5` (default `3`; set `1` to disable Wave 2+ blackboard relay).
 - `recall_mounts`: `true` (default) or `false` to restrict `babelea_recall` strictly to the primary store.
+
+### RPC and shutdown behavior
+
+`rpc_timeout` sets the deadline for one stdio exchange in seconds (positive, default 30). A timeout kills the child. Malformed replies or incorrect IDs reset the connection. Only known read-only queries retry once after EOF or a pipe failure. If a write loses its reply, inspect the store before resubmitting it.
+
+A session drain queues one stop marker. If the join times out, the provider retains the worker. It skips new turns with a warning until that worker exits. Reinitialization during that interval fails to prevent writes crossing profiles.

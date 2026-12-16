@@ -292,7 +292,11 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                 let (bd, bm, _) = b_slot.unwrap();
                 let (od, om, _) = o_slot.unwrap();
                 let (td, tm, _) = t_slot.unwrap();
-                shared_live_decisions.push(SharedLiveCandidate { base_slot: Some((bd, bm)), ours_slot: (od, om), theirs_slot: (td, tm) });
+                shared_live_decisions.push(SharedLiveCandidate {
+                    base_slot: Some((bd, bm)),
+                    ours_slot: (od, om),
+                    theirs_slot: (td, tm),
+                });
             }
             // Single-sided retraction by `theirs` (`base` had it, `ours` unchanged, `theirs` deleted/tombstoned).
             (true, true, false) => {
@@ -345,9 +349,7 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                 stats.merged_live_facts += 1;
                 let o_sc = ours.sidecar_for(fid);
                 let t_sc = theirs.sidecar_for(fid);
-                let prior_max_tier = o_sc
-                    .effective_trust_tier()
-                    .max(t_sc.effective_trust_tier());
+                let prior_max_tier = o_sc.effective_trust_tier().max(t_sc.effective_trust_tier());
                 let merged_sc = merge_sidecars(&[o_sc, t_sc]);
                 let new_eff_tier = merged_sc.effective_trust_tier();
                 if new_eff_tier > prior_max_tier {
@@ -365,7 +367,11 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
                 insert_nondefault_sidecar(&mut merged_sidecars, fid, merged_sc);
                 let (od, om, _) = o_slot.unwrap();
                 let (td, tm, _) = t_slot.unwrap();
-                shared_live_decisions.push(SharedLiveCandidate { base_slot: None, ours_slot: (od, om), theirs_slot: (td, tm) });
+                shared_live_decisions.push(SharedLiveCandidate {
+                    base_slot: None,
+                    ours_slot: (od, om),
+                    theirs_slot: (td, tm),
+                });
             }
             (false, false, false) => {}
         }
@@ -379,7 +385,12 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
         let ours_post_fps = compute_branch_posting_fingerprints(&ours)?;
         let theirs_post_fps = compute_branch_posting_fingerprints(&theirs)?;
 
-        for SharedLiveCandidate { base_slot: b_opt, ours_slot: (od, om), theirs_slot: (td, tm) } in shared_live_decisions {
+        for SharedLiveCandidate {
+            base_slot: b_opt,
+            ours_slot: (od, om),
+            theirs_slot: (td, tm),
+        } in shared_live_decisions
+        {
             let o_fp = build_fact_index_fingerprint(&ours, od, &om, &ours_post_fps);
             let t_fp = build_fact_index_fingerprint(&theirs, td, &tm, &theirs_post_fps);
 
@@ -759,10 +770,8 @@ fn build_fact_index_fingerprint(
     buf.extend_from_slice(pack_name.as_bytes());
     buf.extend_from_slice(raw_aliases);
 
-    let (posting_hash, posting_term_count) = post_fps
-        .get(&meta.fact_id_hash)
-        .copied()
-        .unwrap_or((0, 0));
+    let (posting_hash, posting_term_count) =
+        post_fps.get(&meta.fact_id_hash).copied().unwrap_or((0, 0));
 
     FactIndexFingerprint {
         meta_and_alias_hash: fnv1a(&buf),

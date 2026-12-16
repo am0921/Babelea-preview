@@ -113,8 +113,11 @@ fn predicate_signature(
 ) -> Option<String> {
     // Merge all removed spans (they may overlap: a date is also an
     // entity), then take the complement text.
-    let mut spans: Vec<(usize, usize)> =
-        entity_spans.iter().chain(date_spans.iter()).copied().collect();
+    let mut spans: Vec<(usize, usize)> = entity_spans
+        .iter()
+        .chain(date_spans.iter())
+        .copied()
+        .collect();
     spans.sort_unstable();
     let mut frame = String::new();
     let mut cursor = 0usize;
@@ -437,7 +440,10 @@ fn parse_clause_date(text: &str) -> Option<(Day, Day)> {
 /// Extract the trailing validity clause of a statement, if it has
 /// one (see [`ValidityClause`] for the forms).
 pub fn parse_validity_clause(statement: &str) -> Option<ValidityClause> {
-    let core = statement.trim_end().strip_suffix('.').unwrap_or(statement.trim_end());
+    let core = statement
+        .trim_end()
+        .strip_suffix('.')
+        .unwrap_or(statement.trim_end());
     if !core.ends_with(')') {
         return None;
     }
@@ -463,7 +469,11 @@ pub fn parse_validity_clause(statement: &str) -> Option<ValidityClause> {
         let (first, last) = parse_clause_date(rest)?;
         (Some(first), Some(last))
     };
-    if valid_from.zip(valid_to).map(|(f, t)| f > t).unwrap_or(false) {
+    if valid_from
+        .zip(valid_to)
+        .map(|(f, t)| f > t)
+        .unwrap_or(false)
+    {
         return None;
     }
     Some(ValidityClause {
@@ -643,8 +653,7 @@ pub fn remove_patch<T: Tokenizer>(
                     should_supersede_fact(other, &rfact, false)
                         || (should_supersede_fact(other, &rfact, true)
                             && (other.recorded_at > rfact.recorded_at
-                                || (other.recorded_at == rfact.recorded_at
-                                    && other.id > rfact.id)))
+                                || (other.recorded_at == rfact.recorded_at && other.id > rfact.id)))
                 })
                 .min_by_key(|other| (other.valid_from, other.id))
                 .map(|other| other.id);
@@ -763,8 +772,7 @@ pub fn ingest_raw_facts<T: Tokenizer>(
         let block = tokenizer.encode_fact(&statement);
         let id = fact_id_for_source(&block, source_pack, raw.title.as_deref());
         let with_spans = extract_entities_with_spans(&statement, tokenizer);
-        let entity_spans: Vec<(usize, usize)> =
-            with_spans.iter().map(|(_, span)| *span).collect();
+        let entity_spans: Vec<(usize, usize)> = with_spans.iter().map(|(_, span)| *span).collect();
         let mut entities: Vec<Entity> = with_spans.into_iter().map(|(e, _)| e).collect();
         // Alias registration (SPEC §11.6): tokenize each alias text
         // once, here at write time. The tokens join the fact's index
@@ -883,7 +891,6 @@ pub fn ingest_raw_facts<T: Tokenizer>(
         // is exactly the set of facts the filter below could ever
         // accept, and the filter itself is unchanged.
 
-
         // Index surface: the block's own tokens plus the alias
         // tokens registered above. The block itself is untouched —
         // aliases cost no budget and never appear in a pack.
@@ -917,11 +924,8 @@ pub fn ingest_raw_facts<T: Tokenizer>(
                         .collect::<Vec<_>>()
                 })
                 .collect();
-            let mut folded = crate::retrieve::folded_word_tokens_excluding(
-                tokenizer,
-                &statement,
-                &exclude,
-            );
+            let mut folded =
+                crate::retrieve::folded_word_tokens_excluding(tokenizer, &statement, &exclude);
             for (_, alias_text) in &raw.aliases {
                 for t in crate::retrieve::folded_word_tokens(tokenizer, alias_text) {
                     if !folded.contains(&t) {
@@ -1160,10 +1164,8 @@ mod tests {
                 .iter()
                 .map(|(_, sp)| *sp)
                 .collect();
-            let dates: Vec<(usize, usize)> = find_dates(s, 0)
-                .iter()
-                .map(|m| (m.start, m.end))
-                .collect();
+            let dates: Vec<(usize, usize)> =
+                find_dates(s, 0).iter().map(|m| (m.start, m.end)).collect();
             predicate_signature(s, &spans, &dates)
         };
         assert_eq!(
@@ -1215,8 +1217,14 @@ mod tests {
         )[0];
         assert_eq!(store.get(born).unwrap().superseded_by, None);
         assert_eq!(store.get(died).unwrap().supersedes, None);
-        assert_eq!(store.get(born).unwrap().predicate.as_deref(), Some("was born on"));
-        assert_eq!(store.get(died).unwrap().predicate.as_deref(), Some("died on"));
+        assert_eq!(
+            store.get(born).unwrap().predicate.as_deref(),
+            Some("was born on")
+        );
+        assert_eq!(
+            store.get(died).unwrap().predicate.as_deref(),
+            Some("died on")
+        );
     }
 
     #[test]
@@ -1350,13 +1358,16 @@ mod tests {
     fn validity_clause_parses_all_forms() {
         // Inputs are post-normalization text: full dates appear in
         // the canonical "YYYY, Mon D" form.
-        let c = parse_validity_clause("The capital of France is Vichy (from 1940, Jul 10 to 1944, Aug 25).")
-            .unwrap();
+        let c = parse_validity_clause(
+            "The capital of France is Vichy (from 1940, Jul 10 to 1944, Aug 25).",
+        )
+        .unwrap();
         assert_eq!(c.valid_from, Some(days_from_civil(1940, 7, 10)));
         assert_eq!(c.valid_to, Some(days_from_civil(1944, 8, 25)));
         // Year precision: the whole year, start to its first day,
         // end to its last.
-        let c = parse_validity_clause("The capital of France is Vichy (from 1940 to 1944).").unwrap();
+        let c =
+            parse_validity_clause("The capital of France is Vichy (from 1940 to 1944).").unwrap();
         assert_eq!(c.valid_from, Some(days_from_civil(1940, 1, 1)));
         assert_eq!(c.valid_to, Some(days_from_civil(1944, 12, 31)));
         // Month precision.
@@ -1901,8 +1912,10 @@ mod tests {
         );
 
         let has_derived = |s: &Store| {
-            s.active_facts()
-                .any(|f| !f.derived_from.is_empty() && tok.decode(&f.block.tokens) == "Alice Smith was born in Japan.")
+            s.active_facts().any(|f| {
+                !f.derived_from.is_empty()
+                    && tok.decode(&f.block.tokens) == "Alice Smith was born in Japan."
+            })
         };
         assert!(has_derived(&store));
 
@@ -1940,7 +1953,10 @@ mod tests {
             "pack-b",
             base,
         )[0];
-        assert_ne!(a, b, "distinct packs must not collide on identical statements");
+        assert_ne!(
+            a, b,
+            "distinct packs must not collide on identical statements"
+        );
         assert_eq!(store.len(), 2);
 
         remove_patch(&mut store, &mut index, "pack-b", &tok, base);

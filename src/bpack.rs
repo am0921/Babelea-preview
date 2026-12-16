@@ -534,7 +534,9 @@ impl Tombstone {
         let expected_words = (num_facts as usize)
             .checked_add(63)
             .map(|n| n / 64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid .btomb fact count"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid .btomb fact count")
+            })?;
         let expected_len = expected_words
             .checked_mul(8)
             .and_then(|n| n.checked_add(12))
@@ -591,7 +593,6 @@ impl Backing {
             Backing::Owned(v) => v.as_slice(),
         }
     }
-
 }
 
 impl Drop for Backing {
@@ -1642,9 +1643,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                 .enumerate()
                 .map(|(idx, f)| {
                     let pid = pack_to_id.get(&f.source.pack).copied().unwrap_or(0) as usize;
-                    let headings = valid_pack_headings
-                        .get(pid)
-                        .and_then(|opt| opt.as_deref());
+                    let headings = valid_pack_headings.get(pid).and_then(|opt| opt.as_deref());
                     build_scope_record_from_decoded_fact(
                         &decoded_v2_stmts[idx],
                         f.source.span,
@@ -1711,7 +1710,10 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                         if pt.is_katakana {
                             kata_phon_map.entry(pt.skeleton).or_default().push(dense_id);
                         } else {
-                            ascii_phon_map.entry(pt.skeleton).or_default().push(dense_id);
+                            ascii_phon_map
+                                .entry(pt.skeleton)
+                                .or_default()
+                                .push(dense_id);
                         }
                     }
                 }
@@ -1719,13 +1721,16 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
                 for ent in &f.entities {
                     for seq in &ent.alias_token_seqs {
                         if !seq.is_empty() {
-                            bmask |= crate::reasoning::compute_fact_content_bloom40(&tokenizer.decode(seq));
+                            bmask |= crate::reasoning::compute_fact_content_bloom40(
+                                &tokenizer.decode(seq),
+                            );
                         }
                     }
                 }
                 for seq in &f.predicate_token_seqs {
                     if !seq.is_empty() {
-                        bmask |= crate::reasoning::compute_fact_content_bloom40(&tokenizer.decode(seq));
+                        bmask |=
+                            crate::reasoning::compute_fact_content_bloom40(&tokenizer.decode(seq));
                     }
                 }
                 bmask
@@ -2003,7 +2008,11 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
 
     let mut header = BpackHeader {
         magic: if is_v2 { BPACK_MAGIC } else { BPACK_MAGIC_V1 },
-        version: if is_v2 { BPACK_VERSION } else { BPACK_VERSION_V1 },
+        version: if is_v2 {
+            BPACK_VERSION
+        } else {
+            BPACK_VERSION_V1
+        },
         flags: hdr_flags,
         tokenizer_hash: fnv1a(tokenizer.id().as_bytes()),
         num_facts,
@@ -2133,10 +2142,16 @@ impl Bpack {
             let raw_off = read_u64_le(buf, base + 8);
             let raw_len = read_u64_le(buf, base + 16);
             let off = usize::try_from(raw_off).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("section {tag} offset overflow"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("section {tag} offset overflow"),
+                )
             })?;
             let len = usize::try_from(raw_len).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("section {tag} length overflow"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("section {tag} length overflow"),
+                )
             })?;
             if off.checked_add(len).is_none_or(|end| end > buf.len()) {
                 return Err(io::Error::new(
@@ -2583,13 +2598,15 @@ impl Bpack {
             if end < arena.len() {
                 for i in 0..count {
                     let p = start + i * 3;
-                    let w = u32::from_le_bytes([arena[p], arena[p + 1], arena[p + 2], arena[p + 3]]);
+                    let w =
+                        u32::from_le_bytes([arena[p], arena[p + 1], arena[p + 2], arena[p + 3]]);
                     out.push(w & U24_MAX);
                 }
             } else {
                 for i in 0..(count - 1) {
                     let p = start + i * 3;
-                    let w = u32::from_le_bytes([arena[p], arena[p + 1], arena[p + 2], arena[p + 3]]);
+                    let w =
+                        u32::from_le_bytes([arena[p], arena[p + 1], arena[p + 2], arena[p + 3]]);
                     out.push(w & U24_MAX);
                 }
                 let last_p = start + (count - 1) * 3;
@@ -2626,13 +2643,19 @@ impl Bpack {
         }
         let s = usize::try_from(meta.span_start).ok()?;
         let e = usize::try_from(meta.span_start.checked_add(len)?).ok()?;
-        if e > s { Some((s, e)) } else { None }
+        if e > s {
+            Some((s, e))
+        } else {
+            None
+        }
     }
 
     /// Extract the exact verbatim slice from `source_text` using `FactMeta`'s byte span (E4).
     pub fn verbatim_excerpt<'a>(&self, dense_id: u32, source_text: &'a str) -> Option<&'a str> {
         let (s, e) = self.fact_span(dense_id)?;
-        if e <= source_text.len() && source_text.is_char_boundary(s) && source_text.is_char_boundary(e)
+        if e <= source_text.len()
+            && source_text.is_char_boundary(s)
+            && source_text.is_char_boundary(e)
         {
             Some(&source_text[s..e])
         } else {
@@ -2807,9 +2830,7 @@ impl Bpack {
             return 0.0;
         }
         match self.lookup_dict(TAG_TOKEN_DICT, token as u64) {
-            Some(entry) if entry.df > 0 => {
-                (self.header.doc_count as f64 / entry.df as f64).log2()
-            }
+            Some(entry) if entry.df > 0 => (self.header.doc_count as f64 / entry.df as f64).log2(),
             _ => (self.header.doc_count as f64 + 1.0).log2(),
         }
     }
@@ -2887,7 +2908,10 @@ impl Bpack {
         max_hops: usize,
         tombstone: Option<&Tombstone>,
     ) -> Vec<u32> {
-        if seed_hashes.is_empty() || max_hops == 0 || self.section_slice(TAG_RELATION_CSR).len() < 24 {
+        if seed_hashes.is_empty()
+            || max_hops == 0
+            || self.section_slice(TAG_RELATION_CSR).len() < 24
+        {
             return Vec::new();
         }
         let mut visited_entities: std::collections::HashSet<u64> =
@@ -3138,7 +3162,11 @@ impl Bpack {
 
         let mut scores: HashMap<u32, f64> = HashMap::new();
         for ((target_is_ascii, sid), weight) in best_skel_weight {
-            let target = if target_is_ascii { &ascii_sub } else { &kata_sub };
+            let target = if target_is_ascii {
+                &ascii_sub
+            } else {
+                &kata_sub
+            };
             let Some((_, df, post_bytes)) = target.skel_record(sid) else {
                 continue;
             };
@@ -3349,8 +3377,8 @@ impl Bpack {
                 let dead = tombstone.is_some_and(|t| t.is_dead(pivot_doc));
                 if !dead {
                     if let Some(meta) = self.fact_meta_v2(pivot_doc) {
-                        let facet_ok = facet_filter
-                            .is_none_or(|mask| (meta.facet_mask & mask) != 0);
+                        let facet_ok =
+                            facet_filter.is_none_or(|mask| (meta.facet_mask & mask) != 0);
                         if !meta.is_superseded() && facet_ok {
                             stats.docs_scored += 1;
                             let final_score = base_score * kind_weight(meta.kind());
@@ -3512,7 +3540,16 @@ impl<'a> BlockCursor<'a> {
         surprisal: f64,
         separated_skip: bool,
     ) -> Self {
-        Self::new_scaled(data, num_blocks, total_df, global_max, surprisal, 1.0, 0.0, separated_skip)
+        Self::new_scaled(
+            data,
+            num_blocks,
+            total_df,
+            global_max,
+            surprisal,
+            1.0,
+            0.0,
+            separated_skip,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3664,7 +3701,8 @@ impl<'a> BlockCursor<'a> {
             }
             let off = self.block_offset;
             self.cur_block_last = read_u32_le(self.data, off);
-            self.cur_block_max = self.scale_block_max(f32::from_bits(read_u32_le(self.data, off + 4)));
+            self.cur_block_max =
+                self.scale_block_max(f32::from_bits(read_u32_le(self.data, off + 4)));
             let payload_len = read_u16_le(self.data, off + 10) as usize;
             let Some(next) = off
                 .checked_add(12)
@@ -3863,7 +3901,6 @@ impl<'a> BlockCursor<'a> {
     }
 }
 
-
 // ============================================================================
 // Phase 2: Zero-Retokenize K-Way Binary Streaming Merge (`merge_bpacks*`)
 // ============================================================================
@@ -3931,7 +3968,11 @@ impl<'a> ShardDictIter<'a> {
     fn new(pack: &'a Bpack, dict_tag: u32, post_tag: u32) -> Self {
         let dict = pack.section_slice(dict_tag);
         let post = pack.section_slice(post_tag);
-        let stride = if pack.version() >= BPACK_VERSION { 40 } else { 32 };
+        let stride = if pack.version() >= BPACK_VERSION {
+            40
+        } else {
+            32
+        };
         let count = dict.len() / stride;
         Self {
             dict,
@@ -4017,7 +4058,11 @@ impl<'a> ShardDictIter<'a> {
                     let Some(delta) = read_varint(payload, &mut pos) else {
                         break;
                     };
-                    let doc = if i == 0 { delta } else { prev.saturating_add(delta) };
+                    let doc = if i == 0 {
+                        delta
+                    } else {
+                        prev.saturating_add(delta)
+                    };
                     prev = doc;
                     i += 1;
                     if let Some(&new_d) = remap.get(doc as usize) {
@@ -4048,7 +4093,11 @@ impl<'a> ShardDictIter<'a> {
                     let Some(delta) = read_varint(payload, &mut pos) else {
                         break;
                     };
-                    let doc = if i == 0 { delta } else { prev.saturating_add(delta) };
+                    let doc = if i == 0 {
+                        delta
+                    } else {
+                        prev.saturating_add(delta)
+                    };
                     prev = doc;
                     if let Some(&new_d) = remap.get(doc as usize) {
                         if new_d != u32::MAX {
@@ -4190,7 +4239,11 @@ fn remap_phonetic_subtable_into(
             let Some(delta) = read_varint(post_bytes, &mut pos) else {
                 break;
             };
-            let old_d = if idx == 0 { delta } else { prev.saturating_add(delta) };
+            let old_d = if idx == 0 {
+                delta
+            } else {
+                prev.saturating_add(delta)
+            };
             prev = old_d;
             idx += 1;
             if let Some(&new_d) = shard_remap.get(old_d as usize) {
@@ -4416,7 +4469,10 @@ fn merge_bpacks_core(
 
         let new_dense_id = next_new_dense;
         next_new_dense = next_new_dense.checked_add(1).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "merged fact count exceeds u32::MAX")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "merged fact count exceeds u32::MAX",
+            )
         })?;
         remap[winner.shard_idx][winner.dense_id as usize] = new_dense_id;
 
@@ -4439,7 +4495,8 @@ fn merge_bpacks_core(
             let src_off = usize::try_from(wm.block_offset()).unwrap_or(usize::MAX);
             if src_pack.is_u24_arena() && use_u24 {
                 let b_start = src_off.checked_mul(3);
-                let b_end = b_start.and_then(|bs| count.checked_mul(3).and_then(|n| bs.checked_add(n)));
+                let b_end =
+                    b_start.and_then(|bs| count.checked_mul(3).and_then(|n| bs.checked_add(n)));
                 if let (Some(bs), Some(be)) = (b_start, b_end) {
                     if be <= src_arena.len() {
                         token_arena.extend_from_slice(&src_arena[bs..be]);
@@ -4458,7 +4515,8 @@ fn merge_bpacks_core(
                 }
             } else if !src_pack.is_u24_arena() && !use_u24 {
                 let b_start = src_off.checked_mul(4);
-                let b_end = b_start.and_then(|bs| count.checked_mul(4).and_then(|n| bs.checked_add(n)));
+                let b_end =
+                    b_start.and_then(|bs| count.checked_mul(4).and_then(|n| bs.checked_add(n)));
                 if let (Some(bs), Some(be)) = (b_start, b_end) {
                     if be <= src_arena.len() {
                         token_arena.extend_from_slice(&src_arena[bs..be]);
@@ -4529,9 +4587,15 @@ fn merge_bpacks_core(
                         let decoded = dec(&tok_scratch);
                         for pt in crate::reasoning::extract_phonetic_tokens(&decoded) {
                             if pt.is_katakana {
-                                v1_kata_phon.entry(pt.skeleton).or_default().push(new_dense_id);
+                                v1_kata_phon
+                                    .entry(pt.skeleton)
+                                    .or_default()
+                                    .push(new_dense_id);
                             } else {
-                                v1_ascii_phon.entry(pt.skeleton).or_default().push(new_dense_id);
+                                v1_ascii_phon
+                                    .entry(pt.skeleton)
+                                    .or_default()
+                                    .push(new_dense_id);
                             }
                         }
                     }
@@ -4549,9 +4613,15 @@ fn merge_bpacks_core(
                 if needs_phonetic {
                     for pt in crate::reasoning::extract_phonetic_tokens(&decoded) {
                         if pt.is_katakana {
-                            v1_kata_phon.entry(pt.skeleton).or_default().push(new_dense_id);
+                            v1_kata_phon
+                                .entry(pt.skeleton)
+                                .or_default()
+                                .push(new_dense_id);
                         } else {
-                            v1_ascii_phon.entry(pt.skeleton).or_default().push(new_dense_id);
+                            v1_ascii_phon
+                                .entry(pt.skeleton)
+                                .or_default()
+                                .push(new_dense_id);
                         }
                     }
                 }
@@ -4662,7 +4732,15 @@ fn merge_bpacks_core(
             }
         }
     }
-    rel_edges.sort_unstable_by_key(|e| (e.src_entity_hash, e.direction, e.fact_dense_id, e.dst_entity_hash, e.rel_kind));
+    rel_edges.sort_unstable_by_key(|e| {
+        (
+            e.src_entity_hash,
+            e.direction,
+            e.fact_dense_id,
+            e.dst_entity_hash,
+            e.rel_kind,
+        )
+    });
     rel_edges.dedup();
     let mut rel_csr = Vec::with_capacity(rel_edges.len() * 24);
     for e in &rel_edges {
@@ -4980,8 +5058,7 @@ pub fn search_multi_shard_block_max_wand(
     global_doc_count = global_doc_count.max(1);
 
     let mut global_df = vec![0u64; uniq.len()];
-    let mut shard_entries: Vec<Vec<(usize, PostingDictEntryV2)>> =
-        Vec::with_capacity(shards.len());
+    let mut shard_entries: Vec<Vec<(usize, PostingDictEntryV2)>> = Vec::with_capacity(shards.len());
 
     for (s_idx, &(pack, _)) in shards.iter().enumerate() {
         let live = shard_live_docs[s_idx];
@@ -5166,8 +5243,8 @@ pub fn search_multi_shard_block_max_wand(
                     let fid = meta.fact_id_hash;
                     if seen_fact_ids.insert(fid) {
                         let dead = tombstone.is_some_and(|t| t.is_dead(pivot_doc));
-                        let facet_ok = facet_filter
-                            .is_none_or(|mask| (meta.facet_mask & mask) != 0);
+                        let facet_ok =
+                            facet_filter.is_none_or(|mask| (meta.facet_mask & mask) != 0);
                         if !dead
                             && !meta.is_superseded()
                             && facet_ok
@@ -5660,7 +5737,10 @@ mod u3_tests {
         assert!(!hits.is_empty());
         let promoted = pack.pack_with_verbatim_promotion(&tok, &hits, 200, Some(&bsrc), 1);
         let text = tok.decode(&promoted);
-        assert!(text.contains("14.82 MPa"), "verbatim excerpt should be promoted, got: {text}");
+        assert!(
+            text.contains("14.82 MPa"),
+            "verbatim excerpt should be promoted, got: {text}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5701,7 +5781,10 @@ mod u3_tests {
                 break;
             }
         }
-        assert!(found, "TAG_SPAN_SCOPE must be emitted in v2 compile_to_bytes");
+        assert!(
+            found,
+            "TAG_SPAN_SCOPE must be emitted in v2 compile_to_bytes"
+        );
         let hdr_crc = compute_v2_header_checksum(&bytes, dir_end);
         let pay_crc = compute_v2_payload_checksum(&bytes, dir_end);
         bytes[48..56].copy_from_slice(&hdr_crc.to_le_bytes());
@@ -5751,7 +5834,9 @@ mod u3_tests {
 
         let empty_path = dir.join("empty.bpack");
         std::fs::write(&empty_path, b"").unwrap();
-        let err = mmap_readonly(&empty_path).err().expect("empty file must fail");
+        let err = mmap_readonly(&empty_path)
+            .err()
+            .expect("empty file must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let valid_path = dir.join("valid.bpack");

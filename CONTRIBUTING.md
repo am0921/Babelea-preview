@@ -23,19 +23,21 @@ Babelea is intentionally lightweight and deterministic:
 Before opening a pull request, please verify all checks pass locally:
 
 ```bash
-# 1. Full Rust test suite (lib, bin, integration tests)
-cargo test --all-targets
-
-# 2. Clippy with warnings denied
-cargo clippy --all-targets -- -D warnings
-
-# 3. Rustdoc with warnings denied
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-
-# 4. Hermes Python integration checks
-cargo build --bin babelea
-BABELEA_BIN=./target/debug/babelea python3 -m unittest discover -s tests -p "test_*.py" -v
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+cargo test --locked --release --all-targets
+cargo test --locked --test pbt_core --test pbt_research
+cargo build --locked --release --bin babelea
+python3 -m py_compile integrations/hermes/__init__.py integrations/hermes/cli.py
+BABELEA_BIN="$PWD/target/release/babelea" python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
+
+CI also runs `cargo check --locked --all-targets` on Rust 1.85. Only `ci-gate` needs to be required for branch protection or the merge queue. A documentation-only change still runs the dependency guard and reports this check.
+
+### Releases
+
+A manual Release workflow run builds archives and `SHA256SUMS.txt` without publishing. Pushing a tag matching the package version (for example, `v0.2.0` for `0.2.0`) also publishes the Linux x86-64, macOS arm64 and Windows x86-64 archives. The release job rejects version mismatches before compilation.
 
 ### Pull Requests
 

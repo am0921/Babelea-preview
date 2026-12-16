@@ -223,12 +223,17 @@ fn anchor_retention_keeps_named_band_the_floor_dropped() {
         "checksum_fn(data, rounds, seed) computes the checksum of a list of byte values"
             .to_string(),
     );
-    facts.push(
-        "delta_fn(left, right, pivot) merge interleaves the list elements"
-            .to_string(),
-    );
+    facts.push("delta_fn(left, right, pivot) merge interleaves the list elements".to_string());
     for fact in &facts {
-        let ids = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, fact, "test", 0);
+        let ids = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            fact,
+            "test",
+            0,
+        );
         if fact.contains("delta_fn") {
             delta = Some(ids[0]);
         }
@@ -251,9 +256,7 @@ fn anchor_retention_keeps_named_band_the_floor_dropped() {
             "state = gamma_fn(state, v) checksum_fn(data, rounds, seed) lane north".to_string(),
         ],
         spec_texts: vec!["quorvex.delta_fn".to_string()],
-        next_task: Some(
-            "remove duplicate items then return the checksum of the list".to_string(),
-        ),
+        next_task: Some("remove duplicate items then return the checksum of the list".to_string()),
         checkpoint: Checkpoint::StageBoundary,
     };
     let cfg = PackConfig {
@@ -312,7 +315,15 @@ fn shape_retention_keeps_return_shape_fact_the_band_missed() {
         "seal_fn returns a pair of the sealed byte list and an integer tag together with additional descriptive material about household objects seasonal weather patterns garden tools kitchen utensils and ordinary daily routines".to_string(),
     );
     for fact in &facts {
-        let ids = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, fact, "test", 0);
+        let ids = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            fact,
+            "test",
+            0,
+        );
         if fact.contains("returns a pair") {
             pair = Some(ids[0]);
         }

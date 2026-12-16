@@ -58,10 +58,7 @@ fn contains_bracketed_iso_date(s: &str) -> bool {
         return false;
     }
     for i in 0..=bytes.len() - 12 {
-        if bytes[i] == b'['
-            && bytes[i + 11] == b']'
-            && parse_iso_day(&s[i + 1..i + 11]).is_some()
-        {
+        if bytes[i] == b'[' && bytes[i + 11] == b']' && parse_iso_day(&s[i + 1..i + 11]).is_some() {
             return true;
         }
     }
@@ -277,7 +274,10 @@ mod tests {
 
     #[test]
     fn short_and_special_numbers_untouched() {
-        assert_eq!(normalize_text("in 2026 there were 999", 0), "in 2026 there were 999");
+        assert_eq!(
+            normalize_text("in 2026 there were 999", 0),
+            "in 2026 there were 999"
+        );
         assert_eq!(normalize_text("pi is 3.14159", 0), "pi is 3.14159");
         assert_eq!(normalize_text("id abc12345 end", 0), "id abc12345 end");
     }
@@ -304,10 +304,7 @@ mod tests {
             normalize_text("期限は明日です", base),
             "期限は2026, Dec 10です"
         );
-        assert_eq!(
-            normalize_text("met yesterday", base),
-            "met 2026, Dec 8"
-        );
+        assert_eq!(normalize_text("met yesterday", base), "met 2026, Dec 8");
     }
 
     #[test]

@@ -23,8 +23,10 @@
 use crate::fact::{Day, TokenId};
 use crate::normalize::normalize_text;
 use crate::resolve::civil_from_days;
-use crate::text_norm::{bm25_term_score, char_trigrams, is_stopword, light_stem, submodular_marginal_gain};
 pub use crate::text_norm::content_stems;
+use crate::text_norm::{
+    bm25_term_score, char_trigrams, is_stopword, light_stem, submodular_marginal_gain,
+};
 use crate::tokenizer::Tokenizer;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -162,7 +164,12 @@ impl MemoryIndex {
     /// Read `(day, session_id, turn_id, norm_text)` for live turn `idx`.
     pub fn turn_view(&self, idx: usize) -> Option<(Day, &str, &str, &str)> {
         let t = self.turns.get(idx)?;
-        Some((t.day, t.session_id.as_str(), t.turn_id.as_str(), t.norm_text.as_str()))
+        Some((
+            t.day,
+            t.session_id.as_str(),
+            t.turn_id.as_str(),
+            t.norm_text.as_str(),
+        ))
     }
 
     /// Registers an optional caller-provided alias / domain-lexicon entry
@@ -170,10 +177,7 @@ impl MemoryIndex {
     /// Both `term` and `expansions` are normalized with the index stemmer.
     pub fn add_alias(&mut self, term: &str, expansions: &[&str]) {
         let keys = content_stems(term);
-        let exp_stems: Vec<String> = expansions
-            .iter()
-            .flat_map(|e| content_stems(e))
-            .collect();
+        let exp_stems: Vec<String> = expansions.iter().flat_map(|e| content_stems(e)).collect();
         if exp_stems.is_empty() {
             return;
         }
@@ -203,10 +207,7 @@ impl MemoryIndex {
     }
 
     /// Batch-registers optional caller-provided alias / domain-lexicon entries.
-    pub fn add_aliases<'a>(
-        &mut self,
-        entries: impl IntoIterator<Item = (&'a str, &'a [&'a str])>,
-    ) {
+    pub fn add_aliases<'a>(&mut self, entries: impl IntoIterator<Item = (&'a str, &'a [&'a str])>) {
         for (term, exps) in entries {
             self.add_alias(term, exps);
         }
@@ -389,8 +390,7 @@ impl MemoryIndex {
         // matching both single-stem speakers and multi-stem Japanese / multi-word English speakers.
         let (target_speakers, target_speaker_terms) =
             match_target_speakers(&self.speaker_stems, &q_seen);
-        let single_named_speaker =
-            target_speakers.len() == 1 && self.speaker_stems.len() >= 2;
+        let single_named_speaker = target_speakers.len() == 1 && self.speaker_stems.len() >= 2;
 
         // Detect user/assistant role preference in assistant-dialog logs:
         // either explicit "user:"/"assistant:" prefixes OR asymmetric even/odd turn length
@@ -451,7 +451,9 @@ impl MemoryIndex {
 
         let q_bigrams: Vec<(String, String)> = raw_q_stems
             .windows(2)
-            .filter(|w| !target_speaker_terms.contains(&w[0]) && !target_speaker_terms.contains(&w[1]))
+            .filter(|w| {
+                !target_speaker_terms.contains(&w[0]) && !target_speaker_terms.contains(&w[1])
+            })
             .map(|w| (w[0].clone(), w[1].clone()))
             .collect();
         let is_temp_q = is_temporal_query(query);
@@ -539,13 +541,19 @@ impl MemoryIndex {
                         let dl = self.turns[ti].stem_len;
                         let mut fsc = bm25_term_score(tf, dl, avgdl, idf, k1, b);
                         if single_named_speaker
-                            && self.turns[ti].speaker_stem.as_ref().map(|x| target_speakers.contains(x)).unwrap_or(false) {
-                                fsc *= 1.35;
-                            }
+                            && self.turns[ti]
+                                .speaker_stem
+                                .as_ref()
+                                .map(|x| target_speakers.contains(x))
+                                .unwrap_or(false)
+                        {
+                            fsc *= 1.35;
+                        }
                         (ti, fsc)
                     })
                     .collect();
-                facet_hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                facet_hits
+                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                 for (rank, &(ti, _)) in facet_hits.iter().take(24).enumerate() {
                     rrf_sc[ti] += (idf.min(5.0) * 1.6) / (12.0 + (rank as f64));
                 }
@@ -568,7 +576,11 @@ impl MemoryIndex {
                     .as_ref()
                     .map(|x| target_speakers.contains(x))
                     .unwrap_or(false);
-                if is_target { 1.35 } else { 0.85 }
+                if is_target {
+                    1.35
+                } else {
+                    0.85
+                }
             } else if is_user_assistant_log {
                 let is_user_turn = if explicit_ua {
                     self.turns[ti].speaker.as_deref() == Some("user")
@@ -576,7 +588,11 @@ impl MemoryIndex {
                     self.turns[ti].pos_in_session % 2 == 0
                 };
                 if is_user_turn {
-                    if first_person && !asks_assistant { 1.60 } else { 1.0 }
+                    if first_person && !asks_assistant {
+                        1.60
+                    } else {
+                        1.0
+                    }
                 } else if asks_assistant {
                     1.20
                 } else if first_person {
@@ -665,7 +681,10 @@ impl MemoryIndex {
                     let dl = self.turns[ti].stem_len;
                     let len_norm = (avgdl / dl.max(avgdl)).sqrt();
                     concept_sc[ti] += (*weight) * idf * len_norm;
-                    matched_per_turn.entry(ti).or_default().push(primary_count + ci);
+                    matched_per_turn
+                        .entry(ti)
+                        .or_default()
+                        .push(primary_count + ci);
                 }
             }
         }
@@ -765,7 +784,10 @@ impl MemoryIndex {
         // Cross-speaker shared rare-stem resonance when query names 2 speakers
         // and has sparse non-speaker lexical anchors (template- and language-neutral).
         let mut shared_sc = vec![0.0f64; n_turns];
-        let non_speaker_q = q_stems.iter().filter(|st| !target_speaker_terms.contains(*st)).count();
+        let non_speaker_q = q_stems
+            .iter()
+            .filter(|st| !target_speaker_terms.contains(*st))
+            .count();
         if target_speakers.len() == 2 {
             let strong_hits = base_sc.iter().filter(|&&v| v >= 2.5).count();
             if non_speaker_q <= 3 || strong_hits < 4 {
@@ -776,16 +798,24 @@ impl MemoryIndex {
                 for t in &self.turns {
                     if let Some(ref ss) = t.speaker_stem {
                         if ss == sp_a {
-                            for k in t.stem_tf.keys() { stems_a.insert(k.as_str()); }
+                            for k in t.stem_tf.keys() {
+                                stems_a.insert(k.as_str());
+                            }
                         } else if ss == sp_b {
-                            for k in t.stem_tf.keys() { stems_b.insert(k.as_str()); }
+                            for k in t.stem_tf.keys() {
+                                stems_b.insert(k.as_str());
+                            }
                         }
                     }
                 }
                 for st in stems_a.intersection(&stems_b) {
-                    if target_speaker_terms.contains(*st) { continue; }
+                    if target_speaker_terms.contains(*st) {
+                        continue;
+                    }
                     let df_v = *self.df.get(*st).unwrap_or(&999);
-                    if df_v < 2 || df_v > max_prf_df { continue; }
+                    if df_v < 2 || df_v > max_prf_df {
+                        continue;
+                    }
                     let idf = ((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln();
                     if let Some(dlist) = self.postings.get(*st) {
                         for &ti in dlist {
@@ -811,15 +841,23 @@ impl MemoryIndex {
                         .iter()
                         .map(|&ti| (ti, base_sc[ti] * role_prior(ti)))
                         .collect();
-                    st_turns.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    st_turns
+                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                     for &(ti, tsc) in st_turns.iter().take(3) {
-                        if tsc <= 0.25 { continue; }
+                        if tsc <= 0.25 {
+                            continue;
+                        }
                         let seed_len_norm = (avgdl / self.turns[ti].stem_len.max(avgdl)).sqrt();
                         for st in self.turns[ti].stem_tf.keys() {
-                            if q_seen.contains(st) || target_speaker_terms.contains(st) { continue; }
+                            if q_seen.contains(st) || target_speaker_terms.contains(st) {
+                                continue;
+                            }
                             let df_v = *self.df.get(st).unwrap_or(&999);
-                            if df_v < 2 || df_v > max_rare_df { continue; }
-                            let idf = ((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln();
+                            if df_v < 2 || df_v > max_rare_df {
+                                continue;
+                            }
+                            let idf =
+                                ((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln();
                             let entry = chain_stems.entry(st.as_str()).or_insert(0.0);
                             *entry = entry.max(seed_len_norm * idf / (df_v as f64).sqrt());
                         }
@@ -836,7 +874,9 @@ impl MemoryIndex {
                 }
             }
             for v in &mut sess_chain_sc {
-                if *v > 1.8 { *v = 1.8; }
+                if *v > 1.8 {
+                    *v = 1.8;
+                }
             }
         }
 
@@ -863,7 +903,9 @@ impl MemoryIndex {
                         .filter_map(|st| {
                             let df_v = *self.df.get(st).unwrap_or(&0);
                             if df_v >= 2 && df_v <= max_prf_df {
-                                Some(((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln())
+                                Some(
+                                    ((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln(),
+                                )
                             } else {
                                 None
                             }
@@ -911,7 +953,8 @@ impl MemoryIndex {
                 if sc > 0.05 {
                     sc += cfg.session_weight * ss;
                 } else if ss > 0.0 {
-                    sc += (if is_user_assistant_log { 1.0 } else { 0.30 }) * cfg.session_weight * ss;
+                    sc +=
+                        (if is_user_assistant_log { 1.0 } else { 0.30 }) * cfg.session_weight * ss;
                 }
             }
             if shared_sc[ti] > 0.0 {
@@ -1055,7 +1098,9 @@ impl MemoryIndex {
 
                 let cov = matched_per_turn
                     .get(&ti)
-                    .map(|mq| submodular_marginal_gain(&term_idfs, mq, &covered, cfg.coverage_gamma))
+                    .map(|mq| {
+                        submodular_marginal_gain(&term_idfs, mq, &covered, cfg.coverage_gamma)
+                    })
                     .unwrap_or(0.0);
                 let val = sc + cfg.coverage_weight * cov;
                 if val > best_val {
@@ -1530,7 +1575,6 @@ fn has_temporal_cue(text: &str) -> bool {
         || text.contains("May ")
 }
 
-
 // ============================================================================
 // U1 & Phase 4: True `mmap` .bmem v3 Persistence (with v2 Read Compatibility),
 //               64-Kbit Shard Bloom, Zero-Re-Stem K-Way Binary Merge &
@@ -1700,9 +1744,8 @@ fn get_str<'a>(buf: &'a [u8], pos: &mut usize) -> std::io::Result<&'a str> {
     }
     let slice = &buf[*pos..end];
     *pos = end;
-    std::str::from_utf8(slice).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 in .bmem")
-    })
+    std::str::from_utf8(slice)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8 in .bmem"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1784,7 +1827,11 @@ impl TurnMetaV3 {
     }
 }
 
-fn encode_phonetic_sub_map(map: &HashMap<String, Vec<usize>>, bloom: &mut [u8; BMEM_SHARD_BLOOM_BYTES], tag: u8) -> Vec<u8> {
+fn encode_phonetic_sub_map(
+    map: &HashMap<String, Vec<usize>>,
+    bloom: &mut [u8; BMEM_SHARD_BLOOM_BYTES],
+    tag: u8,
+) -> Vec<u8> {
     let mut keys: Vec<&String> = map.keys().filter(|k| k.len() >= 2).collect();
     keys.sort();
     let mut out = Vec::new();
@@ -1883,8 +1930,8 @@ impl MemoryIndex {
         let cached_enc = |turn: &MemoryTurn| -> Vec<TokenId> {
             turn.tokens_cache.get().cloned().unwrap_or_default()
         };
-        let all_cached = !self.turns.is_empty()
-            && self.turns.iter().all(|t| t.tokens_cache.get().is_some());
+        let all_cached =
+            !self.turns.is_empty() && self.turns.iter().all(|t| t.tokens_cache.get().is_some());
         if all_cached {
             self.encode_bmem_v3(Some(&cached_enc))
         } else {
@@ -2187,7 +2234,10 @@ impl MemoryIndex {
 
         let mut pos = 0usize;
         let num_turns = usize::try_from(get_varint(payload, &mut pos)?).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "turn count overflow in .bmem")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "turn count overflow in .bmem",
+            )
         })?;
         let mut idx = MemoryIndex::new();
         for _ in 0..num_turns {
@@ -2218,7 +2268,10 @@ impl MemoryIndex {
 
         // Skip postings section (rebuilt identically by add_turn) and read lexicon
         let num_stems = usize::try_from(get_varint(payload, &mut pos)?).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "stem count overflow in .bmem")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stem count overflow in .bmem",
+            )
         })?;
         for _ in 0..num_stems {
             let _stem = get_str(payload, &mut pos)?;
@@ -2234,7 +2287,10 @@ impl MemoryIndex {
             }
         }
         let num_aliases = usize::try_from(get_varint(payload, &mut pos)?).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "alias count overflow in .bmem")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "alias count overflow in .bmem",
+            )
         })?;
         for _ in 0..num_aliases {
             let k = get_str(payload, &mut pos)?;
@@ -2353,13 +2409,22 @@ impl MappedMemoryPack {
             let raw_off = u64::from_le_bytes(slice[dbase..dbase + 8].try_into().unwrap());
             let raw_len = u64::from_le_bytes(slice[dbase + 8..dbase + 16].try_into().unwrap());
             let off = usize::try_from(raw_off).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow in .bmem v3 section offset")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "overflow in .bmem v3 section offset",
+                )
             })?;
             let len = usize::try_from(raw_len).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow in .bmem v3 section length")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "overflow in .bmem v3 section length",
+                )
             })?;
             let end = off.checked_add(len).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow in .bmem v3 section bounds")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "overflow in .bmem v3 section bounds",
+                )
             })?;
             if off < BMEM_V3_DIR_END || end > slice.len() {
                 return Err(std::io::Error::new(
@@ -2371,7 +2436,10 @@ impl MappedMemoryPack {
         }
 
         let expected_meta_bytes = num_turns.checked_mul(BMEM_TURN_META_BYTES).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow in .bmem v3 turn_meta length")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "overflow in .bmem v3 turn_meta length",
+            )
         })?;
         if sections[SEC_MEM_TURN_META].1 != expected_meta_bytes {
             return Err(std::io::Error::new(
@@ -2380,7 +2448,10 @@ impl MappedMemoryPack {
             ));
         }
         let expected_dir_bytes = num_stems.checked_mul(8).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow in .bmem v3 stem_dir length")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "overflow in .bmem v3 stem_dir length",
+            )
         })?;
         if sections[SEC_MEM_STEM_DIR].1 != expected_dir_bytes {
             return Err(std::io::Error::new(
@@ -2533,7 +2604,10 @@ impl MappedMemoryPack {
                 std::collections::BTreeSet::new();
             let mut pos = BMEM_V2_HEADER_LEN;
             let n = usize::try_from(get_varint(bytes, &mut pos)?).map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "turn count overflow in .bmem")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "turn count overflow in .bmem",
+                )
             })?;
             if n != num_turns {
                 return Err(std::io::Error::new(
@@ -2578,21 +2652,21 @@ impl MappedMemoryPack {
             let mut lexicon_cache: Vec<(String, Vec<String>)> = Vec::new();
             if pos < stem_dir_offset {
                 let pre_dir = &bytes[..stem_dir_offset];
-                let n_stems_sec = usize::try_from(get_varint(pre_dir, &mut pos)?).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "stem count overflow in .bmem",
-                    )
-                })?;
+                let n_stems_sec =
+                    usize::try_from(get_varint(pre_dir, &mut pos)?).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "stem count overflow in .bmem",
+                        )
+                    })?;
                 for _ in 0..n_stems_sec {
                     let _stem = get_str(pre_dir, &mut pos)?;
-                    let count =
-                        usize::try_from(get_varint(pre_dir, &mut pos)?).map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "posting count overflow in .bmem",
-                            )
-                        })?;
+                    let count = usize::try_from(get_varint(pre_dir, &mut pos)?).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "posting count overflow in .bmem",
+                        )
+                    })?;
                     for _ in 0..count {
                         let _delta = get_varint(pre_dir, &mut pos)?;
                         let _tf = get_varint(pre_dir, &mut pos)?;
@@ -2744,7 +2818,9 @@ impl MappedMemoryPack {
             return true;
         }
         let bloom = self.section_slice(SEC_MEM_SHARD_BLOOM);
-        stems.iter().any(|s| mem_bloom_contains(bloom, 1, s.as_bytes()))
+        stems
+            .iter()
+            .any(|s| mem_bloom_contains(bloom, 1, s.as_bytes()))
     }
 
     /// O(|Q_phon|) 64-Kbit Shard Bloom check for opposite-script phonetic skeletons.
@@ -2834,22 +2910,30 @@ impl MappedMemoryPack {
                     if let Ok(off) = usize::try_from(meta.tok_off) {
                         if self.is_u24_token_arena() {
                             if let Some(byte_start) = off.checked_mul(3) {
-                                if let Some(byte_end) = count.checked_mul(3).and_then(|n| byte_start.checked_add(n)) {
+                                if let Some(byte_end) =
+                                    count.checked_mul(3).and_then(|n| byte_start.checked_add(n))
+                                {
                                     if let Some(sl) = arena.get(byte_start..byte_end) {
                                         let mut out = Vec::with_capacity(count);
                                         for chunk in sl.chunks_exact(3) {
-                                            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]));
+                                            out.push(u32::from_le_bytes([
+                                                chunk[0], chunk[1], chunk[2], 0,
+                                            ]));
                                         }
                                         return out;
                                     }
                                 }
                             }
                         } else if let Some(byte_start) = off.checked_mul(4) {
-                            if let Some(byte_end) = count.checked_mul(4).and_then(|n| byte_start.checked_add(n)) {
+                            if let Some(byte_end) =
+                                count.checked_mul(4).and_then(|n| byte_start.checked_add(n))
+                            {
                                 if let Some(sl) = arena.get(byte_start..byte_end) {
                                     let mut out = Vec::with_capacity(count);
                                     for chunk in sl.chunks_exact(4) {
-                                        out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                                        out.push(u32::from_le_bytes([
+                                            chunk[0], chunk[1], chunk[2], chunk[3],
+                                        ]));
                                     }
                                     return out;
                                 }
@@ -3026,10 +3110,12 @@ impl MappedMemoryPack {
         if psec.len() < 16 {
             return;
         }
-        let Ok(kata_len) = usize::try_from(u64::from_le_bytes(psec[0..8].try_into().unwrap())) else {
+        let Ok(kata_len) = usize::try_from(u64::from_le_bytes(psec[0..8].try_into().unwrap()))
+        else {
             return;
         };
-        let Ok(ascii_len) = usize::try_from(u64::from_le_bytes(psec[8..16].try_into().unwrap())) else {
+        let Ok(ascii_len) = usize::try_from(u64::from_le_bytes(psec[8..16].try_into().unwrap()))
+        else {
             return;
         };
         let Some(kata_end) = 16usize.checked_add(kata_len) else {
@@ -3171,10 +3257,8 @@ pub fn merge_bmem_shards<T: Tokenizer>(
     }
 
     // Pure `.bmem` v3 binary merge: zero re-stemming, zero `normalize_text`, zero BPE re-tokenization!
-    let mut keep_masks: Vec<Vec<bool>> = shards
-        .iter()
-        .map(|s| vec![false; s.num_turns()])
-        .collect();
+    let mut keep_masks: Vec<Vec<bool>> =
+        shards.iter().map(|s| vec![false; s.num_turns()]).collect();
     let mut seen_keys: HashSet<(String, String)> = HashSet::new();
     for (s_idx, sh) in shards.iter().enumerate().rev() {
         for ti in (0..sh.num_turns()).rev() {
@@ -3228,13 +3312,11 @@ pub fn merge_bmem_shards<T: Tokenizer>(
             let Some((_, sid, _tid, txt)) = sh.turn_view(ti) else {
                 continue;
             };
-            let s_ord = *session_ord_map
-                .entry(sid.to_string())
-                .or_insert_with(|| {
-                    let o = next_sess_ord;
-                    next_sess_ord = next_sess_ord.saturating_add(1);
-                    o
-                });
+            let s_ord = *session_ord_map.entry(sid.to_string()).or_insert_with(|| {
+                let o = next_sess_ord;
+                next_sess_ord = next_sess_ord.saturating_add(1);
+                o
+            });
 
             // Copy sid + tid bytes verbatim from src_pool
             let new_sid_off = u32::try_from(string_pool.len()).map_err(|_| {
@@ -3506,11 +3588,7 @@ pub fn merge_bmem_shards<T: Tokenizer>(
     let mut merged_list: Vec<(u32, u64)> = Vec::new();
 
     while !cursors.is_empty() {
-        let min_stem: &str = cursors
-            .iter()
-            .map(|(_, c)| c.cur_stem)
-            .min()
-            .unwrap();
+        let min_stem: &str = cursors.iter().map(|(_, c)| c.cur_stem).min().unwrap();
         let target_stem = min_stem.to_string();
         merged_list.clear();
 
@@ -3524,7 +3602,9 @@ pub fn merge_bmem_shards<T: Tokenizer>(
                 if let Ok(df) = get_varint(post, &mut pos) {
                     let mut doc = 0usize;
                     for _ in 0..df {
-                        let (Ok(delta), Ok(tf)) = (get_varint(post, &mut pos), get_varint(post, &mut pos)) else {
+                        let (Ok(delta), Ok(tf)) =
+                            (get_varint(post, &mut pos), get_varint(post, &mut pos))
+                        else {
                             break;
                         };
                         doc = doc.saturating_add(delta as usize);
@@ -3582,7 +3662,10 @@ pub fn merge_bmem_shards<T: Tokenizer>(
             continue;
         }
         let remap = &turn_remaps[s_idx];
-        for (is_kata, sub) in [(true, &psec[16..16 + klen]), (false, &psec[16 + klen..16 + klen + alen])] {
+        for (is_kata, sub) in [
+            (true, &psec[16..16 + klen]),
+            (false, &psec[16 + klen..16 + klen + alen]),
+        ] {
             let mut pos = 0usize;
             let Ok(ns) = get_varint(sub, &mut pos) else {
                 continue;
@@ -3813,7 +3896,11 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
     let mut term_seen: HashSet<String> = HashSet::new();
 
     for st in &q_stems {
-        let w = if target_speaker_terms.contains(st) { 0.20 } else { 1.0 };
+        let w = if target_speaker_terms.contains(st) {
+            0.20
+        } else {
+            1.0
+        };
         primary_terms.push((st.clone(), w));
         term_seen.insert(st.clone());
 
@@ -3846,8 +3933,8 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
     }
 
     let n_docs = total_turns as f64;
-    let total_stem_len: f64 = shards.iter().map(|s| s.total_stem_len()).sum::<f64>()
-        + live.total_stem_len_value();
+    let total_stem_len: f64 =
+        shards.iter().map(|s| s.total_stem_len()).sum::<f64>() + live.total_stem_len_value();
     let avgdl = (total_stem_len / n_docs).max(1.0);
     let k1 = 1.2;
     let b = 0.5;
@@ -3922,7 +4009,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         } else {
             shards[tref.shard_ord as usize]
                 .turn_meta_v3(tref.turn_idx as usize)
-                .is_some_and(|m| m.speaker_hash32 != 0 && target_speaker_hashes.contains(&m.speaker_hash32))
+                .is_some_and(|m| {
+                    m.speaker_hash32 != 0 && target_speaker_hashes.contains(&m.speaker_hash32)
+                })
         }
     };
 
@@ -4025,7 +4114,10 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                 let dl = turn_dl(tref);
                 let len_norm = (avgdl / dl.max(avgdl)).sqrt();
                 *concept_sc.entry(tref).or_insert(0.0) += (*weight) * idf * len_norm;
-                matched_per_turn.entry(tref).or_default().push(primary_count + ci);
+                matched_per_turn
+                    .entry(tref)
+                    .or_default()
+                    .push(primary_count + ci);
             });
         }
         if let Some(dlist) = live.postings.get(st) {
@@ -4037,7 +4129,10 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                 let dl = live.turns[ti].stem_len;
                 let len_norm = (avgdl / dl.max(avgdl)).sqrt();
                 *concept_sc.entry(tref).or_insert(0.0) += (*weight) * idf * len_norm;
-                matched_per_turn.entry(tref).or_default().push(primary_count + ci);
+                matched_per_turn
+                    .entry(tref)
+                    .or_default()
+                    .push(primary_count + ci);
             }
         }
     }
@@ -4144,8 +4239,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         }
     };
 
-    let base_keys: Vec<(MultiTurnRef, f64)> =
-        base_sc.iter().map(|(&k, &v)| (k, v)).collect();
+    let base_keys: Vec<(MultiTurnRef, f64)> = base_sc.iter().map(|(&k, &v)| (k, v)).collect();
     let mut candidate_set: HashSet<MultiTurnRef> = base_keys.iter().map(|(k, _)| *k).collect();
     let mut sess_hits: HashMap<String, Vec<f64>> = HashMap::new();
 
@@ -4235,50 +4329,52 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
 
     for tref in candidate_set {
         let mut sc = base_sc.get(&tref).copied().unwrap_or(0.0);
-        let Some((day, sid_str, _tid_str, norm_txt, has_temp, is_user_t, is_asst_t)) = (if tref.shard_ord == live_ord {
-            live.turns.get(tref.turn_idx as usize).map(|t| {
-                let iu = if any_explicit_ua {
-                    t.speaker.as_deref() == Some("user")
-                } else {
-                    t.pos_in_session % 2 == 0
-                };
-                let ia = if any_explicit_ua {
-                    t.speaker.as_deref() == Some("assistant")
-                } else {
-                    t.pos_in_session % 2 == 1
-                };
-                (
-                    t.day,
-                    t.session_id.as_str(),
-                    t.turn_id.as_str(),
-                    t.norm_text.as_str(),
-                    t.has_temporal_cue,
-                    iu,
-                    ia,
-                )
-            })
-        } else {
-            let sh = shards[tref.shard_ord as usize];
-            let ti = tref.turn_idx as usize;
-            sh.turn_view(ti).map(|(d, sid, tid, txt)| {
-                let (ht, iu, ia) = if let Some(m) = sh.turn_meta_v3(ti) {
-                    let u = if any_explicit_ua {
-                        m.is_user_speaker()
+        let Some((day, sid_str, _tid_str, norm_txt, has_temp, is_user_t, is_asst_t)) =
+            (if tref.shard_ord == live_ord {
+                live.turns.get(tref.turn_idx as usize).map(|t| {
+                    let iu = if any_explicit_ua {
+                        t.speaker.as_deref() == Some("user")
                     } else {
-                        m.pos_in_session % 2 == 0
+                        t.pos_in_session % 2 == 0
                     };
-                    let a = if any_explicit_ua {
-                        m.is_assistant_speaker()
+                    let ia = if any_explicit_ua {
+                        t.speaker.as_deref() == Some("assistant")
                     } else {
-                        m.pos_in_session % 2 == 1
+                        t.pos_in_session % 2 == 1
                     };
-                    (m.has_temporal_cue(), u, a)
-                } else {
-                    (has_temporal_cue(txt), ti % 2 == 0, ti % 2 == 1)
-                };
-                (d, sid, tid, txt, ht, iu, ia)
+                    (
+                        t.day,
+                        t.session_id.as_str(),
+                        t.turn_id.as_str(),
+                        t.norm_text.as_str(),
+                        t.has_temporal_cue,
+                        iu,
+                        ia,
+                    )
+                })
+            } else {
+                let sh = shards[tref.shard_ord as usize];
+                let ti = tref.turn_idx as usize;
+                sh.turn_view(ti).map(|(d, sid, tid, txt)| {
+                    let (ht, iu, ia) = if let Some(m) = sh.turn_meta_v3(ti) {
+                        let u = if any_explicit_ua {
+                            m.is_user_speaker()
+                        } else {
+                            m.pos_in_session % 2 == 0
+                        };
+                        let a = if any_explicit_ua {
+                            m.is_assistant_speaker()
+                        } else {
+                            m.pos_in_session % 2 == 1
+                        };
+                        (m.has_temporal_cue(), u, a)
+                    } else {
+                        (has_temporal_cue(txt), ti % 2 == 0, ti % 2 == 1)
+                    };
+                    (d, sid, tid, txt, ht, iu, ia)
+                })
             })
-        }) else {
+        else {
             continue;
         };
 
@@ -4400,21 +4496,22 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
     let mut out_tokens: Vec<TokenId> = Vec::new();
     let delim = tokenizer.delimiter();
 
-    let get_cand_tokens = |idx: usize,
-                           tref: MultiTurnRef,
-                           cache: &mut [Option<Vec<TokenId>>]|
-     -> Vec<TokenId> {
-        if let Some(ref c) = cache[idx] {
-            return c.clone();
-        }
-        let toks = if tref.shard_ord == live_ord {
-            live.turns[tref.turn_idx as usize].tokens(tokenizer).to_vec()
-        } else {
-            shards[tref.shard_ord as usize].turn_tokens_or_encode(tref.turn_idx as usize, tokenizer)
+    let get_cand_tokens =
+        |idx: usize, tref: MultiTurnRef, cache: &mut [Option<Vec<TokenId>>]| -> Vec<TokenId> {
+            if let Some(ref c) = cache[idx] {
+                return c.clone();
+            }
+            let toks = if tref.shard_ord == live_ord {
+                live.turns[tref.turn_idx as usize]
+                    .tokens(tokenizer)
+                    .to_vec()
+            } else {
+                shards[tref.shard_ord as usize]
+                    .turn_tokens_or_encode(tref.turn_idx as usize, tokenizer)
+            };
+            cache[idx] = Some(toks.clone());
+            toks
         };
-        cache[idx] = Some(toks.clone());
-        toks
-    };
 
     loop {
         let mut best_i: Option<usize> = None;
@@ -4574,7 +4671,10 @@ mod tests {
         );
         assert!(pack.total_tokens <= 60);
         let tids: HashSet<&str> = pack.hits.iter().map(|h| h.turn_id.as_str()).collect();
-        assert!(tids.contains("D1:1"), "expected painting turn, got {tids:?}");
+        assert!(
+            tids.contains("D1:1"),
+            "expected painting turn, got {tids:?}"
+        );
         assert!(tids.contains("D2:1"), "expected puppy turn, got {tids:?}");
     }
 
@@ -4582,9 +4682,27 @@ mod tests {
     fn memory_index_supports_japanese_cjk_bigrams() {
         let tok = O200kTokenizer::new();
         let mut idx = MemoryIndex::new();
-        idx.add_turn(&tok, "s1", "t1", 19800, "田中: 来週の火曜日に名古屋駅で打ち合わせします。");
-        idx.add_turn(&tok, "s1", "t2", 19800, "佐藤: 了解です、資料を準備しておきます。");
-        idx.add_turn(&tok, "s2", "t3", 19805, "田中: 新しいサーバーのメモリは64GBにしました。");
+        idx.add_turn(
+            &tok,
+            "s1",
+            "t1",
+            19800,
+            "田中: 来週の火曜日に名古屋駅で打ち合わせします。",
+        );
+        idx.add_turn(
+            &tok,
+            "s1",
+            "t2",
+            19800,
+            "佐藤: 了解です、資料を準備しておきます。",
+        );
+        idx.add_turn(
+            &tok,
+            "s2",
+            "t3",
+            19805,
+            "田中: 新しいサーバーのメモリは64GBにしました。",
+        );
 
         let cfg = MemoryConfig::default();
         let pack = idx.retrieve_and_pack(&tok, "名古屋駅での打ち合わせはいつ？", &cfg);
@@ -4597,13 +4715,28 @@ mod tests {
     fn memory_index_optional_caller_lexicon_expands_without_defaults() {
         let tok = O200kTokenizer::new();
         let mut idx = MemoryIndex::new();
-        idx.add_turn(&tok, "s1", "t1", 19800, "Alice: I spent the weekend making ceramic pottery.");
-        idx.add_turn(&tok, "s2", "t2", 19802, "Bob: The weather was sunny yesterday.");
+        idx.add_turn(
+            &tok,
+            "s1",
+            "t1",
+            19800,
+            "Alice: I spent the weekend making ceramic pottery.",
+        );
+        idx.add_turn(
+            &tok,
+            "s2",
+            "t2",
+            19802,
+            "Bob: The weather was sunny yesterday.",
+        );
 
         let cfg = MemoryConfig::default();
         // Default index has an empty lexicon (zero hardcoded domain thesaurus).
         let pack_default = idx.retrieve_and_pack(&tok, "What hobby does Alice enjoy?", &cfg);
-        assert!(pack_default.hits.iter().all(|h| h.turn_id != "t1" || h.score < 1.0));
+        assert!(pack_default
+            .hits
+            .iter()
+            .all(|h| h.turn_id != "t1" || h.score < 1.0));
 
         // Opt-in caller-injected domain alias resolves the semantic gap cleanly.
         idx.add_alias("hobby", &["pottery", "hiking"]);
@@ -4616,8 +4749,20 @@ mod tests {
     fn u1_memory_index_bmem_persistence_and_mapped_search() {
         let tok = O200kTokenizer::new();
         let mut idx = MemoryIndex::new();
-        idx.add_turn(&tok, "s1", "t1", 19800, "Alice: I bought a red gravel bicycle in Kyoto.");
-        idx.add_turn(&tok, "s2", "t2", 19805, "Bob: The Tokyo train schedule changed on Monday.");
+        idx.add_turn(
+            &tok,
+            "s1",
+            "t1",
+            19800,
+            "Alice: I bought a red gravel bicycle in Kyoto.",
+        );
+        idx.add_turn(
+            &tok,
+            "s2",
+            "t2",
+            19805,
+            "Bob: The Tokyo train schedule changed on Monday.",
+        );
         idx.add_alias("bike", &["bicycle"]);
 
         let dir = std::env::temp_dir().join(format!("babelea_u1_{}", std::process::id()));
@@ -4630,7 +4775,11 @@ mod tests {
         // 1. Full round-trip restore including caller-injected alias
         let restored = MemoryIndex::load_from_path(&path, &tok).unwrap();
         assert_eq!(restored.len(), 2);
-        let pack = restored.retrieve_and_pack(&tok, "Where did Alice buy her bike?", &MemoryConfig::default());
+        let pack = restored.retrieve_and_pack(
+            &tok,
+            "Where did Alice buy her bike?",
+            &MemoryConfig::default(),
+        );
         assert!(!pack.hits.is_empty());
         assert_eq!(pack.hits[0].turn_id, "t1");
 
@@ -4650,7 +4799,13 @@ mod tests {
     fn memory_index_from_bytes_preserves_stemmed_and_cjk_lexicon_without_double_stemming() {
         let tok = O200kTokenizer::new();
         let mut idx = MemoryIndex::new();
-        idx.add_turn(&tok, "s1", "t1", 19_800, "Alice: I visited the college campus in Kyoto.");
+        idx.add_turn(
+            &tok,
+            "s1",
+            "t1",
+            19_800,
+            "Alice: I visited the college campus in Kyoto.",
+        );
         idx.add_alias("university", &["college", "大学"]);
         idx.add_alias("大学のキャンパス", &["university"]);
 
@@ -4681,12 +4836,20 @@ mod tests {
         assert!(!long_sid.is_char_boundary(u16::MAX as usize));
         assert!(!long_tid.is_char_boundary(TURN_TID_LEN_MASK as usize));
 
-        idx.add_turn(&tok, long_sid, long_tid, 19_800, "Alice: multibyte boundary test");
+        idx.add_turn(
+            &tok,
+            long_sid,
+            long_tid,
+            19_800,
+            "Alice: multibyte boundary test",
+        );
         let bytes = idx.try_to_bytes().unwrap();
         let mapped = MappedMemoryPack::from_bytes(bytes).unwrap();
         assert!(mapped.verify_integrity());
 
-        let (_, sid, tid, txt) = mapped.turn_view(0).expect("truncated sid/tid must remain valid UTF-8");
+        let (_, sid, tid, txt) = mapped
+            .turn_view(0)
+            .expect("truncated sid/tid must remain valid UTF-8");
         assert!(sid.len() <= u16::MAX as usize);
         assert!(tid.len() <= TURN_TID_LEN_MASK as usize);
         assert!(sid.starts_with("aあ"));
@@ -4700,7 +4863,9 @@ mod tests {
             "test-high-u32"
         }
         fn encode_fact(&self, text: &str) -> crate::fact::TokenBlock {
-            crate::fact::TokenBlock { tokens: self.encode_text(text) }
+            crate::fact::TokenBlock {
+                tokens: self.encode_text(text),
+            }
         }
         fn encode_text(&self, text: &str) -> Vec<TokenId> {
             vec![0x01_02_03_04, 0x02_00_00_00 + (text.len() as u32)]
@@ -4729,21 +4894,27 @@ mod tests {
         // Shard 2: u32 pre-encoded tokens (IDs >= 1<<24)
         let mut idx_u32 = MemoryIndex::new();
         idx_u32.add_turn(&high_tok, "s2", "t_u32", 19_801, "Bob: telescope mirror");
-        let sh_u32 = MappedMemoryPack::from_bytes(idx_u32.to_bytes_with_tokenizer(&high_tok)).unwrap();
+        let sh_u32 =
+            MappedMemoryPack::from_bytes(idx_u32.to_bytes_with_tokenizer(&high_tok)).unwrap();
         assert!(sh_u32.has_preencoded_tokens() && !sh_u32.is_u24_token_arena());
         let expected_u32_tokens = sh_u32.turn_tokens_or_encode(0, &high_tok);
         assert!(expected_u32_tokens.iter().all(|&id| id >= (1u32 << 24)));
 
         // A) Mixed u24 + u32 with tokenizer: None widens u24 -> u32 without dropping tokens.
-        let merged_mixed =
-            merge_bmem_shards::<O200kTokenizer>(&[&sh_u24, &sh_u32], None).unwrap();
+        let merged_mixed = merge_bmem_shards::<O200kTokenizer>(&[&sh_u24, &sh_u32], None).unwrap();
         let merged_mixed_pack = MappedMemoryPack::from_bytes(merged_mixed).unwrap();
         assert!(merged_mixed_pack.has_preencoded_tokens());
         assert!(!merged_mixed_pack.is_u24_token_arena());
         assert_eq!(merged_mixed_pack.num_turns(), 2);
         // Pass HighIdTokenizer so any accidental fallback re-encode would mismatch expected_u24_tokens.
-        assert_eq!(merged_mixed_pack.turn_tokens_or_encode(0, &high_tok), expected_u24_tokens);
-        assert_eq!(merged_mixed_pack.turn_tokens_or_encode(1, &o200k), expected_u32_tokens);
+        assert_eq!(
+            merged_mixed_pack.turn_tokens_or_encode(0, &high_tok),
+            expected_u24_tokens
+        );
+        assert_eq!(
+            merged_mixed_pack.turn_tokens_or_encode(1, &o200k),
+            expected_u32_tokens
+        );
 
         // B) u24 shard + tokenless shard re-encoded with HighIdTokenizer widens dynamically without truncating high bits.
         let mut idx_no_tok = MemoryIndex::new();
@@ -4755,7 +4926,10 @@ mod tests {
         let merged_reenc_pack = MappedMemoryPack::from_bytes(merged_reenc).unwrap();
         assert!(merged_reenc_pack.has_preencoded_tokens());
         assert!(!merged_reenc_pack.is_u24_token_arena());
-        assert_eq!(merged_reenc_pack.turn_tokens_or_encode(0, &high_tok), expected_u24_tokens);
+        assert_eq!(
+            merged_reenc_pack.turn_tokens_or_encode(0, &high_tok),
+            expected_u24_tokens
+        );
         let reenc_tokens = merged_reenc_pack.turn_tokens_or_encode(1, &o200k);
         assert_eq!(reenc_tokens[0], 0x01_02_03_04);
         assert!(reenc_tokens[1] >= 0x02_00_00_00);
@@ -4877,13 +5051,25 @@ mod tests {
         let tok = O200kTokenizer::new();
         let mut old_v3_idx = MemoryIndex::new();
         old_v3_idx.add_turn(&tok, "s1", "shared_t1", 19_690, "Alice: old v3 version");
-        old_v3_idx.add_turn(&tok, "s1", "v3_only", 19_691, "Carol: unique v3 nebula note");
-        let old_v3 = MappedMemoryPack::from_bytes(old_v3_idx.to_bytes_with_tokenizer(&tok)).unwrap();
+        old_v3_idx.add_turn(
+            &tok,
+            "s1",
+            "v3_only",
+            19_691,
+            "Carol: unique v3 nebula note",
+        );
+        let old_v3 =
+            MappedMemoryPack::from_bytes(old_v3_idx.to_bytes_with_tokenizer(&tok)).unwrap();
 
         let v2_bytes = build_legacy_bmem_v2(
             &[
                 (19_700, "s1", "shared_t1", "Alice: superseded v2 draft"),
-                (19_701, "s1", "shared_t1", "Alice: latest v2 espresso update"),
+                (
+                    19_701,
+                    "s1",
+                    "shared_t1",
+                    "Alice: latest v2 espresso update",
+                ),
                 (19_702, "s2", "v2_only", "Bob: ceramic kiln temperature"),
             ],
             &[("java", &["espresso"])],
@@ -4891,8 +5077,7 @@ mod tests {
         let new_v2 = MappedMemoryPack::from_bytes(v2_bytes).unwrap();
 
         // Merging v3 + v2 with tokenizer: None must NOT drop v2 turns and must apply latest-wins dedup.
-        let merged_none =
-            merge_bmem_shards::<O200kTokenizer>(&[&old_v3, &new_v2], None).unwrap();
+        let merged_none = merge_bmem_shards::<O200kTokenizer>(&[&old_v3, &new_v2], None).unwrap();
         let merged_pack = MappedMemoryPack::from_bytes(merged_none).unwrap();
         assert_eq!(merged_pack.version(), BMEM_VERSION);
         assert!(merged_pack.verify_integrity());
@@ -4983,19 +5168,54 @@ mod tests {
         );
     }
 
-
     #[test]
     fn japanese_and_multiword_english_speakers_match_queries() {
         // Issue #67: 3+ char Japanese speakers and 2-word English speakers must be
         // indexed in content_stems units and matched as target speakers.
         let tok = O200kTokenizer::new();
         let mut idx = MemoryIndex::new();
-        idx.add_turn(&tok, "s1", "ja_alice", 19800, "アリス: 好きな食べ物はラーメンです。");
-        idx.add_turn(&tok, "s1", "ja_bob", 19800, "ボブ: 今日は天気が良いですね。");
-        idx.add_turn(&tok, "s2", "ja_tanaka", 19801, "田中太郎: 来週の金曜日に大阪へ出張します。");
-        idx.add_turn(&tok, "s2", "ja_sato", 19801, "佐藤花子: 資料を確認しておきます。");
-        idx.add_turn(&tok, "s3", "en_john", 19802, "John Smith: I enjoy hiking in the Alps.");
-        idx.add_turn(&tok, "s3", "en_jane", 19802, "Jane Doe: I prefer reading mystery novels.");
+        idx.add_turn(
+            &tok,
+            "s1",
+            "ja_alice",
+            19800,
+            "アリス: 好きな食べ物はラーメンです。",
+        );
+        idx.add_turn(
+            &tok,
+            "s1",
+            "ja_bob",
+            19800,
+            "ボブ: 今日は天気が良いですね。",
+        );
+        idx.add_turn(
+            &tok,
+            "s2",
+            "ja_tanaka",
+            19801,
+            "田中太郎: 来週の金曜日に大阪へ出張します。",
+        );
+        idx.add_turn(
+            &tok,
+            "s2",
+            "ja_sato",
+            19801,
+            "佐藤花子: 資料を確認しておきます。",
+        );
+        idx.add_turn(
+            &tok,
+            "s3",
+            "en_john",
+            19802,
+            "John Smith: I enjoy hiking in the Alps.",
+        );
+        idx.add_turn(
+            &tok,
+            "s3",
+            "en_jane",
+            19802,
+            "Jane Doe: I prefer reading mystery novels.",
+        );
 
         let cfg = MemoryConfig::default();
 
@@ -5111,7 +5331,16 @@ mod tests {
             0,
             BMEM_FLAG_HEADER_CRC_O1,
             0,
-            [&[], &[], &[], &[], &[], &[], &[0u8; BMEM_SHARD_BLOOM_BYTES], &aux_sec],
+            [
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[0u8; BMEM_SHARD_BLOOM_BYTES],
+                &aux_sec,
+            ],
         );
         let mapped_legacy =
             MappedMemoryPack::from_bytes(raw_v3).expect("reader must skip excess aux entries");
@@ -5151,13 +5380,7 @@ mod tests {
             19800,
             "Alice: It happened inside Building Nine.",
         );
-        idx.add_turn(
-            &tok,
-            "S2",
-            "s2_t1",
-            19800,
-            "Bob: Tomorrow is Tuesday.",
-        );
+        idx.add_turn(&tok, "S2", "s2_t1", 19800, "Bob: Tomorrow is Tuesday.");
         idx.add_turn(
             &tok,
             "S1",
@@ -5175,16 +5398,17 @@ mod tests {
             ..MemoryConfig::default()
         };
         let pack = idx.retrieve_and_pack(&tok, "quantum entanglement", &cfg);
-        let score_of = |tid: &str| {
-            pack.hits
-                .iter()
-                .find(|h| h.turn_id == tid)
-                .map(|h| h.score)
-        };
+        let score_of = |tid: &str| pack.hits.iter().find(|h| h.turn_id == tid).map(|h| h.score);
         let sc1 = score_of("s1_t1").expect("±1 same-session neighbor must resonate");
         let sc2 = score_of("s1_t2").expect("±2 same-session neighbor must resonate");
         assert!(sc1 > sc2, "±1 neighbor ({sc1}) should outscore ±2 ({sc2})");
-        assert!(score_of("s2_t0").is_none(), "other session must not resonate");
-        assert!(score_of("s2_t1").is_none(), "other session must not resonate");
+        assert!(
+            score_of("s2_t0").is_none(),
+            "other session must not resonate"
+        );
+        assert!(
+            score_of("s2_t1").is_none(),
+            "other session must not resonate"
+        );
     }
 }

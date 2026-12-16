@@ -184,7 +184,12 @@ fn anchor_stem_prefix(anchor_path: &Path) -> io::Result<String> {
     let fname = anchor_path
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid anchor .bpack filename"))?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid anchor .bpack filename",
+            )
+        })?;
     if !is_safe_manifest_filename(fname) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -427,7 +432,9 @@ fn wal_ino_and_len(path: &Path) -> (u64, u64) {
 
 #[cfg(not(unix))]
 fn wal_ino_and_len(path: &Path) -> (u64, u64) {
-    std::fs::metadata(path).map(|m| (0, m.len())).unwrap_or((0, 0))
+    std::fs::metadata(path)
+        .map(|m| (0, m.len()))
+        .unwrap_or((0, 0))
 }
 
 pub(crate) struct StoreLockGuard {
@@ -453,7 +460,10 @@ impl StoreLockGuard {
         let path = Self::lock_path(anchor)?;
         match path.symlink_metadata() {
             Ok(meta) if !meta.is_file() => {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid lock file"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid lock file",
+                ));
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -469,8 +479,14 @@ impl StoreLockGuard {
             use std::os::unix::fs::MetadataExt;
             let meta = file.metadata()?;
             let entry = path.symlink_metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 || (meta.dev(),meta.ino()) != (entry.dev(),entry.ino()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "ambiguous lock file"));
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || (meta.dev(), meta.ino()) != (entry.dev(), entry.ino())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ambiguous lock file",
+                ));
             }
         }
         Ok(file)
@@ -848,8 +864,24 @@ fn has_nonassertive_ja_ending(text: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                '。' | '．' | '！' | '？' | '…' | '.' | '!' | '?'
-                    | '」' | '』' | '）' | ')' | '】' | '］' | ']' | '"' | '\'' | '”' | '’'
+                '。' | '．'
+                    | '！'
+                    | '？'
+                    | '…'
+                    | '.'
+                    | '!'
+                    | '?'
+                    | '」'
+                    | '』'
+                    | '）'
+                    | ')'
+                    | '】'
+                    | '］'
+                    | ']'
+                    | '"'
+                    | '\''
+                    | '”'
+                    | '’'
             )
     });
     // Remove one final copula, as in との噂だ / との噂です.
@@ -1198,10 +1230,7 @@ impl OverlayEngine {
     /// Ensure `bpack_path` exists on disk: if missing, create parent directories and atomically
     /// write a valid empty `.bpack` header + empty index for `tokenizer` under `StoreLockGuard`.
     /// Returns `Ok(true)` if newly created.
-    pub fn ensure_bpack_exists<T: Tokenizer>(
-        bpack_path: &Path,
-        tokenizer: &T,
-    ) -> io::Result<bool> {
+    pub fn ensure_bpack_exists<T: Tokenizer>(bpack_path: &Path, tokenizer: &T) -> io::Result<bool> {
         if bpack_path.exists() {
             return Ok(false);
         }
@@ -1321,7 +1350,10 @@ impl OverlayEngine {
     }
 
     pub fn mapped_memory_turns(&self) -> usize {
-        self.mem_shards.iter().map(OverlayMemoryShard::num_turns).sum()
+        self.mem_shards
+            .iter()
+            .map(OverlayMemoryShard::num_turns)
+            .sum()
     }
 
     pub fn total_memory_turns(&self) -> usize {
@@ -1708,7 +1740,14 @@ impl OverlayEngine {
     ) -> io::Result<Vec<FactId>> {
         let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
         let _ = self.sync_external_changes_locked(tokenizer)?;
-        self.upsert_fact_locked(tokenizer, text, pack, title, aliases, supersede_base_fact_id)
+        self.upsert_fact_locked(
+            tokenizer,
+            text,
+            pack,
+            title,
+            aliases,
+            supersede_base_fact_id,
+        )
     }
 
     fn upsert_fact_locked<T: Tokenizer>(
@@ -1771,7 +1810,14 @@ impl OverlayEngine {
                 aliases: wal_aliases.clone(),
                 text: wal_text.clone(),
             };
-            append_wal_upsert(&wp, day, pack, wal_title.as_deref(), &wal_text, &wal_aliases)?;
+            append_wal_upsert(
+                &wp,
+                day,
+                pack,
+                wal_title.as_deref(),
+                &wal_text,
+                &wal_aliases,
+            )?;
             if let Some(pending) = self.pending_compaction.as_mut() {
                 let h = fnv1a(&build_upsert_wal_frame(&wal_entry));
                 *pending.local_wal_frame_hashes.entry(h).or_insert(0) += 1;
@@ -2038,7 +2084,8 @@ impl OverlayEngine {
         query_day: Option<Day>,
         cfg: &MemoryConfig,
     ) -> MemoryPack {
-        self.memory_pack_with_stats(tokenizer, query, query_day, cfg).0
+        self.memory_pack_with_stats(tokenizer, query, query_day, cfg)
+            .0
     }
 
     /// Unified semantic (`.bpack` shards + delta) + episodic (`.bmem` shards + `MemoryIndex`) pack
@@ -2488,8 +2535,11 @@ impl OverlayEngine {
         if !saved_tombs.is_empty() {
             if let Some(pending) = self.pending_compaction.as_mut() {
                 for (path, pre_sig, post_sig) in saved_tombs {
-                    if let Some((_, expected)) =
-                        pending.baseline.tomb_sigs.iter_mut().find(|(p, _)| p == &path)
+                    if let Some((_, expected)) = pending
+                        .baseline
+                        .tomb_sigs
+                        .iter_mut()
+                        .find(|(p, _)| p == &path)
                     {
                         if *expected == pre_sig {
                             *expected = post_sig;
@@ -3058,8 +3108,7 @@ impl OverlayEngine {
         let mut hop3_queries = 0usize;
         for (h2, t2) in &hop2_accepted {
             for b2 in crate::reasoning::extract_rhs_bridge_entities(t2, query_text) {
-                if hop3_queries >= 6
-                    || queried_bridges.iter().any(|x| x.eq_ignore_ascii_case(&b2))
+                if hop3_queries >= 6 || queried_bridges.iter().any(|x| x.eq_ignore_ascii_case(&b2))
                 {
                     continue;
                 }
@@ -3308,8 +3357,7 @@ impl OverlayEngine {
         seed_hashes: &[u64],
         max_hops: usize,
     ) -> Vec<Vec<u32>> {
-        let mut per_shard_sets: Vec<HashSet<u32>> =
-            vec![HashSet::new(); shard_snaps.len()];
+        let mut per_shard_sets: Vec<HashSet<u32>> = vec![HashSet::new(); shard_snaps.len()];
         let mut seen_entities: HashSet<u64> = seed_hashes.iter().copied().collect();
         let mut frontier: Vec<u64> = seen_entities.iter().copied().collect();
 
@@ -3410,12 +3458,15 @@ impl OverlayEngine {
                     .unwrap_or_else(|| first_pack_name(meta.facet_mask, &bit_to_pack));
                 let rec_day = bp.fact_recorded_day(d).unwrap_or(fallback_day);
                 let span = bp.fact_span(d).unwrap_or((0, 0));
-                by_pack_day.entry((pack, rec_day)).or_default().push(RawFact {
-                    source_span: span,
-                    statement: text,
-                    aliases: Vec::new(),
-                    title,
-                });
+                by_pack_day
+                    .entry((pack, rec_day))
+                    .or_default()
+                    .push(RawFact {
+                        source_span: span,
+                        statement: text,
+                        aliases: Vec::new(),
+                        title,
+                    });
             }
         }
         for f in self.delta_store.active_facts() {
@@ -3437,7 +3488,14 @@ impl OverlayEngine {
         let mut rel_store = Store::new();
         let mut rel_index = Index::new();
         for ((pack, rec_day), raws) in &by_pack_day {
-            ingest_raw_facts(&mut rel_store, &mut rel_index, tokenizer, raws, pack, *rec_day);
+            ingest_raw_facts(
+                &mut rel_store,
+                &mut rel_index,
+                tokenizer,
+                raws,
+                pack,
+                *rec_day,
+            );
         }
 
         let mut delta_merge_store = Store::new();
@@ -3471,17 +3529,17 @@ impl OverlayEngine {
         let has_non_default_tomb = self.shards.first().is_some_and(|sh| {
             let differs_from_primary =
                 sh.tombstone_path.as_deref() != self.tombstone_path.as_deref();
-            let has_unbacked_dead =
-                sh.tombstone.dead_count() > 0 && self.tombstone_path.is_none();
+            let has_unbacked_dead = sh.tombstone.dead_count() > 0 && self.tombstone_path.is_none();
             (differs_from_primary
                 && (sh.tombstone.dead_count() > 0
                     || sh.tombstone_path.as_deref().is_some_and(Path::exists)))
                 || has_unbacked_dead
         });
 
-        let has_non_default_trust = self.shards.iter().any(|sh| {
-            sh.trust_tier != TrustTier::L2Verified || sh.origin_domain_bloom != 0
-        });
+        let has_non_default_trust = self
+            .shards
+            .iter()
+            .any(|sh| sh.trust_tier != TrustTier::L2Verified || sh.origin_domain_bloom != 0);
 
         if self.shards.len() <= 1
             && single_default_bmem
@@ -3827,8 +3885,7 @@ impl OverlayEngine {
             } else {
                 None
             };
-            let (migrated_tier, migrated_bloom) =
-                merged_shard_trust_and_bloom(&self.shards, false);
+            let (migrated_tier, migrated_bloom) = merged_shard_trust_and_bloom(&self.shards, false);
             self.tombstone_path = new_tomb_path.clone();
             self.shards = vec![OverlayShard {
                 shard_id: 0,
@@ -3922,8 +3979,7 @@ impl OverlayEngine {
             self.delta_upsert_log.clear();
         }
 
-        retired_files
-            .extend(self.append_live_memory_to_lsm_shards_locked(tokenizer, anchor_path)?);
+        retired_files.extend(self.append_live_memory_to_lsm_shards_locked(tokenizer, anchor_path)?);
         self.persist_manifest_locked(anchor_path)?;
         for old_file in retired_files {
             let _ = std::fs::remove_file(old_file);
@@ -4174,12 +4230,15 @@ impl OverlayEngine {
                             .unwrap_or_else(|| first_pack_name(meta.facet_mask, &bit_to_pack));
                         let rec_day = bp.fact_recorded_day(d).unwrap_or(fallback_day);
                         let span = bp.fact_span(d).unwrap_or((0, 0));
-                        by_pack_day.entry((pack, rec_day)).or_default().push(RawFact {
-                            source_span: span,
-                            statement: text,
-                            aliases: Vec::new(),
-                            title,
-                        });
+                        by_pack_day
+                            .entry((pack, rec_day))
+                            .or_default()
+                            .push(RawFact {
+                                source_span: span,
+                                statement: text,
+                                aliases: Vec::new(),
+                                title,
+                            });
                     }
                 }
 
@@ -4228,12 +4287,8 @@ impl OverlayEngine {
                 if delta_merge_store.is_empty() {
                     None
                 } else {
-                    let bytes = compile_to_bytes(
-                        &delta_merge_store,
-                        &delta_merge_index,
-                        tokenizer,
-                        &opts,
-                    );
+                    let bytes =
+                        compile_to_bytes(&delta_merge_store, &delta_merge_index, tokenizer, &opts);
                     Some(Bpack::from_bytes(bytes)?)
                 }
             }
@@ -4456,7 +4511,10 @@ fn truncate_wal_to(path: &Path, consumed: u64) -> io::Result<()> {
 }
 
 fn append_wal_record(path: &Path, tag: u8, payload: &[u8]) -> io::Result<()> {
-    let needs_header = !path.exists() || std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let needs_header = !path.exists()
+        || std::fs::metadata(path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(true);
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     if needs_header {
         f.write_all(&BWAL_MAGIC)?;
@@ -4508,8 +4566,7 @@ fn collect_external_raw_wal_frames(
     let mut extra = Vec::new();
     while pos.checked_add(5).is_some_and(|e| e <= buf.len()) {
         let tag = buf[pos];
-        let payload_len =
-            u32::from_le_bytes(buf[pos + 1..pos + 5].try_into().unwrap()) as usize;
+        let payload_len = u32::from_le_bytes(buf[pos + 1..pos + 5].try_into().unwrap()) as usize;
         let Some(rec_end) = pos
             .checked_add(5)
             .and_then(|p| p.checked_add(payload_len))
@@ -4521,9 +4578,8 @@ fn collect_external_raw_wal_frames(
             break;
         }
         let payload = &buf[pos + 5..pos + 5 + payload_len];
-        let stored_crc = u64::from_le_bytes(
-            buf[pos + 5 + payload_len..rec_end].try_into().unwrap(),
-        );
+        let stored_crc =
+            u64::from_le_bytes(buf[pos + 5 + payload_len..rec_end].try_into().unwrap());
         let mut check_slice = Vec::with_capacity(1 + payload.len());
         check_slice.push(tag);
         check_slice.extend_from_slice(payload);
@@ -4706,7 +4762,6 @@ fn read_str(buf: &[u8], pos: &mut usize) -> Option<String> {
     *pos = end;
     String::from_utf8(sl.to_vec()).ok()
 }
-
 
 impl OverlayEngine {
     // ========================================================================
@@ -5009,11 +5064,14 @@ impl OverlayEngine {
     /// and sibling-agent writes), and returns `Ok(Some(stats))`. Returns `Ok(None)` if still
     /// running or if discarded due to concurrent external disk modifications.
     pub fn poll_compaction(&mut self) -> io::Result<Option<OverlayStats>> {
-        let ready = self.pending_compaction.as_ref().is_some_and(|p| match p.job.as_ref() {
-            Some(CompactionJob::Running(h)) => h.is_finished(),
-            Some(CompactionJob::Ready(_)) => true,
-            None => true,
-        });
+        let ready = self
+            .pending_compaction
+            .as_ref()
+            .is_some_and(|p| match p.job.as_ref() {
+                Some(CompactionJob::Running(h)) => h.is_finished(),
+                Some(CompactionJob::Ready(_)) => true,
+                None => true,
+            });
         if !ready {
             return Ok(None);
         }
@@ -5404,7 +5462,11 @@ impl OverlayEngine {
         let mut resident_prefix_tokens = Vec::new();
         let mut resident_sents = Vec::new();
         for (fid, toks) in &alive_anchors {
-            let dc = if resident_prefix_tokens.is_empty() { 0 } else { 1 };
+            let dc = if resident_prefix_tokens.is_empty() {
+                0
+            } else {
+                1
+            };
             if resident_prefix_tokens.len() + dc + toks.len()
                 <= resident_cap.max(toks.len()).min(budget_tokens)
             {
@@ -5454,8 +5516,13 @@ impl OverlayEngine {
                 .then_with(|| a.fact_id.cmp(&b.fact_id))
         });
 
-        let delim_between = if resident_prefix_tokens.is_empty() { 0 } else { 1 };
-        let tail_budget = budget_tokens.saturating_sub(resident_prefix_tokens.len() + delim_between);
+        let delim_between = if resident_prefix_tokens.is_empty() {
+            0
+        } else {
+            1
+        };
+        let tail_budget =
+            budget_tokens.saturating_sub(resident_prefix_tokens.len() + delim_between);
         let tail_packed = self.pack_hits_dedup(
             tokenizer,
             &tail_candidates,
@@ -5501,35 +5568,36 @@ impl OverlayEngine {
             (r, tp)
         };
 
-        let fit_tail_within_budget = |mut sents: Vec<String>, required_tail: Option<String>| -> (Vec<TokenId>, String) {
-            if tail_budget == 0 {
-                return (Vec::new(), String::new());
-            }
-            let build = |s: &[String], req: &Option<String>| -> (Vec<TokenId>, String) {
-                let mut combined = s.to_vec();
-                if let Some(r) = req {
-                    combined.push(r.clone());
+        let fit_tail_within_budget =
+            |mut sents: Vec<String>, required_tail: Option<String>| -> (Vec<TokenId>, String) {
+                if tail_budget == 0 {
+                    return (Vec::new(), String::new());
                 }
-                let txt = crate::reasoning::join_premise_sentences(&combined);
-                let toks = if txt.is_empty() {
-                    Vec::new()
-                } else {
-                    tokenizer.encode_text(&txt)
+                let build = |s: &[String], req: &Option<String>| -> (Vec<TokenId>, String) {
+                    let mut combined = s.to_vec();
+                    if let Some(r) = req {
+                        combined.push(r.clone());
+                    }
+                    let txt = crate::reasoning::join_premise_sentences(&combined);
+                    let toks = if txt.is_empty() {
+                        Vec::new()
+                    } else {
+                        tokenizer.encode_text(&txt)
+                    };
+                    (toks, txt)
                 };
-                (toks, txt)
+                loop {
+                    let (toks, txt) = build(&sents, &required_tail);
+                    if toks.len() <= tail_budget {
+                        return (toks, txt);
+                    }
+                    if sents.pop().is_none() {
+                        let truncated: Vec<TokenId> = toks.into_iter().take(tail_budget).collect();
+                        let dec = tokenizer.decode(&truncated);
+                        return (truncated, dec);
+                    }
+                }
             };
-            loop {
-                let (toks, txt) = build(&sents, &required_tail);
-                if toks.len() <= tail_budget {
-                    return (toks, txt);
-                }
-                if sents.pop().is_none() {
-                    let truncated: Vec<TokenId> = toks.into_iter().take(tail_budget).collect();
-                    let dec = tokenizer.decode(&truncated);
-                    return (truncated, dec);
-                }
-            }
-        };
 
         let (fleeting_tail_tokens, fleeting_tail_text) = match turn_premise.mode {
             crate::reasoning::EpistemicMode::Silent => (Vec::new(), String::new()),
@@ -5684,13 +5752,19 @@ impl OverlayEngine {
             }
         }
         for k in crate::repack::extract_keys(stream_text) {
-            if k.len() >= 4 && !candidate_triggers.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+            if k.len() >= 4
+                && !candidate_triggers
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&k))
+            {
                 candidate_triggers.push(k);
             }
         }
         for u in crate::reasoning::extract_content_units(stream_text) {
             if u.chars().count() >= 2
-                && !candidate_triggers.iter().any(|x| x.eq_ignore_ascii_case(&u))
+                && !candidate_triggers
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&u))
             {
                 candidate_triggers.push(u);
             }
@@ -5873,39 +5947,49 @@ impl OverlayEngine {
             };
         }
 
-        let total_waves = max_waves.min(crate::reasoning::stigmergy_max_waves_cap()).clamp(1, 5);
-        let search_all_shards = |q: &str, anc: &[String], k: usize| -> Vec<(String, OverlayHit, f64, Vec<TokenId>)> {
+        let total_waves = max_waves
+            .min(crate::reasoning::stigmergy_max_waves_cap())
+            .clamp(1, 5);
+        let search_all_shards = |q: &str,
+                                 anc: &[String],
+                                 k: usize|
+         -> Vec<(String, OverlayHit, f64, Vec<TokenId>)> {
             let q_units = crate::reasoning::extract_content_units(q);
             let q_phons = crate::reasoning::extract_phonetic_tokens(q);
-            let score_adjust = |raw_sc: f64, mult: f64, live_docs: usize, dec: &str| -> (f64, f64) {
-                let scale_norm = (3.0 / ((live_docs.max(1) as f64 + 1.0).log2().max(1.0))).clamp(1.0, 3.0);
-                let dec_low = dec.to_ascii_lowercase();
-                let u_hits = q_units
-                    .iter()
-                    .filter(|u| dec.contains(u.as_str()) || dec_low.contains(&u.to_ascii_lowercase()))
-                    .count();
-                let p_hits = if q_phons.is_empty() {
-                    0
-                } else {
-                    let active_phons =
-                        crate::reasoning::filter_phonetic_tokens_for_lexical_matches(
-                            q,
-                            &q_phons,
-                            &[dec.to_string()],
-                        );
-                    crate::reasoning::count_cross_script_phonetic_hits(
-                        &active_phons,
-                        &crate::reasoning::extract_phonetic_tokens(dec),
-                    )
+            let score_adjust =
+                |raw_sc: f64, mult: f64, live_docs: usize, dec: &str| -> (f64, f64) {
+                    let scale_norm =
+                        (3.0 / ((live_docs.max(1) as f64 + 1.0).log2().max(1.0))).clamp(1.0, 3.0);
+                    let dec_low = dec.to_ascii_lowercase();
+                    let u_hits = q_units
+                        .iter()
+                        .filter(|u| {
+                            dec.contains(u.as_str()) || dec_low.contains(&u.to_ascii_lowercase())
+                        })
+                        .count();
+                    let p_hits = if q_phons.is_empty() {
+                        0
+                    } else {
+                        let active_phons =
+                            crate::reasoning::filter_phonetic_tokens_for_lexical_matches(
+                                q,
+                                &q_phons,
+                                &[dec.to_string()],
+                            );
+                        crate::reasoning::count_cross_script_phonetic_hits(
+                            &active_phons,
+                            &crate::reasoning::extract_phonetic_tokens(dec),
+                        )
+                    };
+                    let boosted =
+                        raw_sc * scale_norm * mult + (u_hits as f64) * 2.5 + (p_hits as f64) * 0.75;
+                    let gate_sc = if live_docs <= 1 && raw_sc <= 0.0 {
+                        crate::federated::singleton_gate(q_units.len(), u_hits)
+                    } else {
+                        raw_sc
+                    };
+                    (boosted, gate_sc)
                 };
-                let boosted = raw_sc * scale_norm * mult + (u_hits as f64) * 2.5 + (p_hits as f64) * 0.75;
-                let gate_sc = if live_docs <= 1 && raw_sc <= 0.0 {
-                    crate::federated::singleton_gate(q_units.len(), u_hits)
-                } else {
-                    raw_sc
-                };
-                (boosted, gate_sc)
-            };
 
             let mut out = Vec::new();
             let p_mult = crate::federated::FederatedMount::domain_multiplier(
@@ -6141,7 +6225,10 @@ mod tests {
     fn wal_replays_upserts_tombstones_and_memory_turns_and_auto_compacts() {
         let dir = std::env::temp_dir().join(format!(
             "babelea_overlay_wal_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bpack_path = make_temp_bpack(&dir, &["Mercury is the closest planet to the Sun."]);
@@ -6150,15 +6237,18 @@ mod tests {
         let tok = O200kTokenizer::new();
 
         {
-            let mut eng = OverlayEngine::open_with_wal(
-                &bpack_path,
-                Some(&tomb_path),
-                Some(&wal_path),
+            let mut eng =
+                OverlayEngine::open_with_wal(&bpack_path, Some(&tomb_path), Some(&wal_path), &tok)
+                    .unwrap();
+            eng.upsert_fact(
                 &tok,
+                "Mars has two small moons.",
+                "live",
+                None,
+                Vec::new(),
+                None,
             )
             .unwrap();
-            eng.upsert_fact(&tok, "Mars has two small moons.", "live", None, Vec::new(), None)
-                .unwrap();
             eng.append_memory_turn(&tok, "s1", "t1", 19800, "Alice: I bought a ceramic teapot.")
                 .unwrap();
             assert_eq!(eng.stats().delta_facts, 1);
@@ -6166,13 +6256,9 @@ mod tests {
         }
 
         // Reopen after simulated crash: WAL restores both delta fact and memory turn.
-        let mut eng2 = OverlayEngine::open_with_wal(
-            &bpack_path,
-            Some(&tomb_path),
-            Some(&wal_path),
-            &tok,
-        )
-        .unwrap();
+        let mut eng2 =
+            OverlayEngine::open_with_wal(&bpack_path, Some(&tomb_path), Some(&wal_path), &tok)
+                .unwrap();
         assert_eq!(eng2.stats().delta_facts, 1);
         assert_eq!(eng2.stats().memory_turns, 1);
 
@@ -6185,8 +6271,15 @@ mod tests {
         // Auto-compaction merges delta into compacted .bpack when threshold is hit.
         let compact_path = dir.join("compacted.bpack");
         eng2.set_auto_compact(2, compact_path.clone());
-        eng2.upsert_fact(&tok, "Jupiter is a gas giant.", "live", None, Vec::new(), None)
-            .unwrap();
+        eng2.upsert_fact(
+            &tok,
+            "Jupiter is a gas giant.",
+            "live",
+            None,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
         assert_eq!(eng2.stats().delta_facts, 0);
         assert!(eng2.stats().base_facts >= 3);
         assert!(compact_path.exists());
@@ -6194,13 +6287,9 @@ mod tests {
         // Regression check (Issue #1): drop eng2 and reopen compacted .bpack with same WAL;
         // saved memory turns must survive compaction + restart without loss or duplication.
         drop(eng2);
-        let mut eng3 = OverlayEngine::open_with_wal(
-            &compact_path,
-            Some(&tomb_path),
-            Some(&wal_path),
-            &tok,
-        )
-        .unwrap();
+        let mut eng3 =
+            OverlayEngine::open_with_wal(&compact_path, Some(&tomb_path), Some(&wal_path), &tok)
+                .unwrap();
         assert_eq!(eng3.stats().delta_facts, 0);
         assert_eq!(eng3.stats().memory_turns, 1);
         let hp3 = eng3.hybrid_pack(&tok, "ceramic teapot", None, &[], None, 64, 0.5);
@@ -6210,13 +6299,9 @@ mod tests {
         // Repeat compaction and reopening: turn must still be restored exactly once.
         eng3.compact_to_path(&tok, &compact_path).unwrap();
         drop(eng3);
-        let eng4 = OverlayEngine::open_with_wal(
-            &compact_path,
-            Some(&tomb_path),
-            Some(&wal_path),
-            &tok,
-        )
-        .unwrap();
+        let eng4 =
+            OverlayEngine::open_with_wal(&compact_path, Some(&tomb_path), Some(&wal_path), &tok)
+                .unwrap();
         assert_eq!(eng4.stats().memory_turns, 1);
         let hp4 = eng4.hybrid_pack(&tok, "ceramic teapot", None, &[], None, 64, 0.5);
         assert_eq!(hp4.memory_pack.hits.len(), 1);
@@ -6229,7 +6314,10 @@ mod tests {
     fn cross_layer_auto_supersession_tombstones_older_base_fact() {
         let dir = std::env::temp_dir().join(format!(
             "babelea_overlay_super_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bpack_path = make_temp_bpack(&dir, &["Alice works at Acme Corp in Tokyo."]);
@@ -6263,23 +6351,48 @@ mod tests {
 
         let mut st = Store::new();
         let mut ix = Index::new();
-        crate::ingest::ingest(&mut st, &mut ix, &crate::atomize::SentenceAtomizer, tok.as_ref(), "Base fact alpha.", "base", 10);
+        crate::ingest::ingest(
+            &mut st,
+            &mut ix,
+            &crate::atomize::SentenceAtomizer,
+            tok.as_ref(),
+            "Base fact alpha.",
+            "base",
+            10,
+        );
         write_bpack(&base_path, &st, &ix, tok.as_ref(), &BuildOptions::default()).unwrap();
 
         let mut eng = OverlayEngine::open(&base_path, None).unwrap();
-        eng.upsert_fact(tok.as_ref(), "Delta fact beta.", "live", None, vec![], None).unwrap();
+        eng.upsert_fact(tok.as_ref(), "Delta fact beta.", "live", None, vec![], None)
+            .unwrap();
         assert_eq!(eng.stats().delta_facts, 1);
 
-        assert!(eng.start_async_compaction(std::sync::Arc::clone(&tok), out_path.clone()).unwrap());
+        assert!(eng
+            .start_async_compaction(std::sync::Arc::clone(&tok), out_path.clone())
+            .unwrap());
         assert!(eng.is_compacting());
 
         // Write a concurrent fact while background compaction is running.
-        eng.upsert_fact(tok.as_ref(), "Concurrent fact gamma.", "live", None, vec![], None).unwrap();
+        eng.upsert_fact(
+            tok.as_ref(),
+            "Concurrent fact gamma.",
+            "live",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
 
-        let stats = eng.wait_compaction().unwrap().expect("compaction should complete");
+        let stats = eng
+            .wait_compaction()
+            .unwrap()
+            .expect("compaction should complete");
         assert!(!eng.is_compacting());
         assert_eq!(stats.base_live, 2, "base + beta should be compacted");
-        assert_eq!(stats.delta_facts, 1, "concurrent gamma must be preserved in delta");
+        assert_eq!(
+            stats.delta_facts, 1,
+            "concurrent gamma must be preserved in delta"
+        );
 
         // Also verify WAL durability across async compaction + restart (memory turns + concurrent delta).
         let wal_path = dir.join("async.bwal");
@@ -6292,15 +6405,35 @@ mod tests {
             tok.as_ref(),
         )
         .unwrap();
-        weng.append_memory_turn(tok.as_ref(), "s1", "t1", 19810, "Bob: Keep the porcelain mug.")
-            .unwrap();
-        weng.upsert_fact(tok.as_ref(), "Delta fact delta.", "live", None, vec![], None)
-            .unwrap();
+        weng.append_memory_turn(
+            tok.as_ref(),
+            "s1",
+            "t1",
+            19810,
+            "Bob: Keep the porcelain mug.",
+        )
+        .unwrap();
+        weng.upsert_fact(
+            tok.as_ref(),
+            "Delta fact delta.",
+            "live",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
         assert!(weng
             .start_async_compaction(std::sync::Arc::clone(&tok), out_path2.clone())
             .unwrap());
-        weng.upsert_fact(tok.as_ref(), "Concurrent fact epsilon.", "live", None, vec![], None)
-            .unwrap();
+        weng.upsert_fact(
+            tok.as_ref(),
+            "Concurrent fact epsilon.",
+            "live",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
         weng.wait_compaction().unwrap();
         drop(weng);
 
@@ -6313,7 +6446,12 @@ mod tests {
         .unwrap();
         assert_eq!(reopened.stats().memory_turns, 1);
         assert_eq!(reopened.stats().delta_facts, 1);
-        let mp = reopened.memory_pack(tok.as_ref(), "porcelain mug", None, &MemoryConfig::default());
+        let mp = reopened.memory_pack(
+            tok.as_ref(),
+            "porcelain mug",
+            None,
+            &MemoryConfig::default(),
+        );
         assert_eq!(mp.hits.len(), 1);
         assert_eq!(mp.hits[0].turn_id, "t1");
 
@@ -6325,7 +6463,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_shared_sync_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("shared.bpack");
@@ -6339,18 +6480,44 @@ mod tests {
             OverlayEngine::open_or_create_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
 
         agent_a
-            .upsert_fact(&tok, "Auth token lifetime is 900 seconds.", "auth", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Auth token lifetime is 900 seconds.",
+                "auth",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         agent_a
-            .append_memory_turn(&tok, "hermes", "ha1", 20010, "User: Deploy target is Tokyo.")
+            .append_memory_turn(
+                &tok,
+                "hermes",
+                "ha1",
+                20010,
+                "User: Deploy target is Tokyo.",
+            )
             .unwrap();
 
         // Agent B writes externally without Agent A restarting
         agent_b
-            .upsert_fact(&tok, "Redis pool max_connections is 64.", "redis", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Redis pool max_connections is 64.",
+                "redis",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         agent_b
-            .append_memory_turn(&tok, "claude", "cc1", 20010, "User: Use cargo nextest locally.")
+            .append_memory_turn(
+                &tok,
+                "claude",
+                "cc1",
+                20010,
+                "User: Use cargo nextest locally.",
+            )
             .unwrap();
 
         // Agent A syncs and sees Agent B's knowledge + turn immediately, then compacts
@@ -6377,7 +6544,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_lossless_compact_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("many.bpack");
@@ -6435,7 +6605,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_tier_sat_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = make_temp_bpack(
@@ -6521,7 +6694,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_tier_nonshrink_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = make_temp_bpack(
@@ -6577,13 +6753,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn flush_memory_shard_waits_for_pending_compaction_without_data_loss() {
         let tok = std::sync::Arc::new(O200kTokenizer::new());
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue55_mem_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let base_path = dir.join("base.bpack");
@@ -6610,8 +6788,14 @@ mod tests {
             tok.as_ref(),
         )
         .unwrap();
-        eng.append_memory_turn(tok.as_ref(), "s1", "t1", 19810, "Bob: Keep the porcelain mug.")
-            .unwrap();
+        eng.append_memory_turn(
+            tok.as_ref(),
+            "s1",
+            "t1",
+            19810,
+            "Bob: Keep the porcelain mug.",
+        )
+        .unwrap();
         eng.upsert_fact(tok.as_ref(), "Delta fact beta.", "live", None, vec![], None)
             .unwrap();
 
@@ -6629,8 +6813,15 @@ mod tests {
             "Alice: Hide the emerald compass in the oak drawer.",
         )
         .unwrap();
-        eng.upsert_fact(tok.as_ref(), "Concurrent fact gamma.", "live", None, vec![], None)
-            .unwrap();
+        eng.upsert_fact(
+            tok.as_ref(),
+            "Concurrent fact gamma.",
+            "live",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
 
         // Flushing memory shard during pending compaction must finish compaction first
         // so WAL truncation + subsequent wait_compaction cannot lose concurrent data.
@@ -6647,10 +6838,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reopened.stats().memory_turns, 2);
-        let mp1 = reopened.memory_pack(tok.as_ref(), "porcelain mug", None, &MemoryConfig::default());
-        assert!(mp1.hits.iter().any(|h| h.turn_id == "t1"), "pre-compaction turn t1 lost");
-        let mp2 = reopened.memory_pack(tok.as_ref(), "emerald compass", None, &MemoryConfig::default());
-        assert!(mp2.hits.iter().any(|h| h.turn_id == "t2"), "concurrent turn t2 lost");
+        let mp1 = reopened.memory_pack(
+            tok.as_ref(),
+            "porcelain mug",
+            None,
+            &MemoryConfig::default(),
+        );
+        assert!(
+            mp1.hits.iter().any(|h| h.turn_id == "t1"),
+            "pre-compaction turn t1 lost"
+        );
+        let mp2 = reopened.memory_pack(
+            tok.as_ref(),
+            "emerald compass",
+            None,
+            &MemoryConfig::default(),
+        );
+        assert!(
+            mp2.hits.iter().any(|h| h.turn_id == "t2"),
+            "concurrent turn t2 lost"
+        );
         let (hits, _) = reopened.search(tok.as_ref(), "Concurrent fact gamma", &[], None, 4);
         assert!(!hits.is_empty(), "concurrent delta fact gamma lost");
 
@@ -6662,7 +6869,10 @@ mod tests {
         let tok = std::sync::Arc::new(O200kTokenizer::new());
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue55_delta_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let base_path = dir.join("base.bpack");
@@ -6689,8 +6899,14 @@ mod tests {
             tok.as_ref(),
         )
         .unwrap();
-        eng.append_memory_turn(tok.as_ref(), "s1", "t1", 19810, "Bob: Keep the porcelain mug.")
-            .unwrap();
+        eng.append_memory_turn(
+            tok.as_ref(),
+            "s1",
+            "t1",
+            19810,
+            "Bob: Keep the porcelain mug.",
+        )
+        .unwrap();
         eng.upsert_fact(tok.as_ref(), "Delta fact beta.", "live", None, vec![], None)
             .unwrap();
 
@@ -6734,20 +6950,33 @@ mod tests {
         let (hits_beta, _) = reopened.search(tok.as_ref(), "Delta fact beta", &[], None, 4);
         assert!(!hits_beta.is_empty(), "pre-compaction fact beta lost");
         let (hits_gamma, _) = reopened.search(tok.as_ref(), "obsidian lantern", &[], None, 4);
-        assert!(!hits_gamma.is_empty(), "concurrent fact obsidian lantern lost");
-        let mp2 = reopened.memory_pack(tok.as_ref(), "emerald compass", None, &MemoryConfig::default());
-        assert!(mp2.hits.iter().any(|h| h.turn_id == "t2"), "concurrent turn t2 lost");
+        assert!(
+            !hits_gamma.is_empty(),
+            "concurrent fact obsidian lantern lost"
+        );
+        let mp2 = reopened.memory_pack(
+            tok.as_ref(),
+            "emerald compass",
+            None,
+            &MemoryConfig::default(),
+        );
+        assert!(
+            mp2.hits.iter().any(|h| h.turn_id == "t2"),
+            "concurrent turn t2 lost"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn tombstone_fact_reloads_shards_after_sibling_compaction_without_corrupting_btomb() {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue53_compact_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("base.bpack");
@@ -6790,22 +7019,38 @@ mod tests {
         // Sibling B tombstones Alpha (dense_id=0), upserts Gamma, and compacts so Beta shifts to dense_id=0.
         assert!(agent_b.tombstone_fact(a_ids[0]).unwrap());
         let c_ids = agent_b
-            .upsert_fact(&tok, "Gamma scheduler runs hourly.", "gamma", Some("gamma.rs"), vec![], None)
+            .upsert_fact(
+                &tok,
+                "Gamma scheduler runs hourly.",
+                "gamma",
+                Some("gamma.rs"),
+                vec![],
+                None,
+            )
             .unwrap();
         agent_b.compact_to_path(&tok, &bp).unwrap();
         assert_eq!(agent_b.stats().base_live, 2);
 
         // Stale Agent A calls tombstone_fact on old Alpha id: must reload gen-2 shards and NOT kill Beta!
         let _ = agent_a.tombstone_fact(a_ids[0]).unwrap();
-        assert!(agent_a.is_fact_alive(b_ids[0]), "Beta must remain alive after stale Alpha tombstone");
+        assert!(
+            agent_a.is_fact_alive(b_ids[0]),
+            "Beta must remain alive after stale Alpha tombstone"
+        );
         assert!(agent_a.is_fact_alive(c_ids[0]), "Gamma must remain alive");
 
         // Agent A now tombstones Gamma (which only exists in gen-2): must succeed and preserve Beta.
         assert!(agent_a.tombstone_fact(c_ids[0]).unwrap());
 
         let reopened = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
-        assert!(reopened.is_fact_alive(b_ids[0]), "Beta must survive on disk");
-        assert!(!reopened.is_fact_alive(c_ids[0]), "Gamma must be tombstoned on disk");
+        assert!(
+            reopened.is_fact_alive(b_ids[0]),
+            "Beta must survive on disk"
+        );
+        assert!(
+            !reopened.is_fact_alive(c_ids[0]),
+            "Gamma must be tombstoned on disk"
+        );
         assert_eq!(reopened.stats().base_live, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -6816,7 +7061,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue53_sibling_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("base.bpack");
@@ -6845,22 +7093,46 @@ mod tests {
 
         // 1) Sibling B appends a fact to .bwal (L0); Agent A deletes it without prior sync.
         let wal_ids = agent_b
-            .upsert_fact(&tok, "Ephemeral sibling WAL fact.", "wal", Some("wal.rs"), vec![], None)
+            .upsert_fact(
+                &tok,
+                "Ephemeral sibling WAL fact.",
+                "wal",
+                Some("wal.rs"),
+                vec![],
+                None,
+            )
             .unwrap();
         let _ = agent_a.tombstone_fact(wal_ids[0]).unwrap();
         assert!(agent_b.sync_external_changes(&tok).unwrap());
-        assert!(!agent_b.is_fact_alive(wal_ids[0]), "sibling WAL delete must not be lost");
+        assert!(
+            !agent_b.is_fact_alive(wal_ids[0]),
+            "sibling WAL delete must not be lost"
+        );
 
         // 2) Sibling B flushes a new L1 shard; Agent A deletes it without prior sync.
         let l1_ids = agent_b
-            .upsert_fact(&tok, "Flushed L1 shard fact.", "l1", Some("l1.rs"), vec![], None)
+            .upsert_fact(
+                &tok,
+                "Flushed L1 shard fact.",
+                "l1",
+                Some("l1.rs"),
+                vec![],
+                None,
+            )
             .unwrap();
         agent_b.flush_delta_shard(&tok).unwrap();
         assert!(agent_a.tombstone_fact(l1_ids[0]).unwrap());
 
         // 3) Synced API deletes a fresh sibling WAL fact and returns true accurately.
         let synced_ids = agent_b
-            .upsert_fact(&tok, "Synced delete target fact.", "sync", Some("sync.rs"), vec![], None)
+            .upsert_fact(
+                &tok,
+                "Synced delete target fact.",
+                "sync",
+                Some("sync.rs"),
+                vec![],
+                None,
+            )
             .unwrap();
         assert!(agent_a.tombstone_fact_synced(&tok, synced_ids[0]).unwrap());
 
@@ -6878,7 +7150,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue53_redundant_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("base.bpack");
@@ -6924,12 +7199,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn anchor_changed_creates_clean_tombstone_without_applying_stale_dense_ids() {
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue56_anchor_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let base_path = make_temp_bpack(
@@ -6944,17 +7221,16 @@ mod tests {
         let compact_path = dir.join("compacted.bpack");
         let tok = O200kTokenizer::new();
 
-        let mut eng = OverlayEngine::open_with_wal(
-            &base_path,
-            Some(&old_tomb_path),
-            Some(&wal_path),
-            &tok,
-        )
-        .unwrap();
+        let mut eng =
+            OverlayEngine::open_with_wal(&base_path, Some(&old_tomb_path), Some(&wal_path), &tok)
+                .unwrap();
 
         // Tombstone dense_id 0 ("Alpha cobalt prism") in base.btomb.
         let alpha_id = (0..eng.base().num_facts())
-            .find(|&d| tok.decode(&eng.base().fact_tokens(d)).contains("Alpha cobalt prism"))
+            .find(|&d| {
+                tok.decode(&eng.base().fact_tokens(d))
+                    .contains("Alpha cobalt prism")
+            })
             .map(|d| eng.base().fact_meta_v2(d).unwrap().fact_id_hash)
             .unwrap();
         assert!(eng.tombstone_fact(alpha_id).unwrap());
@@ -6976,13 +7252,24 @@ mod tests {
         // New anchor must have its own clean .btomb and must not apply old_tomb_path's dead dense_id 0.
         let new_tomb_path = compact_path.with_extension("btomb");
         assert!(new_tomb_path.exists());
-        assert_eq!(Tombstone::load_from_path(&new_tomb_path).unwrap().dead_count(), 0);
+        assert_eq!(
+            Tombstone::load_from_path(&new_tomb_path)
+                .unwrap()
+                .dead_count(),
+            0
+        );
 
         let reopened = OverlayEngine::open(&compact_path, None).unwrap();
         let (alpha_hits, _) = reopened.search(&tok, "Alpha cobalt prism", &[], None, 4);
-        assert!(alpha_hits.is_empty(), "tombstoned alpha fact should be excluded from compacted base");
+        assert!(
+            alpha_hits.is_empty(),
+            "tombstoned alpha fact should be excluded from compacted base"
+        );
         let (beta_hits, _) = reopened.search(&tok, "Beta sapphire lighthouse", &[], None, 4);
-        assert!(!beta_hits.is_empty(), "surviving beta fact must not be killed by stale dense_id 0 tombstone");
+        assert!(
+            !beta_hits.is_empty(),
+            "surviving beta fact must not be killed by stale dense_id 0 tombstone"
+        );
         let (gamma_hits, _) = reopened.search(&tok, "Gamma emerald observatory", &[], None, 4);
         assert!(!gamma_hits.is_empty(), "new gamma fact must be present");
 
@@ -6993,7 +7280,10 @@ mod tests {
     fn persist_manifest_preserves_non_default_s0_tombstone_preventing_zombie_resurrection() {
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue56_manifest_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let base_path = make_temp_bpack(
@@ -7008,7 +7298,10 @@ mod tests {
         // Open without an explicit primary tombstone_path (None).
         let mut eng = OverlayEngine::open(&base_path, None).unwrap();
         let zombie_id = (0..eng.base().num_facts())
-            .find(|&d| tok.decode(&eng.base().fact_tokens(d)).contains("Zombie crimson relic"))
+            .find(|&d| {
+                tok.decode(&eng.base().fact_tokens(d))
+                    .contains("Zombie crimson relic")
+            })
             .map(|d| eng.base().fact_meta_v2(d).unwrap().fact_id_hash)
             .unwrap();
         assert!(eng.tombstone_fact(zombie_id).unwrap());
@@ -7024,20 +7317,28 @@ mod tests {
 
         let reopened = OverlayEngine::open(&base_path, None).unwrap();
         let (zombie_hits, _) = reopened.search(&tok, "Zombie crimson relic", &[], None, 4);
-        assert!(zombie_hits.is_empty(), "tombstoned fact must not resurrect after reopen");
+        assert!(
+            zombie_hits.is_empty(),
+            "tombstoned fact must not resurrect after reopen"
+        );
         let (living_hits, _) = reopened.search(&tok, "Living jade lantern", &[], None, 4);
-        assert!(!living_hits.is_empty(), "non-tombstoned fact must remain searchable");
+        assert!(
+            !living_hits.is_empty(),
+            "non-tombstoned fact must remain searchable"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn wal_short_header_under_8_bytes_truncates_to_zero_and_recovers_writes() {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_wal_short_hdr_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = make_temp_bpack(&dir, &["Base fact for short WAL header test."]);
@@ -7075,7 +7376,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_wal_bad_magic_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = make_temp_bpack(&dir, &["Base fact for corrupt WAL magic test."]);
@@ -7096,7 +7400,10 @@ mod tests {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_wal_torn_sync_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("shared.bpack");
@@ -7110,7 +7417,14 @@ mod tests {
 
         // Incremental replay path: valid record from A + torn trailing bytes.
         agent_a
-            .upsert_fact(&tok, "Incremental valid fact alpha.", "wal", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Incremental valid fact alpha.",
+                "wal",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         let valid_len_1 = std::fs::metadata(&wp).unwrap().len();
         {
@@ -7127,17 +7441,30 @@ mod tests {
 
         // Subsequent append after torn-tail truncation must survive restart.
         agent_b
-            .upsert_fact(&tok, "Post-truncation fact beta.", "wal", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Post-truncation fact beta.",
+                "wal",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
-        let reopened_inc =
-            OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
+        let reopened_inc = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
         assert_eq!(reopened_inc.stats().delta_facts, 2);
 
         // Full reload path: A compacts (rotates WAL/bpack), writes a new fact, then torn tail appears.
         agent_a.sync_external_changes(&tok).unwrap();
         agent_a.compact_to_path(&tok, &bp).unwrap();
         agent_a
-            .upsert_fact(&tok, "Post-compact valid fact gamma.", "wal", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Post-compact valid fact gamma.",
+                "wal",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         let valid_len_2 = std::fs::metadata(&wp).unwrap().len();
         {
@@ -7153,10 +7480,16 @@ mod tests {
         assert_eq!(agent_b.wal_read_offset, valid_len_2);
 
         agent_b
-            .upsert_fact(&tok, "Post-full-reload fact delta.", "wal", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Post-full-reload fact delta.",
+                "wal",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
-        let reopened_full =
-            OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
+        let reopened_full = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
         assert_eq!(reopened_full.stats().base_live, 2);
         assert_eq!(reopened_full.stats().delta_facts, 2);
         let (hits, _) = reopened_full.search(&tok, "Post-full-reload fact delta", &[], None, 4);
@@ -7165,14 +7498,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn async_compaction_syncs_external_changes_on_start() {
         let tok = std::sync::Arc::new(O200kTokenizer::new());
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue52_sync_start_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("shared.bpack");
@@ -7187,25 +7522,50 @@ mod tests {
                 .unwrap();
 
         agent_a
-            .upsert_fact(tok.as_ref(), "Agent A initial fact alpha.", "a", None, vec![], None)
+            .upsert_fact(
+                tok.as_ref(),
+                "Agent A initial fact alpha.",
+                "a",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         agent_b
-            .upsert_fact(tok.as_ref(), "Agent B external fact cobalt.", "b", None, vec![], None)
+            .upsert_fact(
+                tok.as_ref(),
+                "Agent B external fact cobalt.",
+                "b",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         agent_b
-            .append_memory_turn(tok.as_ref(), "s_b", "tb1", 20020, "User: Remember obsidian key.")
+            .append_memory_turn(
+                tok.as_ref(),
+                "s_b",
+                "tb1",
+                20020,
+                "User: Remember obsidian key.",
+            )
             .unwrap();
 
         // Agent A starts async compaction without a manual sync_external_changes call.
         assert!(agent_a
             .start_async_compaction(std::sync::Arc::clone(&tok), bp.clone())
             .unwrap());
-        let stats = agent_a
-            .wait_compaction()
-            .unwrap()
-            .expect("compaction should commit when no concurrent external write occurred after start");
-        assert_eq!(stats.base_live, 2, "external Agent B fact must be synced before snapshot");
-        assert_eq!(stats.memory_turns, 1, "external Agent B turn must be synced before snapshot");
+        let stats = agent_a.wait_compaction().unwrap().expect(
+            "compaction should commit when no concurrent external write occurred after start",
+        );
+        assert_eq!(
+            stats.base_live, 2,
+            "external Agent B fact must be synced before snapshot"
+        );
+        assert_eq!(
+            stats.memory_turns, 1,
+            "external Agent B turn must be synced before snapshot"
+        );
 
         let (hits, _) = agent_a.search(tok.as_ref(), "external fact cobalt", &[], None, 4);
         assert!(!hits.is_empty());
@@ -7221,7 +7581,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue52_conflict_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("shared.bpack");
@@ -7232,7 +7595,14 @@ mod tests {
             OverlayEngine::open_or_create_with_wal(&bp, Some(&tp), Some(&wp), tok.as_ref())
                 .unwrap();
         let base_ids = agent_a
-            .upsert_fact(tok.as_ref(), "Base fact quartz stays or dies.", "base", None, vec![], None)
+            .upsert_fact(
+                tok.as_ref(),
+                "Base fact quartz stays or dies.",
+                "base",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         agent_a.compact_to_path(tok.as_ref(), &bp).unwrap();
 
@@ -7242,14 +7612,28 @@ mod tests {
 
         // Sub-case A: external compaction + WAL rotation while Agent A's async compaction is in flight.
         agent_a
-            .upsert_fact(tok.as_ref(), "Agent A delta fact amber.", "a", None, vec![], None)
+            .upsert_fact(
+                tok.as_ref(),
+                "Agent A delta fact amber.",
+                "a",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         assert!(agent_a
             .start_async_compaction(std::sync::Arc::clone(&tok), bp.clone())
             .unwrap());
 
         agent_b
-            .upsert_fact(tok.as_ref(), "Agent B concurrent flush fact emerald.", "b", None, vec![], None)
+            .upsert_fact(
+                tok.as_ref(),
+                "Agent B concurrent flush fact emerald.",
+                "b",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         agent_b.compact_to_path(tok.as_ref(), &bp).unwrap();
 
@@ -7265,12 +7649,23 @@ mod tests {
             assert!(!name.contains(".async."), "staged temp file leaked: {name}");
         }
         assert!(agent_a.sync_external_changes(tok.as_ref()).unwrap());
-        let (hits_b, _) = agent_a.search(tok.as_ref(), "concurrent flush fact emerald", &[], None, 4);
-        assert!(!hits_b.is_empty(), "Agent B's compacted fact must not be overwritten");
+        let (hits_b, _) =
+            agent_a.search(tok.as_ref(), "concurrent flush fact emerald", &[], None, 4);
+        assert!(
+            !hits_b.is_empty(),
+            "Agent B's compacted fact must not be overwritten"
+        );
 
         // Sub-case B: external .btomb update while Agent A's async compaction is in flight.
         agent_a
-            .upsert_fact(tok.as_ref(), "Agent A delta fact topaz.", "a", None, vec![], None)
+            .upsert_fact(
+                tok.as_ref(),
+                "Agent A delta fact topaz.",
+                "a",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         assert!(agent_a
             .start_async_compaction(std::sync::Arc::clone(&tok), bp.clone())
@@ -7300,7 +7695,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue52_retry_retire_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("multi.bpack");
@@ -7324,9 +7722,15 @@ mod tests {
         }
         eng.compact_to_path(tok.as_ref(), &bp).unwrap();
         let mpath = manifest_path_for(&bp);
-        assert!(mpath.exists(), "multi-shard compaction should write .bmanifest");
+        assert!(
+            mpath.exists(),
+            "multi-shard compaction should write .bmanifest"
+        );
         let old_m = Bmanifest::load_from_path(&mpath).unwrap();
-        assert!(old_m.entries.len() > 1, "expected multiple shards in manifest");
+        assert!(
+            old_m.entries.len() > 1,
+            "expected multiple shards in manifest"
+        );
         let old_extra_paths: Vec<PathBuf> = old_m
             .entries
             .iter()
@@ -7334,7 +7738,10 @@ mod tests {
             .map(|e| dir.join(&e.bpack_rel))
             .collect();
         for p in &old_extra_paths {
-            assert!(p.exists(), "extra shard must exist before async consolidation");
+            assert!(
+                p.exists(),
+                "extra shard must exist before async consolidation"
+            );
         }
 
         // Now raise max_shard_facts so async compaction consolidates into 1 shard and retires old manifest shards.
@@ -7388,7 +7795,10 @@ mod tests {
             .expect("retry after transient failure should succeed");
         assert!(!eng.is_compacting());
         assert_eq!(stats.base_live, 5);
-        assert!(!mpath.exists(), "single-shard consolidation should remove .bmanifest");
+        assert!(
+            !mpath.exists(),
+            "single-shard consolidation should remove .bmanifest"
+        );
         for p in &old_extra_paths {
             assert!(!p.exists(), "old manifest shard {:?} must be retired", p);
         }
@@ -7396,14 +7806,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn issue_57_has_nonassertive_ja_ending_edge_cases() {
         // Assertive adjectives ending in らしい must NOT be treated as non-assertive hearsay.
         assert!(!has_nonassertive_ja_ending("この仕様は新しいです。"));
         assert!(!has_nonassertive_ja_ending("この現象は珍しい。"));
         assert!(!has_nonassertive_ja_ending("この機能は素晴らしい。"));
-        assert!(!has_nonassertive_ja_ending("本番環境は東京リージョンに配置されている。"));
+        assert!(!has_nonassertive_ja_ending(
+            "本番環境は東京リージョンに配置されている。"
+        ));
 
         // Non-assertive negative / conjectural / quoted endings must be detected.
         assert!(has_nonassertive_ja_ending("東京じゃなかった。"));
@@ -7420,7 +7831,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue57_search_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("base.bpack");
@@ -7456,15 +7870,17 @@ mod tests {
         )
         .unwrap();
         let (no_anc, _) = eng.search(&tok, "Valkey sentinel", &[], None, 4);
-        let (with_anc, _) = eng.search(
-            &tok,
-            "Valkey sentinel",
-            &["Primary".to_string()],
-            None,
-            4,
-        );
-        let sc_no = no_anc.iter().find(|h| matches!(h.source, OverlaySource::Delta)).unwrap().score;
-        let sc_yes = with_anc.iter().find(|h| matches!(h.source, OverlaySource::Delta)).unwrap().score;
+        let (with_anc, _) = eng.search(&tok, "Valkey sentinel", &["Primary".to_string()], None, 4);
+        let sc_no = no_anc
+            .iter()
+            .find(|h| matches!(h.source, OverlaySource::Delta))
+            .unwrap()
+            .score;
+        let sc_yes = with_anc
+            .iter()
+            .find(|h| matches!(h.source, OverlaySource::Delta))
+            .unwrap()
+            .score;
         let diff = sc_yes - sc_no;
         assert!(
             (diff - 4.0).abs() < 1e-6,
@@ -7490,17 +7906,34 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue57_sess_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("sess.bpack");
 
         let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, None, &tok).unwrap();
         let ids1 = eng
-            .upsert_fact(&tok, "Billing service runs on port 8443.", "billing", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Billing service runs on port 8443.",
+                "billing",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
         let ids2 = eng
-            .upsert_fact(&tok, "Auth service validates JWT tokens.", "auth", None, vec![], None)
+            .upsert_fact(
+                &tok,
+                "Auth service validates JWT tokens.",
+                "auth",
+                None,
+                vec![],
+                None,
+            )
             .unwrap();
 
         assert!(eng.pin_session_anchor("s1", ids1[0]));
@@ -7522,18 +7955,23 @@ mod tests {
         let _ = eng.upsert_fact(&tok, "[CURRENT 2026-12-01]", "meta", None, vec![], None);
         let pre = eng.preconscious_delta_repack(&tok, "s_empty", "2026-12-01", None, 64, 8);
         if pre.delta_slots.is_empty() {
-            assert_eq!(pre.delta_tokens, 0, "empty cleaned slot must not charge delta_tokens");
+            assert_eq!(
+                pre.delta_tokens, 0,
+                "empty cleaned slot must not charge delta_tokens"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn issue_82_overlay_stigmergic_wave1_blocks_attr_trap_u4_trap_and_weak_single_word_boost() {
         let dir = std::env::temp_dir().join(format!(
             "babelea_overlay_issue82_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let tok = O200kTokenizer::new();
@@ -7581,7 +8019,10 @@ mod tests {
             3,
         );
         assert!(price_trap.passthrough, "price attr_trap must passthrough");
-        assert_eq!(price_trap.waves_fired, 0, "price attr_trap must not fire waves");
+        assert_eq!(
+            price_trap.waves_fired, 0,
+            "price attr_trap must not fire waves"
+        );
         assert!(price_trap.slots.is_empty());
 
         let poss_trap = eng.stigmergic_pack(
@@ -7593,7 +8034,10 @@ mod tests {
             3,
         );
         assert!(poss_trap.passthrough, "U4 possessive trap must passthrough");
-        assert_eq!(poss_trap.waves_fired, 0, "U4 possessive trap must not fire waves");
+        assert_eq!(
+            poss_trap.waves_fired, 0,
+            "U4 possessive trap must not fire waves"
+        );
         assert!(poss_trap.slots.is_empty());
 
         let weak_single = eng.stigmergic_pack(&tok, "設定 ランチ 音楽", &[], 200, 12, 3);
@@ -7611,13 +8055,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[test]
     fn issue_84_overlay_suppresses_phonetic_fallback_on_exact_lexical_match_and_dedups_delta() {
         let tok = O200kTokenizer::new();
         let dir = std::env::temp_dir().join(format!(
             "babelea_issue84_phon_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bp = dir.join("base.bpack");
@@ -7673,8 +8119,15 @@ mod tests {
         );
 
         // 3) L0 delta_store cross-script phonetic scoring must not double-count a single target skeleton.
-        eng.upsert_fact(&tok, "バックアップを毎晩実行します。", "ops", None, vec![], None)
-            .unwrap();
+        eng.upsert_fact(
+            &tok,
+            "バックアップを毎晩実行します。",
+            "ops",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
         let (h_single, _) = eng.search(&tok, "backup", &[], None, 5);
         let (h_multi, _) = eng.search(&tok, "backup backups", &[], None, 5);
         let sc_single = h_single

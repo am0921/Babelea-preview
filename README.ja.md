@@ -2,49 +2,85 @@
   <img src="assets/babelea-icon.svg" alt="Babelea" width="128" height="128" />
 </p>
 
-<h1 align="center">Babelea Preview</h1>
+<h1 align="center">Babelea Preview（+ 自動研究 Research Mode）</h1>
 
 <p align="center">
-  <strong>LLMエージェントのための次世代RAG（Preview）</strong>
+  <strong>LLMエージェントのための次世代RAG・自律研究エンジン</strong>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml"><img src="https://github.com/deshihito/Babelea-preview/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/am0921/Babelea-preview/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub_Actions-blue.svg" alt="CI" /></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> | <strong>日本語</strong></p>
 
 ---
 
-Babelea Previewは、[Babelea](https://github.com/Babelea/Babelea)のPreviewフォークであり、次世代のRAGシステムであり、革新的なアーキテクチャそのものです。本家に先行してphase5〜9の追加要素を実装した版です。
+この[プレビュー版](https://github.com/am0921/Babelea-preview)は、[Babelea](https://github.com/Babelea/Babelea) とそのフォーク [deshihito/Babelea-preview](https://github.com/deshihito/Babelea-preview) をベースに、ローカルメモリ、コード検索、**研究モード v2（Research Mode v2）** を Rust ライブラリ、CLI、MCP サーバーから利用できるようにしたものです。
 
-## Why this product?
+- BPE トークン予算に合わせて事実、会話、出典の原文をまとめます。埋め込み用の外部サービスは不要で、直接依存するクレートは `tiktoken-rs` だけです。
+- Sigma は呼び出し元の追跡、制約検査、引用の照合、知識スナップショットの差分表示とマージに対応します。`BproofCertificate` は **64 バイトのヘッダー**、スパン情報、**4 KiB の原文ページ**単位の Merkle 包含証明から成ります。SHA-256 は対応 CPU で x86 SHA-NI または ARMv8 SHA2 を使います。
+- 論文を前提条件とともに検索し、LaTeX と Unicode の数式を照合します。異なるモデルによる査読とホストの検証結果を SHA-256 ハッシュチェーンに記録します。詳細は[研究モード v2 ガイド](docs/RESEARCH.ja.md)を参照してください。
 
-- **embeddingモデルを一切使用しない**
-- **圧倒的な精度** BM25よりも300分の1軽いトークンで2倍以上の性能
-- **圧倒的なアーキテクチャ** 約412兆文字まで対応でき、RAGのサーチは1msを切る、圧倒的なコストパフォーマンス
-- **Preview追加（phase5〜9）** 原文のまま探せる検索、知識の信頼格付け、矛盾の検出、知識の差分・統合、小さな証明での真正性確認、7つの観点のベンチマークまで、本家未収録の32モジュールを先行実装
-
-## Where this product?
-
-- CLI,MCP,Rustライブラリ,Hermes Agent,Claude Code,Codex,T3 codeなどのハーネスのネイティブな連携
-- ローカルのSSD,HDDで保存可能なデータストレージであり、ローカルLLMやセキュアな環境に最適
-- コーディングエージェントの性能向上、従来のRAGより圧倒的に実装しやすく、LLMの速度やキャッシュヒットの精度向上
-
-## How do we install it?
+## インストール
 
 ```bash
-cargo install --git https://github.com/deshihito/Babelea-preview   # CLI / MCPサーバー
-cargo add babelea --git https://github.com/deshihito/Babelea-preview   # Rustライブラリ
+cargo install --locked --git https://github.com/am0921/Babelea-preview   # CLI / MCPサーバー
+cargo add babelea --git https://github.com/am0921/Babelea-preview   # Rustライブラリ
 ```
 
-Rust1.85以降。インストールはソースビルドです。
-安定版は本家の`cargo install babelea`。
+Rust 1.85以降。インストールはソースビルドです。
+Upstream Preview版は `https://github.com/deshihito/Babelea-preview` 、本家安定版は `cargo install babelea` 。
 
 ## 使い方
 
-### CLIで試す
+### 研究モード v2
+
+空のディレクトリで、別々の仮定を持つ短い論文を 2 本作成します。
+
+```bash
+mkdir -p papers
+printf '%s\n' 'Assumption: x < 1.' 'Theorem: The upper estimate holds.' > papers/a.md
+printf '%s\n' 'Assumption: y >= 1.' 'Theorem: The lower estimate holds.' > papers/b.md
+babelea research-ingest papers library.bpack --pack papers
+babelea research-query library.bpack 'upper lower estimate' --mode explore --budget 600
+```
+
+ファイルを変更した場合は出力の `occ=` から ID を取り直してください。`x` と `y` を同一視すると仮定が矛盾し、`research-compose` は `unsat` と極小充足不能コア（MUC）を返します。`research-frontier` は依存関係 DAG 上で次の検証に優先順位を付け、異議や反証の影響が及ぶ主張を示します。
+
+```bash
+A=1295378571427301373
+B=13384681966737912375
+babelea research-compose library.bpack --roots "$A,$B" \
+  --aliases '[[{"binder_occ":"5167241828083978516","symbol":"x"},{"binder_occ":"8736179444090374606","symbol":"y"}]]'
+babelea research-frontier library.bpack --targets "$A,$B" --limit 5
+babelea research-inspect-claim library.bpack --occ "$A"
+```
+
+以下は空の台帳に順番に追記する例です。`SUBJECT` と `REVISED` には原稿と修正版の SHA-256（16 進数 64 桁）を設定します。共有台帳では 1、2、3 を各応答の実際のエポックに置き換えてください。モデルごとに別のプロセスを使います。
+
+```bash
+babelea research-witness library.jsonl --occ "$A" --actor alpha:alice:proposer \
+  --action propose --subject-sha256 "$SUBJECT"
+babelea research-witness library.jsonl --occ "$A" --actor beta:bob:auditor \
+  --action challenge --proposal 1 --objection 'Justify the strict upper bound.'
+babelea research-witness library.jsonl --occ "$A" --actor alpha:alice:proposer \
+  --action propose --subject-sha256 "$REVISED" --answers 2 --note 'Added the strict-bound case.'
+babelea research-witness library.jsonl --occ "$A" --actor beta:bob:auditor \
+  --action accept --proposal 3
+```
+
+承認により `reviewed` になります。外部検証器の実行と結果の記録は信頼できるホストだけが行います。`PLAN` に検証計画のハッシュ、`RESULT_FILE` に結果ファイル、`OUTCOME` に実際の結果（形式検証の成功なら `formal_pass`、反例の確定なら `refuted`）を設定します。
+
+```bash
+babelea research-check library.jsonl --occ "$A" --actor host:runner:verifier \
+  --proposal 3 --subject-sha256 "$REVISED" --plan-sha256 "$PLAN" \
+  --artifact-file "$RESULT_FILE" --outcome "$OUTCOME"
+babelea research-query library.bpack 'upper estimate' --mode proof --ledger library.jsonl
+```
+
+### CLIで通常のメモリを試す
 
 ```bash
 echo "Prod moved to Tokyo region in December." > notes.txt
@@ -53,29 +89,35 @@ echo "The staging environment runs in Osaka." >> notes.txt
 # ノートをメモリファイルへコンパイルする
 babelea export notes.txt knowledge.bpack --pack notes
 
-# 質問する。
+# 質問する
 babelea query-pack knowledge.bpack "What region is prod in?" --budget 256 --show-pack
 # -> Prod moved to Tokyo region in December.
 ```
 
-### MCPサーバーとして
+### 統合 MCP サーバー
 
-任意のMCPクライアントを同じファイルへ向ける。
+`babelea serve` は 5 個の `babelea_research_*` を含む [28 個のツール](docs/SPEC.md#7-unified-mcp-server)を公開します。任意の `--actor family:principal:role` でプロセスの役割を固定します。この引数と `BABELEA_RESEARCH_ACTOR` を省略すると、証拠台帳への追記は観察報告に限られます。
 
 ```json
 {
   "mcpServers": {
     "babelea": {
       "command": "babelea",
-      "args": ["serve", "~/.babelea/memory.bpack",
-               "--wal", "~/.babelea/memory.bwal",
-               "--auto-compact", "2048"]
+      "args": ["serve", "/abs/path/to/library.bpack", "--actor", "alpha:alice:proposer"]
     }
   }
 }
 ```
 
-Hermes AgentとClaude Code向けの既製セットアップ（フック込み）は [`integrations/`](integrations/README.md) 。
+`babelea_research_query` の引数例です。監査側は `beta:bob:auditor` で別途起動します。
+
+```json
+{"query":"upper estimate","mode":"explore","budget_tokens":600,"top_k":32}
+```
+
+出典の確認には `babelea_research_inspect_claim`、提案や査読の記録には `babelea_research_record_witness` を使います。`babelea_research_compose` と `babelea_research_frontier` の引数は[研究ガイド](docs/RESEARCH.ja.md)に掲載しています。検証結果の登録はホストの CLI に限ります。
+
+Codex CLI、T3 Code、Claude Code、Hermes Agent 向けの既製セットアップと `AGENTS.md` ルーティングテンプレートは [`integrations/`](integrations/README.md) および [`integrations/codex/AGENTS.example.md`](integrations/codex/AGENTS.example.md) に用意されています。
 
 ### プロジェクト知識として
 
@@ -106,15 +148,18 @@ assert!(pack.total_tokens <= 500);
 | LoCoMo（1,978問） | 88.1% | 91.6% | 96.4% |
 | LongMemEval-S（479問） | 96.9% | 97.9% | 98.2% |
 
+上表は従来のメモリ検索の評価値です。手元のパックは `babelea bench library.bpack --iters 10` で計測できます。
+
 ## 状態
 
-Babelea v0.2.0ベース＋Preview（phase5〜9 / Sigma）。本家への取り込み前の先行実装であり、仕様は変わることがあります。
+Babelea v0.2.0ベース ＋ Preview（phase 5〜9 / Sigma）＋ 自動研究モード（Research Mode v2、`src/research/`）。
 
 ## ドキュメント
 
-- [仕様](docs/SPEC.md) — フォーマット、パイプライン、契約の詳細
-- [連携](integrations/README.md) — Hermes Agent、Claude Code、MCPのセットアップ
-- [本家Babelea](https://github.com/Babelea/Babelea)
+- [自動研究ガイド（日本語）](docs/RESEARCH.ja.md) · [Research Mode Guide (EN)](docs/RESEARCH.md) — 自律研究ループの設計、`.bres` サイドカー、`EvidenceLedger`、Research Mode v2 MCPツール仕様
+- [仕様](docs/SPEC.md) — バイナリフォーマット、Write-Timeパイプライン、Sigma・Research契約の詳細
+- [連携](integrations/README.md) · [Codex / 自動研究 `AGENTS.md`](integrations/codex/AGENTS.example.md) — Codex CLI、T3 Code、Claude Code、Hermes Agent、MCPのセットアップ
+- [Upstream Preview (`deshihito/Babelea-preview`)](https://github.com/deshihito/Babelea-preview) · [本家Babelea](https://github.com/Babelea/Babelea)
 - [変更履歴](CHANGELOG.md) · [貢献](CONTRIBUTING.md) · [セキュリティ](SECURITY.md)
 
 ## ライセンス

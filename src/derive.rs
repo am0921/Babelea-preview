@@ -336,7 +336,10 @@ fn materialize<T: Tokenizer>(
     if let Some(existing) = store.get(id) {
         if !existing.derived_from.is_empty() && existing.superseded_by.is_none() {
             // Never attach a cyclic provenance path (where `id` already supports one of `premises`).
-            if premises.iter().any(|&p| has_provenance_ancestor(store, p, id)) {
+            if premises
+                .iter()
+                .any(|&p| has_provenance_ancestor(store, p, id))
+            {
                 return None;
             }
             let path = premises.to_vec();
@@ -420,8 +423,7 @@ fn materialize<T: Tokenizer>(
     }
     let mut folded_tokens: Vec<crate::fact::TokenId> = Vec::new();
     if crate::retrieve::surface_fold_enabled() {
-        for t in crate::retrieve::folded_word_tokens(tokenizer, &tokenizer.decode(&block.tokens))
-        {
+        for t in crate::retrieve::folded_word_tokens(tokenizer, &tokenizer.decode(&block.tokens)) {
             if !surface_tokens.contains(&t) {
                 surface_tokens.push(t);
                 folded_tokens.push(t);
@@ -1673,8 +1675,7 @@ mod tests {
             "patch-b",
             base,
         );
-        assert!(texts(&store, &tok)
-            .contains(&"Alpha Module depends on Gamma Module.".to_string()));
+        assert!(texts(&store, &tok).contains(&"Alpha Module depends on Gamma Module.".to_string()));
         remove_patch(&mut store, &mut index, "patch-b", &tok, base);
         let t = texts(&store, &tok);
         assert!(
@@ -1698,9 +1699,18 @@ mod tests {
         let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
         let (store, _index, tok) = build(&refs);
         let t = texts(&store, &tok);
-        assert!(t.contains(&"Aaa Module depends on Iii Module.".to_string()), "{t:?}");
-        assert!(!t.contains(&"Aaa Module depends on Jjj Module.".to_string()), "{t:?}");
-        assert!(!t.contains(&"Aaa Module depends on Kkk Module.".to_string()), "{t:?}");
+        assert!(
+            t.contains(&"Aaa Module depends on Iii Module.".to_string()),
+            "{t:?}"
+        );
+        assert!(
+            !t.contains(&"Aaa Module depends on Jjj Module.".to_string()),
+            "{t:?}"
+        );
+        assert!(
+            !t.contains(&"Aaa Module depends on Kkk Module.".to_string()),
+            "{t:?}"
+        );
         assert!(store
             .active_facts()
             .all(|f| f.derivation_depth <= MAX_DERIVATION_DEPTH));

@@ -382,8 +382,7 @@ fn order_facts(
     if let Some(top_id) = merged.first() {
         facts.push(*top_id);
     }
-    let mut rest_ordered: Vec<crate::fact::FactId> =
-        merged.iter().skip(1).copied().collect();
+    let mut rest_ordered: Vec<crate::fact::FactId> = merged.iter().skip(1).copied().collect();
     rest_ordered.sort_by(|a, b| {
         gain_per_token(b)
             .partial_cmp(&gain_per_token(a))
@@ -436,9 +435,9 @@ fn introduces_rival(candidate: &[String], reference: &[String]) -> bool {
         // a distractor sharing its part is also packed
         // (`qv_window` beside `nexal_window`).
         !reference.contains(x)
-            && reference.iter().any(|y| {
-                x != y && parts(x).iter().any(|p| parts(y).contains(p))
-            })
+            && reference
+                .iter()
+                .any(|y| x != y && parts(x).iter().any(|p| parts(y).contains(p)))
     })
 }
 
@@ -452,11 +451,7 @@ fn introduces_rival(candidate: &[String], reference: &[String]) -> bool {
 /// caller must keep the returned state" names no shape.
 const SHAPE_VERBS: [&str; 2] = ["returns", "yields"];
 
-fn is_shape_fact<T: Tokenizer>(
-    store: &Store,
-    tokenizer: &T,
-    id: crate::fact::FactId,
-) -> bool {
+fn is_shape_fact<T: Tokenizer>(store: &Store, tokenizer: &T, id: crate::fact::FactId) -> bool {
     store.get(id).is_some_and(|f| {
         tokenizer
             .decode(&f.block.tokens)
@@ -528,11 +523,7 @@ fn retain_anchor_bands<T: Tokenizer>(
                         .iter()
                         .enumerate()
                         .filter(|(_, a)| {
-                            fact_matches_anchor_texts(
-                                tokenizer,
-                                f,
-                                std::slice::from_ref(a),
-                            )
+                            fact_matches_anchor_texts(tokenizer, f, std::slice::from_ref(a))
                         })
                         .map(|(i, _)| i)
                         .collect::<Vec<usize>>(),
@@ -637,9 +628,7 @@ fn retain_anchor_bands<T: Tokenizer>(
     }
     // Shape facts of eligible anchors already in the pack are
     // never evicted to make room for a retention.
-    let shape_eligible = |ai: usize| {
-        ai < named_count || cfg.anchor_shape_retention_next_task
-    };
+    let shape_eligible = |ai: usize| ai < named_count || cfg.anchor_shape_retention_next_task;
     let mut protected: std::collections::HashSet<crate::fact::FactId> = facts
         .iter()
         .copied()
@@ -656,11 +645,11 @@ fn retain_anchor_bands<T: Tokenizer>(
     // never a protected shape fact. Returns whether the
     // candidate was packed.
     let retain_one = |best: crate::fact::FactId,
-                          facts: &mut Vec<crate::fact::FactId>,
-                          used: &mut usize,
-                          changed: &mut bool,
-                          reference: &mut Vec<String>,
-                          protected: &std::collections::HashSet<crate::fact::FactId>|
+                      facts: &mut Vec<crate::fact::FactId>,
+                      used: &mut usize,
+                      changed: &mut bool,
+                      reference: &mut Vec<String>,
+                      protected: &std::collections::HashSet<crate::fact::FactId>|
      -> bool {
         let top_id = *facts
             .iter()
@@ -679,9 +668,7 @@ fn retain_anchor_bands<T: Tokenizer>(
                     let reps: Vec<crate::fact::FactId> = trial_facts
                         .iter()
                         .copied()
-                        .filter(|id| {
-                            matches.get(id).is_some_and(|m| m.contains(&i))
-                        })
+                        .filter(|id| matches.get(id).is_some_and(|m| m.contains(&i)))
                         .collect();
                     if reps.len() == 1 {
                         Some(reps[0])
@@ -693,9 +680,7 @@ fn retain_anchor_bands<T: Tokenizer>(
             let evict = trial_facts
                 .iter()
                 .copied()
-                .filter(|id| {
-                    *id != top_id && !sole.contains(id) && !protected.contains(id)
-                })
+                .filter(|id| *id != top_id && !sole.contains(id) && !protected.contains(id))
                 .min_by(|a, b| {
                     (score_of[a] / eviction_cost(a, &trial_facts) as f64)
                         .partial_cmp(&(score_of[b] / eviction_cost(b, &trial_facts) as f64))
@@ -745,9 +730,10 @@ fn retain_anchor_bands<T: Tokenizer>(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(a.0.cmp(&b.0))
         });
-        ranked.iter().map(|(id, _)| *id).find(|id| {
-            !introduces_rival(&fact_identifiers(store, tokenizer, *id), reference)
-        })
+        ranked
+            .iter()
+            .map(|(id, _)| *id)
+            .find(|id| !introduces_rival(&fact_identifiers(store, tokenizer, *id), reference))
     };
     for ai in 0..anchors.len() {
         // Band requirement (cycle 12): at least one fact.
@@ -775,14 +761,11 @@ fn retain_anchor_bands<T: Tokenizer>(
         // return-shape fact, when a candidate states one.
         if cfg.anchor_shape_retention
             && shape_eligible(ai)
-            && !facts.iter().any(|id| {
-                shape.contains(id)
-                    && matches.get(id).is_some_and(|m| m.contains(&ai))
-            })
+            && !facts
+                .iter()
+                .any(|id| shape.contains(id) && matches.get(id).is_some_and(|m| m.contains(&ai)))
         {
-            if let Some(best) =
-                best_candidate(ai, shape_floor, true, &facts, &reference)
-            {
+            if let Some(best) = best_candidate(ai, shape_floor, true, &facts, &reference) {
                 if retain_one(
                     best,
                     &mut facts,
@@ -821,15 +804,17 @@ pub fn repack<T: Tokenizer>(
     let _snapshot = store.snapshot();
     let query = request.query_text();
     let query_tokens = tokenizer.encode_text(&query);
-    let (scored, _seeds) = candidates_for_query(
+    let (scored, _seeds) =
+        candidates_for_query(store, index, tokenizer, &query, &request.anchor_texts(), 64);
+    let base = repack_base(
         store,
         index,
         tokenizer,
-        &query,
-        &request.anchor_texts(),
-        64,
+        request,
+        cfg,
+        &query_tokens,
+        &scored,
     );
-    let base = repack_base(store, index, tokenizer, request, cfg, &query_tokens, &scored);
     retain_anchor_bands(store, tokenizer, request, cfg, &scored, base)
 }
 
@@ -931,7 +916,14 @@ fn repack_base<T: Tokenizer>(
         min_marginal_gain_ratio: 0.0,
         ..*cfg
     };
-    let reserve_pack = pack(store, index, tokenizer, query_tokens, &reserved, &reserve_cfg);
+    let reserve_pack = pack(
+        store,
+        index,
+        tokenizer,
+        query_tokens,
+        &reserved,
+        &reserve_cfg,
+    );
     if reserve_pack.facts.is_empty() {
         return pack(store, index, tokenizer, query_tokens, scored, cfg);
     }

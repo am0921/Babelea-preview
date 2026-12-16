@@ -62,14 +62,12 @@ const ORG_WORDS: [&str; 10] = [
 /// deliberately absent: the set is closed-class only, so it does not
 /// grow with vocabulary.
 const FUNCTION_WORDS: [&str; 74] = [
-    "The", "A", "An", "This", "That", "These", "Those", "It", "Its",
-    "He", "She", "They", "We", "You", "His", "Her", "Their", "Our",
-    "My", "Your", "In", "On", "At", "By", "For", "With", "From", "To",
-    "Of", "And", "But", "Or", "If", "When", "While", "As", "After",
-    "Before", "During", "However", "Then", "There", "Here", "Not",
-    "No", "Do", "Does", "Did", "Is", "Are", "Was", "Were", "Be",
-    "Been", "Has", "Have", "Had", "Will", "Would", "Can", "Could",
-    "May", "Might", "Must", "Shall", "Should",
+    "The", "A", "An", "This", "That", "These", "Those", "It", "Its", "He", "She", "They", "We",
+    "You", "His", "Her", "Their", "Our", "My", "Your", "In", "On", "At", "By", "For", "With",
+    "From", "To", "Of", "And", "But", "Or", "If", "When", "While", "As", "After", "Before",
+    "During", "However", "Then", "There", "Here", "Not", "No", "Do", "Does", "Did", "Is", "Are",
+    "Was", "Were", "Be", "Been", "Has", "Have", "Had", "Will", "Would", "Can", "Could", "May",
+    "Might", "Must", "Shall", "Should",
     // Interrogatives (cycle 18): "Who is taller…", "How many…"
     // opened entity runs and anchored nothing.
     "Who", "Whom", "Whose", "What", "Where", "Why", "How", "Which",
@@ -81,21 +79,40 @@ const FUNCTION_WORDS: [&str; 74] = [
 /// that are also common name components ("Will", "May") are
 /// deliberately absent, so names like "Will Smith" stay intact.
 const RUN_TRIM_WORDS: [&str; 36] = [
-    "The", "A", "An", "This", "That", "It", "He", "She", "They", "We",
-    "Is", "Are", "Was", "Were", "Do", "Does", "Did", "Has", "Have",
-    "Had", "Been",
+    "The", "A", "An", "This", "That", "It", "He", "She", "They", "We", "Is", "Are", "Was", "Were",
+    "Do", "Does", "Did", "Has", "Have", "Had", "Been",
     // Modals and interrogatives opening a question run (cycle
     // 18: "Can Corridge Ithford be satisfied?" typed the whole
     // run as one entity). "Will"/"May" stay absent (name
     // components), as above.
-    "Can", "Could", "Would", "Should", "Must", "Might", "Shall",
-    "Who", "Whom", "Whose", "What", "Where", "Why", "How", "Which",
+    "Can", "Could", "Would", "Should", "Must", "Might", "Shall", "Who", "Whom", "Whose", "What",
+    "Where", "Why", "How", "Which",
 ];
 
 const MONTH_WORDS: [&str; 23] = [
-    "Jan", "January", "Feb", "February", "Mar", "March", "Apr", "April", "May", "Jun", "June",
-    "Jul", "July", "Aug", "August", "Sep", "September", "Oct", "October", "Nov", "November",
-    "Dec", "December",
+    "Jan",
+    "January",
+    "Feb",
+    "February",
+    "Mar",
+    "March",
+    "Apr",
+    "April",
+    "May",
+    "Jun",
+    "June",
+    "Jul",
+    "July",
+    "Aug",
+    "August",
+    "Sep",
+    "September",
+    "Oct",
+    "October",
+    "Nov",
+    "November",
+    "Dec",
+    "December",
 ];
 
 use crate::text_norm::is_cjk;
@@ -222,7 +239,10 @@ fn japanese_candidates(text: &str) -> Vec<Candidate> {
             continue;
         }
         // Right-boundary check: prevent splitting inside Kanji compounds (e.g. "東京市場" -> "東京市").
-        if suffix.chars().last().is_some_and(crate::text_norm::is_kanji)
+        if suffix
+            .chars()
+            .last()
+            .is_some_and(crate::text_norm::is_kanji)
             && text[full_end..]
                 .chars()
                 .next()
@@ -359,7 +379,11 @@ fn english_candidates(text: &str) -> Vec<Candidate> {
                 .or_else(|| core.strip_suffix("\u{2019}s"))
                 .unwrap_or(core);
             if core.len() >= 2
-                && core.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                && core
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false)
                 && core.chars().any(|c| c.is_ascii_alphabetic())
                 && core
                     .chars()
@@ -398,10 +422,7 @@ fn english_candidates(text: &str) -> Vec<Candidate> {
         // Trim leading run-opener function words ("Is Carol" -> the
         // entity is "Carol"); a run of nothing but openers is dropped.
         let mut start = i;
-        while start < j
-            && RUN_TRIM_WORDS
-                .contains(&qualifies[start].as_deref().unwrap_or(""))
-        {
+        while start < j && RUN_TRIM_WORDS.contains(&qualifies[start].as_deref().unwrap_or("")) {
             start += 1;
         }
         let run_len = j - start + 1;
@@ -432,7 +453,6 @@ fn english_candidates(text: &str) -> Vec<Candidate> {
     out
 }
 
-
 /// Qualified code paths (`module::symbol`, `Type::method`,
 /// `crate::pack::PackConfig`) as entities (cycle 21). Segments are
 /// ASCII identifiers; at least one `::` separator is required, and
@@ -446,7 +466,8 @@ fn path_candidates(text: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if !is_ident_start(bytes[i]) || (i > 0 && (is_ident(bytes[i - 1]) || bytes[i - 1] == b':')) {
+        if !is_ident_start(bytes[i]) || (i > 0 && (is_ident(bytes[i - 1]) || bytes[i - 1] == b':'))
+        {
             i += 1;
             continue;
         }
@@ -564,7 +585,10 @@ mod tests {
     use crate::tokenizer::NaiveTokenizer;
 
     fn kinds(entities: &[Entity]) -> Vec<(&str, EntityKind)> {
-        entities.iter().map(|e| (e.surface.as_str(), e.kind)).collect()
+        entities
+            .iter()
+            .map(|e| (e.surface.as_str(), e.kind))
+            .collect()
     }
 
     #[test]
@@ -686,9 +710,18 @@ mod tests {
             &tok,
         );
         let ks = kinds(&es);
-        assert!(ks.contains(&("Caslith Drafield", EntityKind::Person)), "{ks:?}");
-        assert!(ks.contains(&("Solfield Varcrest", EntityKind::Person)), "{ks:?}");
-        assert!(ks.contains(&("Yorford Gormore", EntityKind::Person)), "{ks:?}");
+        assert!(
+            ks.contains(&("Caslith Drafield", EntityKind::Person)),
+            "{ks:?}"
+        );
+        assert!(
+            ks.contains(&("Solfield Varcrest", EntityKind::Person)),
+            "{ks:?}"
+        );
+        assert!(
+            ks.contains(&("Yorford Gormore", EntityKind::Person)),
+            "{ks:?}"
+        );
         let es = extract_entities("Can Corridge Ithford be satisfied?", &tok);
         assert!(
             kinds(&es).contains(&("Corridge Ithford", EntityKind::Person)),
@@ -753,9 +786,18 @@ mod tests {
         // 都 / 道 / 府 place suffixes must be recognized.
         let es_pref = extract_entities("東京都と北海道と大阪府を訪れた。", &tok);
         let ks_pref = kinds(&es_pref);
-        assert!(ks_pref.contains(&("東京都", EntityKind::Place)), "{ks_pref:?}");
-        assert!(ks_pref.contains(&("北海道", EntityKind::Place)), "{ks_pref:?}");
-        assert!(ks_pref.contains(&("大阪府", EntityKind::Place)), "{ks_pref:?}");
+        assert!(
+            ks_pref.contains(&("東京都", EntityKind::Place)),
+            "{ks_pref:?}"
+        );
+        assert!(
+            ks_pref.contains(&("北海道", EntityKind::Place)),
+            "{ks_pref:?}"
+        );
+        assert!(
+            ks_pref.contains(&("大阪府", EntityKind::Place)),
+            "{ks_pref:?}"
+        );
 
         // Kanji compound right-boundary check: "東京市場" must NOT yield "東京市".
         let es_mkt = extract_entities("東京市場の株価が上昇した。", &tok);

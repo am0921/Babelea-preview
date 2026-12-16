@@ -48,7 +48,9 @@ fn overlay_upsert_tombstone_repack_and_compact() {
         &mut store,
         &mut index,
         &tok,
-        &[raw("retry_backoff uses exponential delay starting at 100ms.")],
+        &[raw(
+            "retry_backoff uses exponential delay starting at 100ms.",
+        )],
         "net",
         20000,
     );
@@ -94,7 +96,10 @@ fn overlay_upsert_tombstone_repack_and_compact() {
     let (hits, _) = engine.search(&tok, "legacy_auth_port staging", &[], None, 8);
     assert!(!hits.is_empty());
     let top_text = engine.hit_text(&tok, &hits[0]);
-    assert!(top_text.contains("9443"), "expected delta fact, got: {top_text}");
+    assert!(
+        top_text.contains("9443"),
+        "expected delta fact, got: {top_text}"
+    );
     assert_eq!(hits[0].source, OverlaySource::Delta);
     for h in &hits {
         assert!(!engine.hit_text(&tok, h).contains("8080"));
@@ -224,8 +229,14 @@ fn mcp_jsonrpc_serve_stdio_end_to_end() {
         .and_then(|s| s.get("pack_text"))
         .and_then(|v| v.as_str())
         .unwrap();
-    assert!(repack_text.contains("600"), "expected updated delta fact in repack: {repack_text}");
-    assert!(!repack_text.contains("300"), "tombstoned fact leaked: {repack_text}");
+    assert!(
+        repack_text.contains("600"),
+        "expected updated delta fact in repack: {repack_text}"
+    );
+    assert!(
+        !repack_text.contains("300"),
+        "tombstoned fact leaked: {repack_text}"
+    );
 
     let r6 = parse_json(lines[5]).unwrap();
     assert_eq!(
@@ -254,7 +265,8 @@ fn overlay_5000_fact_latency_benchmark() {
     let pack_names = ["auth", "storage", "network", "billing"];
     for i in 0..5000 {
         let text = if i == 4321 {
-            "verify_jwt enforces RS256 signature verification and 900s leeway for auth_gateway.".to_string()
+            "verify_jwt enforces RS256 signature verification and 900s leeway for auth_gateway."
+                .to_string()
         } else {
             format!(
                 "service_{i} in module_{} handles workload_{} with shard_{} and retry_{}.",
@@ -297,7 +309,10 @@ fn overlay_5000_fact_latency_benchmark() {
         engine
             .upsert_fact(
                 &tok,
-                &format!("live_patch_{j} updates auth_gateway rate_limit to {} rps.", 100 + j),
+                &format!(
+                    "live_patch_{j} updates auth_gateway rate_limit to {} rps.",
+                    100 + j
+                ),
                 "auth",
                 None,
                 Vec::new(),
@@ -320,7 +335,13 @@ fn overlay_5000_fact_latency_benchmark() {
     };
 
     for _ in 0..50 {
-        let (hits, st) = engine.search(&tok, "verify_jwt RS256 auth_gateway rate_limit", &[], None, 10);
+        let (hits, st) = engine.search(
+            &tok,
+            "verify_jwt RS256 auth_gateway rate_limit",
+            &[],
+            None,
+            10,
+        );
         assert!(!hits.is_empty());
         query_us.push(st.elapsed_us);
         skipped_total += st.base_stats.blocks_skipped;
@@ -389,9 +410,16 @@ fn mcp_dedup_query_and_neveremem_ingest_inject_decay_end_to_end() {
     assert_eq!(lines.len(), 5, "output:\n{out_str}");
 
     let r1 = parse_json(lines[0]).unwrap();
-    let sc1 = r1.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    let sc1 = r1
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .unwrap();
     let slots1 = sc1.get("slots").and_then(|s| s.as_arr()).unwrap();
-    assert_eq!(slots1.len(), 2, "expected 2 conflict-distinct slots, got: {sc1:?}");
+    assert_eq!(
+        slots1.len(),
+        2,
+        "expected 2 conflict-distinct slots, got: {sc1:?}"
+    );
 
     let r3 = parse_json(lines[2]).unwrap();
     let sup = r3
@@ -403,7 +431,10 @@ fn mcp_dedup_query_and_neveremem_ingest_inject_decay_end_to_end() {
     assert_eq!(sup.len(), 1);
 
     let r4 = parse_json(lines[3]).unwrap();
-    let sc4 = r4.get("result").and_then(|r| r.get("structuredContent")).unwrap();
+    let sc4 = r4
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .unwrap();
     let pack4 = sc4.get("pack_text").and_then(|v| v.as_str()).unwrap();
     let used4 = sc4.get("used_tokens").and_then(|v| v.as_u64()).unwrap();
     assert!(used4 <= 64);
@@ -504,8 +535,12 @@ fn v050_cross_script_phonetics_3hop_possessive_u4_and_mcp_reason_end_to_end() {
     serve_stdio(&mut engine, &tok, Cursor::new(input.as_bytes()), &mut out).unwrap();
     let out_str = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = out_str.lines().collect();
-    assert_eq!(lines.len(), 9, "output:
-{out_str}");
+    assert_eq!(
+        lines.len(),
+        9,
+        "output:
+{out_str}"
+    );
 
     let sc = |idx: usize| -> babelea::serve::JsonVal {
         parse_json(lines[idx])
@@ -518,24 +553,56 @@ fn v050_cross_script_phonetics_3hop_possessive_u4_and_mcp_reason_end_to_end() {
 
     // 1. Cross-script cache hit
     let s1 = sc(0);
-    assert_eq!(s1.get("abstain").and_then(|v| v.as_bool()), Some(false), "s1: {s1:?}");
-    assert!(s1.get("pack_text").and_then(|v| v.as_str()).unwrap().contains("300 seconds"));
-    assert!(s1.get("cross_script_phonetic_hits").and_then(|v| v.as_u64()).unwrap() >= 1);
+    assert_eq!(
+        s1.get("abstain").and_then(|v| v.as_bool()),
+        Some(false),
+        "s1: {s1:?}"
+    );
+    assert!(s1
+        .get("pack_text")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .contains("300 seconds"));
+    assert!(
+        s1.get("cross_script_phonetic_hits")
+            .and_then(|v| v.as_u64())
+            .unwrap()
+            >= 1
+    );
 
     // 2. Cross-script rate limit compound hit passes U4 gate
     let s2 = sc(1);
-    assert_eq!(s2.get("gated").and_then(|v| v.as_bool()), Some(false), "s2: {s2:?}");
-    assert!(s2.get("pack_text").and_then(|v| v.as_str()).unwrap().contains("500 requests"));
+    assert_eq!(
+        s2.get("gated").and_then(|v| v.as_bool()),
+        Some(false),
+        "s2: {s2:?}"
+    );
+    assert!(s2
+        .get("pack_text")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .contains("500 requests"));
 
     // 3. 3-hop chain expansion & synthesis
     let s3 = sc(2);
-    assert_eq!(s3.get("abstain").and_then(|v| v.as_bool()), Some(false), "s3: {s3:?}");
+    assert_eq!(
+        s3.get("abstain").and_then(|v| v.as_bool()),
+        Some(false),
+        "s3: {s3:?}"
+    );
     let syn3 = s3.get("best_synthesis").and_then(|v| v.as_str()).unwrap();
-    assert!(syn3.contains("NVIDIA A10G"), "expected 3-hop NVIDIA A10G synthesis, got: {syn3}");
+    assert!(
+        syn3.contains("NVIDIA A10G"),
+        "expected 3-hop NVIDIA A10G synthesis, got: {syn3}"
+    );
 
     // 4. Possessive target U4 abstention
     let s4 = sc(3);
-    assert_eq!(s4.get("abstain").and_then(|v| v.as_bool()), Some(true), "s4: {s4:?}");
+    assert_eq!(
+        s4.get("abstain").and_then(|v| v.as_bool()),
+        Some(true),
+        "s4: {s4:?}"
+    );
     assert_eq!(
         s4.get("abstain_reason").and_then(|v| v.as_str()),
         Some("missing_possessive_target_attribute")
@@ -548,7 +615,10 @@ fn v050_cross_script_phonetics_3hop_possessive_u4_and_mcp_reason_end_to_end() {
     // 5. Symbolic latest date
     let s5 = sc(4);
     let syn5 = s5.get("best_synthesis").and_then(|v| v.as_str()).unwrap();
-    assert!(syn5.contains("2026-12-13"), "expected 2026-12-13, got: {syn5}");
+    assert!(
+        syn5.contains("2026-12-13"),
+        "expected 2026-12-13, got: {syn5}"
+    );
 
     // 6. Symbolic sum (28000 + 14000 + 3000 = 45000円)
     let s6 = sc(5);
@@ -558,14 +628,20 @@ fn v050_cross_script_phonetics_3hop_possessive_u4_and_mcp_reason_end_to_end() {
     // 7. Cross-script MemoryIndex
     let s7 = sc(6);
     assert!(
-        s7.get("pack_text").and_then(|v| v.as_str()).unwrap().contains("Frankfurt"),
+        s7.get("pack_text")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .contains("Frankfurt"),
         "s7: {s7:?}"
     );
 
     // 8-9. Cross-script Neveremem
     let s9 = sc(8);
     assert!(
-        s9.get("pack_text").and_then(|v| v.as_str()).unwrap().contains("Oregon"),
+        s9.get("pack_text")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .contains("Oregon"),
         "s9: {s9:?}"
     );
 
@@ -596,7 +672,14 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
         20000,
     );
     let p_ops = temp_path("l1234_ops", "bpack");
-    write_bpack(&p_ops, &store_ops, &index_ops, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(
+        &p_ops,
+        &store_ops,
+        &index_ops,
+        &tok,
+        &BuildOptions::default(),
+    )
+    .unwrap();
 
     let mut store_code = Store::new();
     let mut index_code = Index::new();
@@ -612,7 +695,14 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
         20000,
     );
     let p_code = temp_path("l1234_code", "bpack");
-    write_bpack(&p_code, &store_code, &index_code, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(
+        &p_code,
+        &store_code,
+        &index_code,
+        &tok,
+        &BuildOptions::default(),
+    )
+    .unwrap();
 
     let mut store_inc = Store::new();
     let mut index_inc = Index::new();
@@ -620,12 +710,21 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
         &mut store_inc,
         &mut index_inc,
         &tok,
-        &[raw("昨日の深夜障害で handle_checkout がタイムアウトエラーを出した。")],
+        &[raw(
+            "昨日の深夜障害で handle_checkout がタイムアウトエラーを出した。",
+        )],
         "incidents",
         20000,
     );
     let p_inc = temp_path("l1234_inc", "bpack");
-    write_bpack(&p_inc, &store_inc, &index_inc, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(
+        &p_inc,
+        &store_inc,
+        &index_inc,
+        &tok,
+        &BuildOptions::default(),
+    )
+    .unwrap();
 
     let mut engine = OverlayEngine::open(&p_ops, None).unwrap();
     engine.add_peer_mount(
@@ -664,8 +763,12 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
     serve_stdio(&mut engine, &tok, Cursor::new(input.as_bytes()), &mut out).unwrap();
     let out_str = String::from_utf8(out).unwrap();
     let lines: Vec<&str> = out_str.lines().collect();
-    assert_eq!(lines.len(), 7, "output:
-{out_str}");
+    assert_eq!(
+        lines.len(),
+        7,
+        "output:
+{out_str}"
+    );
 
     let sc = |idx: usize| -> babelea::serve::JsonVal {
         parse_json(lines[idx])
@@ -677,7 +780,10 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
     };
 
     let s1 = sc(0);
-    assert_eq!(s1.get("epistemic_mode").and_then(|v| v.as_str()), Some("intrinsic"));
+    assert_eq!(
+        s1.get("epistemic_mode").and_then(|v| v.as_str()),
+        Some("intrinsic")
+    );
     assert!(s1
         .get("premise_text")
         .and_then(|v| v.as_str())
@@ -696,7 +802,10 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
         Some(""),
         "unmatched query must emit empty premise_text for clean normal LLM passthrough: {s3:?}"
     );
-    assert_eq!(s3.get("fleeting_tail_text").and_then(|v| v.as_str()), Some(""));
+    assert_eq!(
+        s3.get("fleeting_tail_text").and_then(|v| v.as_str()),
+        Some("")
+    );
     assert!(
         s3.get("resident_prefix_text")
             .and_then(|v| v.as_str())
@@ -711,7 +820,10 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
         Some("known_unknown_boundary"),
         "s4: {s4:?}"
     );
-    assert_eq!(s4.get("prefix_reused").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        s4.get("prefix_reused").and_then(|v| v.as_bool()),
+        Some(true)
+    );
     let p4 = s4.get("premise_text").and_then(|v| v.as_str()).unwrap();
     assert!(
         p4.contains("東京リージョン")
@@ -747,7 +859,10 @@ fn preexisting_memory_l1_l2_l3_and_stigmergy_mcp_end_to_end() {
         Some(3),
         "s7: {s7:?}"
     );
-    let prem7 = s7.get("intrinsic_premise").and_then(|v| v.as_str()).unwrap();
+    let prem7 = s7
+        .get("intrinsic_premise")
+        .and_then(|v| v.as_str())
+        .unwrap();
     assert!(
         prem7.contains("handle_checkout")
             && prem7.contains("charge_stripe_gateway")
@@ -798,7 +913,14 @@ fn unmatched_queries_passthrough_cleanly_without_particle_noise_or_refusal() {
         20000,
     );
     let p_code = temp_path("passthrough_code", "bpack");
-    write_bpack(&p_code, &store_code, &index_code, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(
+        &p_code,
+        &store_code,
+        &index_code,
+        &tok,
+        &BuildOptions::default(),
+    )
+    .unwrap();
 
     let mut engine = OverlayEngine::open(&p_ops, None).unwrap();
     engine.add_peer_mount(
@@ -840,24 +962,52 @@ fn unmatched_queries_passthrough_cleanly_without_particle_noise_or_refusal() {
 
     // Call 3: babelea_query -> passthrough=true, pack_text="", total_tokens=0 (zero particle noise!)
     let q_res = sc(2);
-    assert_eq!(q_res.get("passthrough").and_then(|v| v.as_bool()), Some(true), "q_res: {q_res:?}");
+    assert_eq!(
+        q_res.get("passthrough").and_then(|v| v.as_bool()),
+        Some(true),
+        "q_res: {q_res:?}"
+    );
     assert_eq!(q_res.get("pack_text").and_then(|v| v.as_str()), Some(""));
     assert_eq!(q_res.get("total_tokens").and_then(|v| v.as_u64()), Some(0));
 
     // Call 4: babelea_reason -> passthrough=true, abstain=false, pack_text="", intrinsic_premise=""
     let r_res = sc(3);
-    assert_eq!(r_res.get("passthrough").and_then(|v| v.as_bool()), Some(true), "r_res: {r_res:?}");
-    assert_eq!(r_res.get("abstain").and_then(|v| v.as_bool()), Some(false), "r_res: {r_res:?}");
+    assert_eq!(
+        r_res.get("passthrough").and_then(|v| v.as_bool()),
+        Some(true),
+        "r_res: {r_res:?}"
+    );
+    assert_eq!(
+        r_res.get("abstain").and_then(|v| v.as_bool()),
+        Some(false),
+        "r_res: {r_res:?}"
+    );
     assert_eq!(r_res.get("pack_text").and_then(|v| v.as_str()), Some(""));
-    assert_eq!(r_res.get("intrinsic_premise").and_then(|v| v.as_str()), Some(""));
-    assert_eq!(r_res.get("epistemic_mode").and_then(|v| v.as_str()), Some("silent"));
+    assert_eq!(
+        r_res.get("intrinsic_premise").and_then(|v| v.as_str()),
+        Some("")
+    );
+    assert_eq!(
+        r_res.get("epistemic_mode").and_then(|v| v.as_str()),
+        Some("silent")
+    );
 
     // Call 5: mid-session babelea_session_turn -> passthrough=true, premise_text="" (zero ops leak!),
     // while resident_prefix_text remains preserved internally for Call 8!
     let st_res = sc(4);
-    assert_eq!(st_res.get("passthrough").and_then(|v| v.as_bool()), Some(true), "st_res: {st_res:?}");
-    assert_eq!(st_res.get("epistemic_mode").and_then(|v| v.as_str()), Some("silent"));
-    assert_eq!(st_res.get("premise_text").and_then(|v| v.as_str()), Some(""));
+    assert_eq!(
+        st_res.get("passthrough").and_then(|v| v.as_bool()),
+        Some(true),
+        "st_res: {st_res:?}"
+    );
+    assert_eq!(
+        st_res.get("epistemic_mode").and_then(|v| v.as_str()),
+        Some("silent")
+    );
+    assert_eq!(
+        st_res.get("premise_text").and_then(|v| v.as_str()),
+        Some("")
+    );
     assert_eq!(
         attach_memory_or_passthrough(
             "HTMLのログイン画面のコードを書いてください。",
@@ -868,20 +1018,38 @@ fn unmatched_queries_passthrough_cleanly_without_particle_noise_or_refusal() {
 
     // Call 6: babelea_stigmergy -> passthrough=true, waves_fired=0, intrinsic_premise=""
     let sg_res = sc(5);
-    assert_eq!(sg_res.get("passthrough").and_then(|v| v.as_bool()), Some(true), "sg_res: {sg_res:?}");
+    assert_eq!(
+        sg_res.get("passthrough").and_then(|v| v.as_bool()),
+        Some(true),
+        "sg_res: {sg_res:?}"
+    );
     assert_eq!(sg_res.get("waves_fired").and_then(|v| v.as_u64()), Some(0));
-    assert_eq!(sg_res.get("intrinsic_premise").and_then(|v| v.as_str()), Some(""));
+    assert_eq!(
+        sg_res.get("intrinsic_premise").and_then(|v| v.as_str()),
+        Some("")
+    );
 
     // Call 7: English unmatched prompt -> passthrough=true, abstain=false, pack_text=""
     let en_res = sc(6);
-    assert_eq!(en_res.get("passthrough").and_then(|v| v.as_bool()), Some(true), "en_res: {en_res:?}");
+    assert_eq!(
+        en_res.get("passthrough").and_then(|v| v.as_bool()),
+        Some(true),
+        "en_res: {en_res:?}"
+    );
     assert_eq!(en_res.get("abstain").and_then(|v| v.as_bool()), Some(false));
     assert_eq!(en_res.get("pack_text").and_then(|v| v.as_str()), Some(""));
 
     // Call 8: Returning to ops domain reuses the preserved resident KV prefix seamlessly!
     let back_res = sc(7);
-    assert_eq!(back_res.get("passthrough").and_then(|v| v.as_bool()), Some(false), "back_res: {back_res:?}");
-    assert_eq!(back_res.get("prefix_reused").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        back_res.get("passthrough").and_then(|v| v.as_bool()),
+        Some(false),
+        "back_res: {back_res:?}"
+    );
+    assert_eq!(
+        back_res.get("prefix_reused").and_then(|v| v.as_bool()),
+        Some(true)
+    );
     assert!(back_res
         .get("premise_text")
         .and_then(|v| v.as_str())
@@ -936,7 +1104,6 @@ fn open_or_create_with_wal_auto_initializes_missing_bpack_for_zero_friction_agen
     let _ = std::fs::remove_dir_all(&base_dir);
 }
 
-
 #[test]
 fn mcp_rejects_out_of_bounds_compact_and_mem_repo_path_overrides() {
     let tok = O200kTokenizer::try_new().expect("o200k tokenizer");
@@ -968,16 +1135,23 @@ fn mcp_rejects_out_of_bounds_compact_and_mem_repo_path_overrides() {
 
     let r1 = parse_json(lines[0]).unwrap();
     assert_eq!(
-        r1.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool()),
+        r1.get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
         Some(true),
         "arbitrary out_path must be rejected: {}",
         lines[0]
     );
-    assert_eq!(std::fs::read_to_string(&evil_target).unwrap(), "DO_NOT_CLOBBER");
+    assert_eq!(
+        std::fs::read_to_string(&evil_target).unwrap(),
+        "DO_NOT_CLOBBER"
+    );
 
     let r2 = parse_json(lines[1]).unwrap();
     assert_eq!(
-        r2.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool()),
+        r2.get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
         Some(true),
         "arbitrary repo_dir override must be rejected: {}",
         lines[1]
@@ -986,7 +1160,9 @@ fn mcp_rejects_out_of_bounds_compact_and_mem_repo_path_overrides() {
 
     let r3 = parse_json(lines[2]).unwrap();
     assert_ne!(
-        r3.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool()),
+        r3.get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
         Some(true),
         "default bound babelea_compact should succeed: {}",
         lines[2]
@@ -1022,12 +1198,20 @@ fn mcp_neveremem_decay_preserves_foreign_index_files_when_entries_dir_is_empty()
     let out_str = String::from_utf8(out).unwrap();
     let resp = parse_json(out_str.trim()).unwrap();
     assert_eq!(
-        resp.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool()),
+        resp.get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
         Some(false),
         "unexpected response: {out_str}"
     );
-    assert_eq!(std::fs::read_to_string(sample_dir.join("INDEX.md")).unwrap(), orig_md);
-    assert_eq!(std::fs::read_to_string(sample_dir.join("index.json")).unwrap(), orig_json);
+    assert_eq!(
+        std::fs::read_to_string(sample_dir.join("INDEX.md")).unwrap(),
+        orig_md
+    );
+    assert_eq!(
+        std::fs::read_to_string(sample_dir.join("index.json")).unwrap(),
+        orig_json
+    );
 
     let _ = std::fs::remove_file(&bpack_path);
     let _ = std::fs::remove_file(format!("{}.lock", bpack_path.display()));
@@ -1073,7 +1257,14 @@ fn issue_37_stigmergy_confidence_gate_passes_through_unrelated_japanese_queries(
         );
     }
     let p_skills = temp_path("issue37_skills", "bpack");
-    write_bpack(&p_skills, &sk_store, &sk_index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(
+        &p_skills,
+        &sk_store,
+        &sk_index,
+        &tok,
+        &BuildOptions::default(),
+    )
+    .unwrap();
 
     let mut engine = OverlayEngine::open(&p_main, None).unwrap();
     engine.add_peer_mount(
@@ -1093,14 +1284,20 @@ fn issue_37_stigmergy_confidence_gate_passes_through_unrelated_japanese_queries(
             "casual query {casual:?} must passthrough, got slots={:?}",
             res.slots
         );
-        assert_eq!(res.waves_fired, 0, "casual query {casual:?} must not trigger waves");
+        assert_eq!(
+            res.waves_fired, 0,
+            "casual query {casual:?} must not trigger waves"
+        );
         assert!(res.slots.is_empty());
         assert!(res.intrinsic_premise.is_empty());
     }
 
     // Genuine technical query targeting mounted skills must still retrieve accurately.
     let hit = engine.stigmergic_pack(&tok, "Docker sidecar の VNC ポートは？", &[], 256, 24, 3);
-    assert!(!hit.passthrough, "genuine query should retrieve mounted skill fact");
+    assert!(
+        !hit.passthrough,
+        "genuine query should retrieve mounted skill fact"
+    );
     assert!(
         hit.intrinsic_premise.contains("5900"),
         "expected sidecar port 5900 in premise, got: {}",

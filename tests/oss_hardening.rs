@@ -4,7 +4,9 @@
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{merge_bpacks, write_bpack, Bpack, BsrcStore, BuildOptions};
-use babelea::code::{atomize_python, atomize_rust, atomize_typescript, extract_call_edges, CodeFactOptions};
+use babelea::code::{
+    atomize_python, atomize_rust, atomize_typescript, extract_call_edges, CodeFactOptions,
+};
 use babelea::derive::retract_derived;
 use babelea::fact::{fact_id_for, Fact, FactKind, SourceRef, TokenBlock, TokenId};
 use babelea::federated::{FederatedMount, PackDomain};
@@ -121,7 +123,7 @@ fn bmem_rejects_crafted_headers_and_oversized_counts() {
     bad_mapped.extend_from_slice(&0u32.to_le_bytes()); // str_pool_len = 0
     bad_mapped.extend_from_slice(&0u32.to_le_bytes()); // n_exp = 0
     bad_mapped.extend_from_slice(&0u32.to_le_bytes()); // num_postings = 0
-    // Truncated turn metadata -> must return Err, never panic.
+                                                       // Truncated turn metadata -> must return Err, never panic.
     assert!(MappedMemoryPack::from_bytes(bad_mapped).is_err());
 }
 
@@ -179,13 +181,21 @@ fn bpack_merge_isolates_facets_and_lsm_shadows_tombstones() {
 
     let bp1 = Bpack::open(&p1).unwrap();
     let bp2 = Bpack::open(&p2).unwrap();
-    merge_bpacks(&[(&bp1, None), (&bp2, None)], &out, &BuildOptions::default()).unwrap();
+    merge_bpacks(
+        &[(&bp1, None), (&bp2, None)],
+        &out,
+        &BuildOptions::default(),
+    )
+    .unwrap();
 
     let merged = Bpack::open(&out).unwrap();
     // Both facets must have distinct bit positions (no collision on bit 0).
     let mask_a = merged.facet_mask_for_pack("alpha").expect("alpha facet");
     let mask_b = merged.facet_mask_for_pack("beta").expect("beta facet");
-    assert_ne!(mask_a, mask_b, "shard facets must not collide onto the same bit");
+    assert_ne!(
+        mask_a, mask_b,
+        "shard facets must not collide onto the same bit"
+    );
 
     // Newer shard's superseded fact must NOT be resurrected by older shard 1.
     let qt = tok.encode_text("Alpha service port 8081");
@@ -205,26 +215,44 @@ fn wal_torn_tail_truncates_and_subsequent_appends_survive_reopen() {
     let wal = tmp.path().join("mem.bwal");
 
     {
-        let mut eng = OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
-        eng.upsert_fact(&tok, "First durable fact alpha.", "notes", None, vec![], None)
-            .unwrap();
+        let mut eng =
+            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
+        eng.upsert_fact(
+            &tok,
+            "First durable fact alpha.",
+            "notes",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
     }
     // Simulate crash leaving 7 torn trailing bytes at EOF of WAL.
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
-        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03]).unwrap();
+        f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03])
+            .unwrap();
     }
     // Reopen (truncates torn tail) and append a second fact.
     {
-        let mut eng = OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
+        let mut eng =
+            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
         assert_eq!(eng.stats().delta_facts, 1);
-        eng.upsert_fact(&tok, "Second durable fact beta.", "notes", None, vec![], None)
-            .unwrap();
+        eng.upsert_fact(
+            &tok,
+            "Second durable fact beta.",
+            "notes",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
     }
     // Reopen again: both facts must survive!
     {
-        let eng = OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
+        let eng =
+            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
         assert_eq!(eng.stats().delta_facts, 2);
     }
 }
@@ -239,16 +267,37 @@ fn async_compaction_preserves_concurrent_refresh_and_wal_only_tombstones() {
     // WAL-only engine (no .btomb sidecar file).
     let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wal), &tok).unwrap();
     let base_ids = eng
-        .upsert_fact(&tok, "Legacy module uses MD5 hashing.", "legacy.rs", Some("legacy.rs"), vec![], None)
+        .upsert_fact(
+            &tok,
+            "Legacy module uses MD5 hashing.",
+            "legacy.rs",
+            Some("legacy.rs"),
+            vec![],
+            None,
+        )
         .unwrap();
-    eng.upsert_fact(&tok, "Auth handler checks JWT.", "auth.rs", Some("auth.rs"), vec![], None)
-        .unwrap();
+    eng.upsert_fact(
+        &tok,
+        "Auth handler checks JWT.",
+        "auth.rs",
+        Some("auth.rs"),
+        vec![],
+        None,
+    )
+    .unwrap();
     eng.compact_to_path(&tok, &bp).unwrap();
 
     // Add a delta fact, start async compaction, concurrently tombstone base_ids[0] AND refresh auth.rs
     // with the exact same statement (tombstone + re-upsert race).
-    eng.upsert_fact(&tok, "Cache layer uses Valkey.", "cache.rs", Some("cache.rs"), vec![], None)
-        .unwrap();
+    eng.upsert_fact(
+        &tok,
+        "Cache layer uses Valkey.",
+        "cache.rs",
+        Some("cache.rs"),
+        vec![],
+        None,
+    )
+    .unwrap();
     eng.start_async_compaction(Arc::new(O200kTokenizer::new()), bp.clone())
         .unwrap();
     eng.tombstone_fact(base_ids[0]).unwrap();
@@ -292,7 +341,10 @@ fn session_turn_respects_exact_budget_for_resident_plus_tail() {
     for i in 0..12 {
         eng.upsert_fact(
             &tok,
-            &format!("Service worker {i} processes payment batch queue with timeout {} ms.", 100 + i),
+            &format!(
+                "Service worker {i} processes payment batch queue with timeout {} ms.",
+                100 + i
+            ),
             "ops",
             None,
             vec![],
@@ -301,7 +353,14 @@ fn session_turn_respects_exact_budget_for_resident_plus_tail() {
         .unwrap();
     }
     let budget = 24;
-    let res = eng.session_turn(&tok, "s1", "Service worker payment batch queue", budget, 0.5, 16);
+    let res = eng.session_turn(
+        &tok,
+        "s1",
+        "Service worker payment batch queue",
+        budget,
+        0.5,
+        16,
+    );
     assert!(
         res.resident_prefix_tokens.len() + res.fleeting_tail_tokens.len() <= budget,
         "resident ({}) + tail ({}) exceeded budget ({budget})",
@@ -339,25 +398,39 @@ fn json_parser_and_mcp_hardening_checks() {
     // Non-object JSON -> -32600.
     let arr_resp = parse_json(&handle_rpc_line(&mut eng, &tok, "[1,2,3]").unwrap()).unwrap();
     assert_eq!(
-        arr_resp.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_f64()),
+        arr_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_f64()),
         Some(-32600.0)
     );
 
     // Unknown babelea/* direct RPC -> -32601.
     let unk_resp = parse_json(
-        &handle_rpc_line(&mut eng, &tok, r#"{"jsonrpc":"2.0","id":1,"method":"babelea/nope"}"#)
-            .unwrap(),
+        &handle_rpc_line(
+            &mut eng,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":1,"method":"babelea/nope"}"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(
-        unk_resp.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_f64()),
+        unk_resp
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_f64()),
         Some(-32601.0)
     );
 
     // Validate string arrays and the typed occurrence ID union.
     let list_resp = parse_json(
-        &handle_rpc_line(&mut eng, &tok, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
-            .unwrap(),
+        &handle_rpc_line(
+            &mut eng,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     let tools = list_resp
@@ -375,7 +448,9 @@ fn json_parser_and_mcp_hardening_checks() {
             for (key, schema) in props {
                 if schema.get("type").and_then(|t| t.as_str()) == Some("array") {
                     saw_array_prop = true;
-                    if key == "spans" && tool.get("name").and_then(|v| v.as_str()) == Some("babelea_issue_proof") {
+                    if key == "spans"
+                        && tool.get("name").and_then(|v| v.as_str()) == Some("babelea_issue_proof")
+                    {
                         let items = schema.get("items").unwrap();
                         assert_eq!(items.get("type").unwrap().as_str(), Some("object"));
                         for name in ["fact_id", "byte_start", "byte_len"] {
@@ -383,21 +458,36 @@ fn json_parser_and_mcp_hardening_checks() {
                         }
                         continue;
                     }
-                    if tool.get("name").and_then(|n| n.as_str()).is_some_and(|name| name.starts_with("babelea_research_")) {
+                    if tool
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|name| name.starts_with("babelea_research_"))
+                    {
                         let items = schema.get("items").unwrap();
                         match key.as_str() {
                             "answers" | "roots" | "targets" => {
-                                assert_eq!(items.get("type").unwrap(), &parse_json(r#"["string","integer"]"#).unwrap());
+                                assert_eq!(
+                                    items.get("type").unwrap(),
+                                    &parse_json(r#"["string","integer"]"#).unwrap()
+                                );
                                 continue;
                             }
                             "aliases" => {
                                 assert_eq!(items.get("type").unwrap().as_str(), Some("array"));
-                                assert!(items.get("items").unwrap().get("properties").unwrap().get("binder_occ").is_some());
+                                assert!(items
+                                    .get("items")
+                                    .unwrap()
+                                    .get("properties")
+                                    .unwrap()
+                                    .get("binder_occ")
+                                    .is_some());
                                 continue;
                             }
                             "scopes" | "confirmed_atoms" | "requires" => {
                                 assert_eq!(items.get("type").unwrap().as_str(), Some("object"));
-                                assert!(items.get("required").unwrap().as_arr().unwrap().len() >= 2);
+                                assert!(
+                                    items.get("required").unwrap().as_arr().unwrap().len() >= 2
+                                );
                                 continue;
                             }
                             _ => {}
@@ -434,7 +524,9 @@ fn json_parser_and_mcp_hardening_checks() {
     serve_stdio(&mut eng, &tok, Cursor::new(req.as_bytes()), &mut out).unwrap();
     let resp = parse_json(std::str::from_utf8(&out).unwrap().trim()).unwrap();
     assert_eq!(
-        resp.get("result").and_then(|r| r.get("isError")).and_then(|v| v.as_bool()),
+        resp.get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
         Some(true)
     );
 
@@ -454,7 +546,10 @@ fn json_parser_and_mcp_hardening_checks() {
         .and_then(|sc| sc.get("fact_ids"))
         .and_then(|v| v.as_arr())
         .unwrap();
-    assert!(fids[0].as_str().is_some(), "fact_id must be emitted as JSON string");
+    assert!(
+        fids[0].as_str().is_some(),
+        "fact_id must be emitted as JSON string"
+    );
 }
 
 #[test]
@@ -479,16 +574,21 @@ fn neveremem_control_chars_zero_budget_english_periods_and_archive_collision() {
     let n = build_repository_index(&repo).unwrap();
     assert!(n >= 1);
     let idx_json = std::fs::read_to_string(repo.join("index.json")).unwrap();
-    assert!(parse_json(&idx_json).is_ok(), "index.json must remain valid JSON: {idx_json}");
+    assert!(
+        parse_json(&idx_json).is_ok(),
+        "index.json must remain valid JSON: {idx_json}"
+    );
 
     // budget == 0 returns empty pack.
     let entries = load_memory_repo(&repo).unwrap();
-    let empty_inj = inject_within_budget_with_tokenizer(&tok, &entries, "PostgreSQL", 0, None, None);
+    let empty_inj =
+        inject_within_budget_with_tokenizer(&tok, &entries, "PostgreSQL", 0, None, None);
     assert_eq!(empty_inj.used_tokens, 0);
     assert!(empty_inj.items.is_empty());
 
     // English period splitting separates sentences while preserving version `v16.2`.
-    let inj = inject_within_budget_with_tokenizer(&tok, &entries, "PostgreSQL v16.2", 100, None, None);
+    let inj =
+        inject_within_budget_with_tokenizer(&tok, &entries, "PostgreSQL v16.2", 100, None, None);
     assert!(
         inj.items.iter().any(|s| s.contains("v16.2")),
         "version number must not be split: {:?}",
@@ -528,7 +628,10 @@ fn tokenizer_lossy_decode_preserves_kanji_and_emoji_around_truncated_utf8() {
     let decoded = tok.decode(&seq);
     assert!(decoded.contains("東京"), "decoded lost 東京: {decoded:?}");
     assert!(decoded.contains("🚀"), "decoded lost 🚀: {decoded:?}");
-    assert!(decoded.contains("テスト"), "decoded lost テスト: {decoded:?}");
+    assert!(
+        decoded.contains("テスト"),
+        "decoded lost テスト: {decoded:?}"
+    );
 
     let cl = PluggableBpeTokenizer::cl100k_base().unwrap();
     let mut seq2 = cl.encode_text("日本語🎉");
@@ -542,7 +645,9 @@ fn tokenizer_lossy_decode_preserves_kanji_and_emoji_around_truncated_utf8() {
     assert!(d2.contains("完了"), "cl100k decoded lost 完了: {d2:?}");
 
     // Reject malformed Base64 in from_tiktoken_str.
-    assert!(PluggableBpeTokenizer::from_tiktoken_str("bad", "A=B= 0\n", "<|sep|>", r"\S+").is_err());
+    assert!(
+        PluggableBpeTokenizer::from_tiktoken_str("bad", "A=B= 0\n", "<|sep|>", r"\S+").is_err()
+    );
 }
 
 #[test]
@@ -558,29 +663,46 @@ def real_caller():
 def real_callee(): return 1
 "#;
     let py_facts = atomize_python(&[("app.py".to_string(), py.to_string())]);
-    assert!(py_facts.iter().all(|f| !f.statement.contains("fake_in_docstring")));
+    assert!(py_facts
+        .iter()
+        .all(|f| !f.statement.contains("fake_in_docstring")));
     let py_edges = extract_call_edges("app.py", py, &HashSet::new());
-    assert!(py_edges.iter().any(|e| e.caller == "real_caller" && e.callee == "real_callee"));
+    assert!(py_edges
+        .iter()
+        .any(|e| e.caller == "real_caller" && e.callee == "real_callee"));
     assert!(py_edges.iter().all(|e| e.caller != "fake_in_docstring"));
 
     let ts = "/*\nfunction commentedOut() {}\n*/\nexport function liveFn() { helperFn(); }\nfunction helperFn() {}\n";
     let ts_facts = atomize_typescript(&[("app.ts".to_string(), ts.to_string())]);
-    assert!(ts_facts.iter().all(|f| !f.statement.contains("commentedOut")));
+    assert!(ts_facts
+        .iter()
+        .all(|f| !f.statement.contains("commentedOut")));
     let ts_edges = extract_call_edges("app.ts", ts, &HashSet::new());
-    assert!(ts_edges.iter().any(|e| e.caller == "liveFn" && e.callee == "helperFn"));
+    assert!(ts_edges
+        .iter()
+        .any(|e| e.caller == "liveFn" && e.callee == "helperFn"));
 
     let rs = "pub struct Handle;\nunsafe impl Send for Handle {}\npub fn alpha() { beta(); }\npub fn beta() {}\n";
-    let rs_facts = atomize_rust(&[("lib.rs".to_string(), rs.to_string())], CodeFactOptions::default());
+    let rs_facts = atomize_rust(
+        &[("lib.rs".to_string(), rs.to_string())],
+        CodeFactOptions::default(),
+    );
     assert!(
         rs_facts
             .raws
             .iter()
             .any(|f| f.statement.contains("Handle") && f.statement.contains("Send")),
         "unsafe impl should be parsed: {:?}",
-        rs_facts.raws.iter().map(|r| &r.statement).collect::<Vec<_>>()
+        rs_facts
+            .raws
+            .iter()
+            .map(|r| &r.statement)
+            .collect::<Vec<_>>()
     );
     let rs_edges = extract_call_edges("lib.rs", rs, &HashSet::new());
-    assert!(rs_edges.iter().any(|e| e.caller == "alpha" && e.callee == "beta"));
+    assert!(rs_edges
+        .iter()
+        .any(|e| e.caller == "alpha" && e.callee == "beta"));
 }
 
 #[test]
@@ -592,7 +714,10 @@ fn dates_and_text_norm_and_memory_hardening() {
 
     // ISO-8601 timestamp and word-internal "today" are preserved.
     let norm = normalize_text("Event at 2026-12-09T10:30:00Z via usatoday.com", base);
-    assert!(norm.contains("2026-12-09T10:30:00Z"), "timestamp mangled: {norm}");
+    assert!(
+        norm.contains("2026-12-09T10:30:00Z"),
+        "timestamp mangled: {norm}"
+    );
     assert!(norm.contains("usatoday.com"), "domain mangled: {norm}");
 
     // Additive relative date: calendar-exact last month (Mar 31 -> Feb 28), non-date `[TAG]` allowed,
@@ -618,8 +743,20 @@ fn dates_and_text_norm_and_memory_hardening() {
     // MemoryIndex Unicode speaker + (session_id, turn_id) dedup.
     let tok = O200kTokenizer::new();
     let mut mem = MemoryIndex::new();
-    let idx1 = mem.add_turn(&tok, "s1", "t1", 20_000, "太郎：大阪オフィスへ移動しました。");
-    let idx2 = mem.add_turn(&tok, "s1", "t1", 20_000, "太郎：大阪オフィスへ移動しました。");
+    let idx1 = mem.add_turn(
+        &tok,
+        "s1",
+        "t1",
+        20_000,
+        "太郎：大阪オフィスへ移動しました。",
+    );
+    let idx2 = mem.add_turn(
+        &tok,
+        "s1",
+        "t1",
+        20_000,
+        "太郎：大阪オフィスへ移動しました。",
+    );
     assert_eq!(idx1, idx2);
     assert_eq!(mem.len(), 1);
 }
@@ -712,8 +849,13 @@ fn transition_chains_within_budget_never_exceeds_budget() {
         total_tokens: 10,
     };
     let budget = 10;
-    let out = serialize_transition_chains_within_budget(&store, &pack, tok.delimiter(), &tok, budget);
-    assert!(out.len() <= budget, "exceeded budget: {} > {budget}", out.len());
+    let out =
+        serialize_transition_chains_within_budget(&store, &pack, tok.delimiter(), &tok, budget);
+    assert!(
+        out.len() <= budget,
+        "exceeded budget: {} > {budget}",
+        out.len()
+    );
 }
 
 #[test]
@@ -822,7 +964,12 @@ fn cli_help_version_and_claude_code_hook_json() {
         .unwrap();
     {
         use std::io::Write;
-        child.stdin.as_mut().unwrap().write_all(hook_json.as_bytes()).unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(hook_json.as_bytes())
+            .unwrap();
     }
     assert!(child.wait().unwrap().success());
 
@@ -841,7 +988,10 @@ fn cli_help_version_and_claude_code_hook_json() {
         .unwrap();
     assert!(pref.status.success());
     let stdout = String::from_utf8_lossy(&pref.stdout);
-    assert!(stdout.contains("Osaka"), "expected Osaka in hook prefetch: {stdout:?}");
+    assert!(
+        stdout.contains("Osaka"),
+        "expected Osaka in hook prefetch: {stdout:?}"
+    );
 }
 
 #[test]
@@ -898,9 +1048,7 @@ fn json_parser_rejects_signed_unicode_hex_escape() {
     assert!(babelea::serve::parse_json(r#""\u+001""#).is_err());
     assert!(babelea::serve::parse_json(r#""\u-001""#).is_err());
     assert_eq!(
-        babelea::serve::parse_json(r#""\u0041""#)
-            .unwrap()
-            .as_str(),
+        babelea::serve::parse_json(r#""\u0041""#).unwrap().as_str(),
         Some("A")
     );
 }
@@ -927,7 +1075,10 @@ fn mcp_rejects_float_or_malformed_fact_ids() {
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_tombstone","arguments":{"fact_id":1.5}}}"#,
     )
     .unwrap();
-    assert!(resp.contains("\"isError\":true") || resp.contains("\"error\""), "resp={resp}");
+    assert!(
+        resp.contains("\"isError\":true") || resp.contains("\"error\""),
+        "resp={resp}"
+    );
 
     // Malformed optional supersede_fact_id must fail instead of being silently ignored.
     let resp = babelea::serve::handle_rpc_line(
@@ -936,7 +1087,10 @@ fn mcp_rejects_float_or_malformed_fact_ids() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"babelea_upsert","arguments":{"text":"Staging runs in Osaka.","supersede_fact_id":"not-a-number"}}}"#,
     )
     .unwrap();
-    assert!(resp.contains("\"isError\":true") || resp.contains("\"error\""), "resp={resp}");
+    assert!(
+        resp.contains("\"isError\":true") || resp.contains("\"error\""),
+        "resp={resp}"
+    );
 
     // Float optional pin_fact_id must fail instead of being silently ignored.
     let resp = babelea::serve::handle_rpc_line(
@@ -945,7 +1099,10 @@ fn mcp_rejects_float_or_malformed_fact_ids() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_session_turn","arguments":{"session_id":"s1","query":"Staging","pin_fact_id":1e20}}}"#,
     )
     .unwrap();
-    assert!(resp.contains("\"isError\":true") || resp.contains("\"error\""), "resp={resp}");
+    assert!(
+        resp.contains("\"isError\":true") || resp.contains("\"error\""),
+        "resp={resp}"
+    );
 }
 
 #[test]
@@ -979,11 +1136,19 @@ fn issue_43_runtime_kill_switches_disable_phonetic_and_cap_stigmergy_waves() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child_on.stdin.as_mut().unwrap().write_all(query_req.as_bytes()).unwrap();
+    child_on
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(query_req.as_bytes())
+        .unwrap();
     let out_on = child_on.wait_with_output().unwrap();
     assert!(out_on.status.success());
     let s_on = String::from_utf8(out_on.stdout).unwrap();
-    assert!(s_on.contains("ストラップ"), "default serve should match phonetically: {s_on}");
+    assert!(
+        s_on.contains("ストラップ"),
+        "default serve should match phonetically: {s_on}"
+    );
 
     // 2) CLI flag `--no-phonetic` disables cross-script phonetic matching.
     let mut child_off = Command::new(bin)
@@ -993,11 +1158,19 @@ fn issue_43_runtime_kill_switches_disable_phonetic_and_cap_stigmergy_waves() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child_off.stdin.as_mut().unwrap().write_all(query_req.as_bytes()).unwrap();
+    child_off
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(query_req.as_bytes())
+        .unwrap();
     let out_off = child_off.wait_with_output().unwrap();
     assert!(out_off.status.success());
     let s_off = String::from_utf8(out_off.stdout).unwrap();
-    assert!(!s_off.contains("ストラップ"), "--no-phonetic must suppress phonetic hit: {s_off}");
+    assert!(
+        !s_off.contains("ストラップ"),
+        "--no-phonetic must suppress phonetic hit: {s_off}"
+    );
 
     // 3) Env var `BABELEA_DISABLE_PHONETIC=1` also disables phonetic matching.
     let mut child_env = Command::new(bin)
@@ -1008,11 +1181,19 @@ fn issue_43_runtime_kill_switches_disable_phonetic_and_cap_stigmergy_waves() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child_env.stdin.as_mut().unwrap().write_all(query_req.as_bytes()).unwrap();
+    child_env
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(query_req.as_bytes())
+        .unwrap();
     let out_env = child_env.wait_with_output().unwrap();
     assert!(out_env.status.success());
     let s_env = String::from_utf8(out_env.stdout).unwrap();
-    assert!(!s_env.contains("ストラップ"), "BABELEA_DISABLE_PHONETIC=1 must suppress phonetic hit: {s_env}");
+    assert!(
+        !s_env.contains("ストラップ"),
+        "BABELEA_DISABLE_PHONETIC=1 must suppress phonetic hit: {s_env}"
+    );
 
     // 4) `--stigmergy-max-waves 1` caps Stigmergy to 1 wave even when max_waves=3 is requested.
     let stig_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"babelea_stigmergy\",\"arguments\":{\"query\":\"ストラップ\",\"max_waves\":3}}}\n";
@@ -1023,11 +1204,19 @@ fn issue_43_runtime_kill_switches_disable_phonetic_and_cap_stigmergy_waves() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child_w1.stdin.as_mut().unwrap().write_all(stig_req.as_bytes()).unwrap();
+    child_w1
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stig_req.as_bytes())
+        .unwrap();
     let out_w1 = child_w1.wait_with_output().unwrap();
     assert!(out_w1.status.success());
     let s_w1 = String::from_utf8(out_w1.stdout).unwrap();
-    assert!(s_w1.contains("\"waves_fired\":1"), "expected waves_fired capped at 1: {s_w1}");
+    assert!(
+        s_w1.contains("\"waves_fired\":1"),
+        "expected waves_fired capped at 1: {s_w1}"
+    );
 
     let _ = std::fs::remove_file(&bp);
 }
@@ -1044,12 +1233,21 @@ fn issue_45_eval_smoke_passes_and_blocks_regressions() {
         "EDINET 全角数字の正規化は UTF-8 パイプラインで実施する。",
         "カメラのストレート撮影とアイデンティティ管理のメモ。",
     ] {
-        ingest(&mut store, &mut index, &SentenceAtomizer, &tok, stmt, "docs", 20_100);
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            stmt,
+            "docs",
+            20_100,
+        );
     }
     let bp = std::env::temp_dir().join(format!("babelea_issue45_{}.bpack", std::process::id()));
     write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
 
-    let cases_ok = std::env::temp_dir().join(format!("babelea_issue45_ok_{}.jsonl", std::process::id()));
+    let cases_ok =
+        std::env::temp_dir().join(format!("babelea_issue45_ok_{}.jsonl", std::process::id()));
     std::fs::write(
         &cases_ok,
         concat!(
@@ -1062,7 +1260,11 @@ fn issue_45_eval_smoke_passes_and_blocks_regressions() {
 
     let bin = env!("CARGO_BIN_EXE_babelea");
     let out_ok = Command::new(bin)
-        .args(["eval-smoke", bp.to_str().unwrap(), cases_ok.to_str().unwrap()])
+        .args([
+            "eval-smoke",
+            bp.to_str().unwrap(),
+            cases_ok.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -1074,7 +1276,8 @@ fn issue_45_eval_smoke_passes_and_blocks_regressions() {
     assert!(String::from_utf8_lossy(&out_ok.stdout).contains("PASS (3/3)"));
 
     // Regression failure & missing-assertion-field guard
-    let cases_fail = std::env::temp_dir().join(format!("babelea_issue45_fail_{}.jsonl", std::process::id()));
+    let cases_fail =
+        std::env::temp_dir().join(format!("babelea_issue45_fail_{}.jsonl", std::process::id()));
     std::fs::write(
         &cases_fail,
         concat!(
@@ -1084,13 +1287,23 @@ fn issue_45_eval_smoke_passes_and_blocks_regressions() {
     )
     .unwrap();
     let out_fail = Command::new(bin)
-        .args(["eval-smoke", bp.to_str().unwrap(), cases_fail.to_str().unwrap()])
+        .args([
+            "eval-smoke",
+            bp.to_str().unwrap(),
+            cases_fail.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
-    assert!(!out_fail.status.success(), "expected eval-smoke to fail on regression");
+    assert!(
+        !out_fail.status.success(),
+        "expected eval-smoke to fail on regression"
+    );
     let fail_err = String::from_utf8_lossy(&out_fail.stderr);
     assert!(fail_err.contains("FAIL (0/2)"), "stderr={fail_err}");
-    assert!(fail_err.contains("no assertion fields specified"), "stderr={fail_err}");
+    assert!(
+        fail_err.contains("no assertion fields specified"),
+        "stderr={fail_err}"
+    );
 
     let _ = std::fs::remove_file(&bp);
     let _ = std::fs::remove_file(&cases_ok);
@@ -1139,10 +1352,26 @@ fn issue_75_pipe_and_mcp_unknown_facet_fail_closed() {
         .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
-        writeln!(stdin, r#"{{"id":"known","query":"secret token","facet":"alpha"}}"#).unwrap();
-        writeln!(stdin, r#"{{"id":"unknown","query":"secret token","facet":"does-not-exist"}}"#).unwrap();
-        writeln!(stdin, r#"{{"id":"badtype","query":"secret token","facet":42}}"#).unwrap();
-        writeln!(stdin, r#"{{"id":"empty","query":"secret token","facet":""}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":"known","query":"secret token","facet":"alpha"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":"unknown","query":"secret token","facet":"does-not-exist"}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":"badtype","query":"secret token","facet":42}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"id":"empty","query":"secret token","facet":""}}"#
+        )
+        .unwrap();
     }
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -1152,35 +1381,69 @@ fn issue_75_pipe_and_mcp_unknown_facet_fail_closed() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 4, "expected 4 NDJSON responses, got stdout={stdout}");
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 4 NDJSON responses, got stdout={stdout}"
+    );
 
-    assert!(lines[0].contains("ALPHA-SECRET-75") && !lines[0].contains("BETA-SECRET-75"), "known={}", lines[0]);
     assert!(
-        !lines[1].contains("ALPHA-SECRET-75") && !lines[1].contains("BETA-SECRET-75") && lines[1].contains(r#""hits":0"#),
+        lines[0].contains("ALPHA-SECRET-75") && !lines[0].contains("BETA-SECRET-75"),
+        "known={}",
+        lines[0]
+    );
+    assert!(
+        !lines[1].contains("ALPHA-SECRET-75")
+            && !lines[1].contains("BETA-SECRET-75")
+            && lines[1].contains(r#""hits":0"#),
         "unknown facet must fail-closed in pipe: {}",
         lines[1]
     );
     assert!(
-        !lines[2].contains("ALPHA-SECRET-75") && !lines[2].contains("BETA-SECRET-75") && lines[2].contains(r#""hits":0"#),
+        !lines[2].contains("ALPHA-SECRET-75")
+            && !lines[2].contains("BETA-SECRET-75")
+            && lines[2].contains(r#""hits":0"#),
         "non-string facet must fail-closed in pipe: {}",
         lines[2]
     );
-    assert!(lines[3].contains("ALPHA-SECRET-75") && lines[3].contains("BETA-SECRET-75"), "empty={}", lines[3]);
+    assert!(
+        lines[3].contains("ALPHA-SECRET-75") && lines[3].contains("BETA-SECRET-75"),
+        "empty={}",
+        lines[3]
+    );
 
     // 2) MCP serve: unknown facet fails closed on query/reason/repack/hybrid_pack.
     let mut eng = OverlayEngine::from_bpack(Bpack::open(&bp).unwrap());
     for (tool, args_json) in [
-        ("babelea_query", r#"{"query":"secret token","facet":"ghost"}"#),
-        ("babelea_reason", r#"{"query":"secret token","facet":"ghost"}"#),
-        ("babelea_repack", r#"{"original_request":"secret token","facet":"ghost"}"#),
-        ("babelea_hybrid_pack", r#"{"query":"secret token","facet":"ghost"}"#),
+        (
+            "babelea_query",
+            r#"{"query":"secret token","facet":"ghost"}"#,
+        ),
+        (
+            "babelea_reason",
+            r#"{"query":"secret token","facet":"ghost"}"#,
+        ),
+        (
+            "babelea_repack",
+            r#"{"original_request":"secret token","facet":"ghost"}"#,
+        ),
+        (
+            "babelea_hybrid_pack",
+            r#"{"query":"secret token","facet":"ghost"}"#,
+        ),
     ] {
         let req = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{args_json}}}}}"#
         );
         let resp = babelea::serve::handle_rpc_line(&mut eng, &tok, &req).unwrap();
-        assert!(!resp.contains("ALPHA-SECRET-75"), "{tool} leaked alpha: {resp}");
-        assert!(!resp.contains("BETA-SECRET-75"), "{tool} leaked beta: {resp}");
+        assert!(
+            !resp.contains("ALPHA-SECRET-75"),
+            "{tool} leaked alpha: {resp}"
+        );
+        assert!(
+            !resp.contains("BETA-SECRET-75"),
+            "{tool} leaked beta: {resp}"
+        );
     }
 
     let _ = std::fs::remove_file(&bp);

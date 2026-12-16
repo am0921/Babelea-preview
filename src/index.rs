@@ -228,9 +228,23 @@ mod tests {
     #[test]
     fn index_add_and_remove_are_idempotent_and_keep_surprisal_non_negative() {
         let mut idx = Index::new();
-        let f1 = dummy_fact(fact_id_for(&TokenBlock { tokens: vec![1, 2] }), vec![1, 2], vec![10]);
-        let f2 = dummy_fact(fact_id_for(&TokenBlock { tokens: vec![2, 3] }), vec![2, 3], vec![10]);
-        let unregistered = dummy_fact(fact_id_for(&TokenBlock { tokens: vec![1, 2, 3] }), vec![1, 2, 3], vec![10]);
+        let f1 = dummy_fact(
+            fact_id_for(&TokenBlock { tokens: vec![1, 2] }),
+            vec![1, 2],
+            vec![10],
+        );
+        let f2 = dummy_fact(
+            fact_id_for(&TokenBlock { tokens: vec![2, 3] }),
+            vec![2, 3],
+            vec![10],
+        );
+        let unregistered = dummy_fact(
+            fact_id_for(&TokenBlock {
+                tokens: vec![1, 2, 3],
+            }),
+            vec![1, 2, 3],
+            vec![10],
+        );
 
         // Duplicate add must not inflate doc_count, df, or postings.
         idx.add(&f1);

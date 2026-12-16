@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Wave A — core and Sigma
+
+- Unified memory, code and research tools in `babelea serve`. Removed unused preview modules and the experimental Sigma benchmark.
+- Hardened binary decoding, atomic writes, path handling, tombstone replay, compaction, trust checks and RPC validation. Added deterministic core property tests.
+- Consolidated scientific HTML extraction, source-grounded claim repair and SHA-256 with hardware acceleration. Strengthened live Merkle evidence checks and tombstone-aware snapshot diff and merge.
+
+### Wave B — Research Mode v2
+
+- Added scoped, hash-chained proposals, independent challenges and reviews, and host-only verifier receipts. V1 ledger history remains readable.
+- Added claim inspection, cross-paper assumption composition with minimal conflict cores, and a dependency frontier for checks, retries and threatened results.
+- Added resident research caching, live tombstone handling and property tests for ledger replay, solver results and graph analysis.
+
+### Wave C — delivery and integrations
+
+- Added change-aware CI with a single `ci-gate` check, a dependency guard, Rust 1.85 validation, release tests on three platforms and debug property tests on Linux. Formatted the Rust tree and synchronized CLI help documentation.
+- Added version-checked tag releases with SHA-256 checksums and manual build previews. Moved Scorecard to weekly or manual runs and grouped monthly Actions updates.
+- Added a configurable Hermes RPC deadline and response-ID checks. Limited retries to known read-only queries and prevented overlapping sync workers after a drain timeout.
+- Updated the English and Japanese research walkthroughs, unified MCP catalog, installation URLs and Codex agent routing examples.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

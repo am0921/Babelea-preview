@@ -203,9 +203,17 @@ fn titled_facts_serialize_with_budget_charged_title_by_default() {
         budget_tokens: 250,
         ..PackConfig::default()
     };
-    assert!(cfg.serialize_fact_titles, "titled serialization is the default");
+    assert!(
+        cfg.serialize_fact_titles,
+        "titled serialization is the default"
+    );
     let packed = pack(&store, &index, &tok, &qt, &scored, &cfg);
-    let evidence = tok.decode(&serialize_with_titles(&store, &packed, tok.delimiter(), &tok));
+    let evidence = tok.decode(&serialize_with_titles(
+        &store,
+        &packed,
+        tok.delimiter(),
+        &tok,
+    ));
     assert!(
         evidence.starts_with("Blancpain GT Series: The series is primarily sponsored"),
         "evidence: {evidence}"
@@ -224,7 +232,10 @@ fn titled_facts_serialize_with_budget_charged_title_by_default() {
     };
     let packed_off = pack(&store, &index, &tok, &qt, &scored, &cfg_off);
     let evidence_off = tok.decode(&serialize(&store, &packed_off, tok.delimiter()));
-    assert!(!evidence_off.contains("Blancpain GT Series:"), "{evidence_off}");
+    assert!(
+        !evidence_off.contains("Blancpain GT Series:"),
+        "{evidence_off}"
+    );
     assert!(packed_off.total_tokens < packed.total_tokens);
 }
 

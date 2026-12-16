@@ -1124,12 +1124,10 @@ fn spaced_name(name: &str) -> String {
 /// names are shared).
 fn body_identifier_parts(text: &str) -> HashSet<String> {
     const STOP: &[&str] = &[
-        "self", "return", "let", "mut", "pub", "impl", "struct", "enum",
-        "trait", "match", "where", "async", "await", "move", "ref", "dyn",
-        "const", "static", "type", "use", "mod", "crate", "super", "loop",
-        "break", "continue", "unsafe", "extern", "true", "false", "for",
-        "while", "else", "vec", "string", "option", "result", "some",
-        "none", "len", "clone",
+        "self", "return", "let", "mut", "pub", "impl", "struct", "enum", "trait", "match", "where",
+        "async", "await", "move", "ref", "dyn", "const", "static", "type", "use", "mod", "crate",
+        "super", "loop", "break", "continue", "unsafe", "extern", "true", "false", "for", "while",
+        "else", "vec", "string", "option", "result", "some", "none", "len", "clone",
     ];
     let mut ids = HashSet::new();
     let bytes = text.as_bytes();
@@ -1137,9 +1135,7 @@ fn body_identifier_parts(text: &str) -> HashSet<String> {
     while i < bytes.len() {
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let word = &text[start..i];
@@ -1149,9 +1145,7 @@ fn body_identifier_parts(text: &str) -> HashSet<String> {
             for j in 0..=wb.len() {
                 let boundary = j == wb.len()
                     || wb[j] == b'_'
-                    || (j > 0
-                        && wb[j].is_ascii_uppercase()
-                        && wb[j - 1].is_ascii_lowercase());
+                    || (j > 0 && wb[j].is_ascii_uppercase() && wb[j - 1].is_ascii_lowercase());
                 if boundary {
                     if j > part_start {
                         let part = word[part_start..j].to_ascii_lowercase();
@@ -1177,8 +1171,10 @@ fn body_identifier_parts(text: &str) -> HashSet<String> {
 /// units with a deterministic (-idf, name) tie-break (§12.25;
 /// identical formula to the Python atomizer).
 fn mentions_top(unit_texts: &[&str]) -> Vec<Vec<String>> {
-    let per_unit: Vec<HashSet<String>> =
-        unit_texts.iter().map(|t| body_identifier_parts(t)).collect();
+    let per_unit: Vec<HashSet<String>> = unit_texts
+        .iter()
+        .map(|t| body_identifier_parts(t))
+        .collect();
     let mut df: HashMap<&str, usize> = HashMap::new();
     for ids in &per_unit {
         for id in ids {
@@ -1275,9 +1271,7 @@ pub fn named_symbol_pin(
     while i < bytes.len() {
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-            {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let ident = &issue[start..i];
@@ -1384,10 +1378,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 .or_default()
                 .push(&s.qualified);
         } else if s.kind == "trait" {
-            trait_by_name
-                .entry(&s.name)
-                .or_default()
-                .push(&s.qualified);
+            trait_by_name.entry(&s.name).or_default().push(&s.qualified);
         }
     }
     let file_src: HashMap<&str, &str> = files
@@ -1759,7 +1750,6 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Built-in zero-dependency multi-language AST atomizers (Python, TS/JS, Go)
 // ---------------------------------------------------------------------------
@@ -1829,9 +1819,7 @@ fn strip_python_comments_and_strings(src: &str) -> Vec<String> {
             }
             continue;
         }
-        if (b == b'"' || b == b'\'')
-            && bytes.get(i + 1) == Some(&b)
-            && bytes.get(i + 2) == Some(&b)
+        if (b == b'"' || b == b'\'') && bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b)
         {
             triple_quote = Some(b);
             out.extend_from_slice(b"   ");
@@ -2112,10 +2100,18 @@ pub fn atomize_go(files: &[(String, String)]) -> Vec<RawFact> {
 /// Dispatch source atomization automatically by file extension (`.rs`, `.py`, `.ts`, `.tsx`, `.js`, `.go`).
 pub fn atomize_source_auto(file: &str, src: &str) -> Vec<RawFact> {
     if file.ends_with(".rs") {
-        atomize_rust(&[(file.to_string(), src.to_string())], CodeFactOptions::default()).raws
+        atomize_rust(
+            &[(file.to_string(), src.to_string())],
+            CodeFactOptions::default(),
+        )
+        .raws
     } else if file.ends_with(".py") {
         atomize_python(&[(file.to_string(), src.to_string())])
-    } else if file.ends_with(".ts") || file.ends_with(".tsx") || file.ends_with(".js") || file.ends_with(".jsx") {
+    } else if file.ends_with(".ts")
+        || file.ends_with(".tsx")
+        || file.ends_with(".js")
+        || file.ends_with(".jsx")
+    {
         atomize_typescript(&[(file.to_string(), src.to_string())])
     } else if file.ends_with(".go") {
         atomize_go(&[(file.to_string(), src.to_string())])
@@ -2123,7 +2119,6 @@ pub fn atomize_source_auto(file: &str, src: &str) -> Vec<RawFact> {
         Vec::new()
     }
 }
-
 
 // ============================================================================
 // U8: Cross-Language Call-Graph Extraction & Incremental Directory SyncManifest
@@ -2307,8 +2302,8 @@ pub fn extract_call_edges(
                                         prev_non_ws,
                                         Some(b':') | Some(b'<') | Some(b'|') | Some(b'&')
                                     );
-                                let is_inline_go_type = is_go
-                                    && (prev_word == "struct" || prev_word == "interface");
+                                let is_inline_go_type =
+                                    is_go && (prev_word == "struct" || prev_word == "interface");
                                 if is_inline_ts_type || is_inline_go_type {
                                     skip_type_brace_depth = 1;
                                 } else {
@@ -2405,7 +2400,11 @@ fn extract_ident_after(line: &str, kw: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    if ident.is_empty() { None } else { Some(ident) }
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident)
+    }
 }
 
 fn extract_go_func_name(line: &str) -> Option<String> {
@@ -2420,7 +2419,11 @@ fn extract_go_func_name(line: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    if ident.is_empty() { None } else { Some(ident) }
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident)
+    }
 }
 
 /// Convert [`CallEdge`]s into atomic [`RawFact`]s using Babelea's `DependsOn` frame
@@ -2690,8 +2693,7 @@ word", r#"invisible"#);
         assert!(
             mentions
                 .iter()
-                .any(|s| s.starts_with("pack::pack mentions ")
-                    && s.contains("helper")),
+                .any(|s| s.starts_with("pack::pack mentions ") && s.contains("helper")),
             "{mentions:?}"
         );
         assert!(
@@ -2708,10 +2710,8 @@ word", r#"invisible"#);
                 ..CodeFactOptions::default()
             },
         );
-        let with_stmts: Vec<&str> =
-            with.raws.iter().map(|r| r.statement.as_str()).collect();
-        let without_stmts: Vec<&str> =
-            without.raws.iter().map(|r| r.statement.as_str()).collect();
+        let with_stmts: Vec<&str> = with.raws.iter().map(|r| r.statement.as_str()).collect();
+        let without_stmts: Vec<&str> = without.raws.iter().map(|r| r.statement.as_str()).collect();
         assert_eq!(without_stmts, with_stmts[..without_stmts.len()]);
     }
 
@@ -2731,10 +2731,7 @@ word", r#"invisible"#);
         );
         assert_eq!(pin.len(), 2, "{pin:?}");
         assert!(pin[0].starts_with("pack::helper signature:"), "{pin:?}");
-        assert!(
-            pin[1].starts_with("pack::helper is defined in"),
-            "{pin:?}"
-        );
+        assert!(pin[1].starts_with("pack::helper is defined in"), "{pin:?}");
         // No named symbol -> empty pin; pin_candidates is identity
         // in content and dominating in score.
         assert!(named_symbol_pin(
@@ -2777,10 +2774,13 @@ word", r#"invisible"#);
     fn multilang_ast_atomizers_extract_python_ts_and_go_symbols() {
         let py = "import os\nclass Cache:\n    def get_item(self, key):\n        return key\nasync def fetch():\n    pass\n";
         let py_facts = atomize_source_auto("cache.py", py);
-        assert!(py_facts.iter().any(|f| f.statement.contains("Cache.get_item")));
+        assert!(py_facts
+            .iter()
+            .any(|f| f.statement.contains("Cache.get_item")));
         assert!(py_facts.iter().any(|f| f.statement.contains("fetch")));
 
-        let ts = "export interface User { id: string }\nexport async function loadUser(id: string) {}\n";
+        let ts =
+            "export interface User { id: string }\nexport async function loadUser(id: string) {}\n";
         let ts_facts = atomize_source_auto("user.ts", ts);
         assert!(ts_facts.iter().any(|f| f.statement.contains("User")));
         assert!(ts_facts.iter().any(|f| f.statement.contains("loadUser")));
@@ -2855,18 +2855,73 @@ pub(crate) mod inner {
         );
         let stmts: Vec<&str> = out.raws.iter().map(|r| r.statement.as_str()).collect();
 
-        assert!(stmts.iter().any(|s| s.contains("imports std::collections::HashMap.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("imports std::collections::HashSet.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::PRIVATE_LIMIT is defined") && s.contains("as a constant.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::PUBLIC_LIMIT is defined") && s.contains("as a constant.")), "{stmts:?}");
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("imports std::collections::HashMap.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("imports std::collections::HashSet.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("demo::PRIVATE_LIMIT is defined")
+                    && s.contains("as a constant.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts.iter().any(
+                |s| s.contains("demo::PUBLIC_LIMIT is defined") && s.contains("as a constant.")
+            ),
+            "{stmts:?}"
+        );
         assert!(stmts.iter().any(|s| s.contains("demo::compute_sum is defined") && s.contains("as a function.")), "{stmts:?}");
-        assert!(!stmts.iter().any(|s| s.contains("demo::fn is defined")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::private_const_fn is defined") && s.contains("as a function.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::apply_cb is defined") && s.contains("as a function.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::LABEL is defined") && s.contains("as a static.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::COUNTER is defined") && s.contains("as a static.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::inner::Mode is defined") && s.contains("as a enum.")), "{stmts:?}");
-        assert!(stmts.iter().any(|s| s.contains("demo::inner::Mode has variant Accurate.")), "{stmts:?}");
+        assert!(
+            !stmts.iter().any(|s| s.contains("demo::fn is defined")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("demo::private_const_fn is defined")
+                    && s.contains("as a function.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("demo::apply_cb is defined") && s.contains("as a function.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("demo::LABEL is defined") && s.contains("as a static.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("demo::COUNTER is defined") && s.contains("as a static.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("demo::inner::Mode is defined") && s.contains("as a enum.")),
+            "{stmts:?}"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("demo::inner::Mode has variant Accurate.")),
+            "{stmts:?}"
+        );
     }
 
     #[test]
@@ -2886,7 +2941,9 @@ def pipeline(
 "#;
         let py_edges = extract_call_edges("pipe.py", py, &empty);
         assert!(
-            py_edges.iter().any(|e| e.caller == "pipeline" && e.callee == "helper"),
+            py_edges
+                .iter()
+                .any(|e| e.caller == "pipeline" && e.callee == "helper"),
             "{py_edges:?}"
         );
 
@@ -2904,7 +2961,9 @@ fn digest(
 "#;
         let rs_edges = extract_call_edges("hash.rs", rs, &empty);
         assert!(
-            rs_edges.iter().any(|e| e.caller == "digest" && e.callee == "helper"),
+            rs_edges
+                .iter()
+                .any(|e| e.caller == "digest" && e.callee == "helper"),
             "{rs_edges:?}"
         );
 
@@ -2920,7 +2979,9 @@ function handle(opts: { id: number; name: string }): { ok: boolean } {
 "#;
         let ts_edges = extract_call_edges("handler.ts", ts, &empty);
         assert!(
-            ts_edges.iter().any(|e| e.caller == "handle" && e.callee == "helper"),
+            ts_edges
+                .iter()
+                .any(|e| e.caller == "handle" && e.callee == "helper"),
             "{ts_edges:?}"
         );
 
@@ -2941,12 +3002,20 @@ func serve(cfg struct{ Port int }, v interface{}) interface{} {
 ";
         let go_facts = atomize_go(&[("srv.go".into(), go.into())]);
         assert!(
-            go_facts.iter().any(|f| f.statement.contains("Go func serve")),
-            "{:?}", go_facts.iter().map(|f| f.statement.as_str()).collect::<Vec<_>>()
+            go_facts
+                .iter()
+                .any(|f| f.statement.contains("Go func serve")),
+            "{:?}",
+            go_facts
+                .iter()
+                .map(|f| f.statement.as_str())
+                .collect::<Vec<_>>()
         );
         let go_edges = extract_call_edges("srv.go", go, &empty);
         assert!(
-            go_edges.iter().any(|e| e.caller == "serve" && e.callee == "helper"),
+            go_edges
+                .iter()
+                .any(|e| e.caller == "serve" && e.callee == "helper"),
             "{go_edges:?}"
         );
     }
@@ -2991,6 +3060,6 @@ func serve(cfg struct{ Port int }, v interface{}) interface{} {
 }
 
 pub mod constraint_atoms;
-pub mod unsat_engine;
 pub mod muc_trace;
+pub mod unsat_engine;
 pub mod what_if;

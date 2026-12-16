@@ -43,9 +43,13 @@ pub enum RepairMode {
 pub enum SubClaimViolation {
     UnsupportedClaim,
     /// Numeric, percentage, date, or unit expression absent from cited `.bsrc` excerpt.
-    UngroundedNumericOrUnit { literal: String },
+    UngroundedNumericOrUnit {
+        literal: String,
+    },
     /// CamelCase, UPPER, snake_case, or model/version identifier absent from cited `.bsrc` excerpt.
-    UngroundedIdentifier { identifier: String },
+    UngroundedIdentifier {
+        identifier: String,
+    },
     /// Negation polarity (`not`/`never`/`ない`/`不可`) contradicts source `negated` flag.
     NegationPolarityMismatch {
         span_id: String,
@@ -53,14 +57,18 @@ pub enum SubClaimViolation {
         found_negated: bool,
     },
     /// Claim relies on an `L0Unverified` span without the mandatory `[未検証外部情報]` prefix.
-    MissingL0UnverifiedPrefix { span_id: String },
+    MissingL0UnverifiedPrefix {
+        span_id: String,
+    },
     /// Claim cites a stale superseded span `#s{old}` instead of `#s{winner}`.
     SupersededSpan {
         cited_span_id: String,
         winner_span_id: String,
     },
     /// Claim cites a non-existent `#sID` or an unresolved `UnsatConflict` span.
-    InvalidOrConflictedSpan { span_id: String },
+    InvalidOrConflictedSpan {
+        span_id: String,
+    },
 }
 
 /// Disposition of an individual atomic sub-claim after verification & repair.
@@ -568,8 +576,7 @@ fn fast_extract_identifiers(text: &str) -> Vec<String> {
                     } else if b == b'.' {
                         bytes[i + 1].is_ascii_digit()
                     } else {
-                        bytes[i + 1].is_ascii_digit()
-                            || prefix.iter().any(|c| c.is_ascii_digit())
+                        bytes[i + 1].is_ascii_digit() || prefix.iter().any(|c| c.is_ascii_digit())
                     };
                     if allow_punct {
                         i += 1;
@@ -919,7 +926,9 @@ impl<'a> SubClaimRepair<'a> {
         if let Some(&Some(idx)) = self.dense_by_num.get(num as usize) {
             return Some(&self.indexed_spans[idx]);
         }
-        self.indexed_spans.iter().find(|sp| sp.entry.span_num == num)
+        self.indexed_spans
+            .iter()
+            .find(|sp| sp.entry.span_num == num)
     }
 
     /// Verify and repair `draft_text` in `< 500µs`.
@@ -1111,11 +1120,14 @@ impl<'a> SubClaimRepair<'a> {
                 .any(|sp| sp.entry.negated == claim_negated && claim.supports_claim(sp))
         {
             fn prose(text: &str) -> &str {
-                text.trim().trim_end_matches(['.', '!', '?', '。', '！', '？']).trim()
+                text.trim()
+                    .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+                    .trim()
             }
-            l0_spans.iter().copied().find(|sp| {
-                prose(&sp.entry.verbatim_text).eq_ignore_ascii_case(prose(proposition))
-            })
+            l0_spans
+                .iter()
+                .copied()
+                .find(|sp| prose(&sp.entry.verbatim_text).eq_ignore_ascii_case(prose(proposition)))
         } else {
             None
         };
@@ -1416,7 +1428,10 @@ impl<'a> SubClaimRepair<'a> {
 
             // Check (3): Clause-level negation polarity check.
             if !emitted_polarity_mismatch {
-                if !valid_spans.iter().any(|sp| sp.entry.negated == claim_negated) {
+                if !valid_spans
+                    .iter()
+                    .any(|sp| sp.entry.negated == claim_negated)
+                {
                     let primary = valid_spans[0].entry;
                     repair_target = Some(primary);
                     violations.push(SubClaimViolation::NegationPolarityMismatch {
@@ -1570,7 +1585,10 @@ mod tests {
             let valid = repair.verify_and_repair("Ferns grow here [#s0].");
             assert_eq!(valid.prefixed_l0_count, 1);
             assert!(repair.verify_and_repair(&valid.repaired_text).is_clean());
-            assert_eq!(repair.verify_and_repair("Ferns grow on Mars.").pruned_count, 1);
+            assert_eq!(
+                repair.verify_and_repair("Ferns grow on Mars.").pruned_count,
+                1
+            );
         }
     }
 
@@ -1636,7 +1654,9 @@ mod tests {
         assert_eq!(report.preserved_count, 1);
         assert_eq!(report.prefixed_l0_count, 1);
         assert_eq!(report.replaced_count, 3);
-        assert!(report.repaired_text.contains("[未検証外部情報] Community benchmark reports 2.1x speedup [#s2]."));
+        assert!(report
+            .repaired_text
+            .contains("[未検証外部情報] Community benchmark reports 2.1x speedup [#s2]."));
         assert!(!report.repaired_text.contains("8192"));
         assert!(!report.repaired_text.contains("QuantumEngine"));
 
@@ -1738,9 +1758,8 @@ mod tests {
         let lexicon = SubClaimRepair::build_lexicon_for_frame(&tok, &frame);
         let verifier = SubClaimRepair::new(&frame, &lexicon);
 
-        let rep = verifier.verify_and_repair(
-            "Verified latency is 15µs. The benchmark reports 2.1x speedup.",
-        );
+        let rep = verifier
+            .verify_and_repair("Verified latency is 15µs. The benchmark reports 2.1x speedup.");
         assert_eq!(rep.preserved_count, 1);
         assert_eq!(rep.prefixed_l0_count, 1);
         assert!(rep
@@ -1748,6 +1767,10 @@ mod tests {
             .contains("[未検証外部情報] The benchmark reports 2.1x speedup [#s0]."));
 
         let second = verifier.verify_and_repair(&rep.repaired_text);
-        assert!(second.is_clean(), "expected idempotent clean pass, got {:?}", second.clauses);
+        assert!(
+            second.is_clean(),
+            "expected idempotent clean pass, got {:?}",
+            second.clauses
+        );
     }
 }

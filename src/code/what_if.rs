@@ -169,10 +169,7 @@ pub enum HypotheticalChange {
 
 impl HypotheticalChange {
     /// Build a `MutateSpecValue` change by compiling a natural-language / SI-unit statement.
-    pub fn mutate_spec_statement(
-        hypothetical_dense_id: u32,
-        statement: impl Into<String>,
-    ) -> Self {
+    pub fn mutate_spec_statement(hypothetical_dense_id: u32, statement: impl Into<String>) -> Self {
         let stmt = statement.into();
         let atoms = compile_constraint_atoms(hypothetical_dense_id, &stmt);
         Self::MutateSpecValue {
@@ -499,10 +496,7 @@ impl CounterfactualWorkspace {
                 sym_mask.union_assign(linked);
             }
             sym_mask.for_each_one(|idx| {
-                self.subject_to_symbols
-                    .entry(sh)
-                    .or_default()
-                    .set(idx);
+                self.subject_to_symbols.entry(sh).or_default().set(idx);
             });
         }
 
@@ -1117,7 +1111,10 @@ fn collect_atom_subjects(
         if let Some(rhs) = a.diff_rhs_var_hash32() {
             push_unique_u32(active_subjects, rhs);
         }
-        push_unique_u32(active_subjects, difference_var_key(a.subj_hash32, a.prop_id));
+        push_unique_u32(
+            active_subjects,
+            difference_var_key(a.subj_hash32, a.prop_id),
+        );
     }
     for d in diffs {
         push_unique_u32(active_subjects, d.var_u);
@@ -1652,7 +1649,9 @@ mod tests {
         assert_eq!(report.affected_decisions.len(), 1);
         assert_eq!(report.affected_decisions[0].turn_id, "turn-19");
         assert!(report.summary_tokens <= 240);
-        assert!(report.packed_impact_summary.contains("[UNSAT #s14 vs #s9001]"));
+        assert!(report
+            .packed_impact_summary
+            .contains("[UNSAT #s14 vs #s9001]"));
     }
 
     #[test]

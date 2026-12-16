@@ -156,7 +156,6 @@ pub fn compute_bsrc_merkle_root(source_bytes: &[u8]) -> [u8; 32] {
     acc
 }
 
-
 // ---------------------------------------------------------------------------
 // Error & audit types
 // ---------------------------------------------------------------------------
@@ -226,10 +225,7 @@ impl fmt::Display for BproofError {
                 f,
                 "fact_id {fid} has no verbatim .bsrc provenance span (missing or empty range)"
             ),
-            BproofError::BitemporalWindowViolation {
-                fact_id,
-                as_of_day,
-            } => write!(
+            BproofError::BitemporalWindowViolation { fact_id, as_of_day } => write!(
                 f,
                 "fact_id {fact_id} is outside bitemporal validity window at as_of_day {as_of_day}"
             ),
@@ -1063,8 +1059,8 @@ impl BproofCertificate {
             if sp.trust_tier > TRUST_TIER_L3_SOVEREIGN {
                 return Err(BproofError::InvalidTrustTier(sp.trust_tier));
             }
-            let byte_len_u16 = u16::try_from(sp.byte_len)
-                .map_err(|_| BproofError::SpanTooLarge(sp.byte_len))?;
+            let byte_len_u16 =
+                u16::try_from(sp.byte_len).map_err(|_| BproofError::SpanTooLarge(sp.byte_len))?;
             let proof = tree.prove_span(sp.byte_start, sp.byte_len)?;
             let sib_count = u8::try_from(proof.sibling_hashes.len())
                 .map_err(|_| BproofError::TooManySiblings(proof.sibling_hashes.len()))?;
@@ -1176,9 +1172,7 @@ impl BproofCertificate {
     /// Exact serialized wire length in bytes (`64 + 16 * N + 32 * M`).
     #[inline]
     pub fn byte_len(&self) -> usize {
-        BPROOF_HEADER_BYTES
-            + self.spans.len() * BPROOF_SPAN_BYTES
-            + self.sibling_hashes.len() * 32
+        BPROOF_HEADER_BYTES + self.spans.len() * BPROOF_SPAN_BYTES + self.sibling_hashes.len() * 32
     }
 
     /// Serialize to compact binary wire format.
@@ -1258,7 +1252,11 @@ pub fn lookup_engine_fact_span(engine: &OverlayEngine, fact_id: FactId) -> Optio
             return None;
         }
         let (start, end) = f.source.span;
-        return if end > start { Some((start, end)) } else { None };
+        return if end > start {
+            Some((start, end))
+        } else {
+            None
+        };
     }
     let (shard_idx, dense_id) = engine.find_shard_location(fact_id)?;
     let shard = engine.shards().get(shard_idx)?;
@@ -2009,8 +2007,7 @@ pub fn verify_bproof_offline(
     let mut leaf_cache = LeafPageCache::new();
     let mut sib_offset = 0usize;
     for (span_idx, sp) in cert.spans.iter().enumerate() {
-        if let Err(rep) =
-            validate_span_metadata(start, span_idx, sp, hdr, effective_min_tier, ctx)
+        if let Err(rep) = validate_span_metadata(start, span_idx, sp, hdr, effective_min_tier, ctx)
         {
             return rep;
         }
@@ -2151,8 +2148,7 @@ pub fn verify_bproof_excerpt_pages(
 
     let mut sib_offset = 0usize;
     for (span_idx, sp) in cert.spans.iter().enumerate() {
-        if let Err(rep) =
-            validate_span_metadata(start, span_idx, sp, hdr, effective_min_tier, ctx)
+        if let Err(rep) = validate_span_metadata(start, span_idx, sp, hdr, effective_min_tier, ctx)
         {
             return rep;
         }

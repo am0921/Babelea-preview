@@ -49,9 +49,7 @@ pub fn serialize(store: &Store, pack: &Pack, delimiter: TokenId) -> Vec<TokenId>
 fn title_skip_redundant() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !std::env::var("BABELEA_TITLE_SKIP_REDUNDANT").is_ok_and(|v| v == "0")
-    })
+    *ENABLED.get_or_init(|| !std::env::var("BABELEA_TITLE_SKIP_REDUNDANT").is_ok_and(|v| v == "0"))
 }
 
 /// The title prefix a fact serializes with, if any: `"<title>: "`
@@ -183,7 +181,6 @@ pub fn serialize_two_tier(
     }
     out
 }
-
 
 // ============================================================================
 // U5: Temporal State-Transition Chain Serialization
@@ -403,13 +400,11 @@ impl SessionPacker {
     ) -> SessionTurnOutput {
         let delim = tokenizer.delimiter();
         // Evict anchors that were superseded or removed from `store`.
-        self.stable_anchors.retain(|id| {
-            store
-                .get(*id)
-                .is_some_and(|f| f.superseded_by.is_none())
-        });
+        self.stable_anchors
+            .retain(|id| store.get(*id).is_some_and(|f| f.superseded_by.is_none()));
 
-        let resident_cap = ((cfg.budget_tokens as f64) * self.resident_budget_ratio).round() as usize;
+        let resident_cap =
+            ((cfg.budget_tokens as f64) * self.resident_budget_ratio).round() as usize;
 
         if self.monotonic_resident {
             // 1) Monotonic Resident KV Slab: emit all active pinned/promoted anchors in
@@ -419,7 +414,11 @@ impl SessionPacker {
             for &id in &self.stable_anchors {
                 if let Some(f) = store.get(id) {
                     let dc = if prefix_tokens.is_empty() { 0 } else { 1 };
-                    if prefix_tokens.len() + dc + f.block.tokens.len() <= resident_cap.max(f.block.tokens.len()).min(cfg.budget_tokens) {
+                    if prefix_tokens.len() + dc + f.block.tokens.len()
+                        <= resident_cap
+                            .max(f.block.tokens.len())
+                            .min(cfg.budget_tokens)
+                    {
                         if dc == 1 {
                             prefix_tokens.push(delim);
                         }
@@ -445,7 +444,14 @@ impl SessionPacker {
             let tail_pack = if tail_budget > 0 && !tail_candidates.is_empty() {
                 let mut tail_cfg = *cfg;
                 tail_cfg.budget_tokens = tail_budget;
-                crate::pack::pack(store, index, tokenizer, query_tokens, &tail_candidates, &tail_cfg)
+                crate::pack::pack(
+                    store,
+                    index,
+                    tokenizer,
+                    query_tokens,
+                    &tail_candidates,
+                    &tail_cfg,
+                )
             } else {
                 Pack {
                     facts: Vec::new(),
@@ -670,9 +676,33 @@ mod tests {
         let tok = O200kTokenizer::new();
         let mut store = Store::new();
         let mut index = Index::new();
-        let f1 = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, "Alice works at Acme.", "p", 1)[0];
-        let f2 = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, "Alice likes matcha.", "p", 2)[0];
-        let f3 = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, "Alice runs marathons.", "p", 3)[0];
+        let f1 = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Alice works at Acme.",
+            "p",
+            1,
+        )[0];
+        let f2 = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Alice likes matcha.",
+            "p",
+            2,
+        )[0];
+        let f3 = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Alice runs marathons.",
+            "p",
+            3,
+        )[0];
 
         let mut sp = SessionPacker::new(4);
         sp.pin_anchor(f1);
@@ -690,7 +720,10 @@ mod tests {
         assert!(!t1.prefix_reused);
 
         let t2 = sp.pack_and_serialize(&store, &index, &tok, &qt, &cands, &cfg);
-        assert!(t2.prefix_reused, "pinned anchor prefix should be byte-identical on turn 2");
+        assert!(
+            t2.prefix_reused,
+            "pinned anchor prefix should be byte-identical on turn 2"
+        );
         // Verify recency decay lowered f2's score relative to an unseen fact.
         let reranked = sp.rerank_for_turn(&[(f2, 5.0), (f3, 5.0)]);
         assert_eq!(reranked.len(), 2);
@@ -701,9 +734,33 @@ mod tests {
         let tok = O200kTokenizer::new();
         let mut store = Store::new();
         let mut index = Index::new();
-        let f_core = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, "Production runs in Tokyo region.", "p", 1)[0];
-        let f_rec = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, "Cache TTL is 300 seconds.", "p", 2)[0];
-        let f_other = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, "Billing service uses Stripe.", "p", 3)[0];
+        let f_core = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Production runs in Tokyo region.",
+            "p",
+            1,
+        )[0];
+        let f_rec = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Cache TTL is 300 seconds.",
+            "p",
+            2,
+        )[0];
+        let f_other = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Billing service uses Stripe.",
+            "p",
+            3,
+        )[0];
 
         let mut sp = SessionPacker::new(6);
         sp.pin_anchor(f_core);
@@ -714,20 +771,44 @@ mod tests {
         };
 
         // Turn 1: asks about cache -> prefix=[f_core], tail=[f_rec] (seen=1)
-        let t1 = sp.pack_and_serialize(&store, &index, &tok, &tok.encode_text("Cache TTL"), &[(f_rec, 8.0)], &cfg);
+        let t1 = sp.pack_and_serialize(
+            &store,
+            &index,
+            &tok,
+            &tok.encode_text("Cache TTL"),
+            &[(f_rec, 8.0)],
+            &cfg,
+        );
         assert_eq!(t1.prefix_tokens, store.get(f_core).unwrap().block.tokens);
 
         // Turn 2: asks about cache again -> prefix=[f_core] (reused!), f_rec hits seen=2 and promotes!
-        let t2 = sp.pack_and_serialize(&store, &index, &tok, &tok.encode_text("Cache TTL"), &[(f_rec, 8.0)], &cfg);
+        let t2 = sp.pack_and_serialize(
+            &store,
+            &index,
+            &tok,
+            &tok.encode_text("Cache TTL"),
+            &[(f_rec, 8.0)],
+            &cfg,
+        );
         assert!(t2.prefix_reused);
         assert_eq!(t2.shared_prefix_tokens, t1.prefix_tokens.len());
 
         // Turn 3: switches topic completely to Billing (`candidates` has ONLY `f_other`, neither `f_core` nor `f_rec`!)
         // Monotonic resident KV slab MUST retain `[f_core, delim, f_rec]` at exact byte positions!
-        let t3 = sp.pack_and_serialize(&store, &index, &tok, &tok.encode_text("Billing Stripe"), &[(f_other, 9.0)], &cfg);
+        let t3 = sp.pack_and_serialize(
+            &store,
+            &index,
+            &tok,
+            &tok.encode_text("Billing Stripe"),
+            &[(f_other, 9.0)],
+            &cfg,
+        );
         assert!(t3.prefix_reused, "KV prefix must survive topic switch");
         assert!(t3.prefix_tokens.starts_with(&t2.prefix_tokens));
-        assert!(t3.prefix_tokens.len() > t2.prefix_tokens.len(), "f_rec promoted to append-only prefix");
+        assert!(
+            t3.prefix_tokens.len() > t2.prefix_tokens.len(),
+            "f_rec promoted to append-only prefix"
+        );
         assert_eq!(tok.decode(&t3.tail_tokens), "Billing service uses Stripe.");
     }
 }

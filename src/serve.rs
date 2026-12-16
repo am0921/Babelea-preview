@@ -568,10 +568,7 @@ fn parse_fact_id_val(val: &JsonVal, field: &str) -> Result<u64, String> {
     }
 }
 
-fn parse_optional_fact_id_arg(
-    args: &JsonVal,
-    field: &str,
-) -> Result<Option<u64>, String> {
+fn parse_optional_fact_id_arg(args: &JsonVal, field: &str) -> Result<Option<u64>, String> {
     match args.get(field) {
         None | Some(JsonVal::Null) => Ok(None),
         Some(v) => parse_fact_id_val(v, field).map(Some),
@@ -621,14 +618,24 @@ fn tool_schema(
                 let field = |kind: &str| obj(vec![("type", JsonVal::Str(kind.to_owned()))]);
                 obj(vec![
                     ("type", JsonVal::Str("object".into())),
-                    ("properties", obj(vec![
-                        ("fact_id", field("string")),
-                        ("byte_start", field("integer")),
-                        ("byte_len", field("integer")),
-                        ("trust_tier", field("integer")),
-                    ])),
-                    ("required", JsonVal::Arr(["fact_id", "byte_start", "byte_len"]
-                        .into_iter().map(|s| JsonVal::Str(s.into())).collect())),
+                    (
+                        "properties",
+                        obj(vec![
+                            ("fact_id", field("string")),
+                            ("byte_start", field("integer")),
+                            ("byte_len", field("integer")),
+                            ("trust_tier", field("integer")),
+                        ]),
+                    ),
+                    (
+                        "required",
+                        JsonVal::Arr(
+                            ["fact_id", "byte_start", "byte_len"]
+                                .into_iter()
+                                .map(|s| JsonVal::Str(s.into()))
+                                .collect(),
+                        ),
+                    ),
                 ])
             } else {
                 obj(vec![("type", JsonVal::Str("string".to_string()))])
@@ -647,7 +654,12 @@ fn tool_schema(
                 ("properties", JsonVal::Obj(prop_map)),
                 (
                     "required",
-                    JsonVal::Arr(required.iter().map(|s| JsonVal::Str((*s).to_string())).collect()),
+                    JsonVal::Arr(
+                        required
+                            .iter()
+                            .map(|s| JsonVal::Str((*s).to_string()))
+                            .collect(),
+                    ),
                 ),
             ]),
         ),
@@ -898,7 +910,10 @@ impl From<String> for DispatchError {
 /// - known non-empty facet name => `Ok(Some(mask))`
 /// - unknown or uncompacted non-empty facet name => `Ok(Some(0))` (fail-closed: 0 hits)
 /// - non-string JSON value => `Err(DispatchError::InvalidParams(...))`
-fn resolve_facet_mask(engine: &OverlayEngine, args: &JsonVal) -> Result<Option<u64>, DispatchError> {
+fn resolve_facet_mask(
+    engine: &OverlayEngine,
+    args: &JsonVal,
+) -> Result<Option<u64>, DispatchError> {
     match args.get("facet") {
         None | Some(JsonVal::Null) => Ok(None),
         Some(JsonVal::Str(f)) if f.is_empty() => Ok(None),
@@ -962,12 +977,18 @@ fn dispatch_tool<T: Tokenizer>(
             let facet_mask = resolve_facet_mask(engine, args)?;
             let anchors = str_list(args.get("anchors"));
 
-            let reason = args.get("reason").and_then(JsonVal::as_bool).unwrap_or(false);
+            let reason = args
+                .get("reason")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
             let multihop = args
                 .get("multihop")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(reason);
-            let dedup = args.get("dedup").and_then(JsonVal::as_bool).unwrap_or(false);
+            let dedup = args
+                .get("dedup")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
             let dedup_threshold = args
                 .get("dedup_threshold")
                 .and_then(JsonVal::as_f64)
@@ -1003,11 +1024,9 @@ fn dispatch_tool<T: Tokenizer>(
                 None
             };
             let reason_abstain = reasoning_opt.as_ref().is_some_and(|r| r.abstain);
-            let is_gated =
-                gate && (conf.level == PackConfidence::Insufficient || reason_abstain);
+            let is_gated = gate && (conf.level == PackConfidence::Insufficient || reason_abstain);
             let passthrough = !gate
-                && (packed.total_tokens == 0
-                    || (anchors.is_empty() && conf.query_coverage == 0.0));
+                && (packed.total_tokens == 0 || (anchors.is_empty() && conf.query_coverage == 0.0));
             let final_pack_text = if passthrough {
                 String::new()
             } else if is_gated {
@@ -1127,7 +1146,10 @@ fn dispatch_tool<T: Tokenizer>(
                 .min(MAX_BUDGET_TOKENS);
             let facet_mask = resolve_facet_mask(engine, args)?;
             let anchors = str_list(args.get("anchors"));
-            let multihop = args.get("multihop").and_then(JsonVal::as_bool).unwrap_or(true);
+            let multihop = args
+                .get("multihop")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(true);
             let dedup = args.get("dedup").and_then(JsonVal::as_bool).unwrap_or(true);
             let dedup_threshold = args
                 .get("dedup_threshold")
@@ -1370,10 +1392,7 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("text")
                 .and_then(JsonVal::as_str)
                 .ok_or_else(|| "missing required string 'text'".to_string())?;
-            let pack = args
-                .get("pack")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("live");
+            let pack = args.get("pack").and_then(JsonVal::as_str).unwrap_or("live");
             let title = args.get("title").and_then(JsonVal::as_str);
             let supersede_id = parse_optional_fact_id_arg(args, "supersede_fact_id")?;
             let auto_super = args
@@ -1408,13 +1427,20 @@ fn dispatch_tool<T: Tokenizer>(
                             .collect(),
                     ),
                 ),
-                ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
+                (
+                    "delta_facts",
+                    JsonVal::Num(engine.stats().delta_facts as f64),
+                ),
             ]))
         }
         "babelea_tombstone" => {
             let fact_id = match args.get("fact_id") {
                 Some(v) => parse_fact_id_val(v, "fact_id")?,
-                None => return Err(DispatchError::InvalidParams("missing required integer/string 'fact_id'".to_string())),
+                None => {
+                    return Err(DispatchError::InvalidParams(
+                        "missing required integer/string 'fact_id'".to_string(),
+                    ))
+                }
             };
             let removed = engine
                 .tombstone_fact_synced(tokenizer, fact_id)
@@ -1459,7 +1485,10 @@ fn dispatch_tool<T: Tokenizer>(
                 .map_err(|e| e.to_string())?;
             Ok(obj(vec![
                 ("turn_index", JsonVal::Num(idx as f64)),
-                ("memory_turns", JsonVal::Num(engine.stats().memory_turns as f64)),
+                (
+                    "memory_turns",
+                    JsonVal::Num(engine.stats().memory_turns as f64),
+                ),
             ]))
         }
         "babelea_memory_pack" => {
@@ -1510,7 +1539,10 @@ fn dispatch_tool<T: Tokenizer>(
                 .unwrap_or(0.5);
             let facet_mask = resolve_facet_mask(engine, args)?;
             let anchors = str_list(args.get("anchors"));
-            let dedup = args.get("dedup").and_then(JsonVal::as_bool).unwrap_or(false);
+            let dedup = args
+                .get("dedup")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
             let dedup_threshold = args
                 .get("dedup_threshold")
                 .and_then(JsonVal::as_f64)
@@ -1540,10 +1572,22 @@ fn dispatch_tool<T: Tokenizer>(
             Ok(obj(vec![
                 ("pack_text", JsonVal::Str(hp.text)),
                 ("total_tokens", JsonVal::Num(hp.total_tokens as f64)),
-                ("knowledge_tokens", JsonVal::Num(hp.knowledge_pack.total_tokens as f64)),
-                ("memory_tokens", JsonVal::Num(hp.memory_pack.total_tokens as f64)),
-                ("knowledge_hits", JsonVal::Num(hp.knowledge_pack.hits.len() as f64)),
-                ("memory_hits", JsonVal::Num(hp.memory_pack.hits.len() as f64)),
+                (
+                    "knowledge_tokens",
+                    JsonVal::Num(hp.knowledge_pack.total_tokens as f64),
+                ),
+                (
+                    "memory_tokens",
+                    JsonVal::Num(hp.memory_pack.total_tokens as f64),
+                ),
+                (
+                    "knowledge_hits",
+                    JsonVal::Num(hp.knowledge_pack.hits.len() as f64),
+                ),
+                (
+                    "memory_hits",
+                    JsonVal::Num(hp.memory_pack.hits.len() as f64),
+                ),
                 ("dedup", JsonVal::Bool(dedup)),
             ]))
         }
@@ -1673,11 +1717,8 @@ fn dispatch_tool<T: Tokenizer>(
                 .unwrap_or_else(current_utc_iso);
             let (updated_count, archived_count) =
                 apply_deterministic_decay(&repo_path, &today_iso)?;
-            let total_active = refresh_repository_index_after_decay(
-                &repo_path,
-                updated_count,
-                archived_count,
-            )?;
+            let total_active =
+                refresh_repository_index_after_decay(&repo_path, updated_count, archived_count)?;
             Ok(obj(vec![
                 (
                     "repo_dir",
@@ -1761,7 +1802,9 @@ fn dispatch_tool<T: Tokenizer>(
                 ),
                 (
                     "best_synthesis",
-                    res.best_synthesis.map(JsonVal::Str).unwrap_or(JsonVal::Null),
+                    res.best_synthesis
+                        .map(JsonVal::Str)
+                        .unwrap_or(JsonVal::Null),
                 ),
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
             ]))
@@ -1883,7 +1926,10 @@ fn dispatch_tool<T: Tokenizer>(
                 ("total_live", JsonVal::Num(st.total_live as f64)),
                 ("memory_turns", JsonVal::Num(st.memory_turns as f64)),
                 ("base_shards", JsonVal::Num(engine.num_shards() as f64)),
-                ("memory_shards", JsonVal::Num(engine.num_memory_shards() as f64)),
+                (
+                    "memory_shards",
+                    JsonVal::Num(engine.num_memory_shards() as f64),
+                ),
             ]))
         }
         other => sigma_rpc::handle_sigma_rpc_method(engine, tokenizer, other, args)
@@ -2083,7 +2129,10 @@ pub fn handle_rpc_line<T: Tokenizer>(
                     "serverInfo",
                     obj(vec![
                         ("name", JsonVal::Str("babelea".to_string())),
-                        ("version", JsonVal::Str(env!("CARGO_PKG_VERSION").to_string())),
+                        (
+                            "version",
+                            JsonVal::Str(env!("CARGO_PKG_VERSION").to_string()),
+                        ),
                     ]),
                 ),
             ]),
@@ -2179,7 +2228,10 @@ pub fn read_bounded_rpc_line<R: BufRead>(
     }
     match std::str::from_utf8(buf) {
         Ok(s) => Ok(Some(Ok(s.to_string()))),
-        Err(_) => Ok(Some(Err((-32700, "parse error: invalid UTF-8".to_string())))),
+        Err(_) => Ok(Some(Err((
+            -32700,
+            "parse error: invalid UTF-8".to_string(),
+        )))),
     }
 }
 
@@ -2210,10 +2262,8 @@ mod tests {
     use crate::tokenizer::NaiveTokenizer;
 
     fn temp_engine_with_facts(tag: &str, texts: &[&str]) -> (OverlayEngine, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "babelea_serve_test_{tag}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("babelea_serve_test_{tag}_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let bpack_path = dir.join("test.bpack");
         let _ = std::fs::remove_file(&bpack_path);
@@ -2256,7 +2306,10 @@ mod tests {
     fn parse_optional_salience_arg_validates_range() {
         for v in 1..=5 {
             let j = parse_json(&format!(r#"{{"salience": {v}}}"#)).unwrap();
-            assert_eq!(parse_optional_salience_arg(&j, "salience").unwrap(), Some(v));
+            assert_eq!(
+                parse_optional_salience_arg(&j, "salience").unwrap(),
+                Some(v)
+            );
         }
         for bad in ["0", "6", "9999999999999999999", "-1", "2.5", r#""abc""#] {
             let j = parse_json(&format!(r#"{{"salience": {bad}}}"#)).unwrap();
@@ -2313,7 +2366,10 @@ mod tests {
 
         let q_args = parse_json(r#"{"query":"zzzz_unmatched_xyz","reason":true}"#).unwrap();
         let q_res = dispatch_tool(&mut eng, &tok, "babelea_query", &q_args).unwrap();
-        assert_eq!(q_res.get("passthrough").and_then(JsonVal::as_bool), Some(true));
+        assert_eq!(
+            q_res.get("passthrough").and_then(JsonVal::as_bool),
+            Some(true)
+        );
         assert_eq!(q_res.get("best_synthesis"), Some(&JsonVal::Null));
         assert_eq!(
             q_res
@@ -2324,7 +2380,10 @@ mod tests {
 
         let r_args = parse_json(r#"{"query":"zzzz_unmatched_xyz"}"#).unwrap();
         let r_res = dispatch_tool(&mut eng, &tok, "babelea_reason", &r_args).unwrap();
-        assert_eq!(r_res.get("passthrough").and_then(JsonVal::as_bool), Some(true));
+        assert_eq!(
+            r_res.get("passthrough").and_then(JsonVal::as_bool),
+            Some(true)
+        );
         assert_eq!(r_res.get("best_synthesis"), Some(&JsonVal::Null));
         assert_eq!(
             r_res
@@ -2352,8 +2411,8 @@ mod tests {
     }
 
     use crate::bpack::{compile_to_bytes, Bpack, BuildOptions};
-    use crate::ingest::{ingest_raw_facts, RawFact};
     use crate::index::Index;
+    use crate::ingest::{ingest_raw_facts, RawFact};
     use crate::store::Store;
     use crate::tokenizer::O200kTokenizer;
 
@@ -2391,8 +2450,14 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"secret launch code","facet":"alpha"}}}"#,
         )
         .unwrap();
-        assert!(ok_resp.contains("ORION-99"), "known facet should return alpha: {ok_resp}");
-        assert!(!ok_resp.contains("VEGA-42"), "known facet must not leak beta: {ok_resp}");
+        assert!(
+            ok_resp.contains("ORION-99"),
+            "known facet should return alpha: {ok_resp}"
+        );
+        assert!(
+            !ok_resp.contains("VEGA-42"),
+            "known facet must not leak beta: {ok_resp}"
+        );
 
         // Unknown facet must fail-closed (0 hits, no cross-facet leakage) on all 4 search tools.
         let cases = [
@@ -2415,22 +2480,44 @@ mod tests {
         ];
         for (name, req) in cases {
             let resp = handle_rpc_line(&mut eng, &tok, req).unwrap();
-            assert!(!resp.contains("ORION-99"), "{name} leaked alpha on unknown facet: {resp}");
-            assert!(!resp.contains("VEGA-42"), "{name} leaked beta on unknown facet: {resp}");
-            assert!(!resp.contains(r#""isError":true"#), "{name} should return empty result: {resp}");
+            assert!(
+                !resp.contains("ORION-99"),
+                "{name} leaked alpha on unknown facet: {resp}"
+            );
+            assert!(
+                !resp.contains("VEGA-42"),
+                "{name} leaked beta on unknown facet: {resp}"
+            );
+            assert!(
+                !resp.contains(r#""isError":true"#),
+                "{name} should return empty result: {resp}"
+            );
         }
 
         // Uncompacted delta pack must also fail-closed rather than leaking other facets.
-        eng.upsert_fact(&tok, "Gamma uncompacted delta secret ZETA-7.", "gamma", None, vec![], None)
-            .unwrap();
+        eng.upsert_fact(
+            &tok,
+            "Gamma uncompacted delta secret ZETA-7.",
+            "gamma",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
         let delta_resp = handle_rpc_line(
             &mut eng,
             &tok,
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"secret","facet":"gamma"}}}"#,
         )
         .unwrap();
-        assert!(!delta_resp.contains("ORION-99"), "uncompacted facet leaked alpha: {delta_resp}");
-        assert!(!delta_resp.contains("VEGA-42"), "uncompacted facet leaked beta: {delta_resp}");
+        assert!(
+            !delta_resp.contains("ORION-99"),
+            "uncompacted facet leaked alpha: {delta_resp}"
+        );
+        assert!(
+            !delta_resp.contains("VEGA-42"),
+            "uncompacted facet leaked beta: {delta_resp}"
+        );
 
         // Empty string facet remains unfiltered (equivalent to omitted).
         let empty_facet_resp = handle_rpc_line(
@@ -2448,7 +2535,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"babelea_query","arguments":{"query":"secret launch code","facet":123}}}"#,
         )
         .unwrap();
-        assert!(bad_type_resp.contains(r#""isError":true"#), "non-string facet must fail: {bad_type_resp}");
+        assert!(
+            bad_type_resp.contains(r#""isError":true"#),
+            "non-string facet must fail: {bad_type_resp}"
+        );
     }
 }
 

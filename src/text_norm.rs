@@ -13,19 +13,125 @@ use std::collections::{BTreeSet, HashSet};
 pub fn is_stopword(w: &str) -> bool {
     matches!(
         w,
-        "a" | "an" | "the" | "is" | "are" | "was" | "were" | "be" | "been" | "being"
-            | "have" | "has" | "had" | "do" | "does" | "did" | "will" | "would" | "could"
-            | "should" | "can" | "may" | "might" | "to" | "of" | "in" | "for" | "on" | "at"
-            | "by" | "with" | "from" | "as" | "into" | "about" | "that" | "this" | "these"
-            | "those" | "it" | "its" | "and" | "or" | "but" | "if" | "so" | "not" | "no"
-            | "yes" | "what" | "when" | "where" | "who" | "whom" | "which" | "why" | "how"
-            | "i" | "you" | "he" | "she" | "we" | "they" | "me" | "him" | "her" | "us"
-            | "them" | "my" | "your" | "his" | "our" | "their" | "there" | "here" | "just"
-            | "very" | "really" | "also" | "too" | "some" | "any" | "all" | "both" | "each"
-            | "get" | "got" | "like" | "know" | "think" | "going" | "went" | "go" | "one"
-            | "two" | "much" | "many" | "more" | "most" | "other" | "out" | "up" | "down"
-            | "over" | "after" | "before" | "then" | "than" | "now" | "well" | "oh" | "hey"
-            | "hi" | "yeah" | "wow" | "thanks" | "thank" | "sure" | "okay" | "ok"
+        "a" | "an"
+            | "the"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "being"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "will"
+            | "would"
+            | "could"
+            | "should"
+            | "can"
+            | "may"
+            | "might"
+            | "to"
+            | "of"
+            | "in"
+            | "for"
+            | "on"
+            | "at"
+            | "by"
+            | "with"
+            | "from"
+            | "as"
+            | "into"
+            | "about"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "so"
+            | "not"
+            | "no"
+            | "yes"
+            | "what"
+            | "when"
+            | "where"
+            | "who"
+            | "whom"
+            | "which"
+            | "why"
+            | "how"
+            | "i"
+            | "you"
+            | "he"
+            | "she"
+            | "we"
+            | "they"
+            | "me"
+            | "him"
+            | "her"
+            | "us"
+            | "them"
+            | "my"
+            | "your"
+            | "his"
+            | "our"
+            | "their"
+            | "there"
+            | "here"
+            | "just"
+            | "very"
+            | "really"
+            | "also"
+            | "too"
+            | "some"
+            | "any"
+            | "all"
+            | "both"
+            | "each"
+            | "get"
+            | "got"
+            | "like"
+            | "know"
+            | "think"
+            | "going"
+            | "went"
+            | "go"
+            | "one"
+            | "two"
+            | "much"
+            | "many"
+            | "more"
+            | "most"
+            | "other"
+            | "out"
+            | "up"
+            | "down"
+            | "over"
+            | "after"
+            | "before"
+            | "then"
+            | "than"
+            | "now"
+            | "well"
+            | "oh"
+            | "hey"
+            | "hi"
+            | "yeah"
+            | "wow"
+            | "thanks"
+            | "thank"
+            | "sure"
+            | "okay"
+            | "ok"
     )
 }
 
@@ -163,7 +269,10 @@ pub fn light_stem(w: &str) -> String {
         let b = s.as_bytes();
         let last = b[b.len() - 1];
         if last == b[b.len() - 2]
-            && matches!(last, b'b' | b'd' | b'f' | b'g' | b'm' | b'n' | b'p' | b'r' | b't')
+            && matches!(
+                last,
+                b'b' | b'd' | b'f' | b'g' | b'm' | b'n' | b'p' | b'r' | b't'
+            )
         {
             s.pop();
         }
@@ -254,7 +363,19 @@ pub fn is_jp_stop_bigram(bi: &str) -> bool {
 fn is_jp_particle_char(c: char) -> bool {
     matches!(
         c,
-        'の' | 'に' | 'を' | 'は' | 'が' | 'で' | 'と' | 'も' | 'へ' | 'や' | 'か' | 'ね' | 'よ' | 'な'
+        'の' | 'に'
+            | 'を'
+            | 'は'
+            | 'が'
+            | 'で'
+            | 'と'
+            | 'も'
+            | 'へ'
+            | 'や'
+            | 'か'
+            | 'ね'
+            | 'よ'
+            | 'な'
     )
 }
 
@@ -315,16 +436,10 @@ fn compose_nfd_kana(base: char, mark: char) -> Option<char> {
     match mark {
         '\u{3099}' => match base {
             'う' => Some('ゔ'),
-            'か' | 'き' | 'く' | 'け' | 'こ'
-            | 'さ' | 'し' | 'す' | 'せ' | 'そ'
-            | 'た' | 'ち' | 'つ' | 'て' | 'と'
-            | 'は' | 'ひ' | 'ふ' | 'へ' | 'ほ'
-            | 'ゝ'
-            | 'カ' | 'キ' | 'ク' | 'ケ' | 'コ'
-            | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ'
-            | 'タ' | 'チ' | 'ツ' | 'テ' | 'ト'
-            | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ'
-            | 'ヽ' => char::from_u32(base as u32 + 1),
+            'か' | 'き' | 'く' | 'け' | 'こ' | 'さ' | 'し' | 'す' | 'せ' | 'そ' | 'た' | 'ち'
+            | 'つ' | 'て' | 'と' | 'は' | 'ひ' | 'ふ' | 'へ' | 'ほ' | 'ゝ' | 'カ' | 'キ' | 'ク'
+            | 'ケ' | 'コ' | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ' | 'タ' | 'チ' | 'ツ' | 'テ' | 'ト'
+            | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' | 'ヽ' => char::from_u32(base as u32 + 1),
             'ウ' => Some('ヴ'),
             'ワ' => Some('ヷ'),
             'ヰ' => Some('ヸ'),
@@ -333,8 +448,9 @@ fn compose_nfd_kana(base: char, mark: char) -> Option<char> {
             _ => None,
         },
         '\u{309A}' => match base {
-            'は' | 'ひ' | 'ふ' | 'へ' | 'ほ'
-            | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => char::from_u32(base as u32 + 2),
+            'は' | 'ひ' | 'ふ' | 'へ' | 'ほ' | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => {
+                char::from_u32(base as u32 + 2)
+            }
             _ => None,
         },
         _ => None,
@@ -342,9 +458,9 @@ fn compose_nfd_kana(base: char, mark: char) -> Option<char> {
 }
 
 fn normalize_for_stems(text: &str) -> std::borrow::Cow<'_, str> {
-    let needs_norm = text.chars().any(|c| {
-        matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '　' | '\u{3099}' | '\u{309A}')
-    });
+    let needs_norm = text.chars().any(
+        |c| matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '　' | '\u{3099}' | '\u{309A}'),
+    );
     if !needs_norm {
         return std::borrow::Cow::Borrowed(text);
     }

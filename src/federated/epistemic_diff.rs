@@ -374,10 +374,7 @@ impl EpistemicDiffReport {
             out.push_str("- (none)\n");
         } else {
             for a in &self.added_facts {
-                let preview = a
-                    .decoded_text
-                    .as_deref()
-                    .unwrap_or("<token-space block>");
+                let preview = a.decoded_text.as_deref().unwrap_or("<token-space block>");
                 out.push_str(&format!(
                     "- + [0x{:016x}] ({}, validity={}) {}\n",
                     a.fact_id,
@@ -394,10 +391,7 @@ impl EpistemicDiffReport {
             out.push_str("- (none)\n");
         } else {
             for r in &self.retracted_facts {
-                let preview = r
-                    .decoded_text
-                    .as_deref()
-                    .unwrap_or("<token-space block>");
+                let preview = r.decoded_text.as_deref().unwrap_or("<token-space block>");
                 out.push_str(&format!(
                     "- - [0x{:016x}] (reason={}, validity={}) {}\n",
                     r.fact_id,
@@ -636,11 +630,7 @@ impl<'a> EpistemicDiffEngine<'a> {
         new_tomb: Option<&Tombstone>,
     ) -> EpistemicDiffReport {
         self.diff_bpacks_with_tokenizer::<crate::tokenizer::NaiveTokenizer>(
-            old_pack,
-            old_tomb,
-            new_pack,
-            new_tomb,
-            None,
+            old_pack, old_tomb, new_pack, new_tomb, None,
         )
     }
 
@@ -1043,12 +1033,10 @@ impl<'a> EpistemicDiffEngine<'a> {
                                     resolve_record_text(n, tokenizer, &mut stats)
                                 };
                                 if !toks_eq || !val_eq {
-                                    let old_num = o_txt
-                                        .as_deref()
-                                        .and_then(primary_numeric_mention_display);
-                                    let new_num = n_txt
-                                        .as_deref()
-                                        .and_then(primary_numeric_mention_display);
+                                    let old_num =
+                                        o_txt.as_deref().and_then(primary_numeric_mention_display);
+                                    let new_num =
+                                        n_txt.as_deref().and_then(primary_numeric_mention_display);
                                     let shift_kind = classify_shift_kind(
                                         !toks_eq,
                                         old_num.as_deref(),
@@ -1290,7 +1278,10 @@ fn extract_numeric_mentions_spanned(text: &str) -> Vec<SpannedNumericMention> {
                 let c = bytes[idx];
                 if c.is_ascii_alphanumeric() || c == b'_' {
                     idx += 1;
-                } else if c == b'-' && idx + 1 < len && (bytes[idx + 1].is_ascii_alphanumeric() || bytes[idx + 1] == b'_') {
+                } else if c == b'-'
+                    && idx + 1 < len
+                    && (bytes[idx + 1].is_ascii_alphanumeric() || bytes[idx + 1] == b'_')
+                {
                     idx += 2;
                 } else {
                     break;
@@ -1325,8 +1316,7 @@ fn extract_numeric_mentions_spanned(text: &str) -> Vec<SpannedNumericMention> {
         }
 
         // Guard against digits glued immediately after an identifier/hyphen if reached directly.
-        if b.is_ascii_digit()
-            && matches!(prev_char, Some(c) if c.is_ascii_alphabetic() || c == '_')
+        if b.is_ascii_digit() && matches!(prev_char, Some(c) if c.is_ascii_alphabetic() || c == '_')
         {
             while idx < len && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_') {
                 idx += 1;
@@ -1432,9 +1422,7 @@ fn extract_numeric_mentions_spanned(text: &str) -> Vec<SpannedNumericMention> {
                     }
                 }
                 // Do not treat the prefix of an identifier like `10 node_1` or `3d_model` as a unit.
-                if unit_end < len
-                    && (bytes[unit_end].is_ascii_digit() || bytes[unit_end] == b'_')
-                {
+                if unit_end < len && (bytes[unit_end].is_ascii_digit() || bytes[unit_end] == b'_') {
                     if unit_start == num_end {
                         // Attached digit+letters+digit/underscore (`3d_model`, `12ab34`) -> skip whole token!
                         idx = unit_end + 1;
@@ -1488,8 +1476,7 @@ fn is_stopword_non_unit(word: &str) -> bool {
     }
     matches!(
         word.to_ascii_lowercase().as_str(),
-        "is"
-            | "are"
+        "is" | "are"
             | "was"
             | "were"
             | "and"
@@ -1615,7 +1602,9 @@ pub fn intersect_intervals(
 /// while keeping self-identifying multi-word / entity subjects independent of filename revisions.
 fn anchor_title_scope(title: Option<&str>, subject_norm: &str) -> String {
     let is_self_identifying = subject_norm.split_whitespace().count() >= 2
-        || subject_norm.chars().any(|c| c.is_ascii_digit() || c == '-' || c == '_')
+        || subject_norm
+            .chars()
+            .any(|c| c.is_ascii_digit() || c == '-' || c == '_')
         || (!subject_norm.is_ascii() && subject_norm.chars().count() >= 2);
     if is_self_identifying {
         String::new()
@@ -1753,7 +1742,15 @@ fn compute_decoded_anchors_with_spanned(
         Cow::Borrowed(text)
     };
     if !is_ascii_text {
-        for ja_neg in ["してはならない", "ではない", "でない", "ません", "禁止", "不可", "せず"] {
+        for ja_neg in [
+            "してはならない",
+            "ではない",
+            "でない",
+            "ません",
+            "禁止",
+            "不可",
+            "せず",
+        ] {
             if masked.contains(ja_neg) {
                 masked = Cow::Owned(masked.replace(ja_neg, " "));
             }
@@ -2058,14 +2055,8 @@ pub(crate) fn detect_pair_contradiction(
                     left_dense_id: a.dense_id,
                     right_dense_id: b.dense_id,
                     overlap_validity: overlap,
-                    left_value: a
-                        .numeric_display
-                        .clone()
-                        .or_else(|| a.rhs_object.clone()),
-                    right_value: b
-                        .numeric_display
-                        .clone()
-                        .or_else(|| b.rhs_object.clone()),
+                    left_value: a.numeric_display.clone().or_else(|| a.rhs_object.clone()),
+                    right_value: b.numeric_display.clone().or_else(|| b.rhs_object.clone()),
                     left_text: a.text.clone(),
                     right_text: b.text.clone(),
                 });
@@ -2138,7 +2129,9 @@ pub(crate) fn detect_pair_contradiction(
                         && a.numeric_mentions
                             .iter()
                             .zip(b.numeric_mentions.iter())
-                            .all(|(x, y)| numeric_values_approx_eq(x.value, y.value) && x.unit == y.unit)
+                            .all(|(x, y)| {
+                                numeric_values_approx_eq(x.value, y.value) && x.unit == y.unit
+                            })
                         && lo.trim() == ro.trim()
                     {
                         return None;
@@ -2293,7 +2286,11 @@ fn emit_anchor_keys(f: &AnalyzedFact, include_token_frames: bool, out: &mut Vec<
     }
     if include_token_frames {
         if f.tokens.len() >= 4 {
-            out.push(AnchorKey::TokenPrefix3(f.tokens[0], f.tokens[1], f.tokens[2]));
+            out.push(AnchorKey::TokenPrefix3(
+                f.tokens[0],
+                f.tokens[1],
+                f.tokens[2],
+            ));
             let last = *f.tokens.last().unwrap();
             let k2 = AnchorKey::TokenPre2Suf1(f.tokens[0], f.tokens[1], last);
             out.push(k2);
@@ -2635,9 +2632,7 @@ fn probe_bpack_survivors_zero_decode(
             }
         }
         if p.tokens.len() >= 3 {
-            let b = wanted_pre2
-                .entry((p.tokens[0], p.tokens[1]))
-                .or_default();
+            let b = wanted_pre2.entry((p.tokens[0], p.tokens[1])).or_default();
             if b.len() < MAX_TOKEN_FRAME_BUCKET_FANOUT {
                 b.push(idx);
             } else if b.len() == MAX_TOKEN_FRAME_BUCKET_FANOUT {
@@ -2933,7 +2928,11 @@ pub(crate) fn raw_bpack_tokens_equal(
         return true;
     }
     if a_pack.is_u24_arena() == b_pack.is_u24_arena() {
-        let stride = if a_pack.is_u24_arena() { 3usize } else { 4usize };
+        let stride = if a_pack.is_u24_arena() {
+            3usize
+        } else {
+            4usize
+        };
         let a_arena = a_pack.raw_token_arena_slice();
         let b_arena = b_pack.raw_token_arena_slice();
         if let (Some(a_off), Some(b_off), Some(byte_len)) = (
@@ -3008,14 +3007,12 @@ pub(crate) fn combine_u64_pair(tag: u64, a: u64, b: u64) -> u64 {
 }
 
 fn format_validity(v: (Option<Day>, Option<Day>)) -> String {
-    let f = v
-        .0
-        .map(|d| d.to_string())
-        .unwrap_or_else(|| "-inf".to_string());
-    let t = v
-        .1
-        .map(|d| d.to_string())
-        .unwrap_or_else(|| "+inf".to_string());
+    let f =
+        v.0.map(|d| d.to_string())
+            .unwrap_or_else(|| "-inf".to_string());
+    let t =
+        v.1.map(|d| d.to_string())
+            .unwrap_or_else(|| "+inf".to_string());
     format!("{f}..{t}")
 }
 

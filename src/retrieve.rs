@@ -30,11 +30,7 @@ pub fn score(index: &Index, fact: &Fact, query_tokens: &[TokenId]) -> f64 {
 /// scores every candidate fact against one query, and rebuilding
 /// the query hash set per fact dominated large-store retrieval.
 /// Identical arithmetic.
-fn score_set(
-    index: &Index,
-    fact: &Fact,
-    query_set: &std::collections::HashSet<TokenId>,
-) -> f64 {
+fn score_set(index: &Index, fact: &Fact, query_set: &std::collections::HashSet<TokenId>) -> f64 {
     let mut total = 0.0;
     let mut seen = std::collections::HashSet::new();
     for &t in &fact.surface_tokens {
@@ -76,9 +72,9 @@ const FUNCTION_WORDS: [&str; 75] = [
 /// relevant or not, inflating shared counts and content scores on
 /// both sides. The list is closed-class by design.
 const JA_FUNCTION_TOKENS: [&str; 30] = [
-    "は", "が", "を", "に", "の", "へ", "で", "と", "も", "か", "ね", "よ", "や", "わ", "さ",
-    "ぞ", "ぜ", "な", "から", "まで", "より", "だけ", "しか", "ほど", "など", "って", "には",
-    "では", "・", "ー",
+    "は", "が", "を", "に", "の", "へ", "で", "と", "も", "か", "ね", "よ", "や", "わ", "さ", "ぞ",
+    "ぜ", "な", "から", "まで", "より", "だけ", "しか", "ほど", "など", "って", "には", "では",
+    "・", "ー",
 ];
 
 /// Whether one token is a *content* token for relevance-gate
@@ -411,10 +407,7 @@ pub fn gate_evidence<T: Tokenizer>(
             e.surface
                 .to_lowercase()
                 .split_whitespace()
-                .map(|w| {
-                    w.trim_matches(|c: char| !c.is_alphanumeric())
-                        .to_string()
-                })
+                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
                 .collect::<Vec<_>>()
         })
         .collect();
@@ -458,8 +451,7 @@ pub fn gate_evidence<T: Tokenizer>(
         .iter()
         .flat_map(|e| e.alias_token_seqs.iter())
         .any(|seq| {
-            contains_sequence(query_tokens, seq)
-                && tokenizer.decode(seq).chars().count() >= 2
+            contains_sequence(query_tokens, seq) && tokenizer.decode(seq).chars().count() >= 2
         });
     GateEvidence {
         content_score: total * kind_weight(fact.kind),
@@ -731,8 +723,7 @@ fn cap_seeds_by_subject(
     if cap == 0 {
         return scored.into_iter().take(k).collect();
     }
-    let mut counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out: Vec<(FactId, f64)> = Vec::new();
     for (id, s) in scored {
         if out.len() >= k {
@@ -755,11 +746,7 @@ fn cap_seeds_by_subject(
 /// subject words the query also names. The subject key's
 /// qualified-name components (`owner::name`, dotted, snake)
 /// split on non-alphanumerics, as in [`crate::fact::word_hashes`].
-fn subject_word_score(
-    index: &Index,
-    fact: &Fact,
-    qhashes: &std::collections::HashSet<u64>,
-) -> f64 {
+fn subject_word_score(index: &Index, fact: &Fact, qhashes: &std::collections::HashSet<u64>) -> f64 {
     let Some(subject) = fact.subject.as_deref() else {
         return 0.0;
     };
@@ -911,9 +898,7 @@ fn score_with_anchor_weight(
                 anchor
                     .iter()
                     .filter(|t| {
-                        query_set.contains(t)
-                            && fact.surface_tokens.contains(t)
-                            && seen.insert(**t)
+                        query_set.contains(t) && fact.surface_tokens.contains(t) && seen.insert(**t)
                     })
                     .map(|t| index.surprisal(*t))
                     .sum()
@@ -1018,10 +1003,7 @@ fn katakana_runs(text: &str) -> Vec<String> {
 /// applies to statements), plus katakana runs (see
 /// `katakana_runs`), each as its token-sequence variants.
 /// A query naming no entity yields no anchors and plain scoring.
-pub fn query_anchors<T: Tokenizer>(
-    tokenizer: &T,
-    query_text: &str,
-) -> Vec<Vec<Vec<TokenId>>> {
+pub fn query_anchors<T: Tokenizer>(tokenizer: &T, query_text: &str) -> Vec<Vec<Vec<TokenId>>> {
     let mut out: Vec<Vec<Vec<TokenId>>> = Vec::new();
     for run in katakana_runs(query_text) {
         let variants = anchor_variants(tokenizer, &run);
@@ -1035,8 +1017,10 @@ pub fn query_anchors<T: Tokenizer>(
         // entity rules let through mid-sentence ("I" in "How do I
         // bake…?" earned a full anchor bonus against "World War I"
         // facts — the §8.2 single-token accident, amplified).
-        if matches!(e.kind, crate::fact::EntityKind::Date | crate::fact::EntityKind::Number)
-            || e.surface.chars().count() < 2
+        if matches!(
+            e.kind,
+            crate::fact::EntityKind::Date | crate::fact::EntityKind::Number
+        ) || e.surface.chars().count() < 2
             || FUNCTION_WORDS.contains(&e.surface.to_lowercase().as_str())
         {
             continue;
@@ -1075,7 +1059,12 @@ fn retrieve_with_anchor_weight(
         .into_iter()
         .filter_map(|id| store.get(id))
         .filter(|f| f.superseded_by.is_none())
-        .map(|f| (f.id, score_with_anchor_weight(index, f, &query_set, anchors, weight)))
+        .map(|f| {
+            (
+                f.id,
+                score_with_anchor_weight(index, f, &query_set, anchors, weight),
+            )
+        })
         .filter(|(_, s)| *s > 0.0)
         .collect();
     scored.sort_by(|a, b| {
@@ -1240,8 +1229,7 @@ fn bridge_path_scores_indexed(
             if deg == 0 {
                 continue;
             }
-            let specificity =
-                ((n_active as f64 / deg as f64).log2() / log_n).clamp(0.0, 1.0);
+            let specificity = ((n_active as f64 / deg as f64).log2() / log_n).clamp(0.0, 1.0);
             let bridge_score = seed_score * BRIDGE_DISCOUNT * specificity.powf(gamma);
             if bridge_score <= 0.0 {
                 continue;
@@ -1873,8 +1861,7 @@ pub fn candidates_for_query_params<T: Tokenizer>(
                     bpe_pool.iter().copied().collect();
                 let word_map: std::collections::HashMap<FactId, f64> =
                     word_pool.iter().copied().collect();
-                let mut ids: std::collections::HashSet<FactId> =
-                    bpe_map.keys().copied().collect();
+                let mut ids: std::collections::HashSet<FactId> = bpe_map.keys().copied().collect();
                 ids.extend(word_map.keys().copied());
                 let mut fused: Vec<(FactId, f64)> = ids
                     .into_iter()
@@ -1977,10 +1964,7 @@ pub fn candidates_for_query_params<T: Tokenizer>(
                 })
                 .filter(|(_, s)| *s > 0.0)
                 .collect();
-            let bridge_subj_top = raw_scores
-                .iter()
-                .map(|(_, s)| *s)
-                .fold(0.0f64, f64::max);
+            let bridge_subj_top = raw_scores.iter().map(|(_, s)| *s).fold(0.0f64, f64::max);
             let denom = subj_top.max(bridge_subj_top).max(1e-9);
             raw_scores.sort_by(|a, b| {
                 b.1.partial_cmp(&a.1)
@@ -2032,10 +2016,7 @@ pub fn candidates_for_query_params<T: Tokenizer>(
         let mut best: std::collections::HashMap<String, (FactId, f64, f64)> =
             std::collections::HashMap::new();
         for (id, s) in &scored {
-            if let Some(title) = store
-                .get(*id)
-                .and_then(|f| f.source.title.clone())
-            {
+            if let Some(title) = store.get(*id).and_then(|f| f.source.title.clone()) {
                 let e = best.entry(title).or_insert((*id, 0.0, 0.0));
                 if *s > e.1 {
                     e.2 = e.1;
@@ -2048,34 +2029,28 @@ pub fn candidates_for_query_params<T: Tokenizer>(
         }
         for (id, score) in scored.iter_mut() {
             let Some(f) = store.get(*id) else { continue };
-            let defining = f.predicate.as_deref().is_some_and(|p| {
-                p.split(' ').any(|w| w == "purpose")
-            }) && match (&f.subject, &f.source.title) {
-                (Some(subj), Some(title)) => {
-                    let stem = title
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(title)
-                        .split('.')
-                        .next()
-                        .unwrap_or("");
-                    stem.chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_uppercase())
-                        && subj.rsplit("::").next() == Some(stem)
-                }
-                _ => false,
-            };
+            let defining = f
+                .predicate
+                .as_deref()
+                .is_some_and(|p| p.split(' ').any(|w| w == "purpose"))
+                && match (&f.subject, &f.source.title) {
+                    (Some(subj), Some(title)) => {
+                        let stem = title
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(title)
+                            .split('.')
+                            .next()
+                            .unwrap_or("");
+                        stem.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                            && subj.rsplit("::").next() == Some(stem)
+                    }
+                    _ => false,
+                };
             if defining {
                 if let Some(title) = &f.source.title {
-                    if let Some((best_id, best_s, second_s)) =
-                        best.get(title)
-                    {
-                        let other = if *best_id == *id {
-                            *second_s
-                        } else {
-                            *best_s
-                        };
+                    if let Some((best_id, best_s, second_s)) = best.get(title) {
+                        let other = if *best_id == *id { *second_s } else { *best_s };
                         let raised = title_alpha * other;
                         if raised > *score {
                             *score = raised;
@@ -2111,7 +2086,11 @@ pub fn expand_bridge(store: &Store, seeds: &[(FactId, f64)]) -> Vec<FactId> {
     let mut out: Vec<FactId> = store
         .active_facts()
         .filter(|f| !seed_ids.contains(&f.id))
-        .filter(|f| f.entities.iter().any(|e| bridge_surfaces.contains(&e.surface)))
+        .filter(|f| {
+            f.entities
+                .iter()
+                .any(|e| bridge_surfaces.contains(&e.surface))
+        })
         .map(|f| f.id)
         .collect();
     out.sort_unstable();
@@ -2144,7 +2123,9 @@ mod tests {
         assert!(is_content_token(&tok, one("首都")));
         // Japanese particles and orthographic fragments are
         // function tokens, not evidence (SPEC §11.7).
-        for p in ["は", "が", "を", "に", "の", "へ", "で", "と", "も", "か", "・", "ー"] {
+        for p in [
+            "は", "が", "を", "に", "の", "へ", "で", "と", "も", "か", "・", "ー",
+        ] {
             assert!(!is_content_token(&tok, one(p)), "{p} must not be content");
         }
     }
@@ -2158,7 +2139,10 @@ mod tests {
         assert!(interrogative_properties("亡くなったのはいつ？").contains(&"P570"));
         assert!(interrogative_properties("ウィキペディアは誰が作った？").contains(&"P170"));
         assert_eq!(interrogative_properties("フランスの言語は？"), vec!["P37"]);
-        assert_eq!(interrogative_properties("何語が話されている？"), vec!["P37"]);
+        assert_eq!(
+            interrogative_properties("何語が話されている？"),
+            vec!["P37"]
+        );
         assert!(interrogative_properties("ニュートンは何をしていた人？").contains(&"P106"));
         assert!(interrogative_properties("どこの国の人？").contains(&"P27"));
         // Bare 何 and どう are advice/procedure, not relation asks.
@@ -2212,7 +2196,10 @@ mod tests {
         let cq = content_query_tokens(&tok, &qt);
         let gold = store
             .active_facts()
-            .find(|f| tok.decode(&f.block.tokens).starts_with("Napoleon is a citizen"))
+            .find(|f| {
+                tok.decode(&f.block.tokens)
+                    .starts_with("Napoleon is a citizen")
+            })
             .expect("gold fact");
         let ev = gate_evidence(&index, gold, &cq, &qt, &tok);
         assert!(ev.entity_shared, "query names Napoleon whole: {ev:?}");
@@ -2272,9 +2259,14 @@ mod tests {
             candidates_for_query(&store, &index, &tok, query, &["qv_window".to_string()], 64);
         assert!(seeds >= 2);
         let text = |id: FactId| tok.decode(&store.get(id).unwrap().block.tokens);
-        let gold = scored.iter().find(|(id, _)| text(*id).starts_with("qv_window"));
+        let gold = scored
+            .iter()
+            .find(|(id, _)| text(*id).starts_with("qv_window"));
         let distractor = scored.iter().find(|(id, _)| text(*id).contains("braskel"));
-        let (gold, distractor) = (gold.expect("gold seed"), distractor.expect("distractor seed"));
+        let (gold, distractor) = (
+            gold.expect("gold seed"),
+            distractor.expect("distractor seed"),
+        );
         assert!(
             gold.1 > distractor.1 * 1.5,
             "whole-identifier fact {} must separate from part-only distractor {}",
@@ -2295,8 +2287,14 @@ mod tests {
         lines.push("The capital of France is Paris.".into());
         let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
         let (store, index, tok) = store_with(&refs);
-        let (scored, _) =
-            candidates_for_query(&store, &index, &tok, "What is the capital of France?", &[], 64);
+        let (scored, _) = candidates_for_query(
+            &store,
+            &index,
+            &tok,
+            "What is the capital of France?",
+            &[],
+            64,
+        );
         let top_text = tok.decode(&store.get(scored[0].0).unwrap().block.tokens);
         assert!(
             top_text.contains("Paris"),
@@ -2305,7 +2303,8 @@ mod tests {
         let band = scored
             .iter()
             .filter(|(id, _)| {
-                tok.decode(&store.get(*id).unwrap().block.tokens).contains("Land")
+                tok.decode(&store.get(*id).unwrap().block.tokens)
+                    .contains("Land")
             })
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
             .expect("band seed");
@@ -2330,7 +2329,9 @@ mod tests {
             lines.push(format!("Town{i} is located in India."));
         }
         for i in 0..40 {
-            lines.push(format!("the topic{i} and the summary{i} cover the agenda{i}"));
+            lines.push(format!(
+                "the topic{i} and the summary{i} cover the agenda{i}"
+            ));
         }
         let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
         let (store, index, tok) = store_with(&refs);
@@ -2428,8 +2429,14 @@ mod tests {
             folded.iter().all(|t| fact.surface_tokens.contains(t)),
             "folded form of the sentence-initial word is in the surface"
         );
-        let (scored, _) =
-            candidates_for_query(&store, &index, &tok, "What did winter storms close?", &[], 64);
+        let (scored, _) = candidates_for_query(
+            &store,
+            &index,
+            &tok,
+            "What did winter storms close?",
+            &[],
+            64,
+        );
         assert!(
             scored.iter().any(|(id, _)| *id == fact.id),
             "folded match retrieves the fact"
@@ -2518,14 +2525,7 @@ mod tests {
                 .expect(needle)
         };
         let typed: Vec<(FactId, f64)> = [
-            "Odisha",
-            "France",
-            "Germany",
-            "Japan",
-            "Italy",
-            "Spain",
-            "Norway",
-            "Sweden",
+            "Odisha", "France", "Germany", "Japan", "Italy", "Spain", "Norway", "Sweden",
         ]
         .iter()
         .map(|n| (find(n), 10.0))
@@ -2587,13 +2587,20 @@ mod tests {
         ], "test", 0);
         let ids: Vec<(FactId, f64)> = store.active_facts().map(|f| (f.id, 1.0)).collect();
         assert_eq!(ids.len(), 4);
-        let code: Vec<_> = ids.iter().copied().filter(|(id, _)| {
-            store.get(*id).is_some_and(|f| {
-                f.subject.as_deref().is_some_and(|s| s.contains("::"))
+        let code: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|(id, _)| {
+                store
+                    .get(*id)
+                    .is_some_and(|f| f.subject.as_deref().is_some_and(|s| s.contains("::")))
             })
-        }).collect();
-        let prose: Vec<_> = ids.iter().copied()
-            .filter(|id| !code.contains(id)).collect();
+            .collect();
+        let prose: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| !code.contains(id))
+            .collect();
         assert_eq!(code.len(), 2, "qualified subjects ingested: {code:?}");
         assert!(code_shaped_seeds(&store, &code));
         assert!(!code_shaped_seeds(&store, &prose));
@@ -2632,21 +2639,42 @@ mod tests {
             raw("strings::Fields is a function in package strings.", "strings::Fields"),
             raw("strings::Join is a function in package strings.", "strings::Join"),
         ], "test", 0);
-        let gold = store.active_facts()
-            .find(|f| f.subject.as_deref() == Some("strings::Join")
-                && tok.decode(&f.block.tokens).contains("is a function"))
-            .expect("gold fact").id;
+        let gold = store
+            .active_facts()
+            .find(|f| {
+                f.subject.as_deref() == Some("strings::Join")
+                    && tok.decode(&f.block.tokens).contains("is a function")
+            })
+            .expect("gold fact")
+            .id;
         let score_of = |alpha: f64| {
-            let params = RegimeParams { bridge_subject_alpha: alpha, ..RegimeParams::adopted() };
+            let params = RegimeParams {
+                bridge_subject_alpha: alpha,
+                ..RegimeParams::adopted()
+            };
             let (scored, seed_count) = candidates_for_query_params(
-                &store, &index, &tok, "split a string by separator then join the pieces",
-                &[], 2, &params);
-            assert!(scored.iter().skip(seed_count).any(|(id, _)| *id == gold),
-                    "gold must be bridge tail: {scored:?}");
-            scored.iter().find(|(id, _)| *id == gold).map(|(_, s)| *s).unwrap()
+                &store,
+                &index,
+                &tok,
+                "split a string by separator then join the pieces",
+                &[],
+                2,
+                &params,
+            );
+            assert!(
+                scored.iter().skip(seed_count).any(|(id, _)| *id == gold),
+                "gold must be bridge tail: {scored:?}"
+            );
+            scored
+                .iter()
+                .find(|(id, _)| *id == gold)
+                .map(|(_, s)| *s)
+                .unwrap()
         };
-        assert!(score_of(BRIDGE_SUBJECT_ALPHA) > score_of(0.0),
-                "subject rescoring must raise the name-matching tail fact");
+        assert!(
+            score_of(BRIDGE_SUBJECT_ALPHA) > score_of(0.0),
+            "subject rescoring must raise the name-matching tail fact"
+        );
     }
 
     #[test]
@@ -2783,8 +2811,16 @@ mod tests {
             2,
             &params,
         );
-        let weak_score = scored.iter().find(|(id, _)| *id == weak_id).map(|(_, s)| *s).unwrap();
-        let strong_score = scored.iter().find(|(id, _)| *id == strong_id).map(|(_, s)| *s).unwrap();
+        let weak_score = scored
+            .iter()
+            .find(|(id, _)| *id == weak_id)
+            .map(|(_, s)| *s)
+            .unwrap();
+        let strong_score = scored
+            .iter()
+            .find(|(id, _)| *id == strong_id)
+            .map(|(_, s)| *s)
+            .unwrap();
         assert!(
             strong_score > weak_score,
             "stronger subject match must outrank weaker match even when seeds have subj_top == 0: strong={strong_score}, weak={weak_score}"

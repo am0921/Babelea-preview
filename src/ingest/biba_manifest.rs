@@ -196,7 +196,11 @@ impl BmanifestV3 {
         Bmanifest {
             generation: self.generation,
             next_shard_id: self.next_shard_id,
-            entries: self.entries.iter().map(BmanifestV3Entry::to_legacy).collect(),
+            entries: self
+                .entries
+                .iter()
+                .map(BmanifestV3Entry::to_legacy)
+                .collect(),
             next_mem_shard_id: self.next_mem_shard_id,
             mem_entries: self.mem_entries.clone(),
         }
@@ -290,7 +294,10 @@ impl BmanifestV3 {
 
         let mut pos = 8usize;
         let generation = read_u64(buf, &mut pos).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest generation")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated .bmanifest generation",
+            )
         })?;
         let next_shard_id = read_u64(buf, &mut pos).ok_or_else(|| {
             io::Error::new(
@@ -312,7 +319,9 @@ impl BmanifestV3 {
         })? as usize;
 
         let num_mem_shards = if is_v2 || is_v3 { num_mem_or_res } else { 0 };
-        if num_shards == 0 || num_shards > MAX_MANIFEST_SHARDS || num_mem_shards > MAX_MANIFEST_SHARDS
+        if num_shards == 0
+            || num_shards > MAX_MANIFEST_SHARDS
+            || num_mem_shards > MAX_MANIFEST_SHARDS
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -402,10 +411,7 @@ impl BmanifestV3 {
                     )
                 })?;
                 let level = read_u8(buf, &mut pos).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated .bmanifest mem level",
-                    )
+                    io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest mem level")
                 })?;
                 let bmem_rel = read_str(buf, &mut pos).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest bmem_rel")
@@ -789,7 +795,10 @@ mod tests {
             let tier = TrustTier::from_u8(raw).expect("valid tier");
             assert_eq!(tier.as_u8(), raw);
             assert!(shard_matches_trust_mask(tier, tier.bit_mask()));
-            assert!(!shard_matches_trust_mask(tier, !tier.bit_mask() & TRUST_MASK_ALL));
+            assert!(!shard_matches_trust_mask(
+                tier,
+                !tier.bit_mask() & TRUST_MASK_ALL
+            ));
         }
         assert_eq!(TrustTier::from_u8(5), None);
     }

@@ -1,11 +1,26 @@
 //! Babelea CLI.
 //!
 //! Subcommands:
+//! - `babelea --version | -V`
+//! - `babelea --help | -h`
+//! - `babelea init <out.bpack>`
 //! - `babelea run <file> <query> [--budget N] [--show-pack]`
 //! - `babelea export <input.bfacts|input.txt> <out.bpack> [--pack NAME]`
 //! - `babelea inspect <file.bpack>`
 //! - `babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]`
-//! - `babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE]`
+//! - `babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]`
+//! - `babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]`
+//! - `babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]`
+//! - `babelea research-witness <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
+//! - `babelea research-check <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
+//! - `babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]`
+//! - `babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]`
+//! - `babelea research-frontier <file.bpack> [--ledger FILE] [--scope SCOPE] [--targets ID,ID] [--requires JSON] [--limit N] [--json JSON|-]`
+//! - `babelea diff <old.bpack> <new.bpack>`
+//! - `babelea merge <base.bpack> <ours.bpack> <theirs.bpack> <out.bpack>`
+//! - `babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]`
+//! - `babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]`
+//! - `babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]`
 //! - `babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]`
 //! - `babelea sync <dir> <file.bpack> [--manifest FILE]`
 //! - `babelea tune <file.bpack> --queries <bench.jsonl> [--budget N] [--rounds R] [-o|--out tuning.json]`
@@ -21,8 +36,8 @@ use babelea::code::{
 };
 use babelea::fact::{Day, TokenId};
 use babelea::index::Index;
-use babelea::ingest::{ingest, ingest_raw_facts, RawFact};
 use babelea::ingest::Atomizer;
+use babelea::ingest::{ingest, ingest_raw_facts, RawFact};
 use babelea::neveremem::{
     apply_deterministic_decay, build_repository_index, ingest_raw_text_to_repo,
     inject_within_budget_with_tokenizer, load_memory_repo, refresh_repository_index_after_decay,
@@ -440,7 +455,6 @@ fn parse_mount_spec(spec: &str) -> (String, babelea::federated::PackDomain, Stri
     }
 }
 
-
 fn eval_smoke_pack<T: Tokenizer>(
     tok: &T,
     pack_path: &str,
@@ -487,10 +501,7 @@ fn eval_smoke_pack<T: Tokenizer>(
             eprintln!("FAIL line {}: missing string field 'query'", line_idx + 1);
             continue;
         };
-        let mode = val
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .unwrap_or("query");
+        let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("query");
         let expect_top = val.get("expect_top_contains").and_then(|v| v.as_str());
         let forbid_top = val.get("forbid_top_contains").and_then(|v| v.as_str());
         let expect_pt = val.get("expect_passthrough").and_then(|v| v.as_bool());
@@ -501,10 +512,7 @@ fn eval_smoke_pack<T: Tokenizer>(
             );
             continue;
         }
-        let max_waves = val
-            .get("max_waves")
-            .and_then(|v| v.as_usize())
-            .unwrap_or(3);
+        let max_waves = val.get("max_waves").and_then(|v| v.as_usize()).unwrap_or(3);
 
         let (passthrough, top_text) = match mode {
             "stigmergy" => {
@@ -559,7 +567,11 @@ fn eval_smoke_pack<T: Tokenizer>(
         if errs.is_empty() {
             passed += 1;
         } else {
-            eprintln!("FAIL line {} ({query:?}): {}", line_idx + 1, errs.join("; "));
+            eprintln!(
+                "FAIL line {} ({query:?}): {}",
+                line_idx + 1,
+                errs.join("; ")
+            );
         }
     }
 
@@ -912,8 +924,8 @@ fn pipe_pack<T: Tokenizer>(
         } else {
             None
         };
-        let eff_gated = gated
-            || (gate_insufficient && reasoning_opt.as_ref().is_some_and(|r| r.abstain));
+        let eff_gated =
+            gated || (gate_insufficient && reasoning_opt.as_ref().is_some_and(|r| r.abstain));
         let eff_final_text = if eff_gated {
             INSUFFICIENT_EVIDENCE_SENTINEL.to_string()
         } else {
@@ -953,7 +965,11 @@ fn pipe_pack<T: Tokenizer>(
     }
 }
 
-fn collect_file_symbols_for_sync(rel: &str, content: &str, out: &mut std::collections::HashSet<String>) {
+fn collect_file_symbols_for_sync(
+    rel: &str,
+    content: &str,
+    out: &mut std::collections::HashSet<String>,
+) {
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         let name = if rel.ends_with(".rs") {
@@ -1278,15 +1294,7 @@ fn run_bench_cmd<T: Tokenizer + Sync>(
         }
     }
 
-    let rep = run_bpack_benchmark(
-        packs,
-        tok,
-        &queries,
-        iters,
-        budget,
-        top_k,
-        profile.as_ref(),
-    );
+    let rep = run_bpack_benchmark(packs, tok, &queries, iters, budget, top_k, profile.as_ref());
     println!(
         "babelea bench: shards={} total_facts={} queries={} budget={} top_k={}",
         rep.shards, rep.total_facts, rep.queries_executed, rep.budget_tokens, rep.top_k
@@ -1573,12 +1581,7 @@ fn run_hook_prefetch<T: Tokenizer>(
         if nv_budget > 0 && mr_path.exists() {
             if let Ok(entries) = load_memory_repo(mr_path) {
                 let inj = inject_within_budget_with_tokenizer(
-                    tok,
-                    &entries,
-                    &query,
-                    nv_budget,
-                    None,
-                    None,
+                    tok, &entries, &query, nv_budget, None, None,
                 );
                 let grounded: Vec<String> = inj
                     .items
@@ -1742,8 +1745,8 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea research-witness <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
      Omit --action for an observational report. Only research-check can certify proof. Serve and witness also read BABELEA_RESEARCH_ACTOR.\n  \
      babelea research-check <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
-     babelea research-inspect-claim <file.bpack> --occ ID [--ledger FILE] [--scope SCOPE]\n  \
-     babelea research-compose <file.bpack> [--ledger FILE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]\n  \
+     babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]\n  \
+     babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]\n  \
      babelea research-frontier <file.bpack> [--ledger FILE] [--scope SCOPE] [--targets ID,ID] [--requires JSON] [--limit N] [--json JSON|-]\n  \
      SCOPE accepts slot.dimension=value,... or JSON assignments. Plain text is one exact condition. Graph commands also accept JSON on stdin.\n  \
      babelea diff <old.bpack> <new.bpack>\n  \
@@ -2086,7 +2089,8 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             }
             let mut input = BTreeMap::new();
             use std::io::IsTerminal;
-            let stdin = !std::io::stdin().is_terminal() && flags.keys().all(|k| matches!(*k, "--ledger" | "--scope"));
+            let stdin = !std::io::stdin().is_terminal()
+                && flags.keys().all(|k| matches!(*k, "--ledger" | "--scope"));
             if flags.contains_key("--json") || stdin {
                 use std::io::Read;
                 let mut data = value("--json").to_owned();
@@ -2201,7 +2205,9 @@ fn main() {
             }
             let sub = require_positional(&args, 1);
             if !matches!(sub, "prefetch" | "ingest") {
-                eprintln!("error: unknown hook subcommand '{sub}' (expected 'prefetch' or 'ingest')");
+                eprintln!(
+                    "error: unknown hook subcommand '{sub}' (expected 'prefetch' or 'ingest')"
+                );
                 usage();
             }
             let pack_path = expand_tilde_path(require_positional(&args, 2));
@@ -2437,7 +2443,8 @@ fn main() {
                 }
             }
             if profile.is_some() {
-                let ignored = ignored_profile_flags("query-pack", top_k_explicit, dedup, multihop, false);
+                let ignored =
+                    ignored_profile_flags("query-pack", top_k_explicit, dedup, multihop, false);
                 if !ignored.is_empty() {
                     eprintln!(
                         "warning: query-pack with --profile ignores: {}",
@@ -3032,7 +3039,10 @@ fn main() {
                 );
             }
             for a in &rep.added_facts {
-                println!("  [+] {}", a.decoded_text.as_deref().unwrap_or("<undecoded>"));
+                println!(
+                    "  [+] {}",
+                    a.decoded_text.as_deref().unwrap_or("<undecoded>")
+                );
             }
             for r in &rep.retracted_facts {
                 println!(
@@ -3208,9 +3218,15 @@ mod tests {
             Some(&r),
         );
         let parsed = parse_json(&rec).unwrap();
-        assert_eq!(parsed.get("passthrough").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            parsed.get("passthrough").and_then(|v| v.as_bool()),
+            Some(true)
+        );
         assert_eq!(parsed.get("abstain").and_then(|v| v.as_bool()), Some(false));
-        assert_eq!(parsed.get("synthesized"), Some(&babelea::serve::JsonVal::Null));
+        assert_eq!(
+            parsed.get("synthesized"),
+            Some(&babelea::serve::JsonVal::Null)
+        );
     }
 
     #[test]
@@ -3251,7 +3267,6 @@ mod tests {
         );
         assert!(ignored_profile_flags("bench", false, false, false, false).is_empty());
     }
-
 
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
@@ -3346,8 +3361,7 @@ mod tests {
         )
         .expect("hook ingest without --wal should succeed");
 
-        let reopened =
-            OverlayEngine::open_with_wal(&pack_p, None, None, &tok).unwrap();
+        let reopened = OverlayEngine::open_with_wal(&pack_p, None, None, &tok).unwrap();
         let (hits, _) = reopened.search(&tok, "Alice Acme Osaka", &[], None, 8);
         assert!(
             !hits.is_empty(),
@@ -3466,12 +3480,12 @@ mod tests {
 
         // Search using spaced alias tokens generated by atomize_rust ("render invoice summary")
         // which do not appear verbatim in the snake_case statement.
-        let reopened =
-            OverlayEngine::open_with_wal(&pack_p, None, None, &tok).unwrap();
+        let reopened = OverlayEngine::open_with_wal(&pack_p, None, None, &tok).unwrap();
         let (hits, _) = reopened.search(&tok, "render invoice summary", &[], None, 8);
         assert!(
-            hits.iter()
-                .any(|h| reopened.hit_text(&tok, h).contains("render_invoice_summary")),
+            hits.iter().any(|h| reopened
+                .hit_text(&tok, h)
+                .contains("render_invoice_summary")),
             "incremental sync must preserve aliases so spaced alias queries match"
         );
 
@@ -3484,8 +3498,12 @@ mod tests {
         let dir = temp_test_dir("sync_err");
         let src_dir = dir.join("repo");
         std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::write(src_dir.join("ok.txt"), "Osaka is in Kansai.
-").unwrap();
+        std::fs::write(
+            src_dir.join("ok.txt"),
+            "Osaka is in Kansai.
+",
+        )
+        .unwrap();
 
         let pack_p = dir.join("repo.bpack");
         let manifest_p = dir.join("repo.bsync");

@@ -1,21 +1,141 @@
+# Require only ci-gate in branch protection and the merge queue. Even a
+# docs-only PR reports this check, without starting any Rust or Hermes jobs.
 name: CI
 
 on:
+  pull_request:
+  merge_group:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      hermes: ${{ steps.filter.outputs.hermes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check dependency policy and select jobs
+        id: filter
+        env:
+          MERGE_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import subprocess
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              cargo = tomllib.load(manifest)
+          if set(cargo.get("dependencies", {})) != {"tiktoken-rs"}:
+              raise SystemExit("Only tiktoken-rs is allowed in [dependencies]")
+          if cargo.get("package", {}).get("build", False) is not False or os.path.lexists("build.rs"):
+              raise SystemExit("Cargo build scripts are not allowed")
+          if os.path.lexists(".cargo"):
+              raise SystemExit("Repository-local Cargo configuration is not allowed")
+          for table in [cargo, *cargo.get("target", {}).values()]:
+              if table.get("build-dependencies") or table.get("build_dependencies"):
+                  raise SystemExit("Build dependencies are not allowed")
+              if "dev-dependencies" in table or "dev_dependencies" in table:
+                  raise SystemExit("Dev dependencies are not allowed")
+              if table is not cargo and table.get("dependencies"):
+                  raise SystemExit("Target-specific dependencies are not allowed")
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          rust = hermes = True
+          event = os.environ["GITHUB_EVENT_NAME"]
+          if event in ("pull_request", "merge_group"):
+              try:
+                  base = (git("rev-parse", "HEAD^1").strip().decode()
+                          if event == "pull_request" else os.environ["MERGE_BASE"])
+                  git("cat-file", "-e", f"{base}^{{commit}}")
+                  # NUL delimiters handle arbitrary file names. Count both ends of moves.
+                  paths = git("diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--").split(b"\0")
+              except subprocess.CalledProcessError:
+                  print("::warning::Cannot verify the diff base. Running all jobs.")
+              else:
+                  # Only known docs, metadata and Hermes paths may skip Rust.
+                  metadata = (b"LICENSE", b".gitignore", b".github/dependabot.yml",
+                              b".github/workflows/scorecard.yml")
+                  skipped_dirs = (b"assets/", b"integrations/claude-code/", b"integrations/codex/")
+                  rust = hermes = False
+                  for path in filter(None, paths):
+                      python_test = (path.startswith(b"tests/test_") and path.endswith(b".py")
+                                     and path.count(b"/") == 1)
+                      if path.startswith(b"integrations/hermes/") or python_test:
+                          hermes = True
+                      elif path.endswith(b".md") or path in metadata or path.startswith(skipped_dirs):
+                          continue
+                      else:
+                          rust = hermes = True
+                          break
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"rust={str(rust).lower()}", file=out)
+              print(f"hermes={str(hermes).lower()}", file=out)
+          PY
+
+  lint:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+
+  msrv:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.85"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv-1.85
+      - run: cargo check --locked --all-targets
+
   test:
-    name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -25,59 +145,48 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run cargo test
-        run: cargo test --all-targets
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --release --all-targets
+      - name: Exercise debug assertions and overflow checks
+        if: runner.os == 'Linux'
+        run: cargo test --locked --test pbt_core --test pbt_research
 
-  msrv:
-    name: MSRV (Rust 1.85)
+  hermes:
+    needs: changes
+    if: needs.changes.outputs.hermes == 'true'
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: "1.85"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Check MSRV compatibility
-        run: cargo check --all-targets
-
-  lint-and-docs:
-    name: Clippy & Rustdoc
-    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: Run cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Build rustdoc without warnings
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps
-
-  hermes-integration:
-    name: Hermes Python Integration
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - name: Build babelea binary
-        run: cargo build --bin babelea
-      - name: Syntax check Hermes plugin
-        run: python3 -m py_compile integrations/hermes/__init__.py integrations/hermes/cli.py
-      - name: Run Hermes integration tests
+      - run: cargo build --locked --release --bin babelea
+      - run: python3 -m py_compile integrations/hermes/__init__.py integrations/hermes/cli.py
+      - run: python3 -m unittest discover -s tests -p "test_*.py" -v
         env:
-          BABELEA_BIN: ${{ github.workspace }}/target/debug/babelea
-        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+          BABELEA_BIN: ${{ github.workspace }}/target/release/babelea
+
+  ci-gate:
+    if: always()
+    needs: [changes, lint, msrv, test, hermes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful classification and all selected checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          LINT: ${{ needs.lint.result }}
+          MSRV: ${{ needs.msrv.result }}
+          TEST: ${{ needs.test.result }}
+          HERMES: ${{ needs.hermes.result }}
+        run: |
+          echo "changes=$CHANGES lint=$LINT msrv=$MSRV test=$TEST hermes=$HERMES"
+          [[ "$CHANGES" == success ]] || exit 1
+          for result in "$LINT" "$MSRV" "$TEST" "$HERMES"; do
+            [[ "$result" == success || "$result" == skipped ]] || exit 1
+          done

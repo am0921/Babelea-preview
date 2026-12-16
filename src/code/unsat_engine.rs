@@ -897,7 +897,10 @@ mod tests {
     fn detects_allen_overlap_disjoint_value_and_allows_disjoint_dates() {
         let clash = compile_batch_constraint_atoms(&[
             (14, "ValveA.pressure <= 14.0 MPa (from 2026-01 to 2026-06)"),
-            (88, "ValveA.pressure >= 14_820 kPa (from 2026-05 to 2026-12)"),
+            (
+                88,
+                "ValveA.pressure >= 14_820 kPa (from 2026-05 to 2026-12)",
+            ),
         ]);
         let res = check_neighborhood_satisfiability(&clash, &[]);
         assert!(res.is_unsat(), "{res:?}");
@@ -905,7 +908,10 @@ mod tests {
 
         let non_overlapping = compile_batch_constraint_atoms(&[
             (14, "ValveA.pressure <= 14.0 MPa (from 2026-01 to 2026-04)"),
-            (88, "ValveA.pressure >= 14_820 kPa (from 2026-05 to 2026-12)"),
+            (
+                88,
+                "ValveA.pressure >= 14_820 kPa (from 2026-05 to 2026-12)",
+            ),
         ]);
         assert!(check_neighborhood_satisfiability(&non_overlapping, &[]).is_sat());
     }
@@ -1033,16 +1039,12 @@ mod tests {
         assert!(check_neighborhood_satisfiability(&wide_ne_sat, &[]).is_sat());
 
         // PR #45 Comment 5 + strict DiffLe integration: `a - b < 1 s` allows `0.9999995 s` but rejects `1 s`.
-        let strict_diff_sat = compile_batch_constraint_atoms(&[
-            (8, "a - b < 1 s"),
-            (9, "a - b >= 0.9999995 s"),
-        ]);
+        let strict_diff_sat =
+            compile_batch_constraint_atoms(&[(8, "a - b < 1 s"), (9, "a - b >= 0.9999995 s")]);
         assert!(check_neighborhood_satisfiability(&strict_diff_sat, &[]).is_sat());
 
-        let strict_diff_unsat = compile_batch_constraint_atoms(&[
-            (10, "a - b < 1 s"),
-            (11, "a - b >= 1 s"),
-        ]);
+        let strict_diff_unsat =
+            compile_batch_constraint_atoms(&[(10, "a - b < 1 s"), (11, "a - b >= 1 s")]);
         assert!(check_neighborhood_satisfiability(&strict_diff_unsat, &[]).is_unsat());
 
         // Sub-microsecond nanosecond conflict (`200 ns` vs `500 ns`) must not be masked by 1e-6 tolerance.

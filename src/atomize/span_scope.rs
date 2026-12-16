@@ -39,8 +39,7 @@ pub const SCOPE_DEPRECATED: u16 = 1 << 3;
 pub const SCOPE_DATA_ONLY_ATTR: u16 = 1 << 4;
 
 /// Bitmask of mandatory scope qualifiers that must never be dropped during verbatim projection.
-pub const MANDATORY_GUARD_FLAGS: u16 =
-    SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND;
+pub const MANDATORY_GUARD_FLAGS: u16 = SCOPE_NEGATED | SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND;
 
 /// Fixed 16-byte `dense_id`-aligned scope & guard descriptor (`TAG_SPAN_SCOPE = 15`).
 #[repr(C)]
@@ -134,7 +133,10 @@ impl SpanScopeRecord {
     /// Resolve either the compact `<= 96B` [`Self::guard_span`] or, when dispersed mandatory
     /// markers exceeded `96` bytes (`requires_full_span_guard_fallback()`), the full `fact_span`.
     #[inline]
-    pub fn effective_guard_or_full_span(&self, fact_span: (usize, usize)) -> Option<(usize, usize)> {
+    pub fn effective_guard_or_full_span(
+        &self,
+        fact_span: (usize, usize),
+    ) -> Option<(usize, usize)> {
         if let Some(g) = self.guard_span(fact_span) {
             Some(g)
         } else if self.requires_full_span_guard_fallback() && fact_span.0 < fact_span.1 {
@@ -292,26 +294,11 @@ const ASCII_COND_PHRASES: &[&str] = &[
 ];
 
 const ASCII_COND_WORDS: &[&str] = &[
-    "unless",
-    "except",
-    "if",
-    "when",
-    "whenever",
-    "assuming",
-    "sofern",
-    "falls",
-    "wenn",
-    "sauf",
-    "excepto",
-    "salvo",
+    "unless", "except", "if", "when", "whenever", "assuming", "sofern", "falls", "wenn", "sauf",
+    "excepto", "salvo",
 ];
 
-const ASCII_TEMP_PHRASES: &[&str] = &[
-    "prior to",
-    "no later than",
-    "as of",
-    "antes de",
-];
+const ASCII_TEMP_PHRASES: &[&str] = &["prior to", "no later than", "as of", "antes de"];
 
 const ASCII_TEMP_WORDS: &[&str] = &[
     "until",
@@ -413,8 +400,7 @@ fn find_all_ascii_phrases_ci(
         if &haystack_lower[i..i + phrase.len()] == phrase {
             let left_ok = i == 0 || !is_ascii_word_byte(haystack_lower[i - 1]);
             let end = i + phrase.len();
-            let right_ok =
-                end == haystack_lower.len() || !is_ascii_word_byte(haystack_lower[end]);
+            let right_ok = end == haystack_lower.len() || !is_ascii_word_byte(haystack_lower[end]);
             if left_ok && right_ok {
                 on_hit(i, end);
                 i = end;
@@ -640,8 +626,8 @@ pub(crate) fn split_statement_clauses(stmt: &str) -> Vec<(usize, usize)> {
         let is_delim = if ch == ':' {
             let prev_b = idx.checked_sub(1).and_then(|p| bytes.get(p)).copied();
             let next_b = bytes.get(idx + 1).copied();
-            let is_time_or_ratio =
-                prev_b.is_some_and(|b| b.is_ascii_digit()) && next_b.is_some_and(|b| b.is_ascii_digit());
+            let is_time_or_ratio = prev_b.is_some_and(|b| b.is_ascii_digit())
+                && next_b.is_some_and(|b| b.is_ascii_digit());
             let is_double_colon = prev_b == Some(b':') || next_b == Some(b':');
             let is_url_scheme = stmt[idx..].starts_with("://");
             !is_time_or_ratio && !is_double_colon && !is_url_scheme
@@ -754,17 +740,24 @@ fn select_guard_clause(stmt: &str, hits: &[(usize, usize, u16)]) -> Option<(u16,
             )?
         } else {
             // Only non-mandatory markers (e.g. `SCOPE_DEPRECATED`): clamp around all or first marker.
-            clamp_guard_window(stmt, b.cs, b.ce, b.first_hs, b.last_he, MAX_GUARD_SPAN_BYTES)
-                .or_else(|| {
-                    clamp_guard_window(
-                        stmt,
-                        b.cs,
-                        b.ce,
-                        b.first_hs,
-                        b.first_single_he,
-                        MAX_GUARD_SPAN_BYTES,
-                    )
-                })?
+            clamp_guard_window(
+                stmt,
+                b.cs,
+                b.ce,
+                b.first_hs,
+                b.last_he,
+                MAX_GUARD_SPAN_BYTES,
+            )
+            .or_else(|| {
+                clamp_guard_window(
+                    stmt,
+                    b.cs,
+                    b.ce,
+                    b.first_hs,
+                    b.first_single_he,
+                    MAX_GUARD_SPAN_BYTES,
+                )
+            })?
         }
     } else {
         let (hs, he, bit) = hits[0];
@@ -857,8 +850,7 @@ fn parse_heading_line(
 
     // 2. Legal / technical section header lines (`Section 4.2 ...`, `第3条 ...`, `[Section]`)
     // that do not end with normal sentence periods.
-    let is_bracket_hdr =
-        trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() <= 80;
+    let is_bracket_hdr = trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() <= 80;
     let is_legal_article = (trimmed.starts_with("Section ")
         || trimmed.starts_with("SECTION ")
         || (trimmed.starts_with('第') && (trimmed.contains('条') || trimmed.contains('章'))))
@@ -1073,14 +1065,16 @@ mod tests {
     #[test]
     fn repeated_ascii_phrases_and_96b_guard_contract_enforced() {
         // Repeated multi-word phrase `"prior to"` in second clause must boost second clause (`8 + 5 = 13 > 5`).
-        let multi = "Backup rotates prior to 04:00, whereas primary link must never drop prior to 09:00.";
+        let multi =
+            "Backup rotates prior to 04:00, whereas primary link must never drop prior to 09:00.";
         let rec = extract_span_scope(multi, (0, multi.len()), None);
         let g = rec.guard_span((0, multi.len())).unwrap();
         assert!(g.1 - g.0 <= MAX_GUARD_SPAN_BYTES);
         assert!(multi[g.0..g.1].contains("never") && multi[g.0..g.1].contains("prior to 09:00"));
 
         // Dispersed mandatory markers > 96B in a single unpunctuated clause must NOT emit > 96B guard_span:
-        let ja = "ただし緊急冷却モードを除く通常運転時は2026年以前のプロトコルを使用してはならない。";
+        let ja =
+            "ただし緊急冷却モードを除く通常運転時は2026年以前のプロトコルを使用してはならない。";
         assert!(ja.len() > MAX_GUARD_SPAN_BYTES);
         let ja_rec = extract_span_scope(ja, (0, ja.len()), None);
         assert!(ja_rec.has_mandatory_guard_flag());

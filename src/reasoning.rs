@@ -80,8 +80,7 @@ pub struct PhoneticToken {
 /// Default cross-script phonetic score multiplier (kept strictly below same-df exact lexical BM25).
 pub const DEFAULT_PHONETIC_WEIGHT: f64 = 0.65;
 
-static RUNTIME_PHONETIC_DISABLED: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0); // 0 = unset (check env), 1 = enabled, 2 = disabled
+static RUNTIME_PHONETIC_DISABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0 = unset (check env), 1 = enabled, 2 = disabled
 static RUNTIME_PHONETIC_WEIGHT_BITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX); // u64::MAX = unset (check env)
 static RUNTIME_STIGMERGY_MAX_WAVES_CAP: std::sync::atomic::AtomicUsize =
@@ -89,7 +88,10 @@ static RUNTIME_STIGMERGY_MAX_WAVES_CAP: std::sync::atomic::AtomicUsize =
 
 /// Process-wide override for disabling the cross-script Katakana <-> ASCII phonetic bridge.
 pub fn set_runtime_phonetic_disabled(disabled: bool) {
-    RUNTIME_PHONETIC_DISABLED.store(if disabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    RUNTIME_PHONETIC_DISABLED.store(
+        if disabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// Process-wide override for the cross-script phonetic score multiplier (clamped to `0.0..=5.0`).
@@ -104,7 +106,8 @@ pub fn set_runtime_phonetic_weight(weight: f64) {
 
 /// Process-wide cap on Stigmergy multi-wave depth (clamped to `1..=5`).
 pub fn set_runtime_stigmergy_max_waves_cap(max_waves: usize) {
-    RUNTIME_STIGMERGY_MAX_WAVES_CAP.store(max_waves.clamp(1, 5), std::sync::atomic::Ordering::Relaxed);
+    RUNTIME_STIGMERGY_MAX_WAVES_CAP
+        .store(max_waves.clamp(1, 5), std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Returns `true` when the cross-script phonetic bridge is disabled via CLI flag or
@@ -225,12 +228,11 @@ fn is_ascii_acronym(raw: &str) -> bool {
 const PHONETIC_EN_STOP: &[&str] = &[
     "what", "where", "when", "who", "how", "why", "which", "are", "was", "were", "the", "and",
     "for", "from", "with", "that", "this", "does", "did", "can", "now", "long", "much", "many",
-    "into", "after", "per", "uses", "use", "used", "runs", "run", "located", "stored",
-    "hosted", "served", "listens", "expires", "expire",
+    "into", "after", "per", "uses", "use", "used", "runs", "run", "located", "stored", "hosted",
+    "served", "listens", "expires", "expire",
 ];
 
 pub fn extract_phonetic_tokens(text: &str) -> Vec<PhoneticToken> {
-
     let mut out: Vec<PhoneticToken> = Vec::new();
     let mut prev_en_skel: Option<(String, usize)> = None;
 
@@ -331,8 +333,7 @@ pub fn count_cross_script_phonetic_hits(
             continue;
         }
         if q_phon.iter().any(|qt| {
-            qt.is_katakana != st.is_katakana
-                && phonetic_skeletons_match(&qt.skeleton, &st.skeleton)
+            qt.is_katakana != st.is_katakana && phonetic_skeletons_match(&qt.skeleton, &st.skeleton)
         }) {
             seen_targets.insert((st.is_katakana, st.skeleton.as_str()));
         }
@@ -397,9 +398,8 @@ pub fn filter_phonetic_tokens_for_lexical_matches(
                 out.push(qt.clone());
             } else {
                 // 2-word adjacent English compound: suppress only when both words match lexically.
-                let after1 = tail[end1..].trim_start_matches(|c: char| {
-                    c.is_whitespace() || c == '-' || c == '_'
-                });
+                let after1 = tail[end1..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '_');
                 let end2 = after1
                     .char_indices()
                     .take_while(|(_, c)| c.is_ascii_alphabetic())
@@ -882,14 +882,39 @@ impl PhoneticBpackIndex {
 
 pub fn extract_content_units(text: &str) -> Vec<String> {
     const JA_STOP: &[&str] = &[
-        "どこ", "いくら", "いつ", "誰", "だれ", "何", "なに", "なん", "どう", "どの", "なぜ",
-        "ある", "いる", "する", "なる", "こと", "もの", "ため", "これ", "それ", "あれ", "私",
-        "今日", "昨日", "明日", "動い", "稼働", "設定",
+        "どこ",
+        "いくら",
+        "いつ",
+        "誰",
+        "だれ",
+        "何",
+        "なに",
+        "なん",
+        "どう",
+        "どの",
+        "なぜ",
+        "ある",
+        "いる",
+        "する",
+        "なる",
+        "こと",
+        "もの",
+        "ため",
+        "これ",
+        "それ",
+        "あれ",
+        "私",
+        "今日",
+        "昨日",
+        "明日",
+        "動い",
+        "稼働",
+        "設定",
     ];
     const EN_STOP: &[&str] = &[
-        "what", "where", "when", "who", "how", "why", "which", "is", "are", "was", "were",
-        "the", "a", "an", "in", "on", "at", "to", "for", "of", "do", "does", "did", "can",
-        "now", "long", "much", "use", "uses", "used", "using", "run", "runs",
+        "what", "where", "when", "who", "how", "why", "which", "is", "are", "was", "were", "the",
+        "a", "an", "in", "on", "at", "to", "for", "of", "do", "does", "did", "can", "now", "long",
+        "much", "use", "uses", "used", "using", "run", "runs",
     ];
 
     let mut units = Vec::new();
@@ -952,8 +977,20 @@ pub fn extract_content_units(text: &str) -> Vec<String> {
 
 pub fn extract_topic_prefix(query: &str) -> String {
     const Q_WORDS: &[&str] = &[
-        "どこ", "いくら", "いくつ", "いつ", "誰", "だれ", "何", "なに", "なん", "どう", "どの",
-        "なぜ", "どうして", "どちら",
+        "どこ",
+        "いくら",
+        "いくつ",
+        "いつ",
+        "誰",
+        "だれ",
+        "何",
+        "なに",
+        "なん",
+        "どう",
+        "どの",
+        "なぜ",
+        "どうして",
+        "どちら",
     ];
     let mut earliest_q = query.len();
     for &qw in Q_WORDS {
@@ -1023,18 +1060,74 @@ pub struct QueryContentMatcher {
 fn is_generic_single_kanji(c: char) -> bool {
     matches!(
         c,
-        '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千' | '万'
-            | '何' | '誰' | '私' | '僕' | '俺' | '今' | '日' | '月' | '年' | '時' | '分' | '秒'
-            | '回' | '番' | '件' | '個' | '人' | '円' | '前' | '後' | '中' | '上' | '下' | '内'
-            | '外' | '間' | '方' | '用' | '化' | '的' | '性' | '者' | '書' | '見' | '言' | '出'
-            | '入' | '行' | '来'
+        '一' | '二'
+            | '三'
+            | '四'
+            | '五'
+            | '六'
+            | '七'
+            | '八'
+            | '九'
+            | '十'
+            | '百'
+            | '千'
+            | '万'
+            | '何'
+            | '誰'
+            | '私'
+            | '僕'
+            | '俺'
+            | '今'
+            | '日'
+            | '月'
+            | '年'
+            | '時'
+            | '分'
+            | '秒'
+            | '回'
+            | '番'
+            | '件'
+            | '個'
+            | '人'
+            | '円'
+            | '前'
+            | '後'
+            | '中'
+            | '上'
+            | '下'
+            | '内'
+            | '外'
+            | '間'
+            | '方'
+            | '用'
+            | '化'
+            | '的'
+            | '性'
+            | '者'
+            | '書'
+            | '見'
+            | '言'
+            | '出'
+            | '入'
+            | '行'
+            | '来'
     )
 }
 
 fn is_interrogative_kanji_compound(s: &str) -> bool {
     matches!(
         s,
-        "何秒" | "何回" | "何円" | "何日" | "何時" | "何分" | "何件" | "何人" | "何個" | "何年" | "何月"
+        "何秒"
+            | "何回"
+            | "何円"
+            | "何日"
+            | "何時"
+            | "何分"
+            | "何件"
+            | "何人"
+            | "何個"
+            | "何年"
+            | "何月"
     )
 }
 
@@ -1190,7 +1283,11 @@ impl QueryContentMatcher {
         }
         if !self.structured_ids.is_empty() {
             let low = fact_text.to_ascii_lowercase();
-            if self.structured_ids.iter().any(|id| low.contains(id.as_str())) {
+            if self
+                .structured_ids
+                .iter()
+                .any(|id| low.contains(id.as_str()))
+            {
                 return true;
             }
         }
@@ -1369,7 +1466,9 @@ pub fn filter_grounded_slot_indices(query: &str, slots: &[String]) -> Vec<usize>
                 for nb in extract_rhs_bridge_entities(sl, query) {
                     if !q_low.contains(&nb.to_ascii_lowercase())
                         && !bridges.iter().any(|x| x.eq_ignore_ascii_case(&nb))
-                        && !next_bridges.iter().any(|x: &String| x.eq_ignore_ascii_case(&nb))
+                        && !next_bridges
+                            .iter()
+                            .any(|x: &String| x.eq_ignore_ascii_case(&nb))
                     {
                         next_bridges.push(nb);
                     }
@@ -1474,7 +1573,9 @@ pub fn search_bpack_extended<T: Tokenizer>(
     for seed in hop1.iter().take(6) {
         let seed_text = tokenizer.decode(&pack.fact_tokens(seed.dense_id));
         for b1 in extract_rhs_bridge_entities(&seed_text, query_text) {
-            if queried_bridges.len() >= 6 || queried_bridges.iter().any(|x| x.eq_ignore_ascii_case(&b1)) {
+            if queried_bridges.len() >= 6
+                || queried_bridges.iter().any(|x| x.eq_ignore_ascii_case(&b1))
+            {
                 continue;
             }
             queried_bridges.push(b1.clone());
@@ -1491,7 +1592,9 @@ pub fn search_bpack_extended<T: Tokenizer>(
                             }
                         })
                         .or_insert_with(|| h2);
-                    if hop2_accepted.len() < 6 && !hop2_accepted.iter().any(|(x, _)| x.dense_id == h2.dense_id) {
+                    if hop2_accepted.len() < 6
+                        && !hop2_accepted.iter().any(|(x, _)| x.dense_id == h2.dense_id)
+                    {
                         hop2_accepted.push((h2, t2));
                     }
                 }
@@ -1549,8 +1652,10 @@ pub fn discover_multihop_chains(
         return Vec::new();
     }
     let q_low = query.to_ascii_lowercase();
-    let slot_phons: Vec<Vec<PhoneticToken>> =
-        slot_texts.iter().map(|s| extract_phonetic_tokens(s)).collect();
+    let slot_phons: Vec<Vec<PhoneticToken>> = slot_texts
+        .iter()
+        .map(|s| extract_phonetic_tokens(s))
+        .collect();
 
     let unit_in_text = |u: &str, text: &str, phons: &[PhoneticToken]| -> bool {
         if text.contains(u) || text.to_ascii_lowercase().contains(u) {
@@ -1615,9 +1720,9 @@ pub fn discover_multihop_chains(
             }
             let (lhs_2, rhs_2) = split_lhs_rhs(st_j);
             let lhs_2_low = lhs_2.to_ascii_lowercase();
-            let matched_b1 = bridges_1
-                .iter()
-                .find(|b| lhs_2.contains(b.as_str()) || lhs_2_low.contains(&b.to_ascii_lowercase()));
+            let matched_b1 = bridges_1.iter().find(|b| {
+                lhs_2.contains(b.as_str()) || lhs_2_low.contains(&b.to_ascii_lowercase())
+            });
             let Some(b1) = matched_b1 else {
                 continue;
             };
@@ -1742,11 +1847,47 @@ fn is_locative_predicate(s: &str) -> bool {
 
 fn extract_bridge_entities(rhs_text: &str, query: &str, q_low: &str) -> Vec<String> {
     const GENERIC_BRIDGE_STOP: &[&str] = &[
-        "ホスト", "クラスタ", "ノード", "ノードプール", "サーバー", "サービス", "システム",
-        "リージョン", "ゾーン", "ホテル", "旅館", "バケット", "バイナリ", "ファイル", "パス",
-        "担当者", "番号", "構成", "環境", "本番", "開発", "検索", "決済", "出張", "宿泊先",
-        "許可", "稼働", "運用", "接続", "利用", "常備", "停止",
-        "node", "host", "cluster", "service", "server", "region", "zone", "located", "runs",
+        "ホスト",
+        "クラスタ",
+        "ノード",
+        "ノードプール",
+        "サーバー",
+        "サービス",
+        "システム",
+        "リージョン",
+        "ゾーン",
+        "ホテル",
+        "旅館",
+        "バケット",
+        "バイナリ",
+        "ファイル",
+        "パス",
+        "担当者",
+        "番号",
+        "構成",
+        "環境",
+        "本番",
+        "開発",
+        "検索",
+        "決済",
+        "出張",
+        "宿泊先",
+        "許可",
+        "稼働",
+        "運用",
+        "接続",
+        "利用",
+        "常備",
+        "停止",
+        "node",
+        "host",
+        "cluster",
+        "service",
+        "server",
+        "region",
+        "zone",
+        "located",
+        "runs",
     ];
     let mut out = Vec::new();
     let chars: Vec<char> = rhs_text.chars().collect();
@@ -1841,9 +1982,28 @@ pub fn violates_possessive_target_u4(
             let attr_y = head[no_idx + 'の'.len_utf8()..].trim();
             if subj_x.chars().count() >= 2 && attr_y.chars().count() >= 2 {
                 const IMPLICIT_ATTRS: &[&str] = &[
-                    "場所", "名前", "内容", "詳細", "状態", "状況", "理由", "原因", "結果", "意味",
-                    "種類", "方法", "方式", "設定", "構成", "情報", "候補", "予定", "好み",
-                    "飲み方", "もの", "こと",
+                    "場所",
+                    "名前",
+                    "内容",
+                    "詳細",
+                    "状態",
+                    "状況",
+                    "理由",
+                    "原因",
+                    "結果",
+                    "意味",
+                    "種類",
+                    "方法",
+                    "方式",
+                    "設定",
+                    "構成",
+                    "情報",
+                    "候補",
+                    "予定",
+                    "好み",
+                    "飲み方",
+                    "もの",
+                    "こと",
                 ];
                 if !IMPLICIT_ATTRS.contains(&attr_y) {
                     // Require 2+ char Kanji words/compounds (e.g. "自宅", "住所") rather than single
@@ -1956,10 +2116,8 @@ pub fn violates_possessive_target_u4(
                     .collect();
                 // Require a specific multi-stem or concrete attribute phrase (e.g. "home address")
                 if y_stems.len() >= 2 && !x_stems.is_empty() {
-                    let ev_stems: HashSet<String> = slot_texts
-                        .iter()
-                        .flat_map(|s| content_stems(s))
-                        .collect();
+                    let ev_stems: HashSet<String> =
+                        slot_texts.iter().flat_map(|s| content_stems(s)).collect();
                     let ev_phons: Vec<PhoneticToken> = slot_texts
                         .iter()
                         .flat_map(|s| extract_phonetic_tokens(s))
@@ -2133,7 +2291,10 @@ pub fn synthesize_symbolic_candidates(
             } else {
                 "earliest"
             };
-            out.push((format!("The {label} is {} ({clean_ev}).", winner.1), anchors));
+            out.push((
+                format!("The {label} is {} ({clean_ev}).", winner.1),
+                anchors,
+            ));
         } else {
             let cop = if polite { "です。" } else { "である。" };
             let pfx = if !topic_pfx.is_empty() {
@@ -2240,7 +2401,11 @@ pub fn synthesize_symbolic_candidates(
                     substitute_ja_interrogative_count(query, "何回", &format!("{cnt}回"), polite);
                 out.push((ans, anchors));
             } else {
-                let end = if polite { "あります。" } else { "ある。" };
+                let end = if polite {
+                    "あります。"
+                } else {
+                    "ある。"
+                };
                 out.push((format!("{cnt}件{end}"), anchors));
             }
         }
@@ -2249,12 +2414,7 @@ pub fn synthesize_symbolic_candidates(
     out
 }
 
-fn substitute_ja_interrogative_count(
-    query: &str,
-    q_word: &str,
-    rep: &str,
-    polite: bool,
-) -> String {
+fn substitute_ja_interrogative_count(query: &str, q_word: &str, rep: &str, polite: bool) -> String {
     let mut s = query
         .trim()
         .trim_end_matches(['？', '?', '。'])
@@ -2378,13 +2538,10 @@ pub fn has_explicit_coordination(query: &str) -> bool {
         if chars[i] == 'と' {
             let prev = chars[i - 1];
             let next = chars[i + 1];
-            let prev_is_noun = is_kanji(prev)
-                || is_katakana(prev)
-                || prev.is_ascii_alphanumeric()
-                || prev == 'み';
-            let next_ok =
-                (is_kanji(next) || is_katakana(next) || next.is_ascii_alphanumeric())
-                    && !matches!(next, 'き' | 'こ' | 'は' | 'も' | 'い' | 'よ');
+            let prev_is_noun =
+                is_kanji(prev) || is_katakana(prev) || prev.is_ascii_alphanumeric() || prev == 'み';
+            let next_ok = (is_kanji(next) || is_katakana(next) || next.is_ascii_alphanumeric())
+                && !matches!(next, 'き' | 'こ' | 'は' | 'も' | 'い' | 'よ');
             if prev_is_noun && next_ok {
                 return true;
             }
@@ -2539,10 +2696,7 @@ pub fn reason_over_pack(query: &str, slots: &[String]) -> PackReasoningResult {
         };
     }
 
-    let cleaned_slots: Vec<String> = slots
-        .iter()
-        .map(|s| clean_premise_sentence(s))
-        .collect();
+    let cleaned_slots: Vec<String> = slots.iter().map(|s| clean_premise_sentence(s)).collect();
     if cleaned_slots.iter().all(|s| s.is_empty()) {
         return PackReasoningResult {
             abstain: true,
@@ -2614,10 +2768,7 @@ pub fn reason_over_pack(query: &str, slots: &[String]) -> PackReasoningResult {
 /// Dimension-generic Unsupervised All-but-the-Top (`k = 2` power-iteration principal components
 /// removed after batch mean centering) + ColBERT-style `SpanMaxSim` over `D`-dimensional reader
 /// token trajectories.
-pub fn compute_whitened_span_maxsim(
-    q_traj: &[Vec<f32>],
-    slot_trajs: &[Vec<Vec<f32>>],
-) -> Vec<f32> {
+pub fn compute_whitened_span_maxsim(q_traj: &[Vec<f32>], slot_trajs: &[Vec<Vec<f32>>]) -> Vec<f32> {
     let n_slots = slot_trajs.len();
     let Some(dim) = q_traj.first().map(|v| v.len()).filter(|&d| d > 0) else {
         return vec![0.0; n_slots];
@@ -2879,7 +3030,8 @@ pub fn join_premise_sentences(sentences: &[String]) -> String {
         if t.is_empty() {
             continue;
         }
-        if !out.is_empty() && !out.ends_with('。') && !out.ends_with('！') && !out.ends_with('？') {
+        if !out.is_empty() && !out.ends_with('。') && !out.ends_with('！') && !out.ends_with('？')
+        {
             out.push(' ');
         }
         out.push_str(t);
@@ -2961,7 +3113,11 @@ fn describe_unknown_boundary(query: &str, abstain_reason: Option<&str>) -> Strin
             format!("{attr_label}に関する記憶は保持していない。")
         }
     } else {
-        let attr_en = if ql.contains("how much") || ql.contains("price") || ql.contains("cost") || ql.contains("fee") {
+        let attr_en = if ql.contains("how much")
+            || ql.contains("price")
+            || ql.contains("cost")
+            || ql.contains("fee")
+        {
             "price or cost"
         } else if ql.contains("phone") || ql.contains("telephone") {
             "phone number"
@@ -3086,7 +3242,8 @@ mod tests {
     fn issue_36_phonetic_bridge_rejects_suffix_overmatch_and_acronyms() {
         // Suffix overmatch: "Strata" (strt) must not match unrelated Katakana words ending in strt.
         let strata = extract_phonetic_tokens("Strata vision images");
-        for unrelated in ["オーケストレータ", "イラストレーター", "テストルート"] {
+        for unrelated in ["オーケストレータ", "イラストレーター", "テストルート"]
+        {
             let jp = extract_phonetic_tokens(unrelated);
             assert_eq!(
                 count_cross_script_phonetic_hits(&strata, &jp),
@@ -3183,7 +3340,10 @@ mod tests {
         ];
         let trap = reason_over_pack("決済APIの担当者の自宅住所はどこですか？", &trap_slots);
         assert!(trap.abstain);
-        assert_eq!(trap.abstain_reason, Some("missing_possessive_target_attribute"));
+        assert_eq!(
+            trap.abstain_reason,
+            Some("missing_possessive_target_attribute")
+        );
     }
 
     #[test]
@@ -3249,7 +3409,8 @@ mod tests {
         let tok = crate::tokenizer::O200kTokenizer::new();
 
         // 1. Unrelated query -> Silent (0 tokens, empty premise)
-        let unrelated_slots = vec!["バッチ処理ワーカーはクラスタ k8s-batch-east で動いている。".to_string()];
+        let unrelated_slots =
+            vec!["バッチ処理ワーカーはクラスタ k8s-batch-east で動いている。".to_string()];
         let unrelated_hits = vec![(0.5, tok.encode_text(&unrelated_slots[0]))];
         let q_unrel = "美味しいパスタの茹で時間は何分ですか？";
         let conf_unrel = crate::pack::assess_hit_confidence(&tok, q_unrel, &unrelated_hits);
@@ -3275,8 +3436,16 @@ mod tests {
         assert_eq!(p_trap.mode, EpistemicMode::KnownUnknownBoundary);
         assert!(p_trap.premise_text.contains("高橋"));
         assert!(p_trap.premise_text.contains("4512番"));
-        assert!(!p_trap.premise_text.contains("博物館"), "unrelated filler excluded: {}", p_trap.premise_text);
-        assert!(p_trap.unknown_boundary.as_deref().unwrap().contains("自宅住所"));
+        assert!(
+            !p_trap.premise_text.contains("博物館"),
+            "unrelated filler excluded: {}",
+            p_trap.premise_text
+        );
+        assert!(p_trap
+            .unknown_boundary
+            .as_deref()
+            .unwrap()
+            .contains("自宅住所"));
 
         // 3. Transition-tagged slot -> stripped to clean unlabeled world-state prose
         let tagged = vec![
@@ -3288,7 +3457,10 @@ mod tests {
         let r_ok = reason_over_pack(q_ok, &tagged);
         let p_ok = render_intrinsic_premise(q_ok, &tagged, &conf_ok, &r_ok);
         assert_eq!(p_ok.mode, EpistemicMode::Intrinsic);
-        assert_eq!(p_ok.premise_text, "本番環境は東京リージョンで稼働している。");
+        assert_eq!(
+            p_ok.premise_text,
+            "本番環境は東京リージョンで稼働している。"
+        );
     }
 
     #[test]
@@ -3301,7 +3473,9 @@ mod tests {
         let r_latest = reason_over_pack("一番最近のデプロイはいつですか？", &tagged_dates);
         let ans = r_latest.best_synthesis.as_deref().unwrap();
         assert!(
-            ans.contains("2026-12-03") && !ans.contains("2026-12-15") && !ans.contains("2026-12-30"),
+            ans.contains("2026-12-03")
+                && !ans.contains("2026-12-15")
+                && !ans.contains("2026-12-30"),
             "expected actual premise date 2026-12-03, got: {ans}"
         );
 
@@ -3327,7 +3501,8 @@ mod tests {
         ];
         let r_mixed = reason_over_pack("決済APIの担当者の自宅住所はどこですか？", &mixed_slots);
         assert!(
-            r_mixed.abstain && r_mixed.abstain_reason == Some("missing_possessive_target_attribute"),
+            r_mixed.abstain
+                && r_mixed.abstain_reason == Some("missing_possessive_target_attribute"),
             "mixed ASCII slot must not bypass Japanese U4 gate"
         );
 
@@ -3338,7 +3513,8 @@ mod tests {
         ];
         let r_kanji = reason_over_pack("決済APIの担当者の自宅住所はどこですか？", &kanji_overlap);
         assert!(
-            r_kanji.abstain && r_kanji.abstain_reason == Some("missing_possessive_target_attribute"),
+            r_kanji.abstain
+                && r_kanji.abstain_reason == Some("missing_possessive_target_attribute"),
             "single Kanji '所' in 事務所 must not satisfy 自宅住所"
         );
 
@@ -3346,7 +3522,8 @@ mod tests {
         let ascii_subj = vec!["Redisの最大接続数は64である。".to_string()];
         let r_redis = reason_over_pack("Redisの自宅住所はどこですか？", &ascii_subj);
         assert!(
-            r_redis.abstain && r_redis.abstain_reason == Some("missing_possessive_target_attribute"),
+            r_redis.abstain
+                && r_redis.abstain_reason == Some("missing_possessive_target_attribute"),
             "ASCII subject Redis must match case-insensitively in Japanese U4 gate"
         );
 
@@ -3387,7 +3564,6 @@ mod tests {
             "missing attribute with phonetically matched subject should still abstain"
         );
     }
-
 
     #[test]
     fn issue_70_symbolic_sum_normalizes_man_yen_prefix_currency_priority_and_dedup() {

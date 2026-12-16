@@ -10,7 +10,7 @@ memory lifecycle hooks directly onto Babelea's cognitive memory engine:
   `KnownUnknownBoundary`) when matched, and returns `""` (`RecallStatus = None`)
   whenever `passthrough: true` so unrelated prompts run with 100% normal LLM behavior.
 - `sync_turn(user, assistant)` -> non-blocking `spawn_context_thread` writing episodic
-  turns (`babelea_memory_append`) and distilled facts (`babelea_neveremem_ingest`)
+  turns (`babelea_memory_append`) and short user statements (`babelea_upsert`)
   with zero helper-LLM or embedding API calls.
 - `on_pre_compress(messages)` -> idempotent Pre-Compress Checkpoint API v2
   (`pre_compress_checkpoint_api_version = 2`) ensuring zero fact loss on compaction.
@@ -25,6 +25,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -212,6 +213,15 @@ def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
 class _BabeleaRpcClient:
     """Thread-safe persistent JSON-RPC 2.0 stdio client over `babelea serve`."""
 
+    # Only queries known to be safe after a lost reply. Session turns and
+    # streaming recall also change server state. New tools default to one try.
+    _RETRYABLE_READS = frozenset({
+        "babelea_stats", "babelea_query", "babelea_reason", "babelea_memory_pack",
+        "babelea_hybrid_pack", "babelea_neveremem_inject", "babelea_stigmergy",
+        "babelea_research_query", "babelea_research_inspect_claim",
+        "babelea_research_compose", "babelea_research_frontier",
+    })
+
     def __init__(
         self,
         binary: str,
@@ -222,7 +232,13 @@ class _BabeleaRpcClient:
         auto_compact: int = 2048,
         mounts: Optional[List[str]] = None,
         stderr_log: Optional[Path] = None,
+        rpc_timeout: float = 30.0,
     ) -> None:
+        if isinstance(rpc_timeout, bool):
+            raise ValueError("rpc_timeout cannot be a boolean")
+        self._rpc_timeout = float(rpc_timeout)
+        if not math.isfinite(self._rpc_timeout) or not 0 < self._rpc_timeout <= threading.TIMEOUT_MAX:
+            raise ValueError("rpc_timeout must be a positive finite number of seconds")
         self._binary = binary
         self._bpack_path = bpack_path
         self._tomb_path = tomb_path
@@ -238,6 +254,7 @@ class _BabeleaRpcClient:
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
             return self._proc
+        self.close()  # Reap a daemon that exited between requests.
         self._bpack_path.parent.mkdir(parents=True, exist_ok=True)
         self._mem_repo_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -277,6 +294,36 @@ class _BabeleaRpcClient:
                 stderr_fh.close()
         return self._proc
 
+    def _exchange(self, proc: subprocess.Popen[str], payload: str) -> str:
+        # select() on pipes is not portable to Windows, and readiness for one
+        # byte does not bound readline(). Cover writes and partial frames too.
+        reply: queue.Queue = queue.Queue(maxsize=1)
+
+        def exchange() -> None:
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(payload)
+                proc.stdin.flush()
+                reply.put(proc.stdout.readline())
+            except Exception as exc:
+                reply.put(exc)
+
+        threading.Thread(target=exchange, name="babelea-rpc", daemon=True).start()
+        try:
+            line = reply.get(timeout=self._rpc_timeout)
+        except queue.Empty:
+            # A close on a pipe still held by a reader can itself block. Detach
+            # this generation before killing it and reap off the caller's lock.
+            self._proc = None
+            proc.kill()
+            threading.Thread(
+                target=self._close_process, args=(proc,), name="babelea-reap", daemon=True
+            ).start()
+            raise TimeoutError(f"babelea RPC timed out after {self._rpc_timeout:g}s") from None
+        if isinstance(line, Exception):
+            raise line
+        return line
+
     def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             self._req_id += 1
@@ -287,25 +334,33 @@ class _BabeleaRpcClient:
                 "params": {"name": tool_name, "arguments": arguments},
             }
             payload = json.dumps(req, ensure_ascii=False) + "\n"
-            line = ""
-            for attempt in range(2):
+            attempts = 2 if tool_name in self._RETRYABLE_READS else 1
+            for attempt in range(attempts):
                 proc = self._ensure_started()
-                assert proc.stdin is not None and proc.stdout is not None
                 try:
-                    proc.stdin.write(payload)
-                    proc.stdin.flush()
-                    line = proc.stdout.readline()
-                except (BrokenPipeError, OSError):
-                    line = ""
-                if line:
-                    break
-                self.close()
-                if attempt == 1:
+                    line = self._exchange(proc, payload)
+                    if not line:
+                        raise EOFError("missing response")
+                    resp = json.loads(line)
+                except TimeoutError:
+                    self.close()
+                    raise
+                except (OSError, EOFError) as exc:
+                    self.close()
+                    if attempt + 1 < attempts:
+                        continue
                     raise RuntimeError(
                         f"babelea serve exited unexpectedly on {tool_name} (see {self._stderr_log})"
-                    )
+                    ) from exc
+                except (ValueError, RecursionError) as exc:
+                    self.close()
+                    raise RuntimeError("invalid babelea RPC response") from exc
+                if (not isinstance(resp, dict) or type(resp.get("id")) is not int
+                        or resp["id"] != req["id"]):
+                    self.close()
+                    raise RuntimeError("babelea RPC response ID mismatch")
+                break
 
-            resp = json.loads(line)
             if "error" in resp:
                 raise RuntimeError(f"babelea RPC error: {resp['error']}")
             result = resp.get("result", {})
@@ -321,22 +376,20 @@ class _BabeleaRpcClient:
             if self._proc is not None:
                 proc = self._proc
                 self._proc = None
-                try:
-                    if proc.stdin:
-                        proc.stdin.close()
-                    proc.wait(timeout=3.0)
-                except Exception:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
-                finally:
-                    if proc.stdout:
-                        try:
-                            proc.stdout.close()
-                        except Exception:
-                            pass
+                self._close_process(proc)
+
+    @staticmethod
+    def _close_process(proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=3.0)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait(timeout=1.0)
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
 
 
 class BabeleaMemoryProvider(MemoryProvider):
@@ -358,6 +411,7 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._sync_queue: queue.Queue[Optional[Tuple[str, str, str]]] = queue.Queue()
         self._sync_worker: Optional[threading.Thread] = None
         self._sync_lock = threading.Lock()
+        self._draining = False
         self._prefetch_thread: Optional[threading.Thread] = None
         self._prefetch_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -380,7 +434,7 @@ class BabeleaMemoryProvider(MemoryProvider):
     def unavailable_reason(self) -> str:
         return (
             "Babelea binary not found. Install with "
-            "`cargo install --git https://github.com/Babelea/Babelea` "
+            "`cargo install --locked --git https://github.com/am0921/Babelea-preview` "
             "(or set `BABELEA_BIN` / `binary_path` in `$HERMES_HOME/babelea.json`)."
         )
 
@@ -388,6 +442,10 @@ class BabeleaMemoryProvider(MemoryProvider):
         # Close any previously running daemon cleanly if re-initialized.
         if self._client is not None:
             self.shutdown()
+
+        with self._sync_lock:
+            if self._sync_worker is not None and self._sync_worker.is_alive():
+                raise RuntimeError("Previous Babelea sync worker is still draining")
 
         raw_home = kwargs.get("hermes_home") or os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")
         self._hermes_home = Path(str(raw_home)).expanduser()
@@ -441,6 +499,8 @@ class BabeleaMemoryProvider(MemoryProvider):
 
         raw_auto_compact = cfg.get("auto_compact")
         auto_compact = 2048 if raw_auto_compact is None else max(0, int(raw_auto_compact))
+        raw_timeout = cfg.get("rpc_timeout")
+        rpc_timeout = 30.0 if raw_timeout is None else raw_timeout
 
         client = _BabeleaRpcClient(
             binary=binary,
@@ -451,6 +511,7 @@ class BabeleaMemoryProvider(MemoryProvider):
             auto_compact=auto_compact,
             mounts=self._mounts,
             stderr_log=self._store_dir / "serve.log",
+            rpc_timeout=rpc_timeout,
         )
         self._client = client
         # Eagerly verify/auto-init store on startup (`babelea serve` auto-creates empty .bpack)
@@ -646,10 +707,16 @@ class BabeleaMemoryProvider(MemoryProvider):
             worker = self._sync_worker
             if worker is None or not worker.is_alive():
                 self._sync_worker = None
+                self._draining = False
                 return
-            self._sync_queue.put(None)
-            self._sync_worker = None
+            if not self._draining:
+                self._draining = True
+                self._sync_queue.put(None)
         worker.join(timeout=timeout)
+        with self._sync_lock:
+            if self._sync_worker is worker and not worker.is_alive():
+                self._sync_worker = None
+                self._draining = False
 
     def sync_turn(
         self,
@@ -665,6 +732,12 @@ class BabeleaMemoryProvider(MemoryProvider):
             return
         sid = session_id or self._session_id
         with self._sync_lock:
+            if self._draining:
+                if self._sync_worker is not None and self._sync_worker.is_alive():
+                    logger.warning("Babelea sync_turn skipped while the previous worker drains")
+                    return
+                self._sync_worker = None
+                self._draining = False
             self._ensure_sync_worker_locked()
             self._sync_queue.put((sid, user_content, assistant_content))
 
@@ -1058,6 +1131,12 @@ class BabeleaMemoryProvider(MemoryProvider):
                 "description": "Exact token budget for automatic per-turn memory prefetch",
                 "type": "integer",
                 "default": 256,
+            },
+            {
+                "key": "rpc_timeout",
+                "description": "Maximum seconds to wait for one babelea RPC exchange",
+                "type": "integer",
+                "default": 30,
             },
             {
                 "key": "store_dir",

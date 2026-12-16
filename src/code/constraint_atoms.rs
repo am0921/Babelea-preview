@@ -175,7 +175,8 @@ pub fn unpack_op_and_unit(raw: u16) -> Result<(ConstraintOp, UnitDimension, u16)
     if unknown != 0 {
         return Err(AtomCodecError::UnknownFlags { raw });
     }
-    let op = ConstraintOp::from_u8(op_raw).ok_or(AtomCodecError::InvalidOperator { raw: op_raw })?;
+    let op =
+        ConstraintOp::from_u8(op_raw).ok_or(AtomCodecError::InvalidOperator { raw: op_raw })?;
     let unit =
         UnitDimension::from_u8(unit_raw).ok_or(AtomCodecError::InvalidUnit { raw: unit_raw })?;
     Ok((op, unit, raw & KNOWN_FLAGS_MASK))
@@ -189,10 +190,18 @@ pub fn unpack_op_and_unit(raw: u16) -> Result<(ConstraintOp, UnitDimension, u16)
 pub const fn difference_var_key(subj_hash32: u32, prop_id: u16) -> u32 {
     let base = subj_hash32 & SAFE_HASH30_MASK;
     if prop_id == 0 {
-        if base == 0 { 1 } else { base }
+        if base == 0 {
+            1
+        } else {
+            base
+        }
     } else {
         let mixed = (base ^ ((prop_id as u32).wrapping_mul(0x9E37_79B1))) & SAFE_HASH30_MASK;
-        if mixed == 0 { 1 } else { mixed }
+        if mixed == 0 {
+            1
+        } else {
+            mixed
+        }
     }
 }
 
@@ -672,7 +681,11 @@ pub fn canonical_subject_hash32(subject: &str) -> u32 {
     let h = fnv1a(key.as_bytes());
     let folded = ((h >> 32) as u32) ^ (h as u32);
     let safe = folded & SAFE_HASH30_MASK;
-    if safe == 0 { 1 } else { safe }
+    if safe == 0 {
+        1
+    } else {
+        safe
+    }
 }
 
 /// Deterministic 16-bit property identifier (`0` reserved for direct scalar subject without sub-property).
@@ -683,7 +696,11 @@ pub fn canonical_prop_id(property: &str) -> u16 {
     }
     let h = fnv1a(key.as_bytes());
     let folded = ((h >> 16) as u16) ^ (h as u16);
-    if folded == 0 { 1 } else { folded }
+    if folded == 0 {
+        1
+    } else {
+        folded
+    }
 }
 
 /// Split a left-hand target phrase into `(subject, property)` so forms like
@@ -710,18 +727,12 @@ pub fn split_subject_and_property(lhs: &str) -> (u32, u16) {
             && !prop.trim().is_empty()
             && !subj.chars().all(|c| c.is_ascii_digit())
         {
-            return (
-                canonical_subject_hash32(subj),
-                canonical_prop_id(prop),
-            );
+            return (canonical_subject_hash32(subj), canonical_prop_id(prop));
         }
     }
     if let Some((subj, prop)) = cleaned.rsplit_once("::") {
         if !subj.trim().is_empty() && !prop.trim().is_empty() {
-            return (
-                canonical_subject_hash32(subj),
-                canonical_prop_id(prop),
-            );
+            return (canonical_subject_hash32(subj), canonical_prop_id(prop));
         }
     }
     let words: Vec<&str> = cleaned.split_whitespace().collect();
@@ -775,7 +786,9 @@ pub fn normalize_unit_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDime
 
         // Duration -> s
         "ns" | "ナノ秒" => Some((value * 1e-9, UnitDimension::DurationSec)),
-        "us" | "µs" | "μs" | "マイクロ秒" => Some((value * 1e-6, UnitDimension::DurationSec)),
+        "us" | "µs" | "μs" | "マイクロ秒" => {
+            Some((value * 1e-6, UnitDimension::DurationSec))
+        }
         "ms" | "ミリ秒" => Some((value * 1e-3, UnitDimension::DurationSec)),
         "s" | "sec" | "secs" | "second" | "seconds" | "秒" => {
             Some((value, UnitDimension::DurationSec))
@@ -796,9 +809,10 @@ pub fn normalize_unit_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDime
         // Absolute Temperature -> Kelvin
         "K" | "kelvin" | "Kelvin" => Some((value, UnitDimension::TempKelvin)),
         "°C" | "℃" | "degC" | "C" => Some((value + 273.15, UnitDimension::TempKelvin)),
-        "°F" | "℉" | "degF" => {
-            Some(((value - 32.0) * (5.0 / 9.0) + 273.15, UnitDimension::TempKelvin))
-        }
+        "°F" | "℉" | "degF" => Some((
+            (value - 32.0) * (5.0 / 9.0) + 273.15,
+            UnitDimension::TempKelvin,
+        )),
 
         // Currency -> minor unit (cents)
         "USD" | "$" | "dollar" | "dollars" => Some((value * 100.0, UnitDimension::CurrencyCent)),
@@ -829,7 +843,10 @@ pub fn normalize_unit_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDime
         "minute" | "minutes" => Some((value * 60.0, UnitDimension::DurationSec)),
         "hour" | "hours" => Some((value * 3_600.0, UnitDimension::DurationSec)),
         "celsius" => Some((value + 273.15, UnitDimension::TempKelvin)),
-        "fahrenheit" => Some(((value - 32.0) * (5.0 / 9.0) + 273.15, UnitDimension::TempKelvin)),
+        "fahrenheit" => Some((
+            (value - 32.0) * (5.0 / 9.0) + 273.15,
+            UnitDimension::TempKelvin,
+        )),
         "usd" | "dollar" | "dollars" => Some((value * 100.0, UnitDimension::CurrencyCent)),
         "cent" | "cents" => Some((value, UnitDimension::CurrencyCent)),
         _ => None,
@@ -1022,8 +1039,8 @@ fn parse_inline_date_expression(expr: &str) -> Option<(i16, i16)> {
         let (from, _) = parse_date_bounds_i16(rest)?;
         return Some((from, VALID_DAY_MAX));
     }
-    if let Some(rest) = strip_ascii_prefix_ci(e, "until ")
-        .or_else(|| strip_ascii_prefix_ci(e, "through "))
+    if let Some(rest) =
+        strip_ascii_prefix_ci(e, "until ").or_else(|| strip_ascii_prefix_ci(e, "through "))
     {
         let (_, to) = parse_date_bounds_i16(rest)?;
         return Some((VALID_DAY_MIN, to));
@@ -1168,8 +1185,25 @@ fn parse_quantity_at(s: &str) -> Option<ParsedQuantity> {
             || ch.is_ascii_alphabetic()
             || matches!(
                 ch,
-                '秒' | '分' | '時' | '間' | '日' | '円' | 'ミ' | 'リ' | 'マ' | 'イ' | 'ク'
-                    | 'ロ' | 'ナ' | 'ノ' | 'バ' | 'ト' | 'パ' | 'ー' | 'セ' | 'ン'
+                '秒' | '分'
+                    | '時'
+                    | '間'
+                    | '日'
+                    | '円'
+                    | 'ミ'
+                    | 'リ'
+                    | 'マ'
+                    | 'イ'
+                    | 'ク'
+                    | 'ロ'
+                    | 'ナ'
+                    | 'ノ'
+                    | 'バ'
+                    | 'ト'
+                    | 'パ'
+                    | 'ー'
+                    | 'セ'
+                    | 'ン'
             )
         {
             unit_end = idx + ch.len_utf8();
@@ -1699,7 +1733,8 @@ mod tests {
             10,
             "バルブAの最大圧力は 14.82 MPa 未満 2026年1月1日から2026年6月30日",
         )[0];
-        let jp_ge = compile_constraint_atoms(11, "バルブAの最大圧力は 14820 kPa 以上 2026-03-01以降")[0];
+        let jp_ge =
+            compile_constraint_atoms(11, "バルブAの最大圧力は 14820 kPa 以上 2026-03-01以降")[0];
         assert_eq!(jp_lt.op(), ConstraintOp::Le);
         assert!(jp_lt.is_strict_hi());
         assert_eq!(jp_ge.op(), ConstraintOp::Ge);

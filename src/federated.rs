@@ -73,7 +73,9 @@ pub fn extract_stigmergic_blackboard_symbols(fact_text: &str, query: &str) -> Ve
         let low = trimmed.to_ascii_lowercase();
         if query.contains(trimmed)
             || q_low.contains(&low)
-            || syms.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+            || syms
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
         {
             return;
         }
@@ -91,7 +93,8 @@ pub fn extract_stigmergic_blackboard_symbols(fact_text: &str, query: &str) -> Ve
         while let Some(pos) = low[search_from..].find(marker) {
             let after = &fact_text[search_from + pos + marker.len()..];
             for tok in after.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-                let clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+                let clean =
+                    tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
                 if clean.len() >= 3
                     && !matches!(
                         clean.to_ascii_lowercase().as_str(),
@@ -174,9 +177,7 @@ impl Default for FederatedMount {
 
 impl FederatedMount {
     pub fn new() -> Self {
-        Self {
-            mounts: Vec::new(),
-        }
+        Self { mounts: Vec::new() }
     }
 
     pub fn mount(&mut self, name: impl Into<String>, domain: PackDomain, engine: OverlayEngine) {
@@ -316,7 +317,9 @@ impl FederatedMount {
         let mut out = Vec::new();
         for m in mounts {
             let mult = Self::domain_multiplier(query, m.domain);
-            let (hits, _) = m.engine.search(tokenizer, query, anchors, None, per_mount_k);
+            let (hits, _) = m
+                .engine
+                .search(tokenizer, query, anchors, None, per_mount_k);
             for h in hits {
                 let toks = m.engine.hit_tokens(&h);
                 let routed_score = h.score * mult;
@@ -508,7 +511,9 @@ impl FederatedMount {
         if top_k == 0 || self.mounts.is_empty() || query.trim().is_empty() {
             return (Vec::new(), 0, Vec::new(), Vec::new());
         }
-        let total_waves = max_waves.min(crate::reasoning::stigmergy_max_waves_cap()).clamp(1, 5);
+        let total_waves = max_waves
+            .min(crate::reasoning::stigmergy_max_waves_cap())
+            .clamp(1, 5);
         let q_units = crate::reasoning::extract_content_units(query);
         let q_phons = crate::reasoning::extract_phonetic_tokens(query);
         let mut wave1_all = self.search(tokenizer, query, anchors, top_k.max(24));
@@ -562,8 +567,7 @@ impl FederatedMount {
         } else {
             top1_fh.hit.score
         };
-        let top1_scored: Vec<(f64, Vec<TokenId>)> =
-            vec![(top1_gate_score, top1_fh.tokens.clone())];
+        let top1_scored: Vec<(f64, Vec<TokenId>)> = vec![(top1_gate_score, top1_fh.tokens.clone())];
         let top1_conf = crate::pack::assess_hit_confidence(tokenizer, query, &top1_scored);
         if top1_conf.level == crate::pack::PackConfidence::Insufficient
             || top1_conf.top_score < 1.5
@@ -829,8 +833,13 @@ mod tests {
             ),
         );
 
-        let code_pack =
-            fed.pack(&tok, "How does parse_header() work in src/bpack.rs?", &[], 64, 8);
+        let code_pack = fed.pack(
+            &tok,
+            "How does parse_header() work in src/bpack.rs?",
+            &[],
+            64,
+            8,
+        );
         assert!(!code_pack.hits.is_empty());
         assert_eq!(code_pack.hits[0].mount_name, "code");
         assert!(code_pack.total_tokens <= 64);
@@ -848,21 +857,34 @@ mod tests {
         fed.mount(
             "s1",
             PackDomain::Knowledge,
-            make_engine(&tok, "s1", &["Pro subscription tier costs 8 dollars per month."]),
+            make_engine(
+                &tok,
+                "s1",
+                &["Pro subscription tier costs 8 dollars per month."],
+            ),
         );
         fed.mount(
             "s2",
             PackDomain::Knowledge,
-            make_engine(&tok, "s2", &["Pro subscription tier costs 8 dollars a month."]),
+            make_engine(
+                &tok,
+                "s2",
+                &["Pro subscription tier costs 8 dollars a month."],
+            ),
         );
         fed.mount(
             "s3",
             PackDomain::Knowledge,
-            make_engine(&tok, "s3", &["Basic subscription tier costs 4 dollars per month."]),
+            make_engine(
+                &tok,
+                "s3",
+                &["Basic subscription tier costs 4 dollars per month."],
+            ),
         );
 
         for _ in 0..16 {
-            let p = fed.pack_dedup_default(&tok, "subscription tier costs dollars month", &[], 128, 8);
+            let p =
+                fed.pack_dedup_default(&tok, "subscription tier costs dollars month", &[], 128, 8);
             assert_eq!(p.hits.len(), 2);
         }
         std::thread::scope(|s| {
@@ -913,20 +935,36 @@ mod tests {
             ),
         );
 
-        let flat = fed.pack_dedup_default(&tok, "昨日の決済障害のルーティング先と制限時間は？", &[], 200, 12);
+        let flat = fed.pack_dedup_default(
+            &tok,
+            "昨日の決済障害のルーティング先と制限時間は？",
+            &[],
+            200,
+            12,
+        );
         assert!(
             !flat.text.contains("pay-gw-02"),
             "1-wave flat unexpectedly reached wave 3: {}",
             flat.text
         );
 
-        let stig = fed.pack_stigmergic(&tok, "昨日の決済障害のルーティング先と制限時間は？", &[], 200, 12, 3);
+        let stig = fed.pack_stigmergic(
+            &tok,
+            "昨日の決済障害のルーティング先と制限時間は？",
+            &[],
+            200,
+            12,
+            3,
+        );
         assert_eq!(
             stig.waves_fired, 3,
             "expected 3 waves, got: {:?}",
             stig.activated_shards
         );
-        assert!(stig.blackboard_symbols.iter().any(|s| s == "handle_checkout"));
+        assert!(stig
+            .blackboard_symbols
+            .iter()
+            .any(|s| s == "handle_checkout"));
         assert!(stig
             .blackboard_symbols
             .iter()
@@ -995,7 +1033,9 @@ mod tests {
                 make_engine(
                     &tok,
                     &format!("shard_{idx}"),
-                    &[&format!("Shard {idx} handles routing_target_{idx} traffic.")],
+                    &[&format!(
+                        "Shard {idx} handles routing_target_{idx} traffic."
+                    )],
                 ),
             );
         }
@@ -1060,11 +1100,7 @@ mod tests {
         fed.mount(
             "mem",
             PackDomain::Memory,
-            make_engine(
-                &tok,
-                "mem",
-                &["Yesterday alpha_hub triggered an alert."],
-            ),
+            make_engine(&tok, "mem", &["Yesterday alpha_hub triggered an alert."]),
         );
         // 6 high-priority facts in `code` + 1 fact in `ops` that also mentions alpha_hub
         // and resonates with `beta_sink` posted by Wave 2's top frontier.
@@ -1090,9 +1126,7 @@ mod tests {
             make_engine(
                 &tok,
                 "ops",
-                &[
-                    "fn beta_sink handles alpha_hub overflow and routes to gamma-node-99.",
-                ],
+                &["fn beta_sink handles alpha_hub overflow and routes to gamma-node-99."],
             ),
         );
 
@@ -1105,7 +1139,6 @@ mod tests {
             "truncated Wave-2 candidate must remain eligible for Wave 3, got: {texts:?}"
         );
     }
-
 
     #[test]
     fn issue_82_stigmergic_wave1_blocks_attr_trap_u4_trap_and_weak_single_word_boost() {
@@ -1194,14 +1227,7 @@ mod tests {
 
         // 3. High-df single common 2-char word match ("設定", df=4/5 -> raw_sc < 1.5):
         // previously u_hits * 2.5 boosted score >= 1.5 and bypassed Wave 1 gate.
-        let weak_single = fed.pack_stigmergic(
-            &tok,
-            "設定 ランチ 音楽",
-            &[],
-            200,
-            12,
-            3,
-        );
+        let weak_single = fed.pack_stigmergic(&tok, "設定 ランチ 音楽", &[], 200, 12, 3);
         assert!(
             weak_single.passthrough,
             "weak single-word match with raw_sc < 1.5 must passthrough, got: {}",

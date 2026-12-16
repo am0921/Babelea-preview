@@ -418,7 +418,11 @@ pub fn evaluate_bpack_profile<T: Tokenizer>(
             true,
         );
         let case_score = if c.expect_abstain {
-            if out.gated { 1.0 } else { 0.0 }
+            if out.gated {
+                1.0
+            } else {
+                0.0
+            }
         } else if out.gated {
             0.0
         } else {
@@ -431,7 +435,11 @@ pub fn evaluate_bpack_profile<T: Tokenizer>(
 
 fn score_pack_against_gold(pack_text: &str, gold_targets: &[String]) -> f64 {
     if gold_targets.is_empty() {
-        return if pack_text.trim().is_empty() { 0.0 } else { 1.0 };
+        return if pack_text.trim().is_empty() {
+            0.0
+        } else {
+            1.0
+        };
     }
     let pack_low = pack_text.to_ascii_lowercase();
     let pack_stems: HashSet<String> = content_stems(pack_text).into_iter().collect();
@@ -608,7 +616,9 @@ pub fn build_synthetic_bpack<T: Tokenizer>(tokenizer: &T, num_facts: usize) -> B
     let n = num_facts.max(8);
     let mut store = Store::new();
     let mut index = Index::new();
-    let domains = ["tokyo", "osaka", "rust", "bpack", "wand", "cache", "kernel", "graph"];
+    let domains = [
+        "tokyo", "osaka", "rust", "bpack", "wand", "cache", "kernel", "graph",
+    ];
     let raws: Vec<RawFact> = (0..n)
         .map(|i| {
             let dom = domains[i % domains.len()];
@@ -663,7 +673,12 @@ pub fn run_bpack_benchmark<T: Tokenizer + Sync>(
     if packs.len() == 1 {
         let pack = &packs[0];
         let total_facts = pack.num_facts() as u64;
-        let _ = pack.search_block_max_wand(&tokenizer.encode_text(&active_queries[0]), None, None, top_k);
+        let _ = pack.search_block_max_wand(
+            &tokenizer.encode_text(&active_queries[0]),
+            None,
+            None,
+            top_k,
+        );
 
         let wall_t0 = Instant::now();
         for i in 0..total_runs {

@@ -152,11 +152,7 @@ pub struct EvidenceCandidate {
 }
 
 impl EvidenceCandidate {
-    pub fn new(
-        span_num: u32,
-        tokens: Vec<TokenId>,
-        verbatim_text: impl Into<String>,
-    ) -> Self {
+    pub fn new(span_num: u32, tokens: Vec<TokenId>, verbatim_text: impl Into<String>) -> Self {
         let text = verbatim_text.into();
         let negated = detect_text_negation(&text);
         Self {
@@ -329,9 +325,7 @@ fn non_conflicting_temporal_intervals(
     if intervals_disjoint(a, b) {
         return true;
     }
-    if as_of.is_none()
-        && (interval_contains_exception(a, b) || interval_contains_exception(b, a))
-    {
+    if as_of.is_none() && (interval_contains_exception(a, b) || interval_contains_exception(b, a)) {
         return true;
     }
     false
@@ -350,8 +344,7 @@ fn strictly_dominates(a: &EvidenceCandidate, b: &EvidenceCandidate, as_of: Optio
         if a_valid != b_valid {
             return a_valid;
         }
-        if a_valid
-            && (a.has_explicit_or_bounded_interval() || b.has_explicit_or_bounded_interval())
+        if a_valid && (a.has_explicit_or_bounded_interval() || b.has_explicit_or_bounded_interval())
         {
             if interval_contains_exception(b, a) {
                 return true;
@@ -673,15 +666,15 @@ impl EvidenceFrame {
                 if f.validity_explicit || f.valid_to.is_some() {
                     has_interval_bounds = true;
                 }
-                max_recorded = Some(max_recorded.map_or(f.recorded_at, |cur| cur.max(f.recorded_at)));
+                max_recorded =
+                    Some(max_recorded.map_or(f.recorded_at, |cur| cur.max(f.recorded_at)));
             }
         }
         let inferred_as_of = if has_interval_bounds {
             max_recorded.filter(|&d| {
                 pack.facts.iter().any(|&fid| {
                     store.get(fid).is_some_and(|f| {
-                        f.valid_from.is_none_or(|vf| vf <= d)
-                            && f.valid_to.is_none_or(|vt| d <= vt)
+                        f.valid_from.is_none_or(|vf| vf <= d) && f.valid_to.is_none_or(|vt| d <= vt)
                     })
                 })
             })
@@ -906,8 +899,8 @@ pub fn serialize_evidence_frame<T: Tokenizer>(
 
         let fits_total_budget = standalone_total <= budget_tokens;
         let fits_meta_budget = standalone_meta <= max_meta_budget.max(hdr_toks.len());
-        let fits_ratio_now =
-            (standalone_meta as f64) <= (standalone_total as f64) * MAX_METADATA_OVERHEAD_RATIO + 1e-9;
+        let fits_ratio_now = (standalone_meta as f64)
+            <= (standalone_total as f64) * MAX_METADATA_OVERHEAD_RATIO + 1e-9;
 
         if fits_total_budget && fits_meta_budget && (fits_ratio_now || tokens.is_empty()) {
             if delim_cost == 1 {
@@ -932,7 +925,10 @@ pub fn serialize_evidence_frame<T: Tokenizer>(
         // `#s<id>` block so metadata overhead stays <= 12%, keeping `emitted_span_ids` and
         // `emitted_blocks` strictly 1-to-1 with the `#s<id>` headers present in `tokens`.
         if last_emitted_group == Some((entry.status, entry.negated))
-            && matches!(entry.status, FrameStatus::Active | FrameStatus::L0Unverified)
+            && matches!(
+                entry.status,
+                FrameStatus::Active | FrameStatus::L0Unverified
+            )
         {
             let join_len = space_toks.len();
             if tokens.len() + join_len + body_len <= budget_tokens {
@@ -988,14 +984,16 @@ mod tests {
     #[test]
     fn resolves_active_prev_unsat_and_l0_deterministically() {
         let tok = O200kTokenizer::new();
-        let c_v1 = EvidenceCandidate::new(0, tok.encode_text("Timeout is 100ms."), "Timeout is 100ms.")
-            .with_slot("gateway", "timeout")
-            .with_serial(1)
-            .with_timestamp(20_000);
-        let c_v2 = EvidenceCandidate::new(1, tok.encode_text("Timeout is 250ms."), "Timeout is 250ms.")
-            .with_slot("gateway", "timeout")
-            .with_serial(2)
-            .with_timestamp(20_100);
+        let c_v1 =
+            EvidenceCandidate::new(0, tok.encode_text("Timeout is 100ms."), "Timeout is 100ms.")
+                .with_slot("gateway", "timeout")
+                .with_serial(1)
+                .with_timestamp(20_000);
+        let c_v2 =
+            EvidenceCandidate::new(1, tok.encode_text("Timeout is 250ms."), "Timeout is 250ms.")
+                .with_slot("gateway", "timeout")
+                .with_serial(2)
+                .with_timestamp(20_100);
         let c_u1 = EvidenceCandidate::new(2, tok.encode_text("Port is 8080."), "Port is 8080.")
             .with_slot("gateway", "port")
             .with_serial(5)
@@ -1014,11 +1012,23 @@ mod tests {
         .with_trust(TrustTier::L0Unverified);
 
         let frame = EvidenceFrame::resolve(vec![c_v1, c_v2, c_u1, c_u2, c_l0]);
-        assert_eq!(frame.entry_by_num(0).unwrap().status, FrameStatus::PrevSupersededBy(1));
+        assert_eq!(
+            frame.entry_by_num(0).unwrap().status,
+            FrameStatus::PrevSupersededBy(1)
+        );
         assert_eq!(frame.entry_by_num(1).unwrap().status, FrameStatus::Active);
-        assert_eq!(frame.entry_by_num(2).unwrap().status, FrameStatus::UnsatConflict(3));
-        assert_eq!(frame.entry_by_num(3).unwrap().status, FrameStatus::UnsatConflict(2));
-        assert_eq!(frame.entry_by_num(4).unwrap().status, FrameStatus::L0Unverified);
+        assert_eq!(
+            frame.entry_by_num(2).unwrap().status,
+            FrameStatus::UnsatConflict(3)
+        );
+        assert_eq!(
+            frame.entry_by_num(3).unwrap().status,
+            FrameStatus::UnsatConflict(2)
+        );
+        assert_eq!(
+            frame.entry_by_num(4).unwrap().status,
+            FrameStatus::L0Unverified
+        );
     }
 
     #[test]
@@ -1067,7 +1077,10 @@ mod tests {
         // Evaluated in 2026: Paris (#s0) MUST be Active, expired Algiers (#s1) MUST be PrevSupersededBy(0)!
         let frame_2026 =
             EvidenceFrame::from_store_pack_as_of(&store, &pack, &tok, None, Some(day_2026));
-        assert_eq!(frame_2026.entry_by_num(0).unwrap().status, FrameStatus::Active);
+        assert_eq!(
+            frame_2026.entry_by_num(0).unwrap().status,
+            FrameStatus::Active
+        );
         assert_eq!(
             frame_2026.entry_by_num(1).unwrap().status,
             FrameStatus::PrevSupersededBy(0)
@@ -1075,7 +1088,10 @@ mod tests {
 
         // Also verify 4-arg `from_store_pack` on the 2026 store keeps Paris Active!
         let frame_default = EvidenceFrame::from_store_pack(&store, &pack, &tok, None);
-        assert_eq!(frame_default.entry_by_num(0).unwrap().status, FrameStatus::Active);
+        assert_eq!(
+            frame_default.entry_by_num(0).unwrap().status,
+            FrameStatus::Active
+        );
         assert_eq!(
             frame_default.entry_by_num(1).unwrap().status,
             FrameStatus::PrevSupersededBy(0)
@@ -1084,7 +1100,10 @@ mod tests {
         // Evaluated in 1943 (during the active wartime exception): Algiers (#s1) overrides Paris (#s0)!
         let frame_1943 =
             EvidenceFrame::from_store_pack_as_of(&store, &pack, &tok, None, Some(day_1943));
-        assert_eq!(frame_1943.entry_by_num(1).unwrap().status, FrameStatus::Active);
+        assert_eq!(
+            frame_1943.entry_by_num(1).unwrap().status,
+            FrameStatus::Active
+        );
         assert_eq!(
             frame_1943.entry_by_num(0).unwrap().status,
             FrameStatus::PrevSupersededBy(1)
@@ -1128,13 +1147,10 @@ mod tests {
             .with_slot("clock", "offset")
             .with_serial(1);
 
-        let old_100 = EvidenceCandidate::new(
-            2,
-            tok.encode_text("Timeout is 100ms."),
-            "Timeout is 100ms.",
-        )
-        .with_slot("rpc", "timeout")
-        .with_serial(1);
+        let old_100 =
+            EvidenceCandidate::new(2, tok.encode_text("Timeout is 100ms."), "Timeout is 100ms.")
+                .with_slot("rpc", "timeout")
+                .with_serial(1);
         let latest_a = EvidenceCandidate::new(
             3,
             tok.encode_text("Timeout is 250ms in spec A."),

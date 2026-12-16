@@ -297,15 +297,14 @@ fn minimize_core_with_preference(
         }
         let without: Vec<u32> = active.iter().copied().filter(|&x| x != candidate).collect();
         let (sub_a, sub_d) = filter_by_ids(atoms, diff_edges, &without);
-        if let SatResult::Unsat(shorter_witness) =
-            check_neighborhood_satisfiability(&sub_a, &sub_d)
+        if let SatResult::Unsat(shorter_witness) = check_neighborhood_satisfiability(&sub_a, &sub_d)
         {
             let mut tightened: Vec<u32> = shorter_witness.witness_dense_ids.clone();
             tightened.sort_unstable();
             tightened.dedup();
             // Only jump directly to `tightened` if we are not discarding `prefer_keep` prematurely.
-            let preserves_pin = prefer_keep
-                .is_none_or(|pin| !without.contains(&pin) || tightened.contains(&pin));
+            let preserves_pin =
+                prefer_keep.is_none_or(|pin| !without.contains(&pin) || tightened.contains(&pin));
             if preserves_pin {
                 let (ta, td) = filter_by_ids(atoms, diff_edges, &tightened);
                 if let SatResult::Unsat(tw) = check_neighborhood_satisfiability(&ta, &td) {
@@ -385,12 +384,9 @@ fn search_target_mucs_in_window(
         let SatResult::Unsat(witness) = check_neighborhood_satisfiability(&cur_a, &cur_d) else {
             continue;
         };
-        let Some(muc) = minimize_core_with_preference(
-            &cur_a,
-            &cur_d,
-            &witness.witness_dense_ids,
-            Some(target),
-        ) else {
+        let Some(muc) =
+            minimize_core_with_preference(&cur_a, &cur_d, &witness.witness_dense_ids, Some(target))
+        else {
             continue;
         };
 
@@ -466,12 +462,8 @@ pub fn extract_mucs_for_target(
             return found;
         }
 
-        let (rel_atoms, rel_diffs, _) = select_relevant_neighborhood(
-            &target_atoms,
-            &target_diffs,
-            &other_atoms,
-            &other_diffs,
-        );
+        let (rel_atoms, rel_diffs, _) =
+            select_relevant_neighborhood(&target_atoms, &target_diffs, &other_atoms, &other_diffs);
 
         let t_a_cap = target_atoms.len().min(MAX_NEIGHBORHOOD_ATOMS);
         let t_d_cap = target_diffs.len().min(MAX_NEIGHBORHOOD_ATOMS);
@@ -521,12 +513,9 @@ pub fn extract_mucs_for_target(
         let SatResult::Unsat(witness) = check_neighborhood_satisfiability(&cur_a, &cur_d) else {
             break;
         };
-        let Some(muc) = minimize_core_with_preference(
-            &cur_a,
-            &cur_d,
-            &witness.witness_dense_ids,
-            None,
-        ) else {
+        let Some(muc) =
+            minimize_core_with_preference(&cur_a, &cur_d, &witness.witness_dense_ids, None)
+        else {
             break;
         };
         for &id in &muc.dense_ids {
@@ -592,12 +581,8 @@ pub fn route_incoming_with_muc(
     combined_diffs.extend_from_slice(&norm_incoming_diffs);
     combined_diffs.extend_from_slice(&rel_diffs);
 
-    let mucs = extract_mucs_for_target(
-        &combined_atoms,
-        &combined_diffs,
-        Some(incoming_dense_id),
-        1,
-    );
+    let mucs =
+        extract_mucs_for_target(&combined_atoms, &combined_diffs, Some(incoming_dense_id), 1);
 
     if let Some(muc) = mucs.into_iter().next() {
         let trace = muc.format_trace();
@@ -707,7 +692,10 @@ mod tests {
             (2, "Motor.rpm >= 1000"),
             (14, "ValveA.pressure <= 14.0 MPa (from 2026-01 to 2026-06)"),
             (55, "Sensor.temp <= 85 °C"),
-            (88, "ValveA.pressure >= 14_820 kPa (from 2026-05 to 2026-12)"),
+            (
+                88,
+                "ValveA.pressure >= 14_820 kPa (from 2026-05 to 2026-12)",
+            ),
         ]);
         let muc = extract_minimal_unsat_core(&atoms, &[]).expect("must extract MUC");
         assert!(muc.verified_minimal);
@@ -751,7 +739,9 @@ mod tests {
         );
 
         // PR #51 Comment 2: Full quarantined payload is retrievable from gate after temporary drop!
-        let stored = gate.get_staged_record(40).expect("must retain staged record 40");
+        let stored = gate
+            .get_staged_record(40)
+            .expect("must retain staged record 40");
         assert_eq!(stored.staged_atoms.len(), 1);
         assert_eq!(stored.staged_atoms[0].dense_id, 40);
         assert_eq!(

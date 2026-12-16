@@ -262,11 +262,7 @@ impl Store {
         predicate: Option<&str>,
         kind: FactKind,
     ) -> Vec<FactId> {
-        let key: SupersessionKey = (
-            subject.to_string(),
-            predicate.map(|s| s.to_string()),
-            kind,
-        );
+        let key: SupersessionKey = (subject.to_string(), predicate.map(|s| s.to_string()), kind);
         match self.supersession_index.get(&key) {
             Some(set) => set.iter().copied().collect(),
             None => Vec::new(),

@@ -196,8 +196,7 @@ fn prose_saturation(store_len: usize) -> f64 {
             .and_then(|v| v.parse::<f64>().ok())
     });
     fixed.unwrap_or(
-        0.7 + (DEFAULT_PROSE_SATURATION - 0.7)
-            * crate::retrieve::store_scale_ramp(store_len),
+        0.7 + (DEFAULT_PROSE_SATURATION - 0.7) * crate::retrieve::store_scale_ramp(store_len),
     )
 }
 
@@ -489,8 +488,7 @@ impl Default for PackConfig {
             anchor_retention_floor_ratio: DEFAULT_ANCHOR_RETENTION_FLOOR_RATIO,
             anchor_retention_next_task: true,
             anchor_shape_retention: true,
-            anchor_shape_retention_floor_ratio:
-                DEFAULT_ANCHOR_SHAPE_RETENTION_FLOOR_RATIO,
+            anchor_shape_retention_floor_ratio: DEFAULT_ANCHOR_SHAPE_RETENTION_FLOOR_RATIO,
             anchor_shape_retention_next_task: false,
             gain_length_exponent: DEFAULT_GAIN_LENGTH_EXPONENT,
             prose_floor_median_len: DEFAULT_PROSE_FLOOR_MEDIAN_LEN,
@@ -643,14 +641,12 @@ pub fn pack<T: Tokenizer>(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
-    if purpose_boost != 1.0
-        && crate::retrieve::code_shaped_seeds(store, &candidates)
-    {
+    if purpose_boost != 1.0 && crate::retrieve::code_shaped_seeds(store, &candidates) {
         for (id, score) in candidates.iter_mut() {
             if store.get(*id).is_some_and(|f| {
-                f.predicate.as_deref().is_some_and(|p| {
-                    p.split_whitespace().any(|w| w == "purpose")
-                })
+                f.predicate
+                    .as_deref()
+                    .is_some_and(|p| p.split_whitespace().any(|w| w == "purpose"))
             }) {
                 *score *= purpose_boost;
             }
@@ -698,7 +694,10 @@ pub fn pack<T: Tokenizer>(
                     floor
                 }
             };
-            (lower(cfg.min_relative_score), lower(cfg.min_marginal_gain_ratio))
+            (
+                lower(cfg.min_relative_score),
+                lower(cfg.min_marginal_gain_ratio),
+            )
         } else {
             (cfg.min_relative_score, cfg.min_marginal_gain_ratio)
         }
@@ -735,10 +734,7 @@ pub fn pack<T: Tokenizer>(
             })
             .unwrap_or(1.0)
     };
-    let (eff_relative, eff_marginal) = (
-        eff_relative * floor_scale,
-        eff_marginal * floor_scale,
-    );
+    let (eff_relative, eff_marginal) = (eff_relative * floor_scale, eff_marginal * floor_scale);
     if eff_relative > 0.0 {
         if let Some(top) = candidates.first().map(|(_, s)| *s) {
             let floor = top * eff_relative;
@@ -789,8 +785,9 @@ pub fn pack<T: Tokenizer>(
             candidates.retain(|(id, s)| {
                 *s >= floor
                     || (!companion_titles.is_empty()
-                        && store.get(*id).is_some_and(|f| {
-                            match (&f.subject, &f.source.title) {
+                        && store
+                            .get(*id)
+                            .is_some_and(|f| match (&f.subject, &f.source.title) {
                                 (Some(subj), Some(title)) => {
                                     let stem = title
                                         .rsplit('/')
@@ -799,19 +796,12 @@ pub fn pack<T: Tokenizer>(
                                         .split('.')
                                         .next()
                                         .unwrap_or("");
-                                    stem.chars()
-                                        .next()
-                                        .is_some_and(|c| {
-                                            c.is_ascii_uppercase()
-                                        })
-                                        && subj.rsplit("::").next()
-                                            == Some(stem)
-                                        && companion_titles
-                                            .contains(title)
+                                    stem.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                                        && subj.rsplit("::").next() == Some(stem)
+                                        && companion_titles.contains(title)
                                 }
                                 _ => false,
-                            }
-                        }))
+                            }))
                     || (exempt_enabled
                         && store.get(*id).is_some_and(|f| {
                             is_algebra_derived(f)
@@ -825,11 +815,7 @@ pub fn pack<T: Tokenizer>(
                                             .flat_map(|e| e.alias_token_seqs.iter())
                                             .any(|seq| {
                                                 contains_sequence(query_tokens, seq)
-                                                    && tokenizer
-                                                        .decode(seq)
-                                                        .chars()
-                                                        .count()
-                                                        >= 2
+                                                    && tokenizer.decode(seq).chars().count() >= 2
                                             })
                                 })
                         }))
@@ -918,116 +904,113 @@ pub fn pack<T: Tokenizer>(
     // at least three characters: "die" in the query against
     // "died in" in the signature). Computed only when an
     // exemption-consuming rule is active.
-    let predicate_evidence: std::collections::HashSet<FactId> =
-        if cfg.predicate_evidence_exempt
-            && (cfg.entity_saturation < 1.0 || cfg.min_marginal_gain_ratio > 0.0)
-        {
-            let query_set: std::collections::HashSet<_> = query_tokens.iter().copied().collect();
-            let content_query = content_query_tokens(tokenizer, query_tokens);
-            let query_words: Vec<String> = tokenizer
-                .decode(query_tokens)
-                .to_lowercase()
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|w| w.chars().count() >= 3 && !crate::retrieve::is_function_word(w))
-                .map(|w| w.to_string())
-                .collect();
-            let query_text = tokenizer.decode(query_tokens).to_lowercase();
-            let derived_evidence = !pack_env!("BABELEA_DERIVED_EVIDENCE")
-                .is_ok_and(|v| v == "0");
-            candidates
-                .iter()
-                .filter_map(|(id, _)| store.get(*id).map(|f| (*id, f)))
-                .filter(|(_, f)| {
-                    // Cycle-7 scoping of the exemption (see the two
-                    // PackConfig fields): derived conclusions and
-                    // object-mention band facts carry predicate
-                    // evidence without being the gold fact the
-                    // exemption exists to protect.
-                    if !cfg.derived_predicate_exempt && !f.derived_from.is_empty() {
+    let predicate_evidence: std::collections::HashSet<FactId> = if cfg.predicate_evidence_exempt
+        && (cfg.entity_saturation < 1.0 || cfg.min_marginal_gain_ratio > 0.0)
+    {
+        let query_set: std::collections::HashSet<_> = query_tokens.iter().copied().collect();
+        let content_query = content_query_tokens(tokenizer, query_tokens);
+        let query_words: Vec<String> = tokenizer
+            .decode(query_tokens)
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| w.chars().count() >= 3 && !crate::retrieve::is_function_word(w))
+            .map(|w| w.to_string())
+            .collect();
+        let query_text = tokenizer.decode(query_tokens).to_lowercase();
+        let derived_evidence = !pack_env!("BABELEA_DERIVED_EVIDENCE").is_ok_and(|v| v == "0");
+        candidates
+            .iter()
+            .filter_map(|(id, _)| store.get(*id).map(|f| (*id, f)))
+            .filter(|(_, f)| {
+                // Cycle-7 scoping of the exemption (see the two
+                // PackConfig fields): derived conclusions and
+                // object-mention band facts carry predicate
+                // evidence without being the gold fact the
+                // exemption exists to protect.
+                if !cfg.derived_predicate_exempt && !f.derived_from.is_empty() {
+                    return false;
+                }
+                if cfg.predicate_exempt_requires_subject_anchor {
+                    let subject_named = match &f.subject {
+                        Some(subject) => {
+                            let surface = subject.to_lowercase();
+                            (surface.chars().count() >= 2
+                                && contains_at_word_boundary(&query_text, &surface))
+                                || f.entities
+                                    .iter()
+                                    .filter(|e| &e.surface == subject)
+                                    .flat_map(|e| e.alias_token_seqs.iter())
+                                    .any(|seq| {
+                                        // Whole alias in the query, or
+                                        // a partial alias match whose
+                                        // first and last tokens both
+                                        // occur in the query:
+                                        // transliteration variants
+                                        // （オディシャ州 in the query
+                                        // against the registered
+                                        // オリッサ州) preserve the
+                                        // head and tail fragments but
+                                        // no whole alias, and the gold
+                                        // fact is otherwise
+                                        // indistinguishable from its
+                                        // template band (measured
+                                        // cycle 7: Japanese gold
+                                        // 30/30 -> 29/30 without the
+                                        // partial route; a plain
+                                        // two-token overlap re-exempts
+                                        // band facts whose subject
+                                        // alias shares common kana).
+                                        (contains_sequence(query_tokens, seq)
+                                            && tokenizer.decode(seq).chars().count() >= 2)
+                                            || (seq.len() >= 3
+                                                && query_set.contains(&seq[0])
+                                                && query_set.contains(&seq[seq.len() - 1]))
+                                    })
+                        }
+                        None => false,
+                    };
+                    if !subject_named {
                         return false;
                     }
-                    if cfg.predicate_exempt_requires_subject_anchor {
-                        let subject_named = match &f.subject {
-                            Some(subject) => {
-                                let surface = subject.to_lowercase();
-                                (surface.chars().count() >= 2
-                                    && contains_at_word_boundary(&query_text, &surface))
-                                    || f.entities
-                                        .iter()
-                                        .filter(|e| &e.surface == subject)
-                                        .flat_map(|e| e.alias_token_seqs.iter())
-                                        .any(|seq| {
-                                            // Whole alias in the query, or
-                                            // a partial alias match whose
-                                            // first and last tokens both
-                                            // occur in the query:
-                                            // transliteration variants
-                                            // （オディシャ州 in the query
-                                            // against the registered
-                                            // オリッサ州) preserve the
-                                            // head and tail fragments but
-                                            // no whole alias, and the gold
-                                            // fact is otherwise
-                                            // indistinguishable from its
-                                            // template band (measured
-                                            // cycle 7: Japanese gold
-                                            // 30/30 -> 29/30 without the
-                                            // partial route; a plain
-                                            // two-token overlap re-exempts
-                                            // band facts whose subject
-                                            // alias shares common kana).
-                                            (contains_sequence(query_tokens, seq)
-                                                && tokenizer.decode(seq).chars().count() >= 2)
-                                                || (seq.len() >= 3
-                                                    && query_set.contains(&seq[0])
-                                                    && query_set.contains(&seq[seq.len() - 1]))
-                                        })
-                            }
-                            None => false,
-                        };
-                        if !subject_named {
-                            return false;
-                        }
-                    }
-                    // Cycle 18 (§12.18): a derived conclusion
-                    // about the query's named subject is
-                    // predicate evidence by construction — the
-                    // structure materialized it for exactly this
-                    // subject, and its predicate words need not
-                    // match the query's form ("taller than"
-                    // against "tallest"). Without this the
-                    // marginal-gain floor cuts it behind its own
-                    // premises (comparison conclusion in pack
-                    // 5/12). Object-mention derived band facts
-                    // stay scoped out by the subject anchor
-                    // above (cycle 7).
-                    if is_algebra_derived(f) && derived_evidence {
-                        return true;
-                    }
-                    let ev = gate_evidence(index, f, &content_query, query_tokens, tokenizer);
-                    if ev.predicate_word_shared || ev.interrogative_shared {
-                        return true;
-                    }
-                    match &f.predicate {
-                        Some(sig) => sig.split_whitespace().any(|w| {
-                            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
-                            w.chars().count() >= 3
-                                && !crate::retrieve::is_function_word(w)
-                                && query_words.iter().any(|q| {
-                                    q == w
-                                        || (q.chars().count() >= 3
-                                            && (w.starts_with(q.as_str())
-                                                || q.starts_with(w)))
-                                })
-                        }),
-                        None => false,
-                    }
-                })
-                .map(|(id, _)| id)
-                .collect()
-        } else {
-            std::collections::HashSet::new()
-        };
+                }
+                // Cycle 18 (§12.18): a derived conclusion
+                // about the query's named subject is
+                // predicate evidence by construction — the
+                // structure materialized it for exactly this
+                // subject, and its predicate words need not
+                // match the query's form ("taller than"
+                // against "tallest"). Without this the
+                // marginal-gain floor cuts it behind its own
+                // premises (comparison conclusion in pack
+                // 5/12). Object-mention derived band facts
+                // stay scoped out by the subject anchor
+                // above (cycle 7).
+                if is_algebra_derived(f) && derived_evidence {
+                    return true;
+                }
+                let ev = gate_evidence(index, f, &content_query, query_tokens, tokenizer);
+                if ev.predicate_word_shared || ev.interrogative_shared {
+                    return true;
+                }
+                match &f.predicate {
+                    Some(sig) => sig.split_whitespace().any(|w| {
+                        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+                        w.chars().count() >= 3
+                            && !crate::retrieve::is_function_word(w)
+                            && query_words.iter().any(|q| {
+                                q == w
+                                    || (q.chars().count() >= 3
+                                        && (w.starts_with(q.as_str()) || q.starts_with(w)))
+                            })
+                    }),
+                    None => false,
+                }
+            })
+            .map(|(id, _)| id)
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
 
     let mut selected: Vec<(FactId, f64)> = Vec::new();
     let mut selected_ids = std::collections::HashSet::new();
@@ -1077,9 +1060,10 @@ pub fn pack<T: Tokenizer>(
                 // inventor"). An initial copula starts the
                 // frame itself ("is a citizen of …"), where the
                 // first three words name the class.
-                if let Some(i) = words.iter().position(|w| {
-                    matches!(*w, "is" | "are" | "was" | "were")
-                }) {
+                if let Some(i) = words
+                    .iter()
+                    .position(|w| matches!(*w, "is" | "are" | "was" | "were"))
+                {
                     if i >= 1 {
                         return format!("pred:{}", words[..=i].join(" "));
                     }
@@ -1220,10 +1204,8 @@ pub fn pack<T: Tokenizer>(
         std::collections::HashMap::new();
     let mut title_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    let mut pkg_subjects: std::collections::HashMap<
-        String,
-        std::collections::HashSet<String>,
-    > = std::collections::HashMap::new();
+    let mut pkg_subjects: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     let container_of = |fact: &Fact| -> Option<String> {
         fact.source.title.as_ref().map(|t| match t.rfind('/') {
             Some(i) => t[..i].to_string(),
@@ -1252,12 +1234,12 @@ pub fn pack<T: Tokenizer>(
     // Titles already charged in this pack (cycle 20 title
     // dedupe, see serialize::title_dedupe_enabled): a repeat
     // title's prefix is neither serialized nor charged.
-    let mut selected_titles: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut selected_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
     // A title can be redundant for one fact but necessary for another.
     // Cache the prefix cost per fact for this pack only. Whether to charge
     // that prefix still depends on the titles selected in earlier rounds.
-    let dedupe_titles = cfg.serialize_fact_titles && crate::serialize::title_dedupe_enabled(store.len());
+    let dedupe_titles =
+        cfg.serialize_fact_titles && crate::serialize::title_dedupe_enabled(store.len());
     let mut prefix_costs = std::collections::HashMap::new();
     let mut title_cost = |fact: &Fact, selected: &std::collections::HashSet<String>| {
         let title = fact.source.title.as_ref()?;
@@ -1288,16 +1270,14 @@ pub fn pack<T: Tokenizer>(
             if pack_caps_on {
                 if pack_subject_cap > 0
                     && fact.subject.as_ref().is_some_and(|s| {
-                        subject_counts.get(s).copied().unwrap_or(0)
-                            >= pack_subject_cap
+                        subject_counts.get(s).copied().unwrap_or(0) >= pack_subject_cap
                     })
                 {
                     continue;
                 }
                 if pack_title_cap > 0
                     && fact.source.title.as_ref().is_some_and(|t| {
-                        title_counts.get(t).copied().unwrap_or(0)
-                            >= pack_title_cap
+                        title_counts.get(t).copied().unwrap_or(0) >= pack_title_cap
                     })
                 {
                     continue;
@@ -1319,9 +1299,7 @@ pub fn pack<T: Tokenizer>(
             // shares that entity while differing in subject and
             // predicate, so this is the count predicate saturation
             // cannot see.
-            let entity_n = if cfg.predicate_evidence_exempt
-                && predicate_evidence.contains(id)
-            {
+            let entity_n = if cfg.predicate_evidence_exempt && predicate_evidence.contains(id) {
                 0
             } else {
                 fact.entities
@@ -1349,10 +1327,7 @@ pub fn pack<T: Tokenizer>(
                 let pkg_n = container_of(fact)
                     .and_then(|c| pkg_subjects.get(&c).cloned())
                     .map(|set| {
-                        let own = fact
-                            .subject
-                            .as_ref()
-                            .is_some_and(|s| set.contains(s));
+                        let own = fact.subject.as_ref().is_some_and(|s| set.contains(s));
                         set.len() - usize::from(own)
                     })
                     .unwrap_or(0);
@@ -1360,10 +1335,7 @@ pub fn pack<T: Tokenizer>(
             } else {
                 (0, 0)
             };
-            let companion = if pack_caps_on
-                && pack_owner_companion != 1.0
-                && subj_n == 0
-            {
+            let companion = if pack_caps_on && pack_owner_companion != 1.0 && subj_n == 0 {
                 let defining = match (&fact.subject, &fact.source.title) {
                     (Some(subj), Some(title)) => {
                         let stem = title
@@ -1373,15 +1345,9 @@ pub fn pack<T: Tokenizer>(
                             .split('.')
                             .next()
                             .unwrap_or("");
-                        stem.chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_uppercase())
+                        stem.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                             && subj.rsplit("::").next() == Some(stem)
-                            && title_counts
-                                .get(title)
-                                .copied()
-                                .unwrap_or(0)
-                                > 0
+                            && title_counts.get(title).copied().unwrap_or(0) > 0
                     }
                     _ => false,
                 };
@@ -1456,9 +1422,12 @@ pub fn pack<T: Tokenizer>(
             *pack_counts.entry(fact.source.pack.clone()).or_insert(0) += 1;
         }
         let mut seen_entities = std::collections::HashSet::new();
-        let count_entities =
-            !(cfg.predicate_evidence_exempt && predicate_evidence.contains(&id));
-        for e in if count_entities { &fact.entities[..] } else { &[] } {
+        let count_entities = !(cfg.predicate_evidence_exempt && predicate_evidence.contains(&id));
+        for e in if count_entities {
+            &fact.entities[..]
+        } else {
+            &[]
+        } {
             if seen_entities.insert(e.surface.as_str()) {
                 *entity_counts.entry(e.surface.clone()).or_insert(0) += 1;
             }
@@ -1487,7 +1456,6 @@ pub fn pack<T: Tokenizer>(
         total_tokens: used,
     }
 }
-
 
 // ============================================================================
 // U4: Deterministic Abstention & Confidence Gate
@@ -1567,7 +1535,8 @@ pub fn assess_hit_confidence<T: Tokenizer>(
             !crate::retrieve::is_function_word(s)
                 && !is_jp_confidence_stop_stem(s)
                 && (s.chars().count() >= 2
-                    || s.chars().all(|c| c.is_ascii_digit() || crate::text_norm::is_kanji(c)))
+                    || s.chars()
+                        .all(|c| c.is_ascii_digit() || crate::text_norm::is_kanji(c)))
         })
         .collect();
 
@@ -1585,11 +1554,14 @@ pub fn assess_hit_confidence<T: Tokenizer>(
         .iter()
         .flat_map(|d| crate::reasoning::extract_phonetic_tokens(d))
         .collect();
-    let xscript_stems =
-        crate::reasoning::cross_script_covered_query_stems(query_text, &ev_phons);
+    let xscript_stems = crate::reasoning::cross_script_covered_query_stems(query_text, &ev_phons);
 
     let query_coverage = if q_stems.is_empty() {
-        if top_score > 0.0 { 1.0 } else { 0.0 }
+        if top_score > 0.0 {
+            1.0
+        } else {
+            0.0
+        }
     } else {
         let matched = q_stems
             .iter()
@@ -1605,10 +1577,7 @@ pub fn assess_hit_confidence<T: Tokenizer>(
             crate::reasoning::query_asks_action(query_text),
         );
 
-    let level = if top_score <= 0.0
-        || attr_trap
-        || (!q_stems.is_empty() && query_coverage < 0.20)
-    {
+    let level = if top_score <= 0.0 || attr_trap || (!q_stems.is_empty() && query_coverage < 0.20) {
         PackConfidence::Insufficient
     } else if query_coverage >= 0.50 && (top_score >= 1.5 || hits.len() >= 2) {
         PackConfidence::Grounded
@@ -1639,7 +1608,19 @@ fn is_jp_confidence_stop_stem(s: &str) -> bool {
     let is_particle = |c: char| {
         matches!(
             c,
-            'の' | 'に' | 'を' | 'は' | 'が' | 'で' | 'と' | 'も' | 'へ' | 'や' | 'か' | 'ね' | 'よ' | 'な'
+            'の' | 'に'
+                | 'を'
+                | 'は'
+                | 'が'
+                | 'で'
+                | 'と'
+                | 'も'
+                | 'へ'
+                | 'や'
+                | 'か'
+                | 'ね'
+                | 'よ'
+                | 'な'
         )
     };
     if is_particle(c0) && is_particle(c1) {
@@ -2163,7 +2144,9 @@ mod tests {
         };
         assert!(!p.facts.is_empty());
         assert!(
-            p.facts.iter().all(|id| score_of(id) >= top * cfg.min_relative_score),
+            p.facts
+                .iter()
+                .all(|id| score_of(id) >= top * cfg.min_relative_score),
             "no packed fact below the relative floor"
         );
         let cfg_off = PackConfig {
@@ -2455,7 +2438,10 @@ mod tests {
             0,
         );
         let cake_aliases = vec![
-            ("Chocolate cake".to_string(), "チョコレートケーキ".to_string()),
+            (
+                "Chocolate cake".to_string(),
+                "チョコレートケーキ".to_string(),
+            ),
             ("P31".to_string(), "分類".to_string()),
         ];
         ingest_with_aliases(
@@ -2514,7 +2500,11 @@ mod tests {
             ),
             (
                 "Paris is located in France.",
-                vec![("Paris", "パリ"), ("France", "フランス"), ("P131", "所在地")],
+                vec![
+                    ("Paris", "パリ"),
+                    ("France", "フランス"),
+                    ("P131", "所在地"),
+                ],
             ),
             (
                 "Wikipedia was created by Jimmy Wales.",
@@ -2663,7 +2653,11 @@ mod tests {
             ..PackConfig::default()
         };
         let p = pack(&store, &index, &tok, &q, &scored, &cfg);
-        assert!(p.facts.contains(&top_id), "top seed must be packed: {:?}", p.facts);
+        assert!(
+            p.facts.contains(&top_id),
+            "top seed must be packed: {:?}",
+            p.facts
+        );
     }
 
     #[test]
@@ -2828,7 +2822,10 @@ mod tests {
             ..open
         };
         let open_n = band_in(&open);
-        assert!(open_n > 10, "unscoped: object band fills the pack, got {open_n}");
+        assert!(
+            open_n > 10,
+            "unscoped: object band fills the pack, got {open_n}"
+        );
         assert!(
             band_in(&scoped) <= 3,
             "subject-scoped: volume rules cut the object band"
@@ -2868,9 +2865,16 @@ mod tests {
         )[0];
         let mut band = Vec::new();
         for occ in [
-            "inventor", "physicist", "philosopher", "professor",
-            "mathematician", "pacifist", "pedagogue", "writer",
-            "chemist", "poet",
+            "inventor",
+            "physicist",
+            "philosopher",
+            "professor",
+            "mathematician",
+            "pacifist",
+            "pedagogue",
+            "writer",
+            "chemist",
+            "poet",
         ] {
             band.push(
                 ingest(
@@ -2926,9 +2930,24 @@ mod tests {
                 "the {tag} committee reviewed the annual report concerning the budget for the coming year in considerable detail during the lengthy scheduled meeting session"
             )
         };
-        let top = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, &long("alpha"), "t", 0)[0];
-        let second =
-            ingest(&mut store, &mut index, &SentenceAtomizer, &tok, &long("beta"), "t", 0)[0];
+        let top = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            &long("alpha"),
+            "t",
+            0,
+        )[0];
+        let second = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            &long("beta"),
+            "t",
+            0,
+        )[0];
         assert!(store.get(top).unwrap().token_len() >= 22);
         let qt = tok.encode_text("committee report budget");
         let scored = vec![(top, 100.0), (second, 40.0)];
@@ -2940,7 +2959,10 @@ mod tests {
             ..PackConfig::default()
         };
         let p = pack(&store, &index, &tok, &qt, &scored, &cfg);
-        assert!(p.facts.contains(&second), "prose floor keeps 0.40 candidate");
+        assert!(
+            p.facts.contains(&second),
+            "prose floor keeps 0.40 candidate"
+        );
         let off = PackConfig {
             prose_floor_median_len: 0,
             ..cfg
@@ -2962,19 +2984,33 @@ mod tests {
         let rep = assess_hit_confidence(&tok, "Where did Alice move in 2025?", &grounded_hits);
         assert_eq!(rep.level, PackConfidence::Grounded);
         assert!(rep.query_coverage >= 0.5);
-        assert_ne!(gate_pack_text(&rep, "Alice moved to Tokyo"), INSUFFICIENT_EVIDENCE_SENTINEL);
+        assert_ne!(
+            gate_pack_text(&rep, "Alice moved to Tokyo"),
+            INSUFFICIENT_EVIDENCE_SENTINEL
+        );
 
         let unrelated_hits = vec![(0.8, tok.encode_text("Bananas grow in tropical climates"))];
-        let rep_bad = assess_hit_confidence(&tok, "What is Alice's quantum algorithm?", &unrelated_hits);
+        let rep_bad =
+            assess_hit_confidence(&tok, "What is Alice's quantum algorithm?", &unrelated_hits);
         assert_eq!(rep_bad.level, PackConfidence::Insufficient);
-        assert_eq!(gate_pack_text(&rep_bad, "Bananas"), INSUFFICIENT_EVIDENCE_SENTINEL);
+        assert_eq!(
+            gate_pack_text(&rep_bad, "Bananas"),
+            INSUFFICIENT_EVIDENCE_SENTINEL
+        );
 
-        let entity_only = vec![(6.2, tok.encode_text("玄関の傘立てに青い折りたたみ傘を常備しています。"))];
-        let rep_trap = assess_hit_confidence(&tok, "青い折りたたみ傘の値段はいくらですか？", &entity_only);
+        let entity_only = vec![(
+            6.2,
+            tok.encode_text("玄関の傘立てに青い折りたたみ傘を常備しています。"),
+        )];
+        let rep_trap =
+            assess_hit_confidence(&tok, "青い折りたたみ傘の値段はいくらですか？", &entity_only);
         assert_eq!(rep_trap.level, PackConfidence::Insufficient);
 
         // v0.5.0: Zero-dict cross-script Katakana <-> ASCII coverage counts toward query_coverage
-        let xscript_ev = vec![(4.8, tok.encode_text("User profile cache expires in 300 seconds."))];
+        let xscript_ev = vec![(
+            4.8,
+            tok.encode_text("User profile cache expires in 300 seconds."),
+        )];
         let rep_xscript = assess_hit_confidence(&tok, "キャッシュは300秒ですか？", &xscript_ev);
         assert_eq!(rep_xscript.level, PackConfidence::Grounded);
 
@@ -2983,7 +3019,8 @@ mod tests {
             (5.1, tok.encode_text("決済APIの担当者は高橋である。")),
             (4.4, tok.encode_text("高橋の内線番号は4512番である。")),
         ];
-        let rep_poss = assess_hit_confidence(&tok, "決済APIの担当者の自宅住所はどこですか？", &poss_ev);
+        let rep_poss =
+            assess_hit_confidence(&tok, "決済APIの担当者の自宅住所はどこですか？", &poss_ev);
         assert_eq!(rep_poss.level, PackConfidence::Insufficient);
     }
 
@@ -3035,7 +3072,15 @@ mod tests {
 
         // 1) First-fact delimiter accounting: a 3-token fact fits in budget=3 with total_tokens=3.
         let (mut store, mut index) = (Store::new(), Index::new());
-        let ids = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, "alpha beta gamma", "p", 1);
+        let ids = ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "alpha beta gamma",
+            "p",
+            1,
+        );
         let cfg_exact = PackConfig {
             budget_tokens: 3,
             min_top_score: 0.0,
@@ -3061,7 +3106,10 @@ mod tests {
         let rep_nan = assess_hit_confidence(
             &bpe,
             "alpha beta",
-            &[(f64::NAN, bpe.encode_text("alpha beta gamma")), (2.5, bpe.encode_text("alpha beta gamma"))],
+            &[
+                (f64::NAN, bpe.encode_text("alpha beta gamma")),
+                (2.5, bpe.encode_text("alpha beta gamma")),
+            ],
         );
         assert_eq!(rep_nan.level, PackConfidence::Grounded);
         assert!(rep_nan.top_score.is_finite() && rep_nan.top_score == 2.5);
@@ -3115,7 +3163,14 @@ mod tests {
             aliases: Vec::new(),
             title: None,
         };
-        let jids = crate::ingest::ingest_raw_facts(&mut jstore, &mut jindex, &tok, &[jf1, jf2, jf3], "java", 1);
+        let jids = crate::ingest::ingest_raw_facts(
+            &mut jstore,
+            &mut jindex,
+            &tok,
+            &[jf1, jf2, jf3],
+            "java",
+            1,
+        );
         for (idx, pred) in [
             "java purpose sensitive comparison",
             "java purpose sensitive boundary",
@@ -3257,4 +3312,3 @@ mod tests {
         assert_eq!(rep.top_score, 3.5);
     }
 }
-

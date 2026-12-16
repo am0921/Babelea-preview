@@ -81,56 +81,632 @@ fn compress256_scalar(state: &mut [u32; 8], b: &[u8; 64]) {
     r256!(c, d, e, f, g, h, a, b0, 0x9bdc06a7, w14, t1);
     r256!(b0, c, d, e, f, g, h, a, 0xc19bf174, w15, t1);
 
-    r256!(a, b0, c, d, e, f, g, h, 0xe49b69c1, s256!(w0, w1, w9, w14), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0xefbe4786, s256!(w1, w2, w10, w15), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x0fc19dc6, s256!(w2, w3, w11, w0), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x240ca1cc, s256!(w3, w4, w12, w1), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x2de92c6f, s256!(w4, w5, w13, w2), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x4a7484aa, s256!(w5, w6, w14, w3), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x5cb0a9dc, s256!(w6, w7, w15, w4), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x76f988da, s256!(w7, w8, w0, w5), t1);
-    r256!(a, b0, c, d, e, f, g, h, 0x983e5152, s256!(w8, w9, w1, w6), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0xa831c66d, s256!(w9, w10, w2, w7), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0xb00327c8, s256!(w10, w11, w3, w8), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0xbf597fc7, s256!(w11, w12, w4, w9), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0xc6e00bf3, s256!(w12, w13, w5, w10), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0xd5a79147, s256!(w13, w14, w6, w11), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x06ca6351, s256!(w14, w15, w7, w12), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x14292967, s256!(w15, w0, w8, w13), t1);
+    r256!(
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        0xe49b69c1,
+        s256!(w0, w1, w9, w14),
+        t1
+    );
+    r256!(
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        0xefbe4786,
+        s256!(w1, w2, w10, w15),
+        t1
+    );
+    r256!(
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        0x0fc19dc6,
+        s256!(w2, w3, w11, w0),
+        t1
+    );
+    r256!(
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        0x240ca1cc,
+        s256!(w3, w4, w12, w1),
+        t1
+    );
+    r256!(
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        0x2de92c6f,
+        s256!(w4, w5, w13, w2),
+        t1
+    );
+    r256!(
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        0x4a7484aa,
+        s256!(w5, w6, w14, w3),
+        t1
+    );
+    r256!(
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        0x5cb0a9dc,
+        s256!(w6, w7, w15, w4),
+        t1
+    );
+    r256!(
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        0x76f988da,
+        s256!(w7, w8, w0, w5),
+        t1
+    );
+    r256!(
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        0x983e5152,
+        s256!(w8, w9, w1, w6),
+        t1
+    );
+    r256!(
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        0xa831c66d,
+        s256!(w9, w10, w2, w7),
+        t1
+    );
+    r256!(
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        0xb00327c8,
+        s256!(w10, w11, w3, w8),
+        t1
+    );
+    r256!(
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        0xbf597fc7,
+        s256!(w11, w12, w4, w9),
+        t1
+    );
+    r256!(
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        0xc6e00bf3,
+        s256!(w12, w13, w5, w10),
+        t1
+    );
+    r256!(
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        0xd5a79147,
+        s256!(w13, w14, w6, w11),
+        t1
+    );
+    r256!(
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        0x06ca6351,
+        s256!(w14, w15, w7, w12),
+        t1
+    );
+    r256!(
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        0x14292967,
+        s256!(w15, w0, w8, w13),
+        t1
+    );
 
-    r256!(a, b0, c, d, e, f, g, h, 0x27b70a85, s256!(w0, w1, w9, w14), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x2e1b2138, s256!(w1, w2, w10, w15), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x4d2c6dfc, s256!(w2, w3, w11, w0), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x53380d13, s256!(w3, w4, w12, w1), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x650a7354, s256!(w4, w5, w13, w2), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x766a0abb, s256!(w5, w6, w14, w3), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x81c2c92e, s256!(w6, w7, w15, w4), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x92722c85, s256!(w7, w8, w0, w5), t1);
-    r256!(a, b0, c, d, e, f, g, h, 0xa2bfe8a1, s256!(w8, w9, w1, w6), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0xa81a664b, s256!(w9, w10, w2, w7), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0xc24b8b70, s256!(w10, w11, w3, w8), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0xc76c51a3, s256!(w11, w12, w4, w9), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0xd192e819, s256!(w12, w13, w5, w10), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0xd6990624, s256!(w13, w14, w6, w11), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0xf40e3585, s256!(w14, w15, w7, w12), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x106aa070, s256!(w15, w0, w8, w13), t1);
+    r256!(
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        0x27b70a85,
+        s256!(w0, w1, w9, w14),
+        t1
+    );
+    r256!(
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        0x2e1b2138,
+        s256!(w1, w2, w10, w15),
+        t1
+    );
+    r256!(
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        0x4d2c6dfc,
+        s256!(w2, w3, w11, w0),
+        t1
+    );
+    r256!(
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        0x53380d13,
+        s256!(w3, w4, w12, w1),
+        t1
+    );
+    r256!(
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        0x650a7354,
+        s256!(w4, w5, w13, w2),
+        t1
+    );
+    r256!(
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        0x766a0abb,
+        s256!(w5, w6, w14, w3),
+        t1
+    );
+    r256!(
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        0x81c2c92e,
+        s256!(w6, w7, w15, w4),
+        t1
+    );
+    r256!(
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        0x92722c85,
+        s256!(w7, w8, w0, w5),
+        t1
+    );
+    r256!(
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        0xa2bfe8a1,
+        s256!(w8, w9, w1, w6),
+        t1
+    );
+    r256!(
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        0xa81a664b,
+        s256!(w9, w10, w2, w7),
+        t1
+    );
+    r256!(
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        0xc24b8b70,
+        s256!(w10, w11, w3, w8),
+        t1
+    );
+    r256!(
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        0xc76c51a3,
+        s256!(w11, w12, w4, w9),
+        t1
+    );
+    r256!(
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        0xd192e819,
+        s256!(w12, w13, w5, w10),
+        t1
+    );
+    r256!(
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        0xd6990624,
+        s256!(w13, w14, w6, w11),
+        t1
+    );
+    r256!(
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        0xf40e3585,
+        s256!(w14, w15, w7, w12),
+        t1
+    );
+    r256!(
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        0x106aa070,
+        s256!(w15, w0, w8, w13),
+        t1
+    );
 
-    r256!(a, b0, c, d, e, f, g, h, 0x19a4c116, s256!(w0, w1, w9, w14), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x1e376c08, s256!(w1, w2, w10, w15), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x2748774c, s256!(w2, w3, w11, w0), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x34b0bcb5, s256!(w3, w4, w12, w1), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x391c0cb3, s256!(w4, w5, w13, w2), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x4ed8aa4a, s256!(w5, w6, w14, w3), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x5b9cca4f, s256!(w6, w7, w15, w4), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x682e6ff3, s256!(w7, w8, w0, w5), t1);
-    r256!(a, b0, c, d, e, f, g, h, 0x748f82ee, s256!(w8, w9, w1, w6), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x78a5636f, s256!(w9, w10, w2, w7), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x84c87814, s256!(w10, w11, w3, w8), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x8cc70208, s256!(w11, w12, w4, w9), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x90befffa, s256!(w12, w13, w5, w10), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0xa4506ceb, s256!(w13, w14, w6, w11), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0xbef9a3f7, s256!(w14, w15, w7, w12), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0xc67178f2, s256!(w15, w0, w8, w13), t1);
+    r256!(
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        0x19a4c116,
+        s256!(w0, w1, w9, w14),
+        t1
+    );
+    r256!(
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        0x1e376c08,
+        s256!(w1, w2, w10, w15),
+        t1
+    );
+    r256!(
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        0x2748774c,
+        s256!(w2, w3, w11, w0),
+        t1
+    );
+    r256!(
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        0x34b0bcb5,
+        s256!(w3, w4, w12, w1),
+        t1
+    );
+    r256!(
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        0x391c0cb3,
+        s256!(w4, w5, w13, w2),
+        t1
+    );
+    r256!(
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        0x4ed8aa4a,
+        s256!(w5, w6, w14, w3),
+        t1
+    );
+    r256!(
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        0x5b9cca4f,
+        s256!(w6, w7, w15, w4),
+        t1
+    );
+    r256!(
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        0x682e6ff3,
+        s256!(w7, w8, w0, w5),
+        t1
+    );
+    r256!(
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        0x748f82ee,
+        s256!(w8, w9, w1, w6),
+        t1
+    );
+    r256!(
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        0x78a5636f,
+        s256!(w9, w10, w2, w7),
+        t1
+    );
+    r256!(
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        f,
+        0x84c87814,
+        s256!(w10, w11, w3, w8),
+        t1
+    );
+    r256!(
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        e,
+        0x8cc70208,
+        s256!(w11, w12, w4, w9),
+        t1
+    );
+    r256!(
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        d,
+        0x90befffa,
+        s256!(w12, w13, w5, w10),
+        t1
+    );
+    r256!(
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        c,
+        0xa4506ceb,
+        s256!(w13, w14, w6, w11),
+        t1
+    );
+    r256!(
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        b0,
+        0xbef9a3f7,
+        s256!(w14, w15, w7, w12),
+        t1
+    );
+    r256!(
+        b0,
+        c,
+        d,
+        e,
+        f,
+        g,
+        h,
+        a,
+        0xc67178f2,
+        s256!(w15, w0, w8, w13),
+        t1
+    );
 
     state[0] = state[0].wrapping_add(a);
     state[1] = state[1].wrapping_add(b0);
@@ -147,8 +723,10 @@ fn compress256_scalar(state: &mut [u32; 8], b: &[u8; 64]) {
 unsafe fn compress256_blocks_shani(state: &mut [u32; 8], mut blocks: &[u8]) {
     use std::arch::x86_64::*;
     // Byte-swap mask for big-endian 32-bit words inside 128-bit XMM registers.
-    let shuf_mask =
-        _mm_set_epi64x(0x0c0d_0e0f_0809_0a0bu64 as i64, 0x0405_0607_0001_0203u64 as i64);
+    let shuf_mask = _mm_set_epi64x(
+        0x0c0d_0e0f_0809_0a0bu64 as i64,
+        0x0405_0607_0001_0203u64 as i64,
+    );
 
     // Load current state: state = [A, B, C, D, E, F, G, H]
     // abef = [A, B, E, F] in lanes [3, 2, 1, 0], cdgh = [C, D, G, H] in lanes [3, 2, 1, 0]
@@ -181,70 +759,166 @@ unsafe fn compress256_blocks_shani(state: &mut [u32; 8], mut blocks: &[u8]) {
         let mut m2 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(32) as *const __m128i), shuf_mask);
         let mut m3 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(48) as *const __m128i), shuf_mask);
 
-        rnd4!(m0, 0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32);
-        rnd4!(m1, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32);
+        rnd4!(
+            m0,
+            0x428a2f98u32,
+            0x71374491u32,
+            0xb5c0fbcfu32,
+            0xe9b5dba5u32
+        );
+        rnd4!(
+            m1,
+            0x3956c25bu32,
+            0x59f111f1u32,
+            0x923f82a4u32,
+            0xab1c5ed5u32
+        );
         m0 = _mm_sha256msg1_epu32(m0, m1);
-        rnd4!(m2, 0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32);
+        rnd4!(
+            m2,
+            0xd807aa98u32,
+            0x12835b01u32,
+            0x243185beu32,
+            0x550c7dc3u32
+        );
         m1 = _mm_sha256msg1_epu32(m1, m2);
-        rnd4!(m3, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32);
+        rnd4!(
+            m3,
+            0x72be5d74u32,
+            0x80deb1feu32,
+            0x9bdc06a7u32,
+            0xc19bf174u32
+        );
         m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
         m0 = _mm_sha256msg2_epu32(m0, m3);
         m2 = _mm_sha256msg1_epu32(m2, m3);
 
-        rnd4!(m0, 0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32);
+        rnd4!(
+            m0,
+            0xe49b69c1u32,
+            0xefbe4786u32,
+            0x0fc19dc6u32,
+            0x240ca1ccu32
+        );
         m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
         m1 = _mm_sha256msg2_epu32(m1, m0);
         m3 = _mm_sha256msg1_epu32(m3, m0);
 
-        rnd4!(m1, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32);
+        rnd4!(
+            m1,
+            0x2de92c6fu32,
+            0x4a7484aau32,
+            0x5cb0a9dcu32,
+            0x76f988dau32
+        );
         m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
         m2 = _mm_sha256msg2_epu32(m2, m1);
         m0 = _mm_sha256msg1_epu32(m0, m1);
 
-        rnd4!(m2, 0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32);
+        rnd4!(
+            m2,
+            0x983e5152u32,
+            0xa831c66du32,
+            0xb00327c8u32,
+            0xbf597fc7u32
+        );
         m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
         m3 = _mm_sha256msg2_epu32(m3, m2);
         m1 = _mm_sha256msg1_epu32(m1, m2);
 
-        rnd4!(m3, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32);
+        rnd4!(
+            m3,
+            0xc6e00bf3u32,
+            0xd5a79147u32,
+            0x06ca6351u32,
+            0x14292967u32
+        );
         m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
         m0 = _mm_sha256msg2_epu32(m0, m3);
         m2 = _mm_sha256msg1_epu32(m2, m3);
 
-        rnd4!(m0, 0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32);
+        rnd4!(
+            m0,
+            0x27b70a85u32,
+            0x2e1b2138u32,
+            0x4d2c6dfcu32,
+            0x53380d13u32
+        );
         m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
         m1 = _mm_sha256msg2_epu32(m1, m0);
         m3 = _mm_sha256msg1_epu32(m3, m0);
 
-        rnd4!(m1, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32);
+        rnd4!(
+            m1,
+            0x650a7354u32,
+            0x766a0abbu32,
+            0x81c2c92eu32,
+            0x92722c85u32
+        );
         m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
         m2 = _mm_sha256msg2_epu32(m2, m1);
         m0 = _mm_sha256msg1_epu32(m0, m1);
 
-        rnd4!(m2, 0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32);
+        rnd4!(
+            m2,
+            0xa2bfe8a1u32,
+            0xa81a664bu32,
+            0xc24b8b70u32,
+            0xc76c51a3u32
+        );
         m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
         m3 = _mm_sha256msg2_epu32(m3, m2);
         m1 = _mm_sha256msg1_epu32(m1, m2);
 
-        rnd4!(m3, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32);
+        rnd4!(
+            m3,
+            0xd192e819u32,
+            0xd6990624u32,
+            0xf40e3585u32,
+            0x106aa070u32
+        );
         m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
         m0 = _mm_sha256msg2_epu32(m0, m3);
         m2 = _mm_sha256msg1_epu32(m2, m3);
 
-        rnd4!(m0, 0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32);
+        rnd4!(
+            m0,
+            0x19a4c116u32,
+            0x1e376c08u32,
+            0x2748774cu32,
+            0x34b0bcb5u32
+        );
         m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
         m1 = _mm_sha256msg2_epu32(m1, m0);
         m3 = _mm_sha256msg1_epu32(m3, m0);
 
-        rnd4!(m1, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32);
+        rnd4!(
+            m1,
+            0x391c0cb3u32,
+            0x4ed8aa4au32,
+            0x5b9cca4fu32,
+            0x682e6ff3u32
+        );
         m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
         m2 = _mm_sha256msg2_epu32(m2, m1);
 
-        rnd4!(m2, 0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32);
+        rnd4!(
+            m2,
+            0x748f82eeu32,
+            0x78a5636fu32,
+            0x84c87814u32,
+            0x8cc70208u32
+        );
         m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
         m3 = _mm_sha256msg2_epu32(m3, m2);
 
-        rnd4!(m3, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32);
+        rnd4!(
+            m3,
+            0x90befffau32,
+            0xa4506cebu32,
+            0xbef9a3f7u32,
+            0xc67178f2u32
+        );
 
         abef = _mm_add_epi32(abef, abef_save);
         cdgh = _mm_add_epi32(cdgh, cdgh_save);
@@ -613,7 +1287,9 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex_encode_32(&hash256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex_encode_32(&hash256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }

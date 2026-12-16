@@ -80,7 +80,14 @@ fn main() {
     );
 
     // 1. Domain turn + cross-script Katakana <-> English memory match
-    let _ = engine.session_turn(&tok, "demo", "本番環境はどのリージョンですか？", 256, 0.55, 16);
+    let _ = engine.session_turn(
+        &tok,
+        "demo",
+        "本番環境はどのリージョンですか？",
+        256,
+        0.55,
+        16,
+    );
     let t2 = engine.session_turn(
         &tok,
         "demo",

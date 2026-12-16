@@ -1001,15 +1001,7 @@ fn collect_ranked_hits_across_mounts<T: Tokenizer>(
             let toks = eng.hit_tokens(&h);
             let stmt = tokenizer.decode(&toks);
             let (title, span, tier) = eng.hit_provenance(&h);
-            all_out.push((
-                shard_label.to_string(),
-                h,
-                toks,
-                stmt,
-                title,
-                span,
-                tier,
-            ));
+            all_out.push((shard_label.to_string(), h, toks, stmt, title, span, tier));
         }
     };
 
@@ -1241,7 +1233,11 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
         // Parse `<qualified> is located at <file>:<line> (<sig>)`
         if let Some((qual_raw, rhs_raw)) = stmt.split_once(" is located at ") {
             let qual = qual_raw.trim().to_string();
-            let loc_part = rhs_raw.split_once(" (").map(|(l, _)| l).unwrap_or(rhs_raw).trim();
+            let loc_part = rhs_raw
+                .split_once(" (")
+                .map(|(l, _)| l)
+                .unwrap_or(rhs_raw)
+                .trim();
             if let Some((fp, lp)) = loc_part.rsplit_once(':') {
                 if let Ok(line_no) = lp.parse::<usize>() {
                     let name = qual.rsplit("::").next().unwrap_or(&qual).to_string();
@@ -1553,10 +1549,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                     ("byte_start", JsonVal::UInt(span.0 as u64)),
                     ("byte_end", JsonVal::UInt(span.1 as u64)),
                     ("trust_tier", JsonVal::UInt(*biba_tier as u64)),
-                    (
-                        "score",
-                        JsonVal::Num((hit.score * 1000.0).round() / 1000.0),
-                    ),
+                    ("score", JsonVal::Num((hit.score * 1000.0).round() / 1000.0)),
                     ("statement", JsonVal::Str(stmt.clone())),
                 ]));
             }
@@ -1656,7 +1649,10 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
             let elapsed_us = (t0.elapsed().as_secs_f64() * 1_000_000.0 * 100.0).round() / 100.0;
             Ok(obj(vec![
                 ("modality", JsonVal::Str(modality_label(modality))),
-                ("passthrough", JsonVal::Bool(stig.passthrough && ranked.is_empty())),
+                (
+                    "passthrough",
+                    JsonVal::Bool(stig.passthrough && ranked.is_empty()),
+                ),
                 (
                     "concept_pivots_bridged",
                     JsonVal::Arr(concept_pivots.into_iter().map(JsonVal::Str).collect()),
@@ -1710,9 +1706,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
 
         "babelea_what_if" | "babelea/what_if" => {
             if !effective_toggles.unsat_gate {
-                return Err(
-                    "Sigma feature 'unsat_gate' is disabled by feature toggles".to_string(),
-                );
+                return Err("Sigma feature 'unsat_gate' is disabled by feature toggles".to_string());
             }
             let budget = match args.get("budget_tokens") {
                 None | Some(JsonVal::Null) => 280usize,
@@ -1741,7 +1735,8 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                 .filter(|s| !s.is_empty())
             {
                 let change = HypotheticalChange::mutate_spec_statement(999_001, spec_stmt);
-                if matches!(&change, HypotheticalChange::MutateSpecValue { explicit_atoms, .. } if explicit_atoms.is_empty()) {
+                if matches!(&change, HypotheticalChange::MutateSpecValue { explicit_atoms, .. } if explicit_atoms.is_empty())
+                {
                     return Err("spec_mutation contains no supported constraint".into());
                 }
                 change
@@ -1879,7 +1874,10 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
 
             Ok(obj(vec![
                 ("indexed_symbols", JsonVal::UInt(ws.symbol_count() as u64)),
-                ("unsat_detected", JsonVal::Bool(!report.violated_mucs.is_empty())),
+                (
+                    "unsat_detected",
+                    JsonVal::Bool(!report.violated_mucs.is_empty()),
+                ),
                 (
                     "signature_breaking_change",
                     JsonVal::Bool(report.signature_breaking_change),
@@ -1892,7 +1890,10 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                     "packed_impact_summary",
                     JsonVal::Str(report.packed_impact_summary),
                 ),
-                ("summary_tokens", JsonVal::UInt(report.summary_tokens as u64)),
+                (
+                    "summary_tokens",
+                    JsonVal::UInt(report.summary_tokens as u64),
+                ),
                 ("elapsed_us", JsonVal::UInt(report.elapsed_micros)),
             ]))
         }
@@ -1997,7 +1998,10 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                 ),
                 ("preserved_count", JsonVal::UInt(rep.preserved_count as u64)),
                 ("replaced_count", JsonVal::UInt(rep.replaced_count as u64)),
-                ("prefixed_l0_count", JsonVal::UInt(rep.prefixed_l0_count as u64)),
+                (
+                    "prefixed_l0_count",
+                    JsonVal::UInt(rep.prefixed_l0_count as u64),
+                ),
                 ("pruned_count", JsonVal::UInt(rep.pruned_count as u64)),
                 ("repaired_text", JsonVal::Str(rep.repaired_text)),
                 ("clauses", JsonVal::Arr(clauses_json)),
@@ -2134,7 +2138,10 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                 ("added_facts", JsonVal::Arr(added_json)),
                 ("retracted_facts", JsonVal::Arr(retracted_json)),
                 ("value_and_temporal_shifts", JsonVal::Arr(shifts_json)),
-                ("contradiction_candidates", JsonVal::Arr(contradictions_json)),
+                (
+                    "contradiction_candidates",
+                    JsonVal::Arr(contradictions_json),
+                ),
             ]))
         }
 
@@ -2150,8 +2157,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
             }
             let tree = request_tree(engine, args, bind_engine_spans)?;
 
-            let day64 =
-                parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
+            let day64 = parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
             let as_of_day = i32::try_from(day64)
                 .map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
             let min_trust_tier =
@@ -2171,9 +2177,9 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
             };
             let manifest_gen = match args.get("manifest_gen") {
                 None | Some(JsonVal::Null) => engine.manifest_generation(),
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| "invalid 'manifest_gen': expected unsigned integer".to_string())?,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    "invalid 'manifest_gen': expected unsigned integer".to_string()
+                })?,
             };
             if bind_engine_spans && manifest_gen != engine.manifest_generation() {
                 return Err("manifest generation mismatch".into());
@@ -2212,7 +2218,9 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                     let byte_start = item
                         .get("byte_start")
                         .and_then(JsonVal::as_usize)
-                        .ok_or_else(|| "each span entry requires integer 'byte_start'".to_string())?;
+                        .ok_or_else(|| {
+                            "each span entry requires integer 'byte_start'".to_string()
+                        })?;
                     let byte_len = item
                         .get("byte_len")
                         .and_then(JsonVal::as_usize)
@@ -2222,8 +2230,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                             "span for fact_id {fact_id} has zero 'byte_len'; empty spans are forbidden"
                         ));
                     }
-                    let trust_tier =
-                        parse_trust_tier_field(item, "trust_tier", default_span_tier)?;
+                    let trust_tier = parse_trust_tier_field(item, "trust_tier", default_span_tier)?;
                     if bind_engine_spans {
                         if !engine.is_fact_alive(fact_id) {
                             return Err(format!(
@@ -2232,9 +2239,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                         }
                         let (eng_s, eng_e) =
                             lookup_engine_fact_span(engine, fact_id).ok_or_else(|| {
-                                format!(
-                                    "fact_id {fact_id} has no verbatim .bsrc provenance span"
-                                )
+                                format!("fact_id {fact_id} has no verbatim .bsrc provenance span")
                             })?;
                         if eng_s != byte_start || (eng_e - eng_s) != byte_len {
                             return Err(format!(
@@ -2283,9 +2288,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                 }
                 BproofCertificate::issue_from_engine(engine, &tree, params, &fact_tiers)
                     .map_err(|e| e.to_string())?
-            } else if let Some(q_val) =
-                args.get("query").filter(|v| !matches!(v, JsonVal::Null))
-            {
+            } else if let Some(q_val) = args.get("query").filter(|v| !matches!(v, JsonVal::Null)) {
                 let query = q_val
                     .as_str()
                     .ok_or_else(|| "field 'query' must be a string".to_string())?;
@@ -2376,11 +2379,20 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                     "bsrc_merkle_root_hex",
                     JsonVal::Str(hex_encode_32(&cert.header.bsrc_merkle_root)),
                 ),
-                ("bsrc_num_pages", JsonVal::UInt(cert.header.bsrc_num_pages as u64)),
+                (
+                    "bsrc_num_pages",
+                    JsonVal::UInt(cert.header.bsrc_num_pages as u64),
+                ),
                 ("manifest_gen", JsonVal::UInt(cert.header.manifest_gen)),
                 ("as_of_day", JsonVal::Num(cert.header.as_of_day as f64)),
-                ("min_trust_tier", JsonVal::UInt(cert.header.min_trust_tier as u64)),
-                ("unsat_checked", JsonVal::Bool(cert.header.unsat_checked != 0)),
+                (
+                    "min_trust_tier",
+                    JsonVal::UInt(cert.header.min_trust_tier as u64),
+                ),
+                (
+                    "unsat_checked",
+                    JsonVal::Bool(cert.header.unsat_checked != 0),
+                ),
                 ("num_spans", JsonVal::UInt(cert.header.num_spans as u64)),
             ]))
         }
@@ -2436,9 +2448,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                     hex_decode_32(s)
                         .map_err(|e| format!("invalid 'expected_commitment_hex': {e}"))?,
                 ),
-                Some(_) => {
-                    return Err("'expected_commitment_hex' must be a hex string".to_string())
-                }
+                Some(_) => return Err("'expected_commitment_hex' must be a hex string".to_string()),
             };
 
             let expected_manifest_gen = match args.get("expected_manifest_gen") {
@@ -2457,8 +2467,7 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
             };
             let required_min_trust_tier =
                 parse_trust_tier_field(args, "required_min_trust_tier", 0)?;
-            let require_unsat_checked =
-                parse_bool_field(args, "require_unsat_checked", false)?;
+            let require_unsat_checked = parse_bool_field(args, "require_unsat_checked", false)?;
             let max_conformal_alpha_q8 = match args.get("max_conformal_alpha_q8") {
                 None | Some(JsonVal::Null) => None,
                 Some(_) => Some(parse_u8_field(args, "max_conformal_alpha_q8", 255)?),
@@ -2554,10 +2563,16 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                         None => JsonVal::Null,
                     },
                 ),
-                ("verified_spans", JsonVal::UInt(report.verified_spans as u64)),
+                (
+                    "verified_spans",
+                    JsonVal::UInt(report.verified_spans as u64),
+                ),
                 ("elapsed_ns", JsonVal::UInt(report.elapsed_ns)),
                 ("elapsed_us", JsonVal::Num(elapsed_us)),
-                ("within_100us_sla", JsonVal::Bool(report.elapsed_us() < 100.0)),
+                (
+                    "within_100us_sla",
+                    JsonVal::Bool(report.elapsed_us() < 100.0),
+                ),
                 ("manifest_gen", JsonVal::UInt(cert.header.manifest_gen)),
                 ("as_of_day", JsonVal::Num(cert.header.as_of_day as f64)),
                 (

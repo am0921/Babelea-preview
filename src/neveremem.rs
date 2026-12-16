@@ -505,9 +505,14 @@ pub fn inject_within_budget_with_tokenizer<T: Tokenizer>(
     today_iso: Option<&str>,
     audience_filter: Option<&str>,
 ) -> InjectionPack {
-    inject_within_budget_impl(entries, query, budget_tokens, today_iso, audience_filter, |s| {
-        tokenizer.encode_text(s).len().max(1)
-    })
+    inject_within_budget_impl(
+        entries,
+        query,
+        budget_tokens,
+        today_iso,
+        audience_filter,
+        |s| tokenizer.encode_text(s).len().max(1),
+    )
 }
 
 pub fn inject_within_budget(
@@ -601,10 +606,11 @@ fn inject_within_budget_impl<F: Fn(&str) -> usize>(
     let mut core_fused = String::new();
     for s in &core_sentences {
         if !core_fused.is_empty() {
-            let prev_cjk = core_fused
-                .chars()
-                .last()
-                .is_some_and(|c| matches!(c, '。' | '！' | '？') || ('\u{3040}'..='\u{30ff}').contains(&c) || is_kanji(c));
+            let prev_cjk = core_fused.chars().last().is_some_and(|c| {
+                matches!(c, '。' | '！' | '？')
+                    || ('\u{3040}'..='\u{30ff}').contains(&c)
+                    || is_kanji(c)
+            });
             if !prev_cjk {
                 core_fused.push(' ');
             }
@@ -1569,8 +1575,23 @@ fn is_sentence_period_abbreviation(cur_with_dot: &str) -> bool {
     }
     matches!(
         token.to_ascii_lowercase().as_str(),
-        "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "vs" | "etc" | "eg" | "ie"
-            | "fig" | "no" | "vol" | "inc" | "ltd" | "co"
+        "mr" | "mrs"
+            | "ms"
+            | "dr"
+            | "prof"
+            | "sr"
+            | "jr"
+            | "st"
+            | "vs"
+            | "etc"
+            | "eg"
+            | "ie"
+            | "fig"
+            | "no"
+            | "vol"
+            | "inc"
+            | "ltd"
+            | "co"
     )
 }
 
@@ -1970,8 +1991,7 @@ fn extract_ingest_keywords(s: &str) -> Vec<String> {
                 i += 1;
             }
             let w: String = chars[st..i].iter().collect();
-            if !matches!(w.as_str(), "私" | "相手" | "今日" | "昨日" | "明日")
-                && !kws.contains(&w)
+            if !matches!(w.as_str(), "私" | "相手" | "今日" | "昨日" | "明日") && !kws.contains(&w)
             {
                 kws.push(w);
             }
@@ -2024,7 +2044,13 @@ fn extract_statement_topic_head(s: &str) -> String {
     }
     let low = clean.to_ascii_lowercase();
     for sep in [
-        " is ", " was ", " uses ", " used ", " runs ", " ran ", " migrated ",
+        " is ",
+        " was ",
+        " uses ",
+        " used ",
+        " runs ",
+        " ran ",
+        " migrated ",
     ] {
         if let Some(idx) = low.find(sep) {
             let before = low[..idx].trim();
@@ -2075,11 +2101,7 @@ fn is_superseding_conflict(old_body: &str, new_body: &str) -> bool {
     false
 }
 
-fn shares_strong_keyword_bridge(
-    new_kws: &[String],
-    old_kws: &[String],
-    old_body: &str,
-) -> bool {
+fn shares_strong_keyword_bridge(new_kws: &[String], old_kws: &[String], old_body: &str) -> bool {
     let mut hits = 0usize;
     for kw in new_kws {
         if old_kws.contains(kw) || old_body.contains(kw.as_str()) {
@@ -2177,7 +2199,10 @@ mod tests {
         );
         assert!(inj.used_tokens <= 64);
         assert!(!inj.core_fused.is_empty());
-        assert!(inj.items.first().is_some_and(|s| s.contains("東京リージョン")));
+        assert!(inj
+            .items
+            .first()
+            .is_some_and(|s| s.contains("東京リージョン")));
         assert!(tmp.join("INDEX.md").is_file());
         assert!(tmp.join("index.json").is_file());
 
@@ -2199,10 +2224,8 @@ mod tests {
 
     #[test]
     fn mem_decay_leaves_unrelated_markdown_untouched_outside_and_inside_entries() {
-        let base = std::env::temp_dir().join(format!(
-            "babelea_issue1_neveremem_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("babelea_issue1_neveremem_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         // 1. Exact Issue #1 case: directory without `entries/` containing a normal Markdown note
@@ -2257,8 +2280,10 @@ related: []
             "unrecognized Markdown note inside entries/ must remain byte-for-byte untouched"
         );
         let decayed_valid = fs::read_to_string(&valid_path).unwrap();
-        assert!(decayed_valid.contains("depth: settled
-"));
+        assert!(decayed_valid.contains(
+            "depth: settled
+"
+        ));
         assert!(
             decayed_valid.contains("# Garden plan
 
@@ -2325,11 +2350,10 @@ related: []
     }
 
     #[test]
-    fn issue3_empty_entries_dir_preserves_foreign_indexes_while_genuine_store_refreshes_last_archived_entry() {
-        let base = std::env::temp_dir().join(format!(
-            "babelea_issue3_neveremem_{}",
-            std::process::id()
-        ));
+    fn issue3_empty_entries_dir_preserves_foreign_indexes_while_genuine_store_refreshes_last_archived_entry(
+    ) {
+        let base =
+            std::env::temp_dir().join(format!("babelea_issue3_neveremem_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
         // 1. Disposable directory with empty `entries/` + unrelated `INDEX.md` and `index.json`
@@ -2344,8 +2368,14 @@ related: []
         assert_eq!((upd, arch), (0, 0));
         let active = refresh_repository_index_after_decay(&sample, upd, arch).unwrap();
         assert_eq!(active, 0);
-        assert_eq!(fs::read_to_string(sample.join("INDEX.md")).unwrap(), orig_md);
-        assert_eq!(fs::read_to_string(sample.join("index.json")).unwrap(), orig_json);
+        assert_eq!(
+            fs::read_to_string(sample.join("INDEX.md")).unwrap(),
+            orig_md
+        );
+        assert_eq!(
+            fs::read_to_string(sample.join("index.json")).unwrap(),
+            orig_json
+        );
         // Even direct build_repository_index must refuse to clobber foreign index files
         assert!(build_repository_index(&sample).is_err());
 
@@ -2354,7 +2384,10 @@ related: []
         fs::create_dir_all(sample_ci.join("entries")).unwrap();
         fs::write(sample_ci.join("index.md"), "# Lowercase guide\n").unwrap();
         let (u_ci, a_ci) = apply_deterministic_decay(&sample_ci, "2026-02-01").unwrap();
-        assert_eq!(refresh_repository_index_after_decay(&sample_ci, u_ci, a_ci).unwrap(), 0);
+        assert_eq!(
+            refresh_repository_index_after_decay(&sample_ci, u_ci, a_ci).unwrap(),
+            0
+        );
         assert_eq!(
             fs::read_to_string(sample_ci.join("index.md")).unwrap(),
             "# Lowercase guide\n"
@@ -2374,16 +2407,26 @@ related: []
         )
         .unwrap();
         assert_eq!(rep.created_ids.len(), 1);
-        assert!(fs::read_to_string(genuine.join("INDEX.md")).unwrap().contains(&rep.created_ids[0]));
-        assert!(fs::read_to_string(genuine.join("index.json")).unwrap().contains(&rep.created_ids[0]));
+        assert!(fs::read_to_string(genuine.join("INDEX.md"))
+            .unwrap()
+            .contains(&rep.created_ids[0]));
+        assert!(fs::read_to_string(genuine.join("index.json"))
+            .unwrap()
+            .contains(&rep.created_ids[0]));
 
         // 45 days later, the sole salience=1 episode decays to 0 and is archived
         let (g_upd, g_arch) = apply_deterministic_decay(&genuine, "2026-02-15").unwrap();
         assert_eq!((g_upd, g_arch), (0, 1));
         let g_active = refresh_repository_index_after_decay(&genuine, g_upd, g_arch).unwrap();
         assert_eq!(g_active, 0);
-        assert_eq!(fs::read_to_string(genuine.join("INDEX.md")).unwrap(), "# INDEX\n\n");
-        assert_eq!(fs::read_to_string(genuine.join("index.json")).unwrap(), "[\n\n]\n");
+        assert_eq!(
+            fs::read_to_string(genuine.join("INDEX.md")).unwrap(),
+            "# INDEX\n\n"
+        );
+        assert_eq!(
+            fs::read_to_string(genuine.join("index.json")).unwrap(),
+            "[\n\n]\n"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2396,7 +2439,9 @@ related: []
         assert_eq!(entry.id, "bom-01");
         assert!(entry.body.contains("First paragraph."));
         assert!(entry.body.contains("Second paragraph after hr."));
-        assert!(extract_raw_markdown_body(raw).unwrap().contains("First paragraph."));
+        assert!(extract_raw_markdown_body(raw)
+            .unwrap()
+            .contains("First paragraph."));
 
         let empty_fm = "---\n---\nBody before hr\n---\nBody after hr\n";
         let (fm, body) = split_frontmatter(empty_fm).unwrap();
@@ -2407,11 +2452,18 @@ related: []
 
     #[test]
     fn issue80_japanese_subject_and_nested_subject_do_not_collide() {
-        assert_eq!(sanitize_rel_path("日本語プロジェクト"), "日本語プロジェクト");
-        assert_ne!(sanitize_rel_path("プロジェクトA"), sanitize_rel_path("プロジェクトB"));
+        assert_eq!(
+            sanitize_rel_path("日本語プロジェクト"),
+            "日本語プロジェクト"
+        );
+        assert_ne!(
+            sanitize_rel_path("プロジェクトA"),
+            sanitize_rel_path("プロジェクトB")
+        );
         assert_eq!(sanitize_rel_path("仕事/設計"), "仕事/設計");
 
-        let base = std::env::temp_dir().join(format!("babelea_issue80_subj_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("babelea_issue80_subj_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let entries_dir = base.join("entries");
         fs::create_dir_all(&entries_dir).unwrap();
@@ -2440,14 +2492,16 @@ related: []
 
     #[test]
     fn issue80_ingest_normalizes_entries_dir_and_filters_english_stopwords() {
-        let kws = extract_ingest_keywords("The deployment for the Redis cluster and PostgreSQL replica");
+        let kws =
+            extract_ingest_keywords("The deployment for the Redis cluster and PostgreSQL replica");
         assert!(!kws.iter().any(|k| k.eq_ignore_ascii_case("the")));
         assert!(!kws.iter().any(|k| k.eq_ignore_ascii_case("for")));
         assert!(!kws.iter().any(|k| k.eq_ignore_ascii_case("and")));
         assert!(kws.iter().any(|k| k == "Redis"));
         assert!(kws.iter().any(|k| k == "PostgreSQL"));
 
-        let base = std::env::temp_dir().join(format!("babelea_issue80_ingest_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("babelea_issue80_ingest_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let entries_dir = base.join("entries");
         fs::create_dir_all(&entries_dir).unwrap();
@@ -2459,15 +2513,21 @@ related: []
         )
         .unwrap();
         assert_eq!(rep.created_ids.len(), 1);
-        assert!(!entries_dir.join("entries").exists(), "must not create nested entries/entries");
-        assert!(entries_dir.join(format!("{}.md", rep.created_ids[0])).is_file());
+        assert!(
+            !entries_dir.join("entries").exists(),
+            "must not create nested entries/entries"
+        );
+        assert!(entries_dir
+            .join(format!("{}.md", rep.created_ids[0]))
+            .is_file());
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn issue80_decay_preserves_fractional_days_and_atomic_archive() {
-        let base = std::env::temp_dir().join(format!("babelea_issue80_decay_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("babelea_issue80_decay_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let entries_dir = base.join("entries");
         fs::create_dir_all(&entries_dir).unwrap();

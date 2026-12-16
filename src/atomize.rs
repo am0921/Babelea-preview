@@ -134,7 +134,10 @@ pub(crate) fn is_non_terminal_period(bytes: &[u8], dot_b: usize) -> bool {
     }
 
     // 4. `e.g.` and `i.e.` (both first and second dot).
-    if clean_boundary && word.len() == 1 && (word[0].eq_ignore_ascii_case(&b'e') || word[0].eq_ignore_ascii_case(&b'i')) {
+    if clean_boundary
+        && word.len() == 1
+        && (word[0].eq_ignore_ascii_case(&b'e') || word[0].eq_ignore_ascii_case(&b'i'))
+    {
         let expected_second = if word[0].eq_ignore_ascii_case(&b'e') {
             b'g'
         } else {
@@ -150,8 +153,7 @@ pub(crate) fn is_non_terminal_period(bytes: &[u8], dot_b: usize) -> bool {
     }
     if dot_b >= 3 {
         let tri = &bytes[dot_b - 3..dot_b];
-        let tri_boundary =
-            dot_b == 3 || !bytes[dot_b - 4].is_ascii_alphanumeric();
+        let tri_boundary = dot_b == 3 || !bytes[dot_b - 4].is_ascii_alphanumeric();
         if tri_boundary
             && (tri.eq_ignore_ascii_case(b"e.g") || tri.eq_ignore_ascii_case(b"i.e"))
             && next.is_some_and(|n| n != b'\n')
@@ -170,7 +172,9 @@ pub(crate) fn is_non_terminal_period(bytes: &[u8], dot_b: usize) -> bool {
         if word.eq_ignore_ascii_case(b"al") && tok_s >= 3 {
             let before = &bytes[tok_s - 3..tok_s];
             let et_boundary = tok_s == 3 || !bytes[tok_s - 4].is_ascii_alphanumeric();
-            if et_boundary && (before.eq_ignore_ascii_case(b"et ") || before.eq_ignore_ascii_case(b"et\t")) {
+            if et_boundary
+                && (before.eq_ignore_ascii_case(b"et ") || before.eq_ignore_ascii_case(b"et\t"))
+            {
                 return true;
             }
         }

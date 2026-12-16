@@ -160,15 +160,13 @@ fn match_absolute_at(text: &str, pos: usize) -> Option<(Day, usize)> {
                             if starts_with_at(text, p2, sep) {
                                 if let Some((day, p3)) = parse_uint(text, p2 + 1) {
                                     // Do not tear ISO-8601 timestamps like `2026-12-09T10:30:00Z`.
-                                    let is_iso_timestamp = matches!(
-                                        bytes.get(p3),
-                                        Some(b'T' | b't')
-                                    ) && bytes
-                                        .get(p3 + 1)
-                                        .is_some_and(|b| b.is_ascii_digit());
-                                    let trailing_digit = bytes
-                                        .get(p3)
-                                        .is_some_and(|b| b.is_ascii_digit());
+                                    let is_iso_timestamp =
+                                        matches!(bytes.get(p3), Some(b'T' | b't'))
+                                            && bytes
+                                                .get(p3 + 1)
+                                                .is_some_and(|b| b.is_ascii_digit());
+                                    let trailing_digit =
+                                        bytes.get(p3).is_some_and(|b| b.is_ascii_digit());
                                     if !is_iso_timestamp && !trailing_digit {
                                         if let Some(d) = valid_ymd_i64(year, month, day) {
                                             return Some((d, p3));
@@ -370,7 +368,11 @@ pub fn find_dates(text: &str, base: Day) -> Vec<DateMatch> {
             continue;
         }
         // Advance one full char (Japanese text is multi-byte).
-        pos += text[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        pos += text[pos..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(1);
     }
     out
 }
@@ -442,7 +444,10 @@ mod tests {
         assert_eq!(resolve_date("2026-13-01", 0), None);
         assert_eq!(resolve_date("2026-02-30", 0), None);
         assert_eq!(resolve_date("2023-02-29", 0), None);
-        assert_eq!(resolve_date("2024-02-29", 0), Some(days_from_civil(2024, 2, 29)));
+        assert_eq!(
+            resolve_date("2024-02-29", 0),
+            Some(days_from_civil(2024, 2, 29))
+        );
     }
 
     #[test]
