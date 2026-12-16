@@ -1,0 +1,687 @@
+//! Retrieve before truncation, then pack dependency-complete, costed bundles.
+use super::cold_start::named_anchors;
+use super::ir::{inline_condition, DependencyKind, OccurrenceRole, UNRESOLVED_REF};
+use super::ledger::{EvidenceEvent, EvidenceLedger, Outcome, ResearchFeatures10};
+use super::math_rel::{extract_relations, number_len, operator, subscripts, symbol, MathRelation};
+use super::ResearchIndex;
+use crate::text_norm::content_stems;
+use crate::tokenizer::Tokenizer;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::str::FromStr;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResearchMode {
+    Proof,
+    #[default]
+    Explore,
+    Counterexample,
+    MlExperiment,
+}
+impl FromStr for ResearchMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "proof" => Ok(Self::Proof),
+            "explore" => Ok(Self::Explore),
+            "counterexample" => Ok(Self::Counterexample),
+            "ml" => Ok(Self::MlExperiment),
+            _ => Err(format!("unknown research mode {s}")),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub struct QueryOptions {
+    pub mode: ResearchMode,
+    pub budget_tokens: usize,
+    pub top_k: usize,
+}
+impl Default for QueryOptions {
+    fn default() -> Self {
+        Self {
+            mode: ResearchMode::Explore,
+            budget_tokens: 512,
+            top_k: 32,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub occ_id: u64,
+    pub score: f64,
+    pub family_rank: usize,
+}
+
+/// Split math punctuation before stemming so compact expressions retain
+/// single-letter identifiers. Index a subscripted symbol both whole and
+/// by its base. Numeric values remain available in typed relations only.
+pub(super) fn terms(s: &str) -> BTreeSet<String> {
+    let normalized = subscripts(s);
+    let mut rest = normalized.as_ref();
+    let mut words = BTreeSet::new();
+    let mut prose = String::with_capacity(rest.len());
+    // An English stop word can be a variable on either side of an operator.
+    // Keep these symbols out of ordinary prose postings ("a", "I", ...).
+    let mut after_operator = false;
+    let mut variable = None;
+    while let Some(c) = rest.chars().next() {
+        if c.is_whitespace() {
+            prose.push(' ');
+            rest = rest.trim_start();
+            continue;
+        }
+        if c.is_ascii_digit() || c == '.' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        {
+            let n = number_len(rest);
+            if !rest[n..].starts_with(char::is_alphabetic) {
+                rest = &rest[n..];
+                prose.push(' ');
+                after_operator = false;
+                variable = None;
+                continue;
+            }
+        }
+        if c.is_alphanumeric() {
+            let tail = rest.trim_start_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
+            let token = &rest[..rest.len() - tail.len()];
+            variable = (token.len() == 1 && c.is_ascii_alphabetic()).then_some(token);
+            if variable.is_some() && (after_operator || normalized.trim() == token) {
+                words.insert(token.to_ascii_lowercase());
+            }
+            after_operator = false;
+            if token.contains('_') && token.contains(char::is_alphabetic) {
+                let parts: Vec<_> = token.split('_').map(symbol).collect();
+                words.insert(parts.join("_").to_lowercase());
+                prose.push_str(&parts.join(" "));
+            } else {
+                prose.push_str(token);
+            }
+            rest = tail;
+        } else {
+            let n = if c == '\\' {
+                1 + rest[1..]
+                    .bytes()
+                    .take_while(u8::is_ascii_alphabetic)
+                    .count()
+            } else {
+                c.len_utf8()
+            };
+            let op = &rest[..n];
+            after_operator =
+                operator(op).is_some() || matches!(op, "+" | "-" | "*" | "/" | "^" | "$");
+            if let Some(name) = variable.take().filter(|_| after_operator) {
+                words.insert(name.to_ascii_lowercase());
+            }
+            // Preserve contractions, hyphenated compounds and combining kana.
+            prose.push(match c {
+                '-' | '\'' | '’' | '\u{3099}' | '\u{309a}' => c,
+                _ => ' ',
+            });
+            rest = &rest[if after_operator { n } else { c.len_utf8() }..];
+        }
+    }
+    words.extend(
+        content_stems(&prose)
+            .into_iter()
+            .filter(|w| w.contains(char::is_alphabetic))
+            .map(|w| symbol(&w).to_lowercase()),
+    );
+    words
+}
+
+fn warning(s: &str) -> bool {
+    let low = s.to_lowercase();
+    [
+        "counterexample",
+        "counter-example",
+        "refut",
+        "falsif",
+        "contradict",
+        "environment failure",
+        "environmental failure",
+        "env_fail",
+        "failed",
+        "failure",
+        "overflow",
+        "underflow",
+        "crash",
+        "out of memory",
+        "diverg",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
+}
+fn negative(o: Outcome) -> bool {
+    matches!(
+        o,
+        Outcome::CounterexampleFound | Outcome::EnvFailureRetryable
+    )
+}
+
+fn event_text(e: &EvidenceEvent) -> String {
+    let mut text = format!("{:?}", e.outcome);
+    if e.revision.occ_ids.len() > 1 {
+        text.push_str(&format!(" joint_occ={:?}", e.revision.occ_ids));
+    }
+    for (key, value) in [
+        ("scope", &e.revision.scope),
+        ("artifact", &e.witness.artifact),
+        ("verifier", &e.witness.verifier),
+        ("note", &e.witness.note),
+    ] {
+        if !value.is_empty() {
+            text.push_str(&format!(" {key}={value:?}"))
+        }
+    }
+    text
+}
+
+#[derive(Default)]
+struct Matches {
+    words: BTreeSet<String>,
+    math: BTreeSet<MathRelation>,
+}
+
+impl Matches {
+    fn requested(query: &str) -> Self {
+        let numeric = |s: &str| {
+            let s = s.trim_start_matches(['-', '+']);
+            !s.is_empty() && number_len(s) == s.len()
+        };
+        Self {
+            words: terms(query),
+            // A purely numeric comparison does not identify a subject.
+            math: extract_relations(query)
+                .into_iter()
+                .filter(|r| !numeric(&r.lhs) || !numeric(&r.rhs))
+                .collect(),
+        }
+    }
+}
+
+impl ResearchIndex {
+    /// A positive record applies only to its own revision. Other scopes
+    /// remain visible as evidence, never as unconditional authorization.
+    fn premise(&self, id: u64, ledger: &EvidenceLedger, query: &str) -> bool {
+        if self.lookup(id).unwrap().1.uncertainty_flags != 0 {
+            return false;
+        }
+        let current = || ledger.current(id).filter(|e| e.revision.occ_ids == [id]);
+        let mut blocked = HashSet::new();
+        let mut checked = HashSet::new();
+        for event in current() {
+            let scope = event.revision.scope.as_str();
+            match event.outcome {
+                Outcome::FormallyChecked => {
+                    checked.insert(scope);
+                }
+                Outcome::CounterexampleFound => {
+                    blocked.insert(scope);
+                }
+                _ => {}
+            }
+        }
+        // Never use a general claim to bypass a scoped counterexample.
+        if blocked.contains("") {
+            return false;
+        }
+        checked.into_iter().any(|scope| {
+            if scope.is_empty() {
+                return blocked.is_empty();
+            }
+            if blocked.contains(scope) {
+                return false;
+            }
+            let matches_scope = |text: &str| {
+                text == scope
+                    || text.match_indices(scope).any(|(i, _)| {
+                        let left = &text[..i];
+                        let right = &text[i + scope.len()..];
+                        (left.is_empty() || left.ends_with(char::is_whitespace))
+                            && (right.is_empty() || right.starts_with(char::is_whitespace))
+                    })
+            };
+            matches_scope(query)
+                || self.dependencies(id).iter().any(|d| {
+                    d.kind == DependencyKind::Requires
+                        && matches_scope(self.text(d.to_occ).trim_end_matches('.'))
+                })
+        })
+    }
+
+    /// Expand hits on prerequisites to the claims that consume them.
+    fn dependents(&self, seed: u64) -> BTreeSet<u64> {
+        let mut ids = BTreeSet::new();
+        let mut pending = vec![seed];
+        while let Some(id) = pending.pop() {
+            if !ids.insert(id) {
+                continue;
+            }
+            let o = self.lookup(id).unwrap().1;
+            if matches!(
+                o.role,
+                OccurrenceRole::StandingAssumption
+                    | OccurrenceRole::Definition
+                    | OccurrenceRole::CaseClause
+                    | OccurrenceRole::TableCell
+            ) {
+                pending.extend(self.reverse.get(&id).into_iter().flatten().copied())
+            }
+        }
+        ids
+    }
+
+    pub fn rank(
+        &self,
+        query: &str,
+        ledger: &EvidenceLedger,
+        options: QueryOptions,
+    ) -> Vec<Candidate> {
+        self.rank_matches(query, &Matches::requested(query), ledger, options)
+    }
+
+    fn rank_matches(
+        &self,
+        query: &str,
+        requested: &Matches,
+        ledger: &EvidenceLedger,
+        options: QueryOptions,
+    ) -> Vec<Candidate> {
+        if options.top_k == 0 {
+            return Vec::new();
+        }
+        let mut matches: HashMap<u64, Matches> = HashMap::new();
+        let mut operands = BTreeSet::new();
+        for r in &requested.math {
+            operands.extend(terms(&r.lhs));
+            operands.extend(terms(&r.rhs));
+            for &seed in self.math.lookup(r) {
+                for id in self.dependents(seed) {
+                    matches.entry(id).or_default().math.insert(r.clone());
+                }
+            }
+        }
+        for w in &requested.words {
+            for &seed in self.words.get(w).into_iter().flatten() {
+                // A variable alone is a lexical lead on its own occurrence.
+                // Do not propagate it through an unmatched prerequisite.
+                if operands.contains(w) {
+                    matches.entry(seed).or_default().words.insert(w.clone());
+                    continue;
+                }
+                for id in self.dependents(seed) {
+                    matches.entry(id).or_default().words.insert(w.clone());
+                }
+            }
+        }
+        let projection = self.resident_projection(ledger);
+        let mut candidates = vec![];
+        for (id, hits) in matches {
+            let (_, o) = self.lookup(id).unwrap();
+            if o.is_local() || o.role == OccurrenceRole::StandingAssumption {
+                continue;
+            }
+            let mask = projection.epistemic_mask[self.locations[&id].2];
+            if options.mode == ResearchMode::Proof
+                && (mask & Outcome::FormallyChecked as u16 == 0 || !self.premise(id, ledger, query))
+            {
+                continue;
+            }
+            let mut score = hits.words.len() as f64 + 4.0 * hits.math.len() as f64;
+            if !requested.math.is_empty() && hits.math.is_empty() {
+                score *= 0.25
+            }
+            let preferred = match options.mode {
+                ResearchMode::Counterexample => Outcome::CounterexampleFound as u16,
+                ResearchMode::MlExperiment => {
+                    Outcome::EnvFailureRetryable as u16 | Outcome::ReproducedUnderScope as u16
+                }
+                _ => 0,
+            };
+            if mask & preferred != 0 {
+                score *= 3.0
+            }
+            if options.mode == ResearchMode::MlExperiment
+                && matches!(
+                    o.role,
+                    OccurrenceRole::ExperimentResult | OccurrenceRole::TableCell
+                )
+            {
+                score *= 1.5
+            }
+            if options.mode == ResearchMode::Counterexample && warning(&self.text(id)) {
+                score *= 1.5
+            }
+            candidates.push(Candidate {
+                occ_id: id,
+                score,
+                family_rank: 1,
+            });
+        }
+        let order = |a: &Candidate, b: &Candidate| {
+            b.score.total_cmp(&a.score).then(a.occ_id.cmp(&b.occ_id))
+        };
+        candidates.sort_by(order);
+        let mut ranks = HashMap::new();
+        for c in &mut candidates {
+            let rank = ranks.entry(self.cold.family(c.occ_id)).or_insert(0);
+            *rank += 1;
+            c.family_rank = *rank;
+            c.score /= *rank as f64;
+        }
+        candidates.sort_by(order);
+        candidates.truncate(options.top_k);
+        candidates
+    }
+
+    /// Topological order on the traversed edges. Never emit a partial or
+    /// cyclic prerequisite chain, even for external adapter input.
+    pub fn closure(&self, id: u64) -> Option<Vec<u64>> {
+        let mut stack = vec![(id, false)];
+        let mut visiting = HashSet::new();
+        let mut done = HashSet::new();
+        let mut output = vec![];
+        while let Some((x, exit)) = stack.pop() {
+            if done.contains(&x) {
+                continue;
+            }
+            if exit {
+                visiting.remove(&x);
+                done.insert(x);
+                output.push(x);
+                continue;
+            }
+            if self.lookup(x)?.1.is_local() || !visiting.insert(x) {
+                return None;
+            }
+            stack.push((x, true));
+            for edge in self.dependencies(x).iter().rev() {
+                if !matches!(
+                    edge.kind,
+                    DependencyKind::ProofLocal | DependencyKind::RefersTo
+                ) {
+                    stack.push((edge.to_occ, false))
+                }
+            }
+        }
+        Some(output)
+    }
+
+    // A name or formula is a lead, never a revision equivalence. Keep the
+    // other occurrence's ID, text, qualifiers and events separate.
+    fn related(&self, ids: &[u64], ledger: &EvidenceLedger) -> BTreeSet<u64> {
+        let mut possible = BTreeSet::new();
+        for &id in ids {
+            for edge in self.dependencies(id) {
+                if edge.kind == DependencyKind::RefersTo {
+                    possible.insert(edge.to_occ);
+                }
+            }
+            // A note may cite a theorem without repeating its symbols.
+            possible.extend(
+                self.reverse
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&other| {
+                        self.dependencies(other)
+                            .iter()
+                            .any(|e| e.to_occ == id && e.kind == DependencyKind::RefersTo)
+                    })
+                    .copied(),
+            );
+            let text = self.text(id);
+            for name in named_anchors(&text) {
+                possible.extend(self.names.get(&name).into_iter().flatten().copied());
+            }
+            for r in extract_relations(&text) {
+                possible.extend(self.math.lookup(&r));
+            }
+        }
+        possible.retain(|id| {
+            let (d, o) = self.lookup(*id).unwrap();
+            !ids.contains(id)
+                && !o.is_local()
+                && o.role != OccurrenceRole::StandingAssumption
+                && (ledger.current(*id).any(|e| negative(e.outcome)) || warning(d.raw(o)))
+        });
+        possible
+    }
+
+    fn bundle(
+        &self,
+        c: Candidate,
+        query: &str,
+        ledger: &EvidenceLedger,
+        mode: ResearchMode,
+    ) -> Option<Bundle> {
+        use OccurrenceRole::*;
+        let mut ids = self.closure(c.occ_id)?;
+        if mode == ResearchMode::Proof
+            && ids.iter().any(|&id| {
+                let o = self.lookup(id).unwrap().1;
+                o.uncertainty_flags != 0
+                    || !matches!(o.role, StandingAssumption | Definition)
+                        && !self.premise(id, ledger, query)
+            })
+        {
+            return None;
+        }
+        let direct = ids.len();
+        let leads = self.related(&ids, ledger);
+        let mut unique: HashSet<_> = ids.iter().copied().collect();
+        for id in leads {
+            if let Some(chain) = self.closure(id) {
+                ids.extend(chain.into_iter().filter(|k| unique.insert(*k)))
+            }
+        }
+        let mut lines = vec![];
+        let mut info = BTreeSet::new();
+        for (i, id) in ids.iter().copied().enumerate() {
+            let text = self.text(id);
+            let (_, o) = self.lookup(id).unwrap();
+            let tag = if i >= direct {
+                "Related lead"
+            } else if id == c.occ_id && mode == ResearchMode::Proof {
+                "Premise"
+            } else {
+                match o.role {
+                    StandingAssumption => "Assumption",
+                    Definition => "Definition",
+                    CaseClause => "Case",
+                    TableCell => "Cell",
+                    ExperimentResult => "Result",
+                    _ => "Claim",
+                }
+            };
+            let mut line = format!("[{tag} occ={id}] {text}");
+            for e in ledger.current(id) {
+                if i >= direct && !negative(e.outcome) {
+                    continue;
+                }
+                line.push_str("\n  ");
+                line.push_str(&event_text(e));
+            }
+            lines.push((id, line));
+            if i < direct {
+                info.extend(terms(&text).into_iter().map(Information::Word));
+                info.extend(
+                    extract_relations(&text)
+                        .into_iter()
+                        .map(Information::Relation),
+                );
+            }
+        }
+        let mut features = ResearchFeatures10::default();
+        let id = c.occ_id;
+        let (d, o) = self.lookup(id)?;
+        features.set(0, if d.extractor_id.is_empty() { 0 } else { 255 });
+        features.set(1, if o.uncertainty_flags == 0 { 255 } else { 64 });
+        if direct > 1 || inline_condition(&self.text(id)).is_some() {
+            features.set(2, 255)
+        }
+        features.set(
+            3,
+            if o.uncertainty_flags & UNRESOLVED_REF == 0 {
+                255
+            } else {
+                0
+            },
+        );
+        let evidence: BTreeSet<_> = ledger
+            .current(id)
+            .filter(|e| {
+                matches!(
+                    e.outcome,
+                    Outcome::ReproducedUnderScope | Outcome::FormallyChecked
+                ) && !e.witness.verifier.is_empty()
+                    && !e.witness.artifact.is_empty()
+            })
+            .map(|e| &e.witness.verifier)
+            .collect();
+        if !evidence.is_empty() {
+            features.set(4, evidence.len().saturating_mul(64).min(255) as u8)
+        }
+        features.set(5, (c.score * 32.).min(255.) as u8);
+        features.set(
+            6,
+            if self.premise(id, ledger, query) {
+                0
+            } else {
+                192
+            },
+        );
+        features.set(
+            7,
+            if ids.len() > direct || ledger.current(id).any(|e| negative(e.outcome)) {
+                255
+            } else {
+                0
+            },
+        );
+        if ledger.current(id).any(|e| !e.witness.verifier.is_empty()) {
+            features.set(
+                9,
+                if ledger
+                    .current(id)
+                    .any(|e| e.outcome == Outcome::EnvFailureRetryable)
+                {
+                    64
+                } else {
+                    255
+                },
+            )
+        }
+        Some(Bundle {
+            c,
+            lines,
+            info,
+            features,
+        })
+    }
+
+    pub fn query<T: Tokenizer>(
+        &self,
+        query: &str,
+        ledger: &EvidenceLedger,
+        options: QueryOptions,
+        tok: &T,
+    ) -> String {
+        self.query_with_features(query, ledger, options, tok, |_, f| f)
+    }
+
+    /// Allow external feature observations, including wholly missing rows.
+    /// Eligibility and required evidence are independent of this callback.
+    pub fn query_with_features<T: Tokenizer>(
+        &self,
+        query: &str,
+        ledger: &EvidenceLedger,
+        options: QueryOptions,
+        tok: &T,
+        observe: impl Fn(u64, ResearchFeatures10) -> ResearchFeatures10,
+    ) -> String {
+        if options.budget_tokens == 0 {
+            return String::new();
+        }
+        let requested = Matches::requested(query);
+        let mut bundles: Vec<_> = self
+            .rank_matches(query, &requested, ledger, options)
+            .into_iter()
+            .filter_map(|c| self.bundle(c, query, ledger, options.mode))
+            .collect();
+        let formulas: BTreeSet<_> = requested
+            .math
+            .into_iter()
+            .map(Information::Relation)
+            .collect();
+        let keywords: BTreeSet<_> = requested.words.into_iter().map(Information::Word).collect();
+        let mut rendered = String::new();
+        let mut included = HashSet::new();
+        let mut seen = BTreeSet::new();
+        let mut cost = 0;
+        while !bundles.is_empty() {
+            let covered =
+                !formulas.is_empty() && formulas.is_subset(&seen) && keywords.is_subset(&seen);
+            let mut best = None;
+            let mut gain = 0.;
+            for (i, b) in bundles.iter().enumerate() {
+                if included.contains(&b.c.occ_id) {
+                    continue;
+                }
+                // Keep lexical fallbacks until the packed answer actually
+                // covers the query. Once it does, avoid padding an exact
+                // answer with unrelated values of the same variable.
+                if covered
+                    && b.info.is_disjoint(&formulas)
+                    && ledger.current(b.c.occ_id).next().is_none()
+                {
+                    continue;
+                }
+                let new = b.info.difference(&seen).count();
+                if new == 0 && b.c.family_rank > 1 && ledger.for_occ(b.c.occ_id).next().is_none() {
+                    continue;
+                }
+                let mut trial = rendered.clone();
+                for (id, line) in &b.lines {
+                    if included.contains(id) {
+                        continue;
+                    }
+                    if !trial.is_empty() {
+                        trial.push('\n')
+                    }
+                    trial.push_str(line);
+                }
+                let total = tok.encode_text(&trial).len();
+                if total > options.budget_tokens {
+                    continue;
+                }
+                let mut features = b.features;
+                features.set(8, (255 * new / b.info.len().max(1)) as u8);
+                let utility = observe(b.c.occ_id, features).utility();
+                let score = b.c.score * utility / (total.saturating_sub(cost).max(1) as f64).sqrt();
+                if score > gain {
+                    gain = score;
+                    best = Some((i, trial, total))
+                }
+            }
+            let Some((i, trial, total)) = best else { break };
+            rendered = trial;
+            cost = total;
+            let b = bundles.remove(i);
+            seen.extend(b.info);
+            included.extend(b.lines.into_iter().map(|x| x.0));
+        }
+        rendered
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Information {
+    Word(String),
+    Relation(MathRelation),
+}
+struct Bundle {
+    c: Candidate,
+    lines: Vec<(u64, String)>,
+    info: BTreeSet<Information>,
+    features: ResearchFeatures10,
+}

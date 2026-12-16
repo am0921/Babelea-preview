@@ -1,0 +1,1231 @@
+use babelea::bpack::{Bpack, BsrcStore};
+use babelea::research::{
+    ir::{DependencyKind, OccurrenceRole::*, PROOF_LOCAL, UNRESOLVED_REF},
+    ledger::{ResearchFeatures10, Witness, CONFLICT},
+    math_rel::{extract_relations as rel, MathRelOp::*},
+    ClaimRevision, EvidenceLedger, Outcome, QueryOptions, ResearchDocIR, ResearchIndex,
+    ResearchMode,
+};
+use babelea::serve::{parse_json, JsonVal};
+use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/research-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn doc(id: &str, text: &str) -> ResearchDocIR {
+    ResearchDocIR::parse(id, text).unwrap()
+}
+fn index(list: &[&str]) -> ResearchIndex {
+    ResearchIndex::build(
+        list.iter()
+            .enumerate()
+            .map(|(i, t)| doc(&format!("d{i}"), t))
+            .collect(),
+    )
+    .unwrap()
+}
+fn id(idx: &ResearchIndex, i: usize) -> u64 {
+    idx.docs[i].occurrences.last().unwrap().occ_id
+}
+fn query(idx: &ResearchIndex, q: &str) -> String {
+    idx.query(
+        q,
+        &EvidenceLedger::default(),
+        QueryOptions::default(),
+        &NaiveTokenizer,
+    )
+}
+
+#[test]
+fn typed_math_boundaries_chains_and_polarity() {
+    for (a, b) in [
+        ("$x<y$", "y > x"),
+        ("$$a<b<c$$", "c > b > a"),
+        ("q = 1.5 < p = 1.6", "q=1.5<p=1.6"),
+        ("α ≤ ω", r"\alpha \leq \omega"),
+        ("γ≥β", r"beta \le gamma"),
+        ("δ ≠ τ", r"\tau \ne \delta"),
+        ("a ∈ b", r"a \in b"),
+        ("a ∉ b", r"a \notin b"),
+        ("a ⊂ b", r"b \supset a"),
+        ("a⊆b", r"a \subseteq b"),
+        ("x=−y", "x = -y"),
+        ("2 = alpha", "α=2"),
+        ("−2 < z", "z>-2"),
+        ("a + b < c", "c > a+b"),
+        ("a / b < c", "c>a/b"),
+        ("a * b < c", "a×b<c"),
+        ("not (x<y)", "not (y > x)"),
+        ("h(t) <= k", r"h(t) \le k"),
+    ] {
+        let mut left = rel(a);
+        let mut right = rel(b);
+        left.sort();
+        right.sort();
+        assert!(!left.is_empty(), "{a}");
+        assert_eq!(left, right, "{a} / {b}");
+    }
+    assert_eq!(rel("a<b<c"), [rel("a<b"), rel("b<c")].concat());
+    assert_eq!(
+        rel("q = 1.5 < p = 1.6"),
+        [rel("q=1.5"), rel("1.5<p"), rel("p=1.6")].concat()
+    );
+    assert_eq!(rel("a ∉ b")[0].op, NotIn);
+    assert_eq!(
+        rel("Given a system with α = 2, the bound holds.")[0].lhs,
+        "alpha"
+    );
+    for (a, b) in [
+        (r"anot \in b", r"a \notin b"),
+        (r"x<\int", r"x<\infty"),
+        ("a-b<c", "a+b<c"),
+        ("x=y", "x=-y"),
+        ("x<y", "not (x<y)"),
+        ("x<y", "x≤y"),
+        ("a*b<c", "a/b<c"),
+        ("a<b", "a < -b"),
+        ("p=1.00000001", "p=1.0"),
+    ] {
+        assert_ne!(rel(a), rel(b), "{a} vs {b}")
+    }
+    assert_eq!(
+        rel("not (x<y) and z<t")
+            .iter()
+            .map(|r| r.negated)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert!(rel(r"x \inside y").is_empty());
+}
+#[test]
+fn all_compact_permutations_rank_by_typed_edges() {
+    fn permute(s: &mut [char], n: usize, out: &mut Vec<String>) {
+        if n == s.len() {
+            out.push(s.iter().map(char::to_string).collect::<Vec<_>>().join("<"));
+            return;
+        }
+        for i in n..s.len() {
+            s.swap(i, n);
+            permute(s, n + 1, out);
+            s.swap(i, n)
+        }
+    }
+    let mut p = vec![];
+    permute(&mut ['a', 'b', 'c', 'd', 'e'], 0, &mut p);
+    let idx = index(&p.iter().map(String::as_str).collect::<Vec<_>>());
+    for s in p {
+        let q = s.chars().rev().collect::<String>().replace('<', ">");
+        let c = &idx.rank(
+            &q,
+            &EvidenceLedger::default(),
+            QueryOptions {
+                top_k: 1,
+                ..Default::default()
+            },
+        )[0];
+        let (d, o) = idx.lookup(c.occ_id).unwrap();
+        assert_eq!(d.raw(o), s);
+    }
+}
+#[test]
+fn spans_scopes_and_suffixes_survive_structure_extraction() {
+    let text = r"# First
+Throughout this section the graph is finite.
+## Nested
+Assume alpha in (1, 2).
+Under Assumption A, the estimator is consistent.
+Assume x < 0, then the risk falls.
+The first spectral
+  gap is positive.
+Proof. Suppose t < 0. The local bound follows. Q.E.D. The next theorem holds.
+## Other
+The sibling result follows.
+\section{Risk} The bound holds.
+\begin{definition}Define entropy as H.\end{definition}\begin{theorem}Assume Z>0. Entropy rises.\end{theorem}\begin{proof}Suppose y=1.\end{proof}\begin{lemma}Entropy falls.\end{lemma}
+\subsection{Part}\subsubsection{Fine} The finer result stands.
+\section{New} A fresh start.";
+    let d = doc("paper.tex", text);
+    assert_eq!(d, doc("paper.tex", text));
+    let find = |s: &str| {
+        d.occurrences
+            .iter()
+            .find(|o| d.text(o).contains(s))
+            .unwrap_or_else(|| panic!("missing {s}"))
+    };
+    let dep = |s: &str, k| {
+        d.edges
+            .iter()
+            .filter(|e| e.from_occ == find(s).occ_id && e.kind == k)
+            .map(|e| e.to_occ)
+            .collect::<Vec<_>>()
+    };
+    for o in &d.occurrences {
+        let (a, b) = o.byte_span;
+        assert_eq!(d.raw(o), &text[a as usize..b as usize]);
+    }
+    assert!(d.raw(find("spectral gap")).contains('\n'));
+    assert_eq!(find("Assume alpha").role, StandingAssumption);
+    for s in ["consistent", "risk falls", "spectral gap", "next theorem"] {
+        assert_eq!(find(s).role, Claim);
+        assert_eq!(
+            dep(s, DependencyKind::Requires),
+            [find("Throughout").occ_id, find("Assume alpha").occ_id]
+        );
+    }
+    assert_eq!(
+        dep("sibling", DependencyKind::Requires),
+        [find("Throughout").occ_id]
+    );
+    assert!(dep("bound holds", DependencyKind::Requires).is_empty());
+    assert_eq!(find("bound holds").scope_path, ["Risk"]);
+    assert_eq!(find("finer").scope_path, ["Risk", "Part", "Fine"]);
+    for s in ["Suppose t", "local bound", "Suppose y"] {
+        assert_eq!(find(s).role, ProofStep);
+        assert_ne!(find(s).uncertainty_flags & PROOF_LOCAL, 0)
+    }
+    assert_eq!(
+        dep("Entropy rises", DependencyKind::Requires),
+        [find("Z>0").occ_id]
+    );
+    assert!(dep("Entropy falls", DependencyKind::Requires).is_empty());
+    assert_eq!(
+        dep("Entropy falls", DependencyKind::Defines),
+        [find("Define entropy").occ_id]
+    );
+    assert!(dep("fresh", DependencyKind::Defines).is_empty());
+}
+#[test]
+fn html_tables_refs_and_proof_boundaries() {
+    let d=doc("paper.HTM","<html><nav>remove</nav><body><p>The stochastic integral has finite variance for x &lt; y.</p><script>unsafe()</script></body></html>");
+    assert_ne!(d.source_sha256, d.extracted_sha256);
+    assert!(d.extracted.contains("x < y"));
+    assert!(!d.extracted.contains("unsafe"));
+    let d = doc(
+        "r",
+        r"\begin{lemma}\label{ok}The lemma holds.\end{lemma} See \ref{ok}. See \ref{unknown}.",
+    );
+    assert!(d.edges.iter().any(|e| e.kind == DependencyKind::RefersTo));
+    assert_ne!(
+        d.occurrences.last().unwrap().uncertainty_flags & UNRESOLVED_REF,
+        0
+    );
+    let idx = index(&["| Method | Metric |\n| --- | --- |\n| RhoFlux | precision |\n"]);
+    let result = query(&idx, "precision");
+    for word in ["Metric", "RhoFlux", "precision"] {
+        assert!(result.contains(word))
+    }
+    for end in ["QED.", "Q.E.D.", "□"] {
+        let idx = index(&[&format!(
+            "Proof. Suppose pressure increases. {end} Spectroscopy resolves bands."
+        )]);
+        assert!(query(&idx, "pressure").is_empty());
+        assert!(query(&idx, "spectroscopy").contains("resolves bands"));
+    }
+}
+
+#[test]
+fn source_roundtrip_and_saturated_bloom_are_independent() {
+    let dir = Temp::new();
+    let path = dir.0.join("round.bpack");
+    let tok = O200kTokenizer::new();
+    let mut text = String::new();
+    for k in 0..4 {
+        for n in 0..128 {
+            text.push_str(&format!("component{} ", n + 128 * k))
+        }
+        text.push_str("is sufficient.\n");
+    }
+    text.push_str("Assume n=100000. The spectral extremum occurs on 2024-1-2. The spectral extremum occurs on 2024-1-2.");
+    let idx = index(&[&text]);
+    idx.save(&path, "manual", &tok).unwrap();
+    let loaded = ResearchIndex::open(&path).unwrap();
+    assert_eq!(idx.shard_digest, loaded.shard_digest);
+    assert_eq!(idx.docs, loaded.docs);
+    assert_eq!(idx.math, loaded.math);
+    assert_eq!(idx.cold, loaded.cold);
+    let bp = Bpack::open(&path).unwrap();
+    let src = BsrcStore::open(&path.with_extension("bsrc")).unwrap();
+    assert_eq!(src.as_str(), text);
+    let ids = loaded.dense_ids();
+    assert_eq!(ids.len(), 7);
+    let mut union = 0;
+    for (dense, &oid) in ids.iter().enumerate() {
+        let (d, o) = loaded.lookup(oid).unwrap();
+        assert_eq!(
+            bp.verbatim_excerpt(dense as u32, src.as_str()),
+            Some(d.raw(o))
+        );
+        assert_eq!(tok.decode(&bp.fact_tokens(dense as u32)), d.raw(o));
+        if d.raw(o).contains("component") {
+            union |= bp.fact_content_bloom40(dense as u32)
+        }
+    }
+    assert_eq!(union.count_ones(), 40);
+    assert!(query(&loaded, "spectral").contains("2024-1-2"));
+    assert!(query(&loaded, "spectral").contains("100000"));
+    assert!(query(&loaded, "unrelated").is_empty());
+    let bres = path.with_extension("bres");
+    let mut corrupted = fs::read(&bres).unwrap();
+    corrupted[50] ^= 1;
+    fs::write(bres, corrupted).unwrap();
+    assert!(ResearchIndex::open(&path).is_err());
+}
+
+#[test]
+fn copy_attenuation_precedes_cut_and_uses_fixed_protected_fields() {
+    let body="authors assert Aster-Flow without decay reaches the predicted uniform error bound for every sample on the entire distribution with constant step length and deterministic initialization at α=1.5 and q<p in fp16 arithmetic.";
+    let mut docs = vec![];
+    for i in 0..1024 {
+        let mut s = body.to_string();
+        if i % 2 == 0 {
+            s = s.replace(
+                "authors assert",
+                &format!("authors per digest{} assert", i / 2 % 64),
+            )
+        }
+        docs.push(doc(
+            &format!("d{i}"),
+            &format!("# Data {i}\nCircular{} #{i} {s}", i % 64),
+        ))
+    }
+    for (i, variant) in [
+        body.replace("without", "with"),
+        body.replace("without", "not without"),
+        body.replace("reaches", "never reaches"),
+        body.replace("without", "unless"),
+        body.replace("1.5", "1.6"),
+        body.replace("fp16", "fp32"),
+        body.replace("fp16", "bf16"),
+        body.replace("q<p", "p<q"),
+        body.replace("Aster", "Birch"),
+        format!("Assume R < 0. {body}"),
+        format!("Under regularity, {body}"),
+        body.replace("without decay", "without clipping"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        docs.push(doc(&format!("guard{i}"), &format!("# Data\n{variant}")))
+    }
+    docs.push(doc("rare", "Aster-Flow fails under stress."));
+    let idx = ResearchIndex::build(docs.clone()).unwrap();
+    docs.reverse();
+    assert_eq!(idx.cold, ResearchIndex::build(docs).unwrap().cold);
+    let group = |kind: &str| {
+        idx.docs
+            .iter()
+            .filter(|d| d.doc_id.starts_with(kind))
+            .map(|d| idx.cold.family(d.occurrences.last().unwrap().occ_id))
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(group("d").len(), 1);
+    assert_eq!(group("guard").len(), 12);
+    assert!(group("guard").is_disjoint(&group("d")));
+    let ranked = idx.rank(
+        "Aster-Flow predicted uniform error bound",
+        &EvidenceLedger::default(),
+        QueryOptions::default(),
+    );
+    assert!(ranked
+        .iter()
+        .any(|c| idx.lookup(c.occ_id).unwrap().0.doc_id == "rare"));
+    let a = ranked
+        .iter()
+        .find(|c| c.family_rank == 1 && group("d").contains(&idx.cold.family(c.occ_id)))
+        .unwrap();
+    let b = ranked
+        .iter()
+        .find(|c| c.family_rank == 2 && group("d").contains(&idx.cold.family(c.occ_id)))
+        .unwrap();
+    assert_eq!(a.score, 2. * b.score);
+}
+
+#[test]
+fn ledger_replay_scope_conflict_revocation_and_tampering() {
+    use Outcome::*;
+    let dir = Temp::new();
+    let path = dir.0.join("events.jsonl");
+    let scoped = ClaimRevision::new(vec![17], "μ=1");
+    let alternative = ClaimRevision::new(vec![17], "μ=2");
+    let group = ClaimRevision::new(vec![18, 17, 18], "μ=2");
+    assert_ne!(alternative.revision_id(), group.revision_id());
+    for (rev, outcome) in [
+        (&scoped, FormallyChecked),
+        (&scoped, ReproducedUnderScope),
+        (&scoped, EnvFailureRetryable),
+        (&scoped, CounterexampleFound),
+        (&alternative, FormallyChecked),
+        (&group, Inconclusive),
+    ] {
+        let before = fs::read(&path).unwrap_or_default();
+        EvidenceLedger::append(
+            &path,
+            rev.clone(),
+            outcome,
+            Witness {
+                note: "不可\n\"exact\"".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(&before));
+    }
+    let ledger = EvidenceLedger::open(&path).unwrap();
+    assert_eq!(ledger.epoch(), 6);
+    assert_eq!(ledger.mask(&scoped), 1 | 2 | 4 | 8 | CONFLICT);
+    assert_eq!(ledger.mask(&alternative), 1);
+    let projection = ledger.project([7; 32], &[18, 17, 19]);
+    assert_eq!(projection.ledger_epoch, 6);
+    assert_eq!(projection.shard_digest, [7; 32]);
+    assert_eq!(
+        projection.epistemic_mask,
+        [16, 1 | 2 | 4 | 8 | 16 | CONFLICT, 0]
+    );
+    EvidenceLedger::append(&path, scoped.clone(), Revoked, Witness::default()).unwrap();
+    let ledger = EvidenceLedger::open(&path).unwrap();
+    assert_eq!(ledger.mask(&scoped), Revoked as u16);
+    assert_eq!(ledger.mask(&alternative), 1);
+    assert_eq!(ledger.for_occ(17).count(), 7);
+    let good = fs::read_to_string(&path).unwrap();
+    for bad in [
+        good.replacen("exact", "other", 1),
+        good[good.find('\n').unwrap() + 1..].to_owned(),
+        good.trim_end().to_owned(),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert!(EvidenceLedger::open(&path).is_err());
+        assert!(
+            EvidenceLedger::append(&path, scoped.clone(), FormallyChecked, Witness::default())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn proof_eligibility_is_exact_and_distinct_from_environment_and_copy_ranks() {
+    use Outcome::*;
+    let idx = index(&[
+        "Fjord-Map converges if α=1.",
+        "Fjord-Map converges if α=2.",
+        "Fjord-Map with inertia converges if α=1.",
+        "Fjord-Map converges if α=1.",
+        "Fjord-Map improves loss.",
+    ]);
+    let mut ledger = EvidenceLedger::default();
+    let proof = |l: &EvidenceLedger| {
+        idx.query(
+            "Fjord-Map",
+            l,
+            QueryOptions {
+                mode: ResearchMode::Proof,
+                ..Default::default()
+            },
+            &NaiveTokenizer,
+        )
+    };
+    assert!(proof(&ledger).is_empty());
+    for (i, outcome) in [
+        (0, FormallyChecked),
+        (0, CounterexampleFound),
+        (1, FormallyChecked),
+        (1, EnvFailureRetryable),
+        (2, FormallyChecked),
+        (4, ReproducedUnderScope),
+    ] {
+        ledger
+            .record(
+                ClaimRevision::new(vec![id(&idx, i)], ""),
+                outcome,
+                Witness::default(),
+            )
+            .unwrap();
+    }
+    let out = proof(&ledger);
+    let premises = out
+        .lines()
+        .filter(|s| s.starts_with("[Premise "))
+        .collect::<Vec<_>>();
+    assert_eq!(premises.len(), 2, "{out}");
+    for i in [1, 2] {
+        assert!(
+            premises
+                .iter()
+                .any(|s| s.contains(&id(&idx, i).to_string())),
+            "{out}"
+        )
+    }
+    assert!(out.contains("EnvFailureRetryable"));
+    assert_eq!(ledger.mask(&ClaimRevision::new(vec![id(&idx, 3)], "")), 0);
+    ledger
+        .record(
+            ClaimRevision::new(vec![id(&idx, 2)], ""),
+            Revoked,
+            Witness::default(),
+        )
+        .unwrap();
+    assert_eq!(proof(&ledger).matches("[Premise ").count(), 1);
+    let options = QueryOptions {
+        mode: ResearchMode::Counterexample,
+        top_k: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        idx.rank("Fjord-Map", &ledger, options)[0].occ_id,
+        id(&idx, 0)
+    );
+}
+#[test]
+fn cold_start_relevance_and_exact_budget_with_dependency_closure() {
+    let idx=ResearchIndex::build(vec![
+        doc("quasars-redshift","The tropical soil sample weighs 1.5 kg."),
+        doc("scope","Assume 0<r<1. Define dilation as growth. The dilation lemma gives spectral stability. Spectral curvature decreases. Proof. Suppose a private condition. QED."),
+        doc("contrast","Assume monotonicity."),
+    ]).unwrap();
+    for q in [
+        "quasars redshift",
+        "1.5",
+        "unknown α=1.5",
+        "private condition",
+        "monotonicity",
+        "r>1",
+    ] {
+        assert!(query(&idx, q).is_empty(), "{q}")
+    }
+    assert!(query(&idx, "r<1").contains("spectral stability"));
+    let tok = O200kTokenizer::new();
+    let missing = ResearchFeatures10::default();
+    assert_eq!(missing.observed, 0);
+    let run = |budget_tokens| {
+        idx.query_with_features(
+            "spectral",
+            &EvidenceLedger::default(),
+            QueryOptions {
+                budget_tokens,
+                ..Default::default()
+            },
+            &tok,
+            |_, _| missing,
+        )
+    };
+    let full = run(395);
+    assert!(
+        full.contains("stability") && full.contains("curvature"),
+        "{full}"
+    );
+    let cost = tok.encode_text(&full).len();
+    for budget in 0..=cost + 1 {
+        let text = run(budget);
+        assert!(tok.encode_text(&text).len() <= budget);
+        if !text.is_empty() {
+            assert_eq!(text.matches("Assume 0<r<1.").count(), 1);
+            assert_eq!(text.matches("Define dilation as growth.").count(), 1);
+            assert!(text.contains("stability") || text.contains("curvature"));
+            assert!(!text.contains("private"));
+        }
+        if budget == cost {
+            assert_eq!(text, full)
+        }
+    }
+}
+
+#[test]
+fn candidate_first_reverse_lookup_outside_top_k_is_all_or_nothing() {
+    let idx = index(&[
+        "Assume coercivity. The optimal sparse estimator uses DeltaPivot.",
+        "DeltaPivot exhausted memory.",
+        "DeltaPivot stopped early.",
+        "An unrelated backend failed.",
+        "Counterexample to DeltaPivot in mixed arithmetic.",
+    ]);
+    let mut ledger = EvidenceLedger::default();
+    for (i, outcome, note) in [
+        (1, Outcome::EnvFailureRetryable, "isolated replay"),
+        (2, Outcome::CounterexampleFound, "boundary witness"),
+        (3, Outcome::EnvFailureRetryable, "irrelevant"),
+    ] {
+        ledger
+            .record(
+                ClaimRevision::new(vec![id(&idx, i)], "scope"),
+                outcome,
+                Witness {
+                    note: note.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let run = |budget_tokens| {
+        idx.query(
+            "optimal sparse",
+            &ledger,
+            QueryOptions {
+                budget_tokens,
+                top_k: 1,
+                ..Default::default()
+            },
+            &NaiveTokenizer,
+        )
+    };
+    let out = run(395);
+    for s in [
+        "coercivity",
+        "optimal sparse",
+        "isolated replay",
+        "boundary witness",
+        "mixed arithmetic",
+        "Related lead",
+    ] {
+        assert!(out.contains(s), "{out}")
+    }
+    assert!(!out.contains("irrelevant"));
+    assert!(run(NaiveTokenizer.encode_text(&out).len() - 1).is_empty());
+}
+
+fn cli(args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_babelea"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn rpc(pack: &str, sigma: bool, messages: &[String]) -> Vec<JsonVal> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_babelea"));
+    cmd.args(["serve", pack]).env_remove("BABELEA_SIGMA_MCP");
+    if sigma {
+        cmd.arg("--sigma");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for msg in messages {
+        writeln!(input, "{msg}").unwrap()
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| parse_json(s).unwrap().get("result").unwrap().clone())
+        .collect()
+}
+#[test]
+fn cli_and_sigma_tools_are_bound_and_default_dispatch_is_closed() {
+    let dir = Temp::new();
+    let source = dir.0.join("paper.md");
+    fs::write(&source, "Assume independence. Entropy decays.").unwrap();
+    let path = dir.0.join("experiment.bpack");
+    let pack = path.to_str().unwrap();
+    cli(&[
+        "research-ingest",
+        dir.0.to_str().unwrap(),
+        pack,
+        "--pack",
+        "library",
+    ]);
+    let idx = ResearchIndex::open(&path).unwrap();
+    let oid = id(&idx, 0).to_string();
+    let ledger = dir.0.join("paper.jsonl");
+    cli(&[
+        "research-witness",
+        ledger.to_str().unwrap(),
+        "--occ",
+        &oid,
+        "--outcome",
+        "formal",
+        "--artifact",
+        "xyz",
+        "--verifier",
+        "checker",
+    ]);
+    let out = cli(&[
+        "research-query",
+        pack,
+        "entropy",
+        "--mode",
+        "proof",
+        "--ledger",
+        ledger.to_str().unwrap(),
+        "--top-k",
+        "1",
+        "--budget",
+        "63",
+    ]);
+    assert!(out.contains("FormallyChecked"));
+    assert!(O200kTokenizer::new().encode_text(&out).len() <= 63);
+    assert!(!out.ends_with('\n'));
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_string();
+    let call = |name: &str, args: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"babelea_research_{name}","arguments":{{{args}}}}}}}"#
+        )
+    };
+    let record = call(
+        "record_witness",
+        &format!(r#""occ_id":"{oid}","outcome":"env_fail","note":"retry""#),
+    );
+    let hidden = rpc(pack, false, &[list.clone(), record.clone()]);
+    assert_eq!(hidden[0].get("tools").unwrap().as_arr().unwrap().len(), 16);
+    assert_eq!(hidden[1].get("isError").unwrap().as_bool(), Some(true));
+    assert!(!path.with_extension("jsonl").exists());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&ledger, dir.0.join("link.jsonl")).unwrap();
+    let mut requests = vec![
+        list,
+        record,
+        call("inspect_claim", &format!(r#""occ_id":"{oid}""#)),
+        call("query", r#""query":"entropy","budget_tokens":100"#),
+        call(
+            "query",
+            r#""query":"entropy","ledger_path":"../escape.jsonl""#,
+        ),
+        call(
+            "record_witness",
+            &format!(r#""occ_id":"{oid}","outcome":"formal","ledger_path":"../out.jsonl""#),
+        ),
+    ];
+    #[cfg(unix)]
+    requests.push(call(
+        "query",
+        r#""query":"entropy","ledger_path":"link.jsonl""#,
+    ));
+    let results = rpc(pack, true, &requests);
+    let names = results[0]
+        .get("tools")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|t| t.get("name").unwrap().as_str().unwrap())
+        .collect::<Vec<_>>();
+    for n in ["query", "inspect_claim", "record_witness"] {
+        assert!(names.contains(&format!("babelea_research_{n}").as_str()))
+    }
+    for r in &results[1..4] {
+        assert_eq!(r.get("isError").unwrap().as_bool(), Some(false), "{r:?}")
+    }
+    assert!(results[2].to_json_string().contains("retry"));
+    assert!(results[3].to_json_string().contains("EnvFailureRetryable"));
+    for r in &results[4..] {
+        assert_eq!(r.get("isError").unwrap().as_bool(), Some(true), "{r:?}")
+    }
+}
+
+#[test]
+fn precise_operands_do_not_match_by_greek_name_or_decimal_alone() {
+    let idx = index(&[
+        "The sequence has α=2.",
+        "The sequence has α=20.",
+        "The sequence has α=−2.",
+        "The sequence has alpha=2.5.",
+    ]);
+    let r = query(&idx, "$α=2$");
+    assert_eq!(r.matches("[Claim ").count(), 1, "{r}");
+    assert!(r.contains("α=2."));
+    assert_eq!(rel("x=-y")[0].rhs, "-y");
+    assert_eq!(rel("alpha -b < c"), rel("α-b<c"));
+    assert_eq!(rel("a+-b<c"), rel("c > a + -b"));
+    let mut ledger = EvidenceLedger::default();
+    for (scope, outcome) in [
+        ("α=2", Outcome::FormallyChecked),
+        ("α=20", Outcome::CounterexampleFound),
+    ] {
+        ledger
+            .record(
+                ClaimRevision::new(vec![id(&idx, 0)], scope),
+                outcome,
+                Witness::default(),
+            )
+            .unwrap();
+    }
+    let proof = |q| {
+        idx.query(
+            q,
+            &ledger,
+            QueryOptions {
+                mode: ResearchMode::Proof,
+                ..Default::default()
+            },
+            &NaiveTokenizer,
+        )
+    };
+    assert!(proof("sequence α=2").contains("Premise"));
+    assert!(proof("sequence α=20").is_empty());
+    assert!(proof("sequence").is_empty());
+}
+#[test]
+fn fixed_representative_does_not_bridge_through_a_near_copy() {
+    // Each edit replaces five of thirty-six shingles. One edit passes the
+    // threshold, while the two nonoverlapping edits together do not.
+    let a="abstract algebra permits several different ways to represent a linear operator over finite vector spaces using orthogonal bases together with auxiliary projections onto invariant subspaces and carefully selected elements arising from the restrictions of these maps to smaller domains.";
+    let b = a.replace("different", "equivalent");
+    let c = b.replace("arising", "resulting");
+    let abc = index(&[a, &b, &c]);
+    let bc = index(&[&b, &c]);
+    assert_eq!(abc.cold.family(id(&abc, 0)), abc.cold.family(id(&abc, 1)));
+    assert_eq!(bc.cold.family(id(&bc, 0)), bc.cold.family(id(&bc, 1)));
+    assert_ne!(abc.cold.family(id(&abc, 0)), abc.cold.family(id(&abc, 2)));
+}
+#[test]
+fn unresolved_or_cyclic_dependencies_cannot_become_premises() {
+    use babelea::research::ir::DependencyEdge;
+    let mut d = doc("external", "Assume compactness. The minimizer exists.");
+    let a = d.occurrences[0].occ_id;
+    let b = d.occurrences[1].occ_id;
+    d.edges.push(DependencyEdge {
+        from_occ: a,
+        to_occ: b,
+        kind: DependencyKind::Requires,
+    });
+    let idx = ResearchIndex::build(vec![d.clone()]).unwrap();
+    assert!(idx.closure(b).is_none());
+    assert!(query(&idx, "minimizer").is_empty());
+    d.occurrences[1].byte_span.1 = u32::MAX;
+    assert!(ResearchIndex::build(vec![d]).is_err());
+    let idx = index(&[r"The minimizer exists by \ref{missing}."]);
+    let mut ledger = EvidenceLedger::default();
+    ledger
+        .record(
+            ClaimRevision::new(vec![id(&idx, 0)], ""),
+            Outcome::FormallyChecked,
+            Witness::default(),
+        )
+        .unwrap();
+    assert!(idx
+        .query(
+            "minimizer",
+            &ledger,
+            QueryOptions {
+                mode: ResearchMode::Proof,
+                ..Default::default()
+            },
+            &NaiveTokenizer
+        )
+        .is_empty());
+}
+
+#[test]
+fn dense_projection_invalidates_on_mutation_and_shard_change() {
+    let first = index(&["The orbit converges."]);
+    let second = index(&["The orbit diverges.", "The orbit stabilizes."]);
+    let mut ledger = EvidenceLedger::default();
+    assert_eq!(first.resident_projection(&ledger).epistemic_mask, [0]);
+    ledger
+        .record(
+            ClaimRevision::new(vec![id(&first, 0)], ""),
+            Outcome::FormallyChecked,
+            Witness::default(),
+        )
+        .unwrap();
+    assert_eq!(first.resident_projection(&ledger).ledger_epoch, 1);
+    assert_eq!(first.resident_projection(&ledger).epistemic_mask, [1]);
+    assert_eq!(second.resident_projection(&ledger).epistemic_mask, [0, 0]);
+    assert_eq!(
+        second.resident_projection(&ledger).shard_digest,
+        second.shard_digest
+    );
+}
+
+#[test]
+fn different_source_generations_cannot_be_mixed() {
+    let dir = Temp::new();
+    let path = dir.0.join("generation.bpack");
+    let idx = index(&["Assume ρ>0\nTheorem about distributions."]);
+    assert_eq!(idx.docs[0].occurrences.len(), 2);
+    idx.save(&path, "corpus", &NaiveTokenizer).unwrap();
+    let first = fs::read(path.with_extension("bres")).unwrap();
+    let roundtrip = ResearchIndex::open(&path).unwrap();
+    assert_eq!(idx.shard_digest, roundtrip.shard_digest);
+    idx.save(&path, "corpus", &NaiveTokenizer).unwrap();
+    assert_eq!(first, fs::read(path.with_extension("bres")).unwrap());
+    BsrcStore::write(&path.with_extension("bsrc"), "different text").unwrap();
+    assert!(ResearchIndex::open(&path).is_err());
+    index(&["Unrelated generation."])
+        .save(&path, "corpus", &NaiveTokenizer)
+        .unwrap();
+    fs::write(path.with_extension("bres"), first).unwrap();
+    assert!(ResearchIndex::open(&path).is_err());
+}
+
+#[test]
+fn sibling_cases_keep_disjoint_guards_and_ml_prioritizes_attempts() {
+    let idx=index(&["Assume a common domain. Case one. Assume small variance. Smoothness follows. Case two. Assume finite curvature. Roughness follows."]);
+    let r = query(&idx, "roughness");
+    assert!(
+        r.contains("common domain") && r.contains("Case two") && r.contains("finite curvature"),
+        "{r}"
+    );
+    assert!(!r.contains("Case one") && !r.contains("small variance") && !r.contains("Smoothness"));
+    let idx = index(&[
+        "The posterior score improves.",
+        "The posterior estimate changes.",
+    ]);
+    let mut ledger = EvidenceLedger::default();
+    ledger
+        .record(
+            ClaimRevision::new(vec![id(&idx, 1)], "fp32"),
+            Outcome::ReproducedUnderScope,
+            Witness::default(),
+        )
+        .unwrap();
+    let out = idx.query(
+        "posterior",
+        &ledger,
+        QueryOptions {
+            mode: ResearchMode::MlExperiment,
+            top_k: 1,
+            ..Default::default()
+        },
+        &NaiveTokenizer,
+    );
+    assert!(out.contains("ReproducedUnderScope") && out.contains("fp32"));
+    assert!(!out.contains("improves"));
+}
+
+#[test]
+fn editorial_headings_and_numbered_attributions_do_not_split_copy_families() {
+    let body = "The stochastic estimator attains a uniform risk bound over all finite datasets with a deterministic initialization and a fixed learning rate.";
+    let mut docs = vec![doc("original", body)];
+    for i in 0..64 {
+        let heading = ["Introduction", "Related Work", "Background", "Benchmarks"][i % 4];
+        let attribution = match i % 5 {
+            0 => format!("Community post {i} notes that "),
+            1 => format!("Survey note {i} reports that "),
+            2 => format!("Bulletin #{i}: "),
+            3 => format!("Report{i} states that "),
+            _ => String::new(),
+        };
+        docs.push(doc(
+            &format!("paper{i}"),
+            &format!("# {heading}\n## Section {}\n{attribution}{body}", 103 + i),
+        ));
+    }
+    let idx = ResearchIndex::build(docs).unwrap();
+    assert_eq!(
+        idx.cold
+            .families
+            .values()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .len(),
+        1
+    );
+    let ranked = idx.rank(
+        "uniform risk",
+        &EvidenceLedger::default(),
+        QueryOptions {
+            top_k: 65,
+            ..Default::default()
+        },
+    );
+    assert_eq!(ranked.len(), 65);
+    assert_eq!(ranked.last().unwrap().family_rank, 65);
+    assert_eq!(ranked[0].score / 65., ranked[64].score);
+}
+
+#[test]
+fn parameters_and_dependencies_remain_protected_across_headings() {
+    let body = "The stochastic estimator attains a uniform risk bound over all finite datasets with a deterministic initialization and a fixed learning rate for each of the independent samples during training";
+    for variant in [
+        "seed #{}",
+        "step {}",
+        "epoch {}",
+        "fp{}",
+        "bf{}",
+        "v{}",
+        "layer_{}",
+        "x = {}",
+        "x+{}",
+        "0.{}",
+        "1e-{}",
+        "{} ms",
+        "post {} kg",
+        "post {}.5",
+        "post {}e-3",
+        "post {} + z",
+        "$post {}$",
+        "digest_{}",
+        "Method{}",
+        "under rank {}",
+        "model report{} is used",
+        "$x + post {} notes that z$",
+        "post #{} ms",
+    ] {
+        let first = format!("# Introduction\n{body} {}.", variant.replace("{}", "16"));
+        let second = format!("# Results\n{body} {}.", variant.replace("{}", "32"));
+        let idx = index(&[&first, &second]);
+        assert_ne!(
+            &idx.cold.sketches[&id(&idx, 0)][..8],
+            &idx.cold.sketches[&id(&idx, 1)][..8],
+            "{variant}"
+        );
+        assert_ne!(
+            idx.cold.family(id(&idx, 0)),
+            idx.cold.family(id(&idx, 1)),
+            "{variant}"
+        );
+    }
+    for (left, right) in [
+        ("16 ms", "16 ns"),
+        ("16 kg", "16 mg"),
+        ("step 16", "epoch 16"),
+    ] {
+        let idx = index(&[&format!("{body} {left}."), &format!("{body} {right}.")]);
+        assert_ne!(idx.cold.family(id(&idx, 0)), idx.cold.family(id(&idx, 1)));
+    }
+    for prefix in [
+        "Assume compactness.",
+        "Case finite.",
+        "Except degenerate.",
+        "Under compactness,",
+    ] {
+        let first = format!("# Methods\n{prefix} {body}.");
+        let second = format!("# Methods\n{body}.");
+        let idx = index(&[&first, &second]);
+        assert_ne!(
+            idx.cold.family(id(&idx, 0)),
+            idx.cold.family(id(&idx, 1)),
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn academic_sentences_keep_math_and_bind_postfix_labels() {
+    let claim = r"By Chung et al. (2024) and Lem. 2, for any $x \in [0, 1]. \forall y > 0$, we have $\lambda_2(G) > 0$.";
+    let reference = r"See \ref{thm:gap} for details.";
+    for gap in ["", " ", "\n  "] {
+        let d = doc(
+            "spectral.tex",
+            &format!("\\section{{Spectral Gap}}\n{claim}{gap}\\label{{thm:gap}}\n{reference}"),
+        );
+        assert_eq!(d.occurrences.len(), 2, "{d:?}");
+        assert_eq!(d.raw(&d.occurrences[0]), claim);
+        assert_eq!(d.raw(&d.occurrences[1]), reference);
+        assert!(d.occurrences.iter().all(|o| o.uncertainty_flags == 0));
+        assert_eq!(d.edges.len(), 1);
+        assert_eq!(d.edges[0].kind, DependencyKind::RefersTo);
+        assert_eq!(d.edges[0].from_occ, d.occurrences[1].occ_id);
+        assert_eq!(d.edges[0].to_occ, d.occurrences[0].occ_id);
+    }
+    let citations = r"In cs.CG and math.NT, cf. Prop. 3, Cor. 2, Sec. 7, App. A, Vol. 9, No. 4 and $$x. y > 0$$.";
+    let d = doc("citations", &format!("{citations} Cost $5. Next $10."));
+    assert_eq!(
+        d.occurrences.iter().map(|o| d.raw(o)).collect::<Vec<_>>(),
+        [citations, "Cost $5.", "Next $10."]
+    );
+    let d = doc(
+        "pre.tex",
+        r"Prior statement. \begin{theorem}\label{t}New result.\end{theorem} See \ref{t}.",
+    );
+    assert_eq!(d.edges[0].to_occ, d.occurrences[1].occ_id);
+    let d = doc("self.tex", r"\label{a}See \ref{a}.");
+    assert!(d.edges.is_empty());
+}
+
+#[test]
+fn proof_accepts_standard_tex_but_rejects_unknown_macros() {
+    use babelea::research::ir::MACRO_UNEXPANDED;
+    let idx = index(&[
+        r"\begin{theorem}Spectral stability for $\forall x \in \mathbb{R}, \exists y \in \mathcal{S}$ follows from $\Lambda \Omega \Theta \Gamma \Delta \Sigma \Phi \Psi \mathrm{d} \mathbf{x} \text{as} \operatorname{rank} \sqrt{x} \sum \prod \lim \sup \inf \max \min \log \ln \exp \to \rightarrow \Rightarrow \implies \iff \mapsto \approx \sim \equiv \pm \cup \cap \setminus \emptyset \partial \nabla \ell \varepsilon \varphi \tilde{x} \hat{z} \bar{y}$.\end{theorem}",
+        r"Spectral stability from $\customOperation{x}$.",
+    ]);
+    assert_eq!(idx.docs[0].occurrences[0].uncertainty_flags, 0);
+    assert_ne!(
+        idx.docs[1].occurrences[0].uncertainty_flags & MACRO_UNEXPANDED,
+        0
+    );
+    let mut ledger = EvidenceLedger::default();
+    for oid in idx.dense_ids() {
+        ledger
+            .record(
+                ClaimRevision::new(vec![oid], ""),
+                Outcome::FormallyChecked,
+                Witness::default(),
+            )
+            .unwrap();
+    }
+    let out = idx.query(
+        "spectral",
+        &ledger,
+        QueryOptions {
+            mode: ResearchMode::Proof,
+            budget_tokens: 2048,
+            ..Default::default()
+        },
+        &NaiveTokenizer,
+    );
+    assert!(
+        out.contains("[Premise ") && out.contains("operatorname"),
+        "{out}"
+    );
+    assert!(!out.contains("customOperation"));
+}
+
+#[test]
+fn multilingual_stemming_and_formula_fallback_share_one_index() {
+    let idx = index(&[
+        "非ユークリッド空間上の重裾ノイズ最適化問題において双対鏡像降下法が大域収束することを証明した。",
+        "The solver converges globally when the gradient variance is bounded.",
+        "For every Ramanujan graph, spectral parameter lambda_2 >= 0.25 holds.",
+        "The ConvexOptimizer terminates after 42 iterations with tolerance 1e-3.",
+    ]);
+    assert!(query(&idx, "重裾ノイズ 双対鏡像降下法").contains("大域収束"));
+    assert!(query(&idx, "global convergence bound").contains("solver"));
+    assert!(query(&idx, "optimizer").contains("terminates"));
+    for q in ["lambda_2 > 0", r"\lambda_{2} > 0", "λ_2 > 0", "λ₂", "λ"] {
+        assert!(query(&idx, q).contains("Ramanujan"), "{q}");
+    }
+    for q in ["0.25", "42", "0 < 42", "４２", "1e-3"] {
+        assert!(query(&idx, q).is_empty(), "{q}");
+    }
+    let idx = index(&[
+        r"First $\lambda_2 > 0$.",
+        "Second λ_2 ≥ 0.25.",
+        "Third lambda_3 > 0.",
+    ]);
+    let ranked = idx.rank(
+        "lambda_2 > 0",
+        &EvidenceLedger::default(),
+        QueryOptions::default(),
+    );
+    assert_eq!(ranked[0].occ_id, id(&idx, 0));
+    assert!(ranked.iter().any(|c| c.occ_id == id(&idx, 1)));
+    assert!(ranked[0].score > ranked[1].score);
+    let aliases = idx.rank(
+        r"\lambda_{2}",
+        &EvidenceLedger::default(),
+        QueryOptions::default(),
+    );
+    assert_eq!(aliases[0].score, aliases[1].score);
+    assert!(aliases[..2].iter().all(|c| c.occ_id != id(&idx, 2)));
+    assert_eq!(rel(r"\lambda_{2}>0"), rel("λ₂ > 0"));
+}
+
+#[test]
+fn joint_witness_cli_hex_and_mcp_id_arrays_are_atomic() {
+    let dir = Temp::new();
+    let path = dir.0.join("evidence.bpack");
+    let idx = index(&["Compactness follows. Continuity follows."]);
+    idx.save(&path, "library", &O200kTokenizer::new()).unwrap();
+    let ids = idx.dense_ids();
+    let ledger_path = path.with_extension("jsonl");
+    cli(&[
+        "research-witness",
+        ledger_path.to_str().unwrap(),
+        "--occ",
+        &format!("0x{:x}, 0X{:X},{}", ids[1], ids[0], ids[0]),
+        "--outcome",
+        "inconclusive",
+    ]);
+    let call = |input: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"babelea_research_record_witness","arguments":{{{input},"outcome":"formal"}}}}}}"#
+        )
+    };
+    let results = rpc(
+        path.to_str().unwrap(),
+        true,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.into(),
+            call(&format!(r#""occ_ids":["{}",{}]"#, ids[1], ids[0])),
+            call(r#""occ_ids":[]"#),
+            call(&format!(r#""occ_ids":["{}","bad"]"#, ids[0])),
+            call(&format!(r#""occ_ids":["{}","0"]"#, ids[0])),
+            call(&format!(
+                r#""occ_ids":["{}"],"occ_id":"{}""#,
+                ids[0], ids[1]
+            )),
+        ],
+    );
+    let schema = results[0]
+        .get("tools")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .find(|tool| tool.get("name").unwrap().as_str() == Some("babelea_research_record_witness"))
+        .unwrap()
+        .get("inputSchema")
+        .unwrap();
+    assert!(schema.get("properties").unwrap().get("occ_ids").is_some());
+    assert!(!schema
+        .get("required")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .any(|k| k.as_str() == Some("occ_id")));
+    for (i, r) in results.iter().enumerate().skip(1) {
+        assert_eq!(r.get("isError").unwrap().as_bool(), Some(i != 1), "{r:?}");
+    }
+    let ledger = EvidenceLedger::open(&ledger_path).unwrap();
+    assert_eq!(ledger.epoch(), 2);
+    assert!(ledger.events().iter().all(|e| e.revision.occ_ids == ids));
+    assert!(idx
+        .query(
+            "continuity",
+            &ledger,
+            QueryOptions {
+                mode: ResearchMode::Proof,
+                ..Default::default()
+            },
+            &NaiveTokenizer
+        )
+        .is_empty());
+}
+
+#[test]
+fn protected_sketch_has_a_stable_little_endian_wire_vector() {
+    // Independent SHA-256 vector for protected-v1, Claim, no guard,
+    // symbols ["<"], names ["x","2"], one positive (x, Lt, 2).
+    let idx = index(&["# Introduction\nx<2.", "# Experiments\nx<2."]);
+    for oid in idx.dense_ids() {
+        assert_eq!(
+            &idx.cold.sketches[&oid][..8],
+            &[195, 101, 61, 26, 16, 89, 203, 117]
+        );
+    }
+}
+
+#[test]
+fn bare_math_variables_survive_english_stopword_filtering() {
+    let idx = index(&[
+        r"Eigenvalue estimates for $a \geq 2$.",
+        r"Index constraint $3 \le i$.",
+        "I found a useful theorem.",
+    ]);
+    for (q, expected) in [("a > 0", "Eigenvalue"), ("i<9", "Index constraint")] {
+        let out = query(&idx, q);
+        assert!(out.contains(expected), "{q}: {out}");
+        assert!(!out.contains("useful theorem"));
+    }
+}

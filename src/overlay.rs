@@ -605,7 +605,7 @@ fn wal_ino_and_len(path: &Path) -> (u64, u64) {
     std::fs::metadata(path).map(|m| (0, m.len())).unwrap_or((0, 0))
 }
 
-struct StoreLockGuard {
+pub(crate) struct StoreLockGuard {
     #[cfg(any(unix, windows))]
     _file: Option<File>,
     #[cfg(all(not(unix), not(windows)))]
@@ -613,7 +613,7 @@ struct StoreLockGuard {
 }
 
 impl StoreLockGuard {
-    fn acquire(anchor: Option<&Path>) -> io::Result<Self> {
+    pub(crate) fn acquire(anchor: Option<&Path>) -> io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -1748,6 +1748,11 @@ impl OverlayEngine {
         self.peer_mounts.push((name.into(), domain, engine));
     }
 
+    /// Return all attached peer `.bpack` mounts `(name, domain, engine)`.
+    pub fn peer_mounts(&self) -> &[(String, crate::federated::PackDomain, OverlayEngine)] {
+        &self.peer_mounts
+    }
+
     /// Locate the newest live `(shard_idx, dense_id)` containing `fact_id` across all `mmap` shards.
     pub fn find_shard_location(&self, fact_id: FactId) -> Option<(usize, u32)> {
         for s_idx in (0..self.shards.len()).rev() {
@@ -2690,6 +2695,41 @@ impl OverlayEngine {
     pub fn hit_text<T: Tokenizer>(&self, tokenizer: &T, hit: &OverlayHit) -> String {
         let toks = self.hit_tokens(hit);
         tokenizer.decode(&toks)
+    }
+
+    /// Resolve optional title (`file`), `.bsrc` byte span `(start, end)`, and Biba `TrustTier`
+    /// (`0..=4`) for any [`OverlayHit`].
+    pub fn hit_provenance(&self, hit: &OverlayHit) -> (Option<String>, (usize, usize), TrustTier) {
+        match hit.source {
+            OverlaySource::Base { dense_id } => {
+                if let Some(sh) = self.shards.first() {
+                    let title = sh.bpack.fact_title(dense_id).map(str::to_string);
+                    let span = sh.bpack.fact_span(dense_id).unwrap_or((0, 0));
+                    (title, span, sh.trust_tier)
+                } else {
+                    (None, (0, 0), TrustTier::L2Verified)
+                }
+            }
+            OverlaySource::Shard {
+                shard_idx,
+                dense_id,
+            } => {
+                if let Some(sh) = self.shards.get(shard_idx as usize) {
+                    let title = sh.bpack.fact_title(dense_id).map(str::to_string);
+                    let span = sh.bpack.fact_span(dense_id).unwrap_or((0, 0));
+                    (title, span, sh.trust_tier)
+                } else {
+                    (None, (0, 0), TrustTier::L2Verified)
+                }
+            }
+            OverlaySource::Delta => {
+                if let Some(f) = self.delta_store.get(hit.fact_id) {
+                    (f.source.title.clone(), f.source.span, TrustTier::L0Staging)
+                } else {
+                    (None, (0, 0), TrustTier::L0Staging)
+                }
+            }
+        }
     }
 
     /// Merged deterministic search across permitted `.bpack` shards (filtered by

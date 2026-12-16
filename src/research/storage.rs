@@ -1,0 +1,497 @@
+//! BRES v1: little-endian, length-delimited records. The final SHA-256
+//! commits to the pack, extracted text and all sidecar sections.
+use super::cold_start::{copy_key, named_anchors, ColdStartIndex};
+use super::ir::{
+    DependencyEdge, DependencyKind, Occurrence, OccurrenceRole, ResearchDocIR, STRUCTURE_VERSION,
+};
+use super::math_rel::{extract_relations, MathRelIndex, MathRelOp, MathRelation};
+use super::packer::terms;
+use crate::bpack::{compile_to_bytes_with_source, write_atomic_bytes, BsrcStore, BuildOptions};
+use crate::fact::{word_hashes, Fact, FactKind, SourceRef};
+use crate::index::Index;
+use crate::serve::bproof::hash256;
+use crate::store::Store;
+use crate::tokenizer::Tokenizer;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8; 8] = b"BRES\x01\0\0\0";
+#[derive(Debug)]
+pub struct ResearchIndex {
+    pub docs: Vec<ResearchDocIR>,
+    pub math: MathRelIndex,
+    pub cold: ColdStartIndex,
+    pub shard_digest: [u8; 32],
+    pub(super) locations: BTreeMap<u64, (usize, usize, usize)>,
+    pub(super) deps: HashMap<u64, Vec<DependencyEdge>>,
+    pub(super) reverse: HashMap<u64, Vec<u64>>,
+    pub(super) words: HashMap<String, Vec<u64>>,
+    pub(super) names: HashMap<String, Vec<u64>>,
+}
+impl ResearchIndex {
+    pub fn build(mut docs: Vec<ResearchDocIR>) -> Result<Self, String> {
+        docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+        let mut idx = Self::assemble(docs)?;
+        let mut keys = Vec::new();
+        for d in &idx.docs {
+            for o in &d.occurrences {
+                let id = o.occ_id;
+                let text = d.text(o);
+                for r in extract_relations(&text) {
+                    idx.math.insert(id, r)
+                }
+                let guards = idx
+                    .dependencies(id)
+                    .iter()
+                    .filter(|edge| {
+                        !matches!(
+                            edge.kind,
+                            DependencyKind::ProofLocal | DependencyKind::RefersTo
+                        )
+                    })
+                    .map(|edge| format!("{}:{}", edge.kind as u8, idx.text(edge.to_occ)))
+                    .collect();
+                keys.push((id, copy_key(o, &text, guards)));
+            }
+        }
+        idx.cold = ColdStartIndex::build(keys);
+        Ok(idx)
+    }
+
+    fn assemble(docs: Vec<ResearchDocIR>) -> Result<Self, String> {
+        let mut idx = Self {
+            docs,
+            math: MathRelIndex::default(),
+            cold: ColdStartIndex::default(),
+            shard_digest: [0; 32],
+            locations: BTreeMap::new(),
+            deps: HashMap::new(),
+            reverse: HashMap::new(),
+            words: HashMap::new(),
+            names: HashMap::new(),
+        };
+        for (i, d) in idx.docs.iter().enumerate() {
+            if d.doc_id.is_empty()
+                || (i > 0 && idx.docs[i - 1].doc_id >= d.doc_id)
+                || d.structure_version != STRUCTURE_VERSION
+                || d.extracted_sha256 != hash256(d.extracted.as_bytes())
+            {
+                return Err("invalid or duplicate research document".into());
+            }
+            for (j, o) in d.occurrences.iter().enumerate() {
+                let (a, b) = o.byte_span;
+                if a >= b
+                    || d.extracted.get(a as usize..b as usize).is_none()
+                    || o.identity(d) != Some(o.occ_id)
+                    || idx.locations.insert(o.occ_id, (i, j, 0)).is_some()
+                {
+                    return Err("invalid research occurrence or ID collision".into());
+                }
+                let text = d.text(o);
+                for w in terms(&text) {
+                    idx.words.entry(w).or_default().push(o.occ_id)
+                }
+                for name in named_anchors(&text) {
+                    idx.names.entry(name).or_default().push(o.occ_id)
+                }
+            }
+        }
+        for d in &idx.docs {
+            for &edge in &d.edges {
+                if !idx.locations.contains_key(&edge.to_occ)
+                    || !idx.locations.contains_key(&edge.from_occ)
+                {
+                    return Err("dangling research edge".into());
+                }
+                idx.deps.entry(edge.from_occ).or_default().push(edge);
+                idx.reverse
+                    .entry(edge.to_occ)
+                    .or_default()
+                    .push(edge.from_occ);
+            }
+        }
+        for (i, location) in idx.locations.values_mut().enumerate() {
+            location.2 = i;
+        }
+        // Logical identity is identical before and after a save/open cycle.
+        // The BRES trailer separately authenticates the exact file generation.
+        let mut h = crate::serve::bproof::Hasher256::new();
+        h.update(MAGIC);
+        for d in &idx.docs {
+            h.update(&super::digest(&[
+                d.doc_id.as_bytes(),
+                &d.source_sha256,
+                &d.extracted_sha256,
+                &d.structure_version.to_le_bytes(),
+                d.extractor_id.as_bytes(),
+            ]));
+            h.update(&(d.occurrences.len() as u64).to_le_bytes());
+            for o in &d.occurrences {
+                h.update(&o.occ_id.to_le_bytes());
+                h.update(&o.uncertainty_flags.to_le_bytes());
+            }
+            h.update(&(d.edges.len() as u64).to_le_bytes());
+            for e in &d.edges {
+                h.update(&e.from_occ.to_le_bytes());
+                h.update(&e.to_occ.to_le_bytes());
+                h.update(&[e.kind as u8]);
+            }
+        }
+        idx.shard_digest = h.finalize();
+        Ok(idx)
+    }
+    pub fn dense_ids(&self) -> Vec<u64> {
+        self.locations.keys().copied().collect()
+    }
+    pub fn lookup(&self, id: u64) -> Option<(&ResearchDocIR, &Occurrence)> {
+        let &(i, j, _) = self.locations.get(&id)?;
+        Some((&self.docs[i], &self.docs[i].occurrences[j]))
+    }
+    pub fn dependencies(&self, id: u64) -> &[DependencyEdge] {
+        self.deps.get(&id).map(Vec::as_slice).unwrap_or_default()
+    }
+    pub(super) fn text(&self, id: u64) -> String {
+        let (d, o) = self.lookup(id).unwrap();
+        d.text(o)
+    }
+
+    pub fn save<T: Tokenizer>(&self, path: &Path, pack: &str, tok: &T) -> Result<(), String> {
+        if path.extension().and_then(|e| e.to_str()) != Some("bpack") {
+            return Err("expected an output .bpack".into());
+        }
+        let mut source = String::new();
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for (i, d) in self.docs.iter().enumerate() {
+            if i > 0 {
+                source.push_str("\n\n")
+            }
+            let base = source.len();
+            source.push_str(&d.extracted);
+            for o in &d.occurrences {
+                let raw = d.raw(o);
+                let block = tok.encode_fact(raw);
+                if block.len() > u16::MAX as usize || raw.len() > 0xff_ffff {
+                    return Err("occurrence exceeds bpack span or token limit".into());
+                }
+                let fact = Fact {
+                    id: o.occ_id,
+                    surface_tokens: block.tokens.clone(),
+                    block,
+                    kind: FactKind::Assertion,
+                    source: SourceRef {
+                        pack: pack.into(),
+                        span: (base + o.byte_span.0 as usize, base + o.byte_span.1 as usize),
+                        title: None,
+                    },
+                    entities: vec![],
+                    valid_from: None,
+                    valid_to: None,
+                    validity_explicit: false,
+                    recorded_at: 0,
+                    supersedes: None,
+                    superseded_by: None,
+                    subject: None,
+                    predicate: None,
+                    folded_tokens: vec![],
+                    predicate_token_seqs: vec![],
+                    predicate_ids: vec![],
+                    relation: None,
+                    derived_from: vec![],
+                    word_hashes: word_hashes(raw),
+                    derivation_depth: 0,
+                };
+                index.add(&fact);
+                store.insert(fact);
+            }
+        }
+        let bytes =
+            compile_to_bytes_with_source(&store, &index, tok, &BuildOptions::default(), &source);
+        let mut buf = Vec::from(MAGIC.as_slice());
+        buf.extend(hash256(&bytes));
+        buf.extend(hash256(source.as_bytes()));
+        put_len(&mut buf, self.docs.len())?;
+        for d in &self.docs {
+            put_str(&mut buf, &d.doc_id)?;
+            buf.extend(d.source_sha256);
+            buf.extend(d.extracted_sha256);
+            put_str(&mut buf, &d.extractor_id)?;
+            buf.extend(d.structure_version.to_le_bytes());
+            put_len(&mut buf, d.extracted.len())?;
+            put_len(&mut buf, d.occurrences.len())?;
+            for o in &d.occurrences {
+                buf.extend(o.occ_id.to_le_bytes());
+                buf.extend(o.byte_span.0.to_le_bytes());
+                buf.extend(o.byte_span.1.to_le_bytes());
+                buf.push(o.role as u8);
+                buf.extend(o.uncertainty_flags.to_le_bytes());
+                put_len(&mut buf, o.scope_path.len())?;
+                for name in &o.scope_path {
+                    put_str(&mut buf, name)?
+                }
+                buf.extend(self.cold.family(o.occ_id).to_le_bytes());
+                buf.extend(self.cold.sketches[&o.occ_id]);
+            }
+            put_len(&mut buf, d.edges.len())?;
+            for edge in &d.edges {
+                buf.extend(edge.from_occ.to_le_bytes());
+                buf.extend(edge.to_occ.to_le_bytes());
+                buf.push(edge.kind as u8);
+            }
+        }
+        buf.extend(self.cold.saturated_bands.to_le_bytes());
+        put_len(&mut buf, self.math.postings.len())?;
+        for (r, ids) in &self.math.postings {
+            put_str(&mut buf, &r.lhs)?;
+            buf.push(r.op as u8);
+            put_str(&mut buf, &r.rhs)?;
+            buf.push(u8::from(r.negated));
+            put_len(&mut buf, ids.len())?;
+            for id in ids {
+                buf.extend(id.to_le_bytes())
+            }
+        }
+        buf.extend(hash256(&buf));
+        // The sidecar is the commit record. An interrupted or mixed generation
+        // cannot pass both digest checks below.
+        let _lock =
+            crate::overlay::StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
+        BsrcStore::write(&path.with_extension("bsrc"), &source).map_err(|e| e.to_string())?;
+        write_atomic_bytes(path, &bytes).map_err(|e| e.to_string())?;
+        write_atomic_bytes(&path.with_extension("bres"), &buf).map_err(|e| e.to_string())
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path.with_extension("bres")).map_err(|e| e.to_string())?;
+        let (body, trailer) = bytes.split_at(bytes.len().checked_sub(32).ok_or("truncated .bres")?);
+        let digest = hash256(body);
+        if digest != trailer {
+            return Err("research sidecar checksum mismatch".into());
+        }
+        let mut r = Reader(body);
+        if r.array::<8>()? != *MAGIC {
+            return Err("unsupported .bres version".into());
+        }
+        if r.array::<32>()? != hash256(&fs::read(path).map_err(|e| e.to_string())?) {
+            return Err("research shard mismatch".into());
+        }
+        let source = BsrcStore::open(&path.with_extension("bsrc")).map_err(|e| e.to_string())?;
+        let text = source.as_str();
+        if r.array::<32>()? != hash256(text.as_bytes()) {
+            return Err("research source mismatch".into());
+        }
+        let mut offset = 0usize;
+        let mut docs = vec![];
+        let mut cold = ColdStartIndex::default();
+        for i in 0..r.len()? {
+            let doc_id = r.string()?;
+            let source_sha256 = r.array()?;
+            let extracted_sha256 = r.array()?;
+            let extractor_id = r.string()?;
+            let structure_version = u32::from_le_bytes(r.array()?);
+            if i > 0 {
+                offset += 2
+            }
+            let end = offset
+                .checked_add(r.len()?)
+                .ok_or("document length overflow")?;
+            let extracted = text.get(offset..end).ok_or("bad document span")?.to_owned();
+            offset = end;
+            let mut occurrences = vec![];
+            for _ in 0..r.len()? {
+                use OccurrenceRole::*;
+                let occ_id = r.id()?;
+                let byte_span = (
+                    u32::from_le_bytes(r.array()?),
+                    u32::from_le_bytes(r.array()?),
+                );
+                let role = r.tag(&[
+                    Claim,
+                    StandingAssumption,
+                    Definition,
+                    CaseClause,
+                    ProofStep,
+                    TableCell,
+                    ExperimentResult,
+                ])?;
+                let uncertainty_flags = u16::from_le_bytes(r.array()?);
+                let mut scope_path = vec![];
+                for _ in 0..r.len()? {
+                    scope_path.push(r.string()?)
+                }
+                cold.families.insert(occ_id, r.id()?);
+                cold.sketches.insert(occ_id, r.array()?);
+                occurrences.push(Occurrence {
+                    occ_id,
+                    role,
+                    byte_span,
+                    uncertainty_flags,
+                    scope_path,
+                });
+            }
+            let mut edges = vec![];
+            for _ in 0..r.len()? {
+                use DependencyKind::*;
+                edges.push(DependencyEdge {
+                    from_occ: r.id()?,
+                    to_occ: r.id()?,
+                    kind: r.tag(&[
+                        Requires,
+                        Defines,
+                        CaseOf,
+                        ExceptionTo,
+                        ProofLocal,
+                        RefersTo,
+                        TableCondition,
+                    ])?,
+                });
+            }
+            docs.push(ResearchDocIR {
+                doc_id,
+                source_sha256,
+                extracted_sha256,
+                extractor_id,
+                structure_version,
+                extracted,
+                occurrences,
+                edges,
+            });
+        }
+        let mut idx = Self::assemble(docs)?;
+        cold.saturated_bands = r.id()?;
+        if cold
+            .families
+            .values()
+            .any(|id| !idx.locations.contains_key(id) || cold.family(*id) != *id)
+        {
+            return Err("invalid representative".into());
+        }
+        idx.cold = cold;
+        for _ in 0..r.len()? {
+            use MathRelOp::*;
+            let relation = MathRelation {
+                lhs: r.string()?,
+                op: r.tag(&[Lt, Le, Eq, Ne, In, NotIn, Subset, SubsetEq])?,
+                rhs: r.string()?,
+                negated: r.tag(&[false, true])?,
+            };
+            let mut ids = vec![];
+            for _ in 0..r.len()? {
+                let id = r.id()?;
+                if !idx.locations.contains_key(&id) {
+                    return Err("invalid math posting".into());
+                }
+                ids.push(id);
+            }
+            idx.math.postings.insert(relation, ids);
+        }
+        if !r.0.is_empty() || offset != text.len() {
+            return Err("unexpected trailing research data".into());
+        }
+        Ok(idx)
+    }
+}
+
+fn put_len(buf: &mut Vec<u8>, n: usize) -> Result<(), String> {
+    buf.extend(
+        u32::try_from(n)
+            .map_err(|_| "research record too large")?
+            .to_le_bytes(),
+    );
+    Ok(())
+}
+fn put_str(buf: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    put_len(buf, s.len())?;
+    buf.extend(s.as_bytes());
+    Ok(())
+}
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let (v, rest) = self.0.split_at_checked(n).ok_or("truncated .bres record")?;
+        self.0 = rest;
+        Ok(v)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        Ok(self.take(N)?.try_into().unwrap())
+    }
+    fn len(&mut self) -> Result<usize, String> {
+        Ok(u32::from_le_bytes(self.array()?) as usize)
+    }
+    fn id(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+    fn tag<T: Copy>(&mut self, tags: &[T]) -> Result<T, String> {
+        tags.get(self.take(1)?[0] as usize)
+            .copied()
+            .ok_or("invalid .bres enum".into())
+    }
+    fn string(&mut self) -> Result<String, String> {
+        let n = self.len()?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|e| e.to_string())
+    }
+}
+
+fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(input).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let typ = entry.file_type().map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if typ.is_dir() {
+            files(&path, out)?
+        } else if typ.is_file()
+            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "md" | "markdown" | "tex" | "latex" | "txt" | "html" | "htm"
+                )
+            })
+        {
+            out.insert(path);
+        }
+    }
+    Ok(())
+}
+pub fn ingest<T: Tokenizer>(
+    input: &Path,
+    path: &Path,
+    pack: &str,
+    tok: &T,
+) -> Result<ResearchIndex, String> {
+    let mut paths = BTreeSet::new();
+    let root = if input.is_dir() {
+        files(input, &mut paths)?;
+        input
+    } else {
+        paths.insert(input.to_path_buf());
+        input.parent().unwrap_or(Path::new(""))
+    };
+    let mut docs = vec![];
+    for file in paths {
+        let id = file
+            .strip_prefix(root)
+            .map_err(|e| e.to_string())?
+            .to_str()
+            .ok_or("invalid document path")?;
+        if [
+            path.to_owned(),
+            path.with_extension("bsrc"),
+            path.with_extension("bres"),
+        ]
+        .contains(&file)
+        {
+            return Err("source and output overlap".into());
+        }
+        docs.push(ResearchDocIR::parse(
+            id,
+            &fs::read_to_string(&file).map_err(|e| format!("{id}: {e}"))?,
+        )?);
+    }
+    if docs.is_empty() {
+        return Err("no supported research files".into());
+    }
+    let idx = ResearchIndex::build(docs)?;
+    idx.save(path, pack, tok)?;
+    Ok(idx)
+}

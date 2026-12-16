@@ -95,11 +95,25 @@ fn unescape_tsv(s: &str) -> String {
     out
 }
 
+fn is_html_file_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+fn maybe_extract_html_for_path(path: &str, raw: String) -> String {
+    if is_html_file_path(path) {
+        babelea::ingest::ingest_gate::extract_clean_body_from_html(&raw)
+    } else {
+        raw
+    }
+}
+
 fn run<T: Tokenizer>(tok: &T, path: &str, query: &str, budget: usize, show_pack: bool, note: &str) {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| {
+    let raw_text = std::fs::read_to_string(path).unwrap_or_else(|e| {
         eprintln!("cannot read {path}: {e}");
         std::process::exit(1);
     });
+    let text = maybe_extract_html_for_path(path, raw_text);
     let mut store = Store::new();
     let mut index = Index::new();
     let ids = ingest(
@@ -139,10 +153,11 @@ fn export_pack<T: Tokenizer>(
     note: &str,
 ) {
     let t0 = Instant::now();
-    let text = std::fs::read_to_string(input_path).unwrap_or_else(|e| {
+    let raw_text = std::fs::read_to_string(input_path).unwrap_or_else(|e| {
         eprintln!("cannot read {input_path}: {e}");
         std::process::exit(1);
     });
+    let text = maybe_extract_html_for_path(input_path, raw_text);
     let mut store = Store::new();
     let mut index = Index::new();
     let rec_day = today();
@@ -977,12 +992,67 @@ fn collect_file_symbols_for_sync(rel: &str, content: &str, out: &mut std::collec
 }
 
 /// U8: Incremental directory sync with cross-language AST + Call-Graph extraction (`babelea sync`).
+fn build_synced_file_raw_facts(
+    rel: &str,
+    content: &str,
+    known: &std::collections::HashSet<String>,
+) -> Vec<RawFact> {
+    if is_html_file_path(rel) {
+        let cleaned = babelea::ingest::ingest_gate::extract_clean_body_from_html(content);
+        let mut html_raws = SentenceAtomizer.atomize(&cleaned);
+        for raw in &mut html_raws {
+            if raw.title.is_none() {
+                raw.title = Some(rel.to_string());
+            }
+        }
+        return html_raws;
+    }
+    let mut raws = if rel.ends_with(".rs") {
+        let cf = babelea::code::atomize_rust(
+            &[(rel.to_string(), content.to_string())],
+            babelea::code::CodeFactOptions::default(),
+        );
+        let mut out = cf.raws;
+        for sym in cf.symbols {
+            let mut aliases = vec![(sym.qualified.clone(), sym.name.clone())];
+            let spaced = sym.name.replace('_', " ");
+            if spaced != sym.name {
+                aliases.push((sym.qualified.clone(), spaced));
+            }
+            out.push(RawFact {
+                statement: format!(
+                    "{} is located at {}:{} ({}).",
+                    sym.qualified, rel, sym.line, sym.signature
+                ),
+                source_span: (0, 0),
+                aliases,
+                title: Some(format!("{rel}:{}", sym.line)),
+            });
+        }
+        out
+    } else {
+        atomize_source_auto(rel, content)
+    };
+    let edges = extract_call_edges(rel, content, known);
+    raws.extend(call_edges_to_raw_facts(&edges));
+    if raws.is_empty() {
+        raws = SentenceAtomizer.atomize(content);
+    }
+    for raw in &mut raws {
+        if raw.title.is_none() {
+            raw.title = Some(rel.to_string());
+        }
+    }
+    raws
+}
+
 fn sync_dir_inner<T: Tokenizer>(
     tok: &T,
     dir_path: &str,
     pack_path: &str,
     manifest_path: &str,
 ) -> Result<(usize, usize, usize, usize), String> {
+    let _suppress_derive = babelea::derive::suppress_derivation();
     let root = Path::new(dir_path);
     let manifest_p = Path::new(manifest_path);
     let old_manifest = match SyncManifest::load(manifest_p) {
@@ -1015,17 +1085,7 @@ fn sync_dir_inner<T: Tokenizer>(
             let full = root.join(rel);
             let content = std::fs::read_to_string(&full)
                 .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
-            let mut raws = atomize_source_auto(rel, &content);
-            let edges = extract_call_edges(rel, &content, &known);
-            raws.extend(call_edges_to_raw_facts(&edges));
-            if raws.is_empty() {
-                raws = SentenceAtomizer.atomize(&content);
-            }
-            for raw in &mut raws {
-                if raw.title.is_none() {
-                    raw.title = Some(rel.clone());
-                }
-            }
+            let raws = build_synced_file_raw_facts(rel, &content, &known);
             ingest_raw_facts(&mut store, &mut index, tok, &raws, rel, rec_day);
         }
         write_bpack(pack_p, &store, &index, tok, &BuildOptions::default())
@@ -1053,17 +1113,7 @@ fn sync_dir_inner<T: Tokenizer>(
             let full = root.join(rel);
             let content = std::fs::read_to_string(&full)
                 .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
-            let mut raws = atomize_source_auto(rel, &content);
-            let edges = extract_call_edges(rel, &content, &known);
-            raws.extend(call_edges_to_raw_facts(&edges));
-            if raws.is_empty() {
-                raws = SentenceAtomizer.atomize(&content);
-            }
-            for raw in &mut raws {
-                if raw.title.is_none() {
-                    raw.title = Some(rel.clone());
-                }
-            }
+            let raws = build_synced_file_raw_facts(rel, &content, &known);
             eng.refresh_file_raw_facts(tok, rel, rel, &raws)
                 .map_err(|e| format!("cannot refresh facts for {rel}: {e}"))?;
         }
@@ -1582,7 +1632,13 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea export <input.bfacts|input.txt> <out.bpack> [--pack NAME]\n  \
      babelea inspect <file.bpack>\n  \
      babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]\n  \
-     babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
+     babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--sigma] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
+     babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]\n  \
+     babelea research-query <file.bpack> <query> [--ledger FILE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
+     babelea research-witness <ledger_file> --occ <DECIMAL_OR_0x_ID[,ID...]> --outcome <formal|reproduced|counterexample|env_fail|inconclusive|revoke> [--scope TEXT] [--artifact HASH] [--verifier ID] [--note TEXT]\n  \
+     babelea sigma-bench [--seed N] [--json]\n  \
+     babelea diff <old.bpack> <new.bpack>\n  \
+     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> <out.bpack>\n  \
      babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]\n  \
      babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]\n  \
      babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]\n  \
@@ -1698,6 +1754,99 @@ fn ignored_profile_flags(
     ignored
 }
 
+fn research_cli(args: &[String]) -> Result<(), String> {
+    use babelea::research::{
+        ingest, ledger::Witness, parse_occ_id, ClaimRevision, EvidenceLedger, QueryOptions,
+        ResearchIndex,
+    };
+    let cmd = args[0].as_str();
+    let (start, allowed): (_, &[_]) = match cmd {
+        "research-ingest" => (3, &["--pack"]),
+        "research-query" => (3, &["--ledger", "--mode", "--budget", "--top-k"]),
+        _ => (
+            2,
+            &[
+                "--occ",
+                "--scope",
+                "--outcome",
+                "--artifact",
+                "--verifier",
+                "--note",
+            ],
+        ),
+    };
+    if args.len() < start || args[1..start].iter().any(|s| s.starts_with("--")) {
+        return Err(format!("missing positional argument for {cmd}"));
+    }
+    let mut flags = BTreeMap::new();
+    for pair in args[start..].chunks(2) {
+        let key = pair[0].as_str();
+        if !allowed.contains(&key)
+            || pair.len() != 2
+            || flags.insert(key, pair[1].as_str()).is_some()
+        {
+            return Err(format!("unexpected, duplicate or incomplete option {key}"));
+        }
+    }
+    let first = expand_tilde_path(&args[1]);
+    let path = Path::new(&first);
+    let value = |key: &str| flags.get(key).copied().unwrap_or("");
+    match cmd {
+        "research-ingest" => {
+            let idx = ingest(
+                path,
+                Path::new(&expand_tilde_path(&args[2])),
+                flags.get("--pack").copied().unwrap_or("research"),
+                &O200kTokenizer::new(),
+            )?;
+            println!(
+                "{} documents, {} occurrences",
+                idx.docs.len(),
+                idx.cold.families.len()
+            );
+        }
+        "research-query" => {
+            let idx = ResearchIndex::open(path)?;
+            let ledger = flags
+                .get("--ledger")
+                .map(|p| EvidenceLedger::open(Path::new(&expand_tilde_path(p))))
+                .transpose()?
+                .unwrap_or_default();
+            let mut options = QueryOptions::default();
+            if let Some(v) = flags.get("--mode") {
+                options.mode = v.parse()?
+            }
+            if let Some(v) = flags.get("--budget") {
+                options.budget_tokens = v.parse().map_err(|_| "invalid --budget")?
+            }
+            if let Some(v) = flags.get("--top-k") {
+                options.top_k = v.parse().map_err(|_| "invalid --top-k")?
+            }
+            // No unmeasured newline after the packed string.
+            print!(
+                "{}",
+                idx.query(&args[2], &ledger, options, &O200kTokenizer::new())
+            );
+        }
+        _ => {
+            let ids = value("--occ")
+                .split(',')
+                .map(|s| parse_occ_id(s.trim()).ok_or("invalid or missing --occ"))
+                .collect::<Result<Vec<u64>, _>>()?;
+            let revision = ClaimRevision::new(ids, value("--scope"));
+            let witness = Witness {
+                artifact: value("--artifact").into(),
+                verifier: value("--verifier").into(),
+                note: value("--note").into(),
+            };
+            let event =
+                EvidenceLedger::append(path, revision, value("--outcome").parse()?, witness)?;
+            println!("{}", event.json().to_json_string());
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -1714,6 +1863,12 @@ fn main() {
         return;
     }
     match args[0].as_str() {
+        "research-ingest" | "research-query" | "research-witness" => {
+            if let Err(e) = research_cli(&args) {
+                eprintln!("{}: {e}", args[0]);
+                std::process::exit(1);
+            }
+        }
         "init" => {
             if args.len() != 2 {
                 usage();
@@ -2100,6 +2255,10 @@ fn main() {
                     "--mount" => {
                         peer_mounts.push(require_flag_value(&args, i).to_string());
                         i += 2;
+                    }
+                    "--sigma" => {
+                        babelea::serve::sigma_rpc::set_expose_sigma_mcp_tools(true);
+                        i += 1;
                     }
                     "--no-phonetic" => {
                         babelea::reasoning::set_runtime_phonetic_disabled(true);
@@ -2500,6 +2659,146 @@ fn main() {
                 std::process::exit(1);
             });
             println!("mem-index complete: active_entries={count}");
+        }
+        "sigma-bench" => {
+            let mut seed = babelea::serve::sigma_rpc::DEFAULT_SIGMA_BENCH_SEED;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seed" => {
+                        seed = require_flag_value(&args, i)
+                            .parse()
+                            .unwrap_or_else(|_| usage());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let rep = babelea::serve::sigma_bench::run_sigma_benchmark_suite(seed);
+            if as_json {
+                println!("{}", rep.to_json().to_json_string());
+            } else {
+                print!("{}", rep.to_markdown_table());
+            }
+            if !rep.all_passed {
+                std::process::exit(1);
+            }
+        }
+        "diff" => {
+            if args.len() != 3 {
+                usage();
+            }
+            let old_p = expand_tilde_path(require_positional(&args, 1));
+            let new_p = expand_tilde_path(require_positional(&args, 2));
+            let old_bp = Bpack::open(Path::new(&old_p)).unwrap_or_else(|e| {
+                eprintln!("cannot open {old_p}: {e}");
+                std::process::exit(1);
+            });
+            let new_bp = Bpack::open(Path::new(&new_p)).unwrap_or_else(|e| {
+                eprintln!("cannot open {new_p}: {e}");
+                std::process::exit(1);
+            });
+            let rep = match O200kTokenizer::try_new() {
+                Some(tok) => babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer(
+                    &old_bp, None, &new_bp, None, &tok,
+                ),
+                None => babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer(
+                    &old_bp,
+                    None,
+                    &new_bp,
+                    None,
+                    &NaiveTokenizer,
+                ),
+            };
+            println!(
+                "babelea diff: added={} retracted={} shifts={} promotions={} contradictions={} bpe_decodes={}",
+                rep.added_facts.len(),
+                rep.retracted_facts.len(),
+                rep.value_and_temporal_shifts.len(),
+                rep.trust_promotions.len(),
+                rep.contradiction_candidates.len(),
+                rep.stats.bpe_decodes_performed
+            );
+            for s in &rep.value_and_temporal_shifts {
+                println!(
+                    "  [shift {:?}] {} -> {}",
+                    s.shift_kind,
+                    s.old_text.as_deref().unwrap_or("<undecoded>"),
+                    s.new_text.as_deref().unwrap_or("<undecoded>")
+                );
+            }
+            for a in &rep.added_facts {
+                println!("  [+] {}", a.decoded_text.as_deref().unwrap_or("<undecoded>"));
+            }
+            for r in &rep.retracted_facts {
+                println!(
+                    "  [- {:?}] {}",
+                    r.reason,
+                    r.decoded_text.as_deref().unwrap_or("<undecoded>")
+                );
+            }
+        }
+        "merge" => {
+            if args.len() != 5 {
+                usage();
+            }
+            let base_p = expand_tilde_path(require_positional(&args, 1));
+            let ours_p = expand_tilde_path(require_positional(&args, 2));
+            let theirs_p = expand_tilde_path(require_positional(&args, 3));
+            let out_p = expand_tilde_path(require_positional(&args, 4));
+            let base_bp = Bpack::open(Path::new(&base_p)).unwrap_or_else(|e| {
+                eprintln!("cannot open {base_p}: {e}");
+                std::process::exit(1);
+            });
+            let ours_bp = Bpack::open(Path::new(&ours_p)).unwrap_or_else(|e| {
+                eprintln!("cannot open {ours_p}: {e}");
+                std::process::exit(1);
+            });
+            let theirs_bp = Bpack::open(Path::new(&theirs_p)).unwrap_or_else(|e| {
+                eprintln!("cannot open {theirs_p}: {e}");
+                std::process::exit(1);
+            });
+            let base_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&base_bp);
+            let ours_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&ours_bp);
+            let theirs_in =
+                babelea::federated::epistemic_merge::EpistemicBranchInput::new(&theirs_bp);
+            let res = match O200kTokenizer::try_new() {
+                Some(tok) => {
+                    babelea::federated::epistemic_merge::three_way_merge_epistemic_with_tokenizer(
+                        base_in,
+                        ours_in,
+                        theirs_in,
+                        Some(&tok),
+                        &BuildOptions::default(),
+                    )
+                }
+                None => babelea::federated::epistemic_merge::three_way_merge_epistemic(
+                    base_in,
+                    ours_in,
+                    theirs_in,
+                    &BuildOptions::default(),
+                ),
+            }
+            .unwrap_or_else(|e| {
+                eprintln!("merge error: {e}");
+                std::process::exit(1);
+            });
+            babelea::bpack::write_atomic_bytes(Path::new(&out_p), &res.merged_bpack_bytes)
+                .unwrap_or_else(|e| {
+                    eprintln!("cannot write {out_p}: {e}");
+                    std::process::exit(1);
+                });
+            println!(
+                "babelea merge: facts={} conflicts={} promotions={} bpe_encodes=0 out={out_p}",
+                res.merged_bpack.num_facts(),
+                res.conflict_forks.len(),
+                res.trust_promotions.len()
+            );
         }
         "run" => {
             if args.len() < 3 {
