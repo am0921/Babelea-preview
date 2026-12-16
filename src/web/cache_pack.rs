@@ -21,9 +21,10 @@ use crate::web::rustxng_client::{
 };
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default TTL for cached `.bpack` + `.bsrc` web search entries (15 minutes).
@@ -31,6 +32,9 @@ pub const DEFAULT_WEB_CACHE_TTL_SECS: u64 = 900;
 
 /// Default strict token budget for packed web search context.
 pub const DEFAULT_WEB_BUDGET_TOKENS: usize = 500;
+
+/// Monotonic per-process sequence counter for unique generation IDs and temp files.
+static CACHE_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by [`WebCachePacker`].
 #[derive(Debug)]
@@ -76,10 +80,38 @@ impl From<BproofError> for WebCacheError {
     }
 }
 
+/// Resolve the default user-private cache directory for web search `.bpack`/`.bsrc` artifacts.
+///
+/// Prefers `$XDG_CACHE_HOME/babelea/web_cache`, then `$HOME/.cache/babelea/web_cache`,
+/// and finally a per-UID private subdirectory under the system temp dir so other local
+/// users cannot pre-create or poison the default cache directory.
+pub fn default_web_cache_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("babelea").join("web_cache");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("babelea")
+                .join("web_cache");
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Some(uid) = current_effective_uid() {
+            return std::env::temp_dir().join(format!("babelea_web_cache_{uid}"));
+        }
+    }
+    std::env::temp_dir().join("babelea_web_cache_private")
+}
+
 /// Configuration for [`WebCachePacker`].
 #[derive(Clone, Debug)]
 pub struct WebCacheConfig {
-    /// Directory where `<key>.bpack`, `<key>.bsrc`, `<key>.bproof`, and `<key>.meta.json` are stored.
+    /// Directory where generation-scoped `.bpack`, `.bsrc`, `.bproof`, and `.meta.json` are stored.
     pub cache_dir: PathBuf,
     /// Cache entry time-to-live in seconds.
     pub ttl_secs: u64,
@@ -91,17 +123,20 @@ pub struct WebCacheConfig {
     pub as_of_day: i32,
     /// Whether directive-flagged prompt-injection claims may enter the packed output (default `false`).
     pub include_quarantined_directives: bool,
+    /// Optional upstream provider/endpoint namespace to isolate cache entries across backends.
+    pub provider_namespace: Option<String>,
 }
 
 impl Default for WebCacheConfig {
     fn default() -> Self {
         Self {
-            cache_dir: std::env::temp_dir().join("babelea_web_cache"),
+            cache_dir: default_web_cache_dir(),
             ttl_secs: DEFAULT_WEB_CACHE_TTL_SECS,
             budget_tokens: DEFAULT_WEB_BUDGET_TOKENS,
             quarantine: QuarantineConfig::default(),
             as_of_day: 20_804, // 2026-12-16
             include_quarantined_directives: false,
+            provider_namespace: None,
         }
     }
 }
@@ -129,6 +164,7 @@ pub struct WebSearchPackedResult {
     pub cache_hit: bool,
     pub bpack_path: PathBuf,
     pub bsrc_path: PathBuf,
+    /// Path to the persisted `.bproof` certificate matching `bproof` (empty when `bproof` is `None`).
     pub bproof_path: PathBuf,
     pub packed_text: String,
     pub used_tokens: usize,
@@ -165,8 +201,82 @@ struct CacheMetaFile {
     claims: Vec<CachedClaimRecord>,
 }
 
-/// Compute a deterministic, filesystem-safe cache key for `req`.
+/// Normalize an HTTP endpoint base URL into a deterministic provider namespace string
+/// (scheme, lowercase host, explicit port, trimmed base path).
+pub fn normalize_endpoint_namespace(provider: &str, base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+        .unwrap_or(trimmed);
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let norm_auth = if let Some(after_open) = authority.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            let host = after_open[..close].to_ascii_lowercase();
+            let trailing = &after_open[close + 1..];
+            if trailing.is_empty() {
+                format!("[{host}]:80")
+            } else {
+                format!("[{host}]{trailing}")
+            }
+        } else {
+            authority.to_ascii_lowercase()
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        format!("{}:{p}", h.to_ascii_lowercase())
+    } else {
+        format!("{}:80", authority.to_ascii_lowercase())
+    };
+    let norm_path = path.trim_end_matches('/');
+    format!("{provider}://{norm_auth}{norm_path}")
+}
+
+/// Compute a deterministic, filesystem-safe cache key for `req` alone.
 pub fn cache_key_for_request(req: &RustXngSearchRequest) -> String {
+    let canonical = canonical_request_string(req);
+    let digest = hash256(canonical.as_bytes());
+    hex_encode_32(&digest)[..32].to_string()
+}
+
+/// Compute a deterministic cache key incorporating request parameters, provider/endpoint namespace,
+/// tokenizer identity, quarantine configuration, and `as_of_day`.
+///
+/// Output-only parameters (`budget_tokens`, `include_quarantined_directives`) are intentionally
+/// excluded so different token budgets reuse the same cached `.bpack` + `.bsrc` generation.
+pub fn cache_key_for_context(
+    req: &RustXngSearchRequest,
+    namespace: &str,
+    tokenizer_id: &str,
+    config: &WebCacheConfig,
+) -> String {
+    let req_part = canonical_request_string(req);
+    let q = &config.quarantine;
+    let sg = &q.surprise_gate;
+    let cr = &q.corroboration;
+    let canonical = format!(
+        "{req_part}|ns={namespace}|tok={tokenizer_id}|day={}|rel={:016x}|blk={}|sg={:016x},{:016x},{:016x},{:016x},{:016x},{:016x},{:016x},{:016x}|cr={},{}",
+        config.as_of_day,
+        q.default_source_reliability.to_bits(),
+        q.block_directive_promotion as u8,
+        sg.dedup_threshold.to_bits(),
+        sg.min_active_novelty.to_bits(),
+        sg.min_active_reliability.to_bits(),
+        sg.min_transition_reliability.to_bits(),
+        sg.active_score_threshold.to_bits(),
+        sg.weight_novelty.to_bits(),
+        sg.weight_transition.to_bits(),
+        sg.weight_reliability.to_bits(),
+        cr.min_independent_domains,
+        cr.min_simhash_hamming_distance,
+    );
+    let digest = hash256(canonical.as_bytes());
+    hex_encode_32(&digest)[..32].to_string()
+}
+
+fn canonical_request_string(req: &RustXngSearchRequest) -> String {
     let mut domains: Vec<String> = req
         .include_domains
         .iter()
@@ -176,7 +286,7 @@ pub fn cache_key_for_request(req: &RustXngSearchRequest) -> String {
     domains.sort();
     domains.dedup();
 
-    let canonical = format!(
+    format!(
         "q={}|max={}|dom={}|cat={}|lang={}|page={}",
         req.query.trim().to_ascii_lowercase(),
         req.max_results
@@ -186,9 +296,7 @@ pub fn cache_key_for_request(req: &RustXngSearchRequest) -> String {
         req.categories.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
         req.language.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
         req.pageno.map(|v| v.to_string()).unwrap_or_default(),
-    );
-    let digest = hash256(canonical.as_bytes());
-    hex_encode_32(&digest)[..32].to_string()
+    )
 }
 
 /// Current Unix epoch timestamp in seconds.
@@ -260,7 +368,14 @@ impl WebCachePacker {
         tokenizer: &T,
         now_epoch_secs: u64,
     ) -> Result<WebSearchPackedResult, WebCacheError> {
-        self.execute_with_fetcher(req, tokenizer, now_epoch_secs, || client.search(req))
+        let ns = self
+            .config
+            .provider_namespace
+            .clone()
+            .unwrap_or_else(|| normalize_endpoint_namespace("rustxng", &client.config().base_url));
+        self.execute_with_fetcher_namespaced(req, &ns, tokenizer, now_epoch_secs, || {
+            client.search(req)
+        })
     }
 
     /// Provider-agnostic cache + quarantine + `.bpack`/`.bsrc` + `Bproof` execution entry point.
@@ -277,36 +392,70 @@ impl WebCachePacker {
         T: Tokenizer,
         F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
     {
-        fs::create_dir_all(&self.config.cache_dir)?;
-        let key = cache_key_for_request(req);
-        let bpack_path = self.config.cache_dir.join(format!("{key}.bpack"));
-        let bsrc_path = self.config.cache_dir.join(format!("{key}.bsrc"));
-        let bproof_path = self.config.cache_dir.join(format!("{key}.bproof"));
-        let meta_path = self.config.cache_dir.join(format!("{key}.meta.json"));
+        let ns = self
+            .config
+            .provider_namespace
+            .as_deref()
+            .unwrap_or("default");
+        self.execute_with_fetcher_namespaced(req, ns, tokenizer, now_epoch_secs, fetch_fn)
+    }
 
-        // 1. Check warm TTL cache.
-        if self.config.ttl_secs > 0
-            && bpack_path.exists()
-            && bsrc_path.exists()
-            && meta_path.exists()
-        {
-            if let Ok(meta) = load_cache_meta(&meta_path) {
-                let age = now_epoch_secs.saturating_sub(meta.created_epoch_secs);
-                let effective_ttl = self.config.ttl_secs.min(meta.ttl_secs);
-                if age < effective_ttl {
-                    // Validate .bpack and .bsrc integrity on cache hit.
-                    let _bpack = Bpack::open(&bpack_path)?;
-                    let bsrc = BsrcStore::open(&bsrc_path)?;
-                    return self.build_packed_output(
-                        &key,
-                        true,
-                        bpack_path,
-                        bsrc_path,
-                        bproof_path,
-                        &meta,
-                        bsrc.as_str(),
-                        tokenizer,
-                    );
+    /// Provider-agnostic execution entry point with an explicit provider/endpoint namespace.
+    pub fn execute_with_fetcher_namespaced<T, F>(
+        &self,
+        req: &RustXngSearchRequest,
+        provider_namespace: &str,
+        tokenizer: &T,
+        now_epoch_secs: u64,
+        fetch_fn: F,
+    ) -> Result<WebSearchPackedResult, WebCacheError>
+    where
+        T: Tokenizer,
+        F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
+    {
+        ensure_private_cache_dir(&self.config.cache_dir)?;
+        let key = cache_key_for_context(req, provider_namespace, tokenizer.id(), &self.config);
+        let pointer_path = self.config.cache_dir.join(format!("{key}.current"));
+
+        // 1. Check warm TTL cache via atomic generation pointer.
+        if self.config.ttl_secs > 0 {
+            if let Some(gen_id) = read_generation_pointer(&pointer_path)? {
+                let bpack_path = self.config.cache_dir.join(format!("{key}.{gen_id}.bpack"));
+                let bsrc_path = self.config.cache_dir.join(format!("{key}.{gen_id}.bsrc"));
+                let meta_path = self
+                    .config
+                    .cache_dir
+                    .join(format!("{key}.{gen_id}.meta.json"));
+
+                if bpack_path.exists()
+                    && bsrc_path.exists()
+                    && meta_path.exists()
+                    && reject_symlink(&bpack_path).is_ok()
+                    && reject_symlink(&bsrc_path).is_ok()
+                    && reject_symlink(&meta_path).is_ok()
+                {
+                    if let Ok(meta) = load_cache_meta(&meta_path) {
+                        let age = now_epoch_secs.saturating_sub(meta.created_epoch_secs);
+                        let effective_ttl = self.config.ttl_secs.min(meta.ttl_secs);
+                        if age < effective_ttl {
+                            if let (Ok(bpack), Ok(bsrc)) =
+                                (Bpack::open(&bpack_path), BsrcStore::open(&bsrc_path))
+                            {
+                                if bpack.verify_tokenizer(tokenizer) {
+                                    return self.build_packed_output(
+                                        &key,
+                                        &gen_id,
+                                        true,
+                                        bpack_path,
+                                        bsrc_path,
+                                        &meta,
+                                        bsrc.as_str(),
+                                        tokenizer,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -316,22 +465,66 @@ impl WebCachePacker {
         let mut pipeline = WebQuarantinePipeline::new(self.config.quarantine.clone());
         let report = pipeline.ingest_hits(&resp.results);
 
-        // 3. Build verbatim .bsrc source payload and ingest into .bpack v2 shard.
-        let (source_text, cached_claims, raw_facts) =
+        // 3. Build verbatim .bsrc source payload and ingest into .bpack v2 shard,
+        //    aligning every CachedClaimRecord 1-to-1 with the persisted shard's FactId & span.
+        let (source_text, candidate_records, raw_facts) =
             build_bsrc_and_raw_facts(&report.claims, &resp.results);
 
         let mut store = Store::new();
         let mut index = Index::new();
-        if !raw_facts.is_empty() {
-            ingest_raw_facts(
+        let pack_name = format!("web:{key}");
+        let mut cached_claims: Vec<CachedClaimRecord> = Vec::with_capacity(candidate_records.len());
+        let mut seen_fact_idx: BTreeMap<FactId, usize> = BTreeMap::new();
+
+        for (mut rec, raw_fact) in candidate_records.into_iter().zip(raw_facts) {
+            let ids = ingest_raw_facts(
                 &mut store,
                 &mut index,
                 tokenizer,
-                &raw_facts,
-                &format!("web:{key}"),
+                &[raw_fact],
+                &pack_name,
                 self.config.as_of_day as i64,
             );
+            let Some(&persisted_id) = ids.first() else {
+                continue;
+            };
+            let Some(fact) = store.get(persisted_id) else {
+                continue;
+            };
+            let (span_start, span_end) = fact.source.span;
+            let span_len = span_end.saturating_sub(span_start);
+            if span_len == 0 || span_len > u16::MAX as usize {
+                continue;
+            }
+            rec.fact_id = persisted_id;
+            rec.bsrc_byte_start = span_start;
+            rec.bsrc_byte_len = span_len;
+
+            if let Some(&existing_idx) = seen_fact_idx.get(&persisted_id) {
+                // Deduplicate identical persisted FactId so every FactId maps to exactly one
+                // .bsrc span; keep the stronger trust tier and update span to match Store.
+                let existing = &mut cached_claims[existing_idx];
+                if rec.tier.as_u8() > existing.tier.as_u8() {
+                    existing.tier = rec.tier;
+                }
+                existing.bsrc_byte_start = span_start;
+                existing.bsrc_byte_len = span_len;
+                existing.quarantined_directive &= rec.quarantined_directive;
+            } else {
+                let idx = cached_claims.len();
+                seen_fact_idx.insert(persisted_id, idx);
+                cached_claims.push(rec);
+            }
         }
+
+        // 4. Write all generation files to unique immutable paths, then atomically swap `.current`.
+        let gen_id = next_generation_id(now_epoch_secs);
+        let bpack_path = self.config.cache_dir.join(format!("{key}.{gen_id}.bpack"));
+        let bsrc_path = self.config.cache_dir.join(format!("{key}.{gen_id}.bsrc"));
+        let meta_path = self
+            .config
+            .cache_dir
+            .join(format!("{key}.{gen_id}.meta.json"));
 
         write_bpack_with_source(
             &bpack_path,
@@ -341,7 +534,9 @@ impl WebCachePacker {
             &BuildOptions::default(),
             &source_text,
         )?;
+        restrict_file_permissions(&bpack_path)?;
         BsrcStore::write(&bsrc_path, &source_text)?;
+        restrict_file_permissions(&bsrc_path)?;
 
         let meta = CacheMetaFile {
             query: req.query.clone(),
@@ -352,34 +547,29 @@ impl WebCachePacker {
             unresponsive_engines: resp.unresponsive_engines,
             claims: cached_claims,
         };
-        save_cache_meta(&meta_path, &meta)?;
+        save_cache_meta(&self.config.cache_dir, &meta_path, &meta)?;
+        atomic_write_new(&self.config.cache_dir, &pointer_path, gen_id.as_bytes())?;
 
-        let result = self.build_packed_output(
+        self.build_packed_output(
             &key,
+            &gen_id,
             false,
             bpack_path,
             bsrc_path,
-            bproof_path.clone(),
             &meta,
             &source_text,
             tokenizer,
-        )?;
-
-        if let Some(ref cert) = result.bproof {
-            fs::write(&bproof_path, cert.to_bytes())?;
-        }
-
-        Ok(result)
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn build_packed_output<T: Tokenizer>(
         &self,
         key: &str,
+        gen_id: &str,
         cache_hit: bool,
         bpack_path: PathBuf,
         bsrc_path: PathBuf,
-        bproof_path: PathBuf,
         meta: &CacheMetaFile,
         source_text: &str,
         tokenizer: &T,
@@ -392,37 +582,47 @@ impl WebCachePacker {
             tokenizer,
         );
 
-        let (bproof, bsrc_merkle_root_hex) = if !packed_spans.is_empty() && !source_text.is_empty()
-        {
-            let tree = BsrcMerkleTree::build(source_text.as_bytes());
-            let root_hex = hex_encode_32(&tree.root());
-            let mut min_tier = TRUST_TIER_L1_CORROBORATED;
-            let mut span_inputs = Vec::with_capacity(packed_spans.len());
-            for sp in &packed_spans {
-                let tier_u8 = trust_tier_to_bproof_u8(sp.trust_tier);
-                if tier_u8 < min_tier {
-                    min_tier = tier_u8;
+        let (bproof, bsrc_merkle_root_hex, bproof_path) =
+            if !packed_spans.is_empty() && !source_text.is_empty() {
+                let tree = BsrcMerkleTree::build(source_text.as_bytes());
+                let root_hex = hex_encode_32(&tree.root());
+                let mut min_tier = TRUST_TIER_L1_CORROBORATED;
+                let mut span_inputs = Vec::with_capacity(packed_spans.len());
+                for sp in &packed_spans {
+                    let tier_u8 = trust_tier_to_bproof_u8(sp.trust_tier);
+                    if tier_u8 < min_tier {
+                        min_tier = tier_u8;
+                    }
+                    span_inputs.push(BproofSpanInput {
+                        fact_id: sp.fact_id,
+                        byte_start: sp.bsrc_byte_start,
+                        byte_len: sp.bsrc_byte_len,
+                        trust_tier: tier_u8,
+                    });
                 }
-                span_inputs.push(BproofSpanInput {
-                    fact_id: sp.fact_id,
-                    byte_start: sp.bsrc_byte_start,
-                    byte_len: sp.bsrc_byte_len,
-                    trust_tier: tier_u8,
-                });
-            }
-            let params = BproofIssueParams {
-                manifest_gen: 1,
-                as_of_day: self.config.as_of_day,
-                modality: 0,
-                conformal_alpha_q8: 13,
-                min_trust_tier: min_tier,
-                unsat_checked: true,
+                let params = BproofIssueParams {
+                    manifest_gen: 1,
+                    as_of_day: self.config.as_of_day,
+                    modality: 0,
+                    conformal_alpha_q8: 13,
+                    min_trust_tier: min_tier,
+                    unsat_checked: true,
+                };
+                let cert = BproofCertificate::issue(&tree, params, &span_inputs)?;
+                let commit_hex = hex_encode_32(&cert.commitment_digest());
+                let proof_path = self
+                    .config
+                    .cache_dir
+                    .join(format!("{key}.{gen_id}.{}.bproof", &commit_hex[..16]));
+                if !proof_path.exists() {
+                    atomic_write_new(&self.config.cache_dir, &proof_path, &cert.to_bytes())?;
+                } else {
+                    reject_symlink(&proof_path)?;
+                }
+                (Some(cert), Some(root_hex), proof_path)
+            } else {
+                (None, None, PathBuf::new())
             };
-            let cert = BproofCertificate::issue(&tree, params, &span_inputs)?;
-            (Some(cert), Some(root_hex))
-        } else {
-            (None, None)
-        };
 
         Ok(WebSearchPackedResult {
             query: meta.query.clone(),
@@ -443,6 +643,149 @@ impl WebCachePacker {
             bsrc_merkle_root_hex,
         })
     }
+}
+
+fn next_generation_id(now_epoch_secs: u64) -> String {
+    let seq = CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{now_epoch_secs:016x}_{:08x}_{seq:08x}", std::process::id())
+}
+
+fn is_safe_generation_id(gen_id: &str) -> bool {
+    !gen_id.is_empty()
+        && gen_id.len() <= 64
+        && gen_id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'_')
+}
+
+fn read_generation_pointer(pointer_path: &Path) -> io::Result<Option<String>> {
+    if !pointer_path.exists() {
+        return Ok(None);
+    }
+    reject_symlink(pointer_path)?;
+    let raw = match fs::read_to_string(pointer_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let trimmed = raw.trim();
+    if is_safe_generation_id(trimmed) {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(unix)]
+fn current_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to follow symlink in web cache: {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("web cache directory must not be a symlink: {}", dir.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("web cache path is not a directory: {}", dir.display()),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if let Some(my_uid) = current_effective_uid() {
+                if meta.uid() != my_uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "web cache directory {} is owned by uid {}, expected {my_uid}",
+                            dir.display(),
+                            meta.uid()
+                        ),
+                    ));
+                }
+            }
+            if (meta.mode() & 0o077) != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+fn restrict_file_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn atomic_write_new(dir: &Path, final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    reject_symlink(final_path)?;
+    let seq = CACHE_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp.{}.{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn trust_tier_to_bproof_u8(tier: TrustTier) -> u8 {
@@ -485,15 +828,17 @@ fn build_bsrc_and_raw_facts(
             quarantined_directive: claim.quarantined_directive,
         });
 
+        let scoped_title = if claim.source_title.is_empty() {
+            claim.source_url.clone()
+        } else {
+            format!("{} | {}", claim.source_url, claim.source_title)
+        };
+
         raw_facts.push(RawFact {
             statement: claim.statement.clone(),
             source_span: (start, end),
             aliases: Vec::new(),
-            title: if claim.source_title.is_empty() {
-                Some(claim.source_url.clone())
-            } else {
-                Some(claim.source_title.clone())
-            },
+            title: Some(scoped_title),
         });
     }
 
@@ -651,7 +996,7 @@ fn query_overlap_score(query_words: &[String], statement: &str) -> usize {
     query_words.iter().filter(|w| low.contains(w.as_str())).count()
 }
 
-fn save_cache_meta(path: &Path, meta: &CacheMetaFile) -> io::Result<()> {
+fn save_cache_meta(dir: &Path, path: &Path, meta: &CacheMetaFile) -> io::Result<()> {
     let mut root = BTreeMap::new();
     root.insert("query".to_string(), JsonVal::Str(meta.query.clone()));
     root.insert(
@@ -711,13 +1056,11 @@ fn save_cache_meta(path: &Path, meta: &CacheMetaFile) -> io::Result<()> {
     root.insert("claims".to_string(), JsonVal::Arr(claims_arr));
 
     let json = JsonVal::Obj(root).to_json_string();
-    let tmp = path.with_extension("meta.json.tmp");
-    fs::write(&tmp, json.as_bytes())?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    atomic_write_new(dir, path, json.as_bytes())
 }
 
 fn load_cache_meta(path: &Path) -> Result<CacheMetaFile, WebCacheError> {
+    reject_symlink(path)?;
     let raw = fs::read_to_string(path)?;
     let val = parse_json(&raw).map_err(WebCacheError::Metadata)?;
 

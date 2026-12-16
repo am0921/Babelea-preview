@@ -9,7 +9,8 @@ pub mod quarantine;
 pub mod rustxng_client;
 
 pub use cache_pack::{
-    cache_key_for_request, current_epoch_secs, verify_packed_bproof, PackedWebSpan, WebCacheConfig,
+    cache_key_for_context, cache_key_for_request, current_epoch_secs, default_web_cache_dir,
+    normalize_endpoint_namespace, verify_packed_bproof, PackedWebSpan, WebCacheConfig,
     WebCacheError, WebCachePacker, WebSearchPackedResult, DEFAULT_WEB_BUDGET_TOKENS,
     DEFAULT_WEB_CACHE_TTL_SECS,
 };
