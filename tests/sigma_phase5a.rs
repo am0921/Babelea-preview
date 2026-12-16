@@ -179,3 +179,106 @@ fn issue_10_bfmi_detects_bsrc_fnv1a_mismatch_and_allows_wand_fallback() {
         .unwrap();
     assert!(top_excerpt.contains("db-prod-02") && top_excerpt.contains("6432"));
 }
+
+#[test]
+fn issue_11_bwt_mem_multilingual_arabic_thai_japanese_rust_chem_sub_millisecond() {
+    use babelea::atomize::bwt_mem::{
+        extract_bwt_mems, fuse_wand_and_bwt_mem_hits, query_bwt_mem_surprisal,
+        rank_dense_ids_bwt_mem, BwtMemConfig,
+    };
+
+    // Mixed script corpus with zero spaces in JA/TH, RTL Arabic morphology, Rust generics, and chemical stoichiometry:
+    let facts_list = [
+        "京都大学の触媒研究班はLiFePO4正極とNa3V2(PO4)3固体電解質の界面抵抗を0.42Ωcm2に低減した。",
+        "تعتمد خوارزمية الضغط الكمومي في مختبر الرياض على مصفوفة التحويل المويجي بدون تجزئة معجمية.",
+        "ระบบค้นหาข้อมูลความเร็วสูงของกรุงเทพใช้โครงสร้างดัชนีหน่วยความจำร่วมโดยไม่ต้องตัดคำภาษาไทย",
+        "impl<'a, T: Send + Sync> LockFreeRing<'a, T> { pub fn try_enqueue_SpinWait(&self, item: T) -> Result<(), RingFullError> { Ok(()) } }",
+        " Hydrothermal synthesis of CsPbBr3 perovskite quantum dots yields photoluminescence at 518.4 nm under argon purge.",
+        "Generic background telemetry heartbeat logged status OK across 128 worker nodes.",
+    ];
+
+    let mut corpus = String::new();
+    let mut spans = Vec::with_capacity(facts_list.len());
+    for stmt in &facts_list {
+        if !corpus.is_empty() {
+            corpus.push('\n');
+        }
+        let s = corpus.len();
+        corpus.push_str(stmt);
+        let e = corpus.len();
+        spans.push((s, e));
+    }
+
+    let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(&corpus, &spans)).unwrap();
+    let cfg = BwtMemConfig::default();
+
+    let test_queries: &[(&str, u32)] = &[
+        ("Na3V2(PO4)3固体電解質の界面抵抗", 0),
+        ("مصفوفة التحويل المويجي بدون تجزئة", 1),
+        ("โครงสร้างดัชนีหน่วยความจำร่วมโดยไม่ต้องตัดคำ", 2),
+        ("LockFreeRing::try_enqueue_SpinWait RingFullError", 3),
+        ("CsPbBr3 perovskite 518.4 nm", 4),
+    ];
+
+    for &(query, expected_dense_id) in test_queries {
+        let mems = extract_bwt_mems(&bfmi, query, &cfg);
+        assert!(!mems.is_empty(), "expected MEMs for {query}");
+        // Verify strict maximality: no MEM byte_range may contain another MEM byte_range.
+        for (idx_a, a) in mems.iter().enumerate() {
+            assert_eq!(a.corpus_freq, a.ep - a.sp + 1);
+            for (idx_b, b) in mems.iter().enumerate() {
+                if idx_a != idx_b {
+                    assert!(
+                        !(a.byte_range.0 <= b.byte_range.0 && b.byte_range.1 <= a.byte_range.1),
+                        "non-maximal MEM leaked: {:?} contains {:?}",
+                        a.byte_range,
+                        b.byte_range
+                    );
+                }
+            }
+        }
+        assert!(query_bwt_mem_surprisal(&bfmi, query, &cfg) > 10.0);
+
+        let hits = rank_dense_ids_bwt_mem(&bfmi, query, &cfg, 5);
+        assert!(!hits.is_empty(), "no ranked hits for {query}");
+        assert_eq!(
+            hits[0].dense_id, expected_dense_id,
+            "wrong top dense_id for {query}: {hits:?}"
+        );
+    }
+
+    // Measure best-of-5 single-query ranking latency (eliminating scheduler spikes on shared CI/VM).
+    let mut best_avg_us = f64::MAX;
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        for &(query, expected_dense_id) in test_queries {
+            let hits = rank_dense_ids_bwt_mem(&bfmi, query, &cfg, 5);
+            assert_eq!(hits[0].dense_id, expected_dense_id);
+        }
+        let avg_us = t0.elapsed().as_micros() as f64 / (test_queries.len() as f64);
+        if avg_us < best_avg_us {
+            best_avg_us = avg_us;
+        }
+    }
+    assert!(
+        best_avg_us < 1_000.0,
+        "expected < 1000 us per query, measured {best_avg_us:.1} us"
+    );
+
+    // Verify WAND + BWT-MEM score fusion promotes exact BPE-straddling identifier hit.
+    let wand_stub = [
+        babelea::bpack::BpackHit {
+            dense_id: 5,
+            fact_id: 105,
+            score: 4.0,
+        },
+        babelea::bpack::BpackHit {
+            dense_id: 3,
+            fact_id: 103,
+            score: 3.6,
+        },
+    ];
+    let rust_mem_hits = rank_dense_ids_bwt_mem(&bfmi, "enqueue_SpinWait", &cfg, 4);
+    let fused = fuse_wand_and_bwt_mem_hits(&wand_stub, &rust_mem_hits, 0.75, 4);
+    assert_eq!(fused[0].0, 3);
+}
