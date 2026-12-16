@@ -470,6 +470,208 @@ fn issue30_dfa_builds_directly_from_bpack_u24_token_arena() {
     ));
 }
 
+// Sub-Issue #31: Policy-Separated EvidenceFrame & <= 12% Metadata Overhead
+// ============================================================================
+
+#[test]
+fn issue31_evidence_frame_resolves_serial_timestamp_trust_and_unsat_conflicts() {
+    use babelea::serialize::evidence_frame::{
+        EvidenceCandidate, EvidenceFrame, FrameCertification, FrameStatus, TrustTier,
+    };
+
+    let tok = shared_o200k();
+
+    // Transitive revision chain: v1 (#s0) -> v2 (#s1) -> v3 (#s2, Active).
+    let v1 = EvidenceCandidate::new(
+        0,
+        tok.encode_text("Max retry count is 2 attempts under v1 specification."),
+        "Max retry count is 2 attempts under v1 specification.",
+    )
+    .with_slot("rpc_client", "max_retry")
+    .with_serial(1)
+    .with_timestamp(20_100);
+
+    let v2 = EvidenceCandidate::new(
+        1,
+        tok.encode_text("Max retry count is 4 attempts under v2 specification."),
+        "Max retry count is 4 attempts under v2 specification.",
+    )
+    .with_slot("rpc_client", "max_retry")
+    .with_serial(2)
+    .with_timestamp(20_200);
+
+    let v3 = EvidenceCandidate::new(
+        2,
+        tok.encode_text("Max retry count is 8 attempts under v3 specification."),
+        "Max retry count is 8 attempts under v3 specification.",
+    )
+    .with_slot("rpc_client", "max_retry")
+    .with_serial(3)
+    .with_timestamp(20_300);
+
+    // Untrusted L0 rumor claiming serial 999 on the same slot MUST NOT supersede L2 v3!
+    let l0_rumor = EvidenceCandidate::new(
+        3,
+        tok.encode_text("External forum claims max retry count is 99 attempts."),
+        "External forum claims max retry count is 99 attempts.",
+    )
+    .with_slot("rpc_client", "max_retry")
+    .with_serial(999)
+    .with_timestamp(20_999)
+    .with_trust(TrustTier::L0Unverified);
+
+    // Equal-authority contradiction on `(tls_policy, min_version)` -> MUC UnsatConflict.
+    let unsat_a = EvidenceCandidate::new(
+        4,
+        tok.encode_text("Minimum protocol version is TLS 1.2 for legacy ingress."),
+        "Minimum protocol version is TLS 1.2 for legacy ingress.",
+    )
+    .with_slot("tls_policy", "min_version")
+    .with_serial(10)
+    .with_timestamp(20_500);
+
+    let unsat_b = EvidenceCandidate::new(
+        5,
+        tok.encode_text("Minimum protocol version is TLS 1.3 for legacy ingress."),
+        "Minimum protocol version is TLS 1.3 for legacy ingress.",
+    )
+    .with_slot("tls_policy", "min_version")
+    .with_serial(10)
+    .with_timestamp(20_500);
+
+    // Higher trust L3 sovereign override on `(audit_log, retention_days)` over L2 newer serial.
+    let l2_ret = EvidenceCandidate::new(
+        6,
+        tok.encode_text("Audit retention window is 30 days."),
+        "Audit retention window is 30 days.",
+    )
+    .with_slot("audit_log", "retention_days")
+    .with_serial(20)
+    .with_trust(TrustTier::L2Verified);
+
+    let l3_ret = EvidenceCandidate::new(
+        7,
+        tok.encode_text("Audit retention window is 365 days by sovereign compliance rule."),
+        "Audit retention window is 365 days by sovereign compliance rule.",
+    )
+    .with_slot("audit_log", "retention_days")
+    .with_serial(1)
+    .with_trust(TrustTier::L3Sovereign);
+
+    let frame = EvidenceFrame::resolve(vec![
+        v1, v2, v3, l0_rumor, unsat_a, unsat_b, l2_ret, l3_ret,
+    ]);
+    assert_eq!(frame.certification, FrameCertification::Certified);
+    assert_eq!(
+        frame.entry_by_num(0).unwrap().status,
+        FrameStatus::PrevSupersededBy(2)
+    );
+    assert_eq!(
+        frame.entry_by_num(1).unwrap().status,
+        FrameStatus::PrevSupersededBy(2)
+    );
+    assert_eq!(frame.entry_by_num(2).unwrap().status, FrameStatus::Active);
+    assert_eq!(
+        frame.entry_by_num(3).unwrap().status,
+        FrameStatus::L0Unverified
+    );
+    assert_eq!(
+        frame.entry_by_num(4).unwrap().status,
+        FrameStatus::UnsatConflict(5)
+    );
+    assert_eq!(
+        frame.entry_by_num(5).unwrap().status,
+        FrameStatus::UnsatConflict(4)
+    );
+    assert_eq!(
+        frame.entry_by_num(6).unwrap().status,
+        FrameStatus::PrevSupersededBy(7)
+    );
+    assert_eq!(frame.entry_by_num(7).unwrap().status, FrameStatus::Active);
+}
+
+#[test]
+fn issue31_serialize_evidence_frame_enforces_le_12_percent_overhead_and_zero_token_passthrough() {
+    use babelea::pack::Pack;
+    use babelea::serialize::evidence_frame::{
+        serialize_evidence_frame, EvidenceCandidate, EvidenceFrame, NoCertifiedEvidence,
+        MAX_METADATA_OVERHEAD_RATIO,
+    };
+
+    let tok = shared_o200k();
+
+    // Build realistic technical specification candidates (mix of short & medium spans)
+    // and test every budget across 100..=500 tokens.
+    let texts = [
+        "Cluster coordinator maintains quorum heartbeat every 250 milliseconds across three availability zones in Tokyo region with automatic leader lease renewal and deterministic fencing tokens.",
+        "Storage engine maps 64-byte aligned FactMetaV2 headers and packed 24-bit TokenArena slices directly from read-only POSIX virtual memory pages without intermediate heap copies.",
+        "Speculative continuation drafter indexes 2-token bigrams in a 4096-slot L1 hash table to assemble depth-16 candidate token trees under 10 microseconds per decoding step.",
+        "Constrained vocabulary bitmask automaton precomputes 25,000-byte o200k_base masks guaranteeing zero ungrounded span tags, numeric literals, or code identifiers.",
+        "Sub-claim verifier inspects every generated clause for numeric fidelity, identifier grounding, SCOPE_NEGATED polarity consistency, and L0 provenance annotations under 500 microseconds.",
+        "Short active fact one on port 8443.",
+        "Short active fact two on port 9443.",
+        "Short active fact three with timeout 150ms.",
+    ];
+
+    let candidates: Vec<EvidenceCandidate> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| EvidenceCandidate::new(i as u32, tok.encode_text(t), t))
+        .collect();
+    let frame = EvidenceFrame::resolve(candidates);
+
+    for budget in [100usize, 150, 250, 350, 500] {
+        let ser = serialize_evidence_frame(&frame, tok, budget);
+        assert!(ser.total_tokens() > 0);
+        assert!(
+            ser.total_tokens() <= budget,
+            "serialized tokens {} exceeded budget {budget}",
+            ser.total_tokens()
+        );
+        assert!(
+            ser.metadata_overhead_ratio() <= MAX_METADATA_OVERHEAD_RATIO,
+            "metadata token overhead {:.4} exceeded 12% at budget {budget} (meta={}, total={})",
+            ser.metadata_overhead_ratio(),
+            ser.metadata_tokens,
+            ser.total_tokens()
+        );
+        assert!(
+            ser.budget_metadata_ratio() <= MAX_METADATA_OVERHEAD_RATIO,
+            "budget metadata ratio {:.4} exceeded 12% at budget {budget}",
+            ser.budget_metadata_ratio()
+        );
+    }
+
+    // Verify clean 0-token NoCertifiedEvidence passthrough on ungrounded / gated queries.
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let fid = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        tok,
+        "Babelea runs in Tokyo.",
+        "doc",
+        20_500,
+    )[0];
+    let pack = Pack {
+        facts: vec![fid],
+        total_tokens: 8,
+    };
+    // Interrogative price trap ("What is the monthly price of Babelea?") against non-monetary fact -> NoCertifiedEvidence!
+    let gated_frame = EvidenceFrame::from_store_pack(
+        &store,
+        &pack,
+        tok,
+        Some("What is the monthly price of Babelea?"),
+    );
+    assert_eq!(gated_frame.certification, NoCertifiedEvidence);
+    let gated_ser = serialize_evidence_frame(&gated_frame, tok, 200);
+    assert_eq!(gated_ser.certification, NoCertifiedEvidence);
+    assert_eq!(gated_ser.total_tokens(), 0);
+    assert!(gated_ser.tokens.is_empty());
+}
+
 #[test]
 fn issue30_adversarial_splicing_quotes_and_signed_numbers() {
     use babelea::serialize::dfa_mask::{DfaState, GroundedDecodingDfa, GroundedSpanInput};
@@ -528,4 +730,96 @@ fn issue30_adversarial_splicing_quotes_and_signed_numbers() {
         &qctx,
         &tok.encode_text("quick brown fox jumps over every obstacle cleanly.\"")
     ));
+}
+
+
+#[test]
+fn issue31_adversarial_temporal_exceptions_coalescing_signed_and_tied_winners() {
+    use babelea::pack::Pack;
+    use babelea::resolve::days_from_civil;
+    use babelea::serialize::dfa_mask::{DfaState, GroundedDecodingDfa};
+    use babelea::serialize::evidence_frame::{
+        serialize_evidence_frame, EvidenceCandidate, EvidenceFrame, FrameStatus,
+    };
+
+    let tok = shared_o200k();
+
+    // 1) Bounded historical exception (1942..1944 Algiers) must never supersede permanent rule (1789..open Paris) in 2026.
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let day_2026 = days_from_civil(2026, 12, 16);
+    let paris = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        tok,
+        "The capital of France is Paris (from 1789-10-05).",
+        "atlas",
+        day_2026,
+    )[0];
+    let algiers = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        tok,
+        "The capital of France is Algiers (from 1942 to 1944).",
+        "atlas",
+        day_2026,
+    )[0];
+    let pack = Pack {
+        facts: vec![paris, algiers],
+        total_tokens: 36,
+    };
+    let hist_frame =
+        EvidenceFrame::from_store_pack_as_of(&store, &pack, tok, None, Some(day_2026));
+    assert_eq!(hist_frame.entry_by_num(0).unwrap().status, FrameStatus::Active);
+    assert_eq!(
+        hist_frame.entry_by_num(1).unwrap().status,
+        FrameStatus::PrevSupersededBy(0)
+    );
+
+    // 2) Coalesced short spans maintain 1-to-1 emitted_span_ids and DFA spans (`#s0` covers both 8443 and 9443, `#s1` absent).
+    let short_frame = EvidenceFrame::resolve(vec![
+        EvidenceCandidate::new(0, tok.encode_text("Port is 8443."), "Port is 8443."),
+        EvidenceCandidate::new(1, tok.encode_text("Port is 9443."), "Port is 9443."),
+    ]);
+    let ser = serialize_evidence_frame(&short_frame, tok, 120);
+    assert_eq!(ser.emitted_span_ids, vec!["#s0".to_string()]);
+    let ser_dfa = GroundedDecodingDfa::build(tok, &ser.to_dfa_spans());
+    assert!(ser_dfa.contains_span_id("#s0"));
+    assert!(!ser_dfa.contains_span_id("#s1"));
+    assert!(ser_dfa.is_number_grounded_in_span("#s0", "8443"));
+    assert!(ser_dfa.is_number_grounded_in_span("#s0", "9443"));
+    assert!(!ser_dfa.accepts_token_sequence(
+        DfaState::SpanTagCitation,
+        &tok.encode_text("Ref"),
+        &tok.encode_text(" [#s1]")
+    ));
+
+    // 3) Signed value conflict (`-5` vs `5` -> UnsatConflict) & tied latest agreement retires stale value.
+    let mixed = EvidenceFrame::resolve(vec![
+        EvidenceCandidate::new(0, tok.encode_text("Offset is -5."), "Offset is -5.")
+            .with_slot("pll", "offset")
+            .with_serial(1),
+        EvidenceCandidate::new(1, tok.encode_text("Offset is 5."), "Offset is 5.")
+            .with_slot("pll", "offset")
+            .with_serial(1),
+        EvidenceCandidate::new(2, tok.encode_text("Timeout is 100ms."), "Timeout is 100ms.")
+            .with_slot("gw", "timeout")
+            .with_serial(1),
+        EvidenceCandidate::new(3, tok.encode_text("Timeout is 250ms."), "Timeout is 250ms.")
+            .with_slot("gw", "timeout")
+            .with_serial(2),
+        EvidenceCandidate::new(4, tok.encode_text("Timeout is 250ms."), "Timeout is 250ms.")
+            .with_slot("gw", "timeout")
+            .with_serial(2),
+    ]);
+    assert_eq!(mixed.entry_by_num(0).unwrap().status, FrameStatus::UnsatConflict(1));
+    assert_eq!(mixed.entry_by_num(1).unwrap().status, FrameStatus::UnsatConflict(0));
+    assert_eq!(
+        mixed.entry_by_num(2).unwrap().status,
+        FrameStatus::PrevSupersededBy(3)
+    );
+    assert_eq!(mixed.entry_by_num(3).unwrap().status, FrameStatus::Active);
+    assert_eq!(mixed.entry_by_num(4).unwrap().status, FrameStatus::Active);
 }
