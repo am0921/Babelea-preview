@@ -532,6 +532,8 @@ fn issue90_l2_verified_and_l3_sovereign_immunity() {
         biba.get(l3_id).unwrap().statement,
         "Tokyo is the capital of Japan."
     );
+}
+
 #[test]
 fn issue89_interim_103_skipped_and_101_rejected() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -668,4 +670,172 @@ fn issue89_adversarial_chunked_and_crlf_injection_rejected() {
     assert!(matches!(err2, RustXngError::MalformedHttp(_)));
 
     handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue90_syndicated_repost_with_different_headline_does_not_promote() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let hits = vec![
+        RustXngResult {
+            title: "Market Watch".to_string(),
+            url: "https://market-alpha.example/story/1".to_string(),
+            content: "Acme will launch Atlas.".to_string(),
+            body: Some("Acme will launch Atlas.".to_string()),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Launch Report".to_string(),
+            url: "https://launch-beta.org/news/2".to_string(),
+            content: "Acme will launch Atlas.".to_string(),
+            body: Some("Acme will launch Atlas.".to_string()),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let report = pipe.ingest_hits(&hits);
+    assert_eq!(
+        report.promoted_l1_count, 0,
+        "identical syndicated body with different headlines must not promote to L1"
+    );
+    assert!(report.claims.iter().all(|c| c.tier == TrustTier::L0Staging));
+}
+
+#[test]
+fn issue90_batch_promotion_syncs_biba_tracker_for_earlier_fact_id() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let claim = "Babelea deterministic cache verifies offline proofs.";
+    let hits = vec![
+        RustXngResult {
+            title: "Source One".to_string(),
+            url: "https://journal-one.example/a".to_string(),
+            content: claim.to_string(),
+            body: Some(
+                "Systems engineers reviewed deterministic indexing and zero-dependency HTTP clients."
+                    .to_string(),
+            ),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Source Two".to_string(),
+            url: "https://journal-two.org/b".to_string(),
+            content: claim.to_string(),
+            body: Some(
+                "Cryptographic auditors inspected Merkle leaf commitments, token budgets, and storage invariants."
+                    .to_string(),
+            ),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let report = pipe.ingest_hits(&hits);
+
+    let first_claim = report
+        .claims
+        .iter()
+        .find(|c| c.source_url == "https://journal-one.example/a" && c.statement == claim)
+        .expect("first domain claim present");
+    assert_eq!(first_claim.tier, TrustTier::L1Corroborated);
+
+    let tracked = pipe
+        .biba_tracker()
+        .get(first_claim.fact_id)
+        .expect("earlier fact_id tracked in BibaConflictTracker");
+    assert_eq!(
+        tracked.tier,
+        TrustTier::L1Corroborated,
+        "BibaConflictTracker must be promoted to L1Corroborated for earlier batch fact_id"
+    );
+}
+
+#[test]
+fn issue90_cold_archived_claim_never_reports_l1_promotion() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::ingest::ingest_gate::GateDecision;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let cfg = QuarantineConfig {
+        default_source_reliability: 0.30, // below default 0.35 normal admission threshold
+        ..QuarantineConfig::default()
+    };
+    let claim = "Quiet village festival happens every autumn.";
+    let hits = vec![
+        RustXngResult {
+            title: "Blog A".to_string(),
+            url: "https://cold-one.example/post".to_string(),
+            content: claim.to_string(),
+            body: Some("Travel notes covering mountain trails, tea houses, and rail passes.".to_string()),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Blog B".to_string(),
+            url: "https://cold-two.org/article".to_string(),
+            content: claim.to_string(),
+            body: Some("Historical survey of regional ceramics, lacquerware, and woodblock printing.".to_string()),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(cfg);
+    let report = pipe.ingest_hits(&hits);
+    assert!(report.archived_cold_count >= 2);
+    assert_eq!(
+        report.promoted_l1_count, 0,
+        "cold-archived claims must never be counted as L1 promotions"
+    );
+    for c in &report.claims {
+        if c.gate_decision == GateDecision::ArchiveCold {
+            assert_eq!(c.tier, TrustTier::ColdArchive);
+            assert!(pipe.biba_tracker().get(c.fact_id).is_none());
+        }
+    }
+}
+
+#[test]
+fn issue90_html_list_items_split_into_separate_claims() {
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let hit = RustXngResult {
+        title: "Office Schedule".to_string(),
+        url: "https://schedule.example/offices".to_string(),
+        content: "<ul><li>London office opens Monday</li><li>Paris office opens Friday</li></ul>"
+            .to_string(),
+        body: None,
+        engine: Some("duckduckgo".to_string()),
+        engines: vec!["duckduckgo".to_string()],
+        score: Some(1.0),
+        published_date: None,
+    };
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let claims = pipe.ingest_hit(&hit);
+    let stmts: Vec<&str> = claims.iter().map(|c| c.statement.as_str()).collect();
+    assert_eq!(
+        stmts,
+        vec!["London office opens Monday", "Paris office opens Friday"],
+        "HTML list items without periods must remain distinct claims"
+    );
 }
