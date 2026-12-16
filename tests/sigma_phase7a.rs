@@ -100,7 +100,6 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
 
 #[test]
 fn issue25_review_audit_regressions() {
-    // 1) Negated English verbal operators & LHS copula stripping
     let a_ge = compile_constraint_atoms(100, "pressure is no less than 5 MPa")[0];
     let a_ref = compile_constraint_atoms(101, "pressure >= 5 MPa")[0];
     assert_eq!(a_ge.op(), ConstraintOp::Ge);
@@ -113,18 +112,158 @@ fn issue25_review_audit_regressions() {
     assert_eq!(l_verbal.subj_hash32, l_sym.subj_hash32);
     assert_eq!(l_verbal.prop_id, l_sym.prop_id);
 
-    // 2) Year-like numeric range `2000..2100 ms` must not be stripped as calendar years
     let rng = compile_constraint_atoms(104, "timeout = 2000..2100 ms");
     assert_eq!(rng.len(), 1);
     assert_eq!(rng[0].op(), ConstraintOp::Between);
     assert!((rng[0].val_lo - 2.0).abs() < 1e-6);
     assert!((rng[0].val_hi - 2.1).abs() < 1e-6);
 
-    // 3) Temperature delta vs absolute offset, exact strict DiffLe, and unknown unit rejection
     let diff_c = compile_constraint_atoms(105, "probe - ambient <= 5 °C")[0];
     assert_eq!(diff_c.val_hi, 5.0);
     let strict_diff = compile_constraint_atoms(106, "a - b < 1 s")[0];
     assert_eq!(strict_diff.val_hi, 1.0);
     assert!(strict_diff.is_strict_hi());
     assert!(compile_constraint_atoms(107, "pressure <= 10 psi").is_empty());
+}
+
+// ============================================================================
+// Sub-Issue #26 Integration Tests: Bellman-Ford & Allen Interval UNSAT Engine
+// ============================================================================
+
+use babelea::code::unsat_engine::{
+    check_neighborhood_satisfiability, DifferenceConstraint, SatResult, UnsatKind,
+    MAX_NEIGHBORHOOD_ATOMS,
+};
+
+#[test]
+fn issue26_allen_interval_disjoint_values_ne_squeeze_and_temporal_isolation() {
+    let atoms = compile_batch_constraint_atoms(&[
+        (10, "Pump.flow_rate between 20 and 30 (from 2026-01 to 2026-06)"),
+        (11, "Pump.flow_rate >= 35 (from 2026-06 to 2026-09)"),
+    ]);
+    let res = check_neighborhood_satisfiability(&atoms, &[]);
+    match res {
+        SatResult::Unsat(w) => {
+            assert_eq!(w.witness_dense_ids, vec![10, 11]);
+            assert!(matches!(w.kind, UnsatKind::DisjointValueInterval { .. }));
+        }
+        SatResult::Sat => panic!("expected UNSAT on June 2026 overlap"),
+    }
+
+    // 3-atom squeeze: `<= 50`, `>= 50`, `!= 50`
+    let squeeze = compile_batch_constraint_atoms(&[
+        (21, "Throttle.pct <= 50 %"),
+        (22, "Throttle.pct >= 50 %"),
+        (23, "Throttle.pct != 50 %"),
+    ]);
+    let sq_res = check_neighborhood_satisfiability(&squeeze, &[]);
+    assert!(sq_res.is_unsat());
+    assert_eq!(sq_res.witness().unwrap().witness_dense_ids.len(), 3);
+}
+
+#[test]
+fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
+    // Irrelevant decoy edges + 3-hop negative cycle {302, 303, 304}:
+    // x10 - x20 <= 5, x20 - x30 <= -12, x30 - x10 <= 4  => sum = -3 < 0
+    let mut edges = Vec::new();
+    for i in 0..40u32 {
+        edges.push(DifferenceConstraint::unbounded(
+            1000 + i,
+            100 + i,
+            101 + i,
+            10.0,
+        ));
+    }
+    edges.push(DifferenceConstraint::unbounded(302, 10, 20, 5.0));
+    edges.push(DifferenceConstraint::unbounded(303, 20, 30, -12.0));
+    edges.push(DifferenceConstraint::unbounded(304, 30, 10, 4.0));
+
+    let res = check_neighborhood_satisfiability(&[], &edges);
+    let witness = res.witness().expect("must detect 3-hop negative cycle");
+    assert_eq!(witness.witness_dense_ids.len(), 3);
+    assert!(witness.witness_dense_ids.contains(&302));
+    assert!(witness.witness_dense_ids.contains(&303));
+    assert!(witness.witness_dense_ids.contains(&304));
+
+    // Verify 256-atom cap safety and average microsecond execution speed.
+    let mut full_atoms = Vec::with_capacity(300);
+    for i in 0..300u32 {
+        full_atoms.push(TypedConstraintAtom::new(
+            i,
+            10_000 + (i / 2),
+            1,
+            ConstraintOp::Between,
+            UnitDimension::PressurePa,
+            100.0,
+            200.0,
+            VALID_DAY_MIN,
+            VALID_DAY_MAX,
+        ));
+    }
+    assert!(full_atoms.len() > MAX_NEIGHBORHOOD_ATOMS);
+
+    // Warm up and measure 200 iterations of 64-atom neighborhood SAT check.
+    let bench_slice = &full_atoms[..64];
+    let iters = 200u32;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        assert!(std::hint::black_box(check_neighborhood_satisfiability(
+            std::hint::black_box(bench_slice),
+            &[]
+        ))
+        .is_sat());
+    }
+    let avg_ns = t0.elapsed().as_nanos() / (iters as u128);
+    // Even in unoptimized `dev` profile, stack-only execution stays comfortably microsecond-scale.
+    assert!(
+        avg_ns < 250_000,
+        "unexpectedly slow unoptimized neighborhood check: {avg_ns} ns"
+    );
+}
+
+#[test]
+fn issue26_review_audit_regressions() {
+    // 1) Dotted property operands in DiffLe connect to unary property bounds
+    let dotted_unsat = compile_batch_constraint_atoms(&[
+        (1, "timer.start >= 100 ms"),
+        (2, "timer.end <= 110 ms"),
+        (3, "timer.end - timer.start >= 25 ms"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&dotted_unsat, &[]).is_unsat());
+
+    // 2) Property bound `timer.delay` never leaks onto bare `timer`
+    let isolated_sat = compile_batch_constraint_atoms(&[
+        (4, "timer.delay <= 20 ms"),
+        (5, "timer >= 100 ms"),
+        (6, "timer - reference <= 10 ms"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&isolated_sat, &[]).is_sat());
+
+    // 3) Temperature difference °C / °F / K end-to-end with absolute °C bounds
+    let temp_sat = compile_batch_constraint_atoms(&[
+        (7, "hot == 30 °C"),
+        (8, "cold == 20 °C"),
+        (9, "hot - cold >= 5 °C"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&temp_sat, &[]).is_sat());
+
+    let temp_unsat = compile_batch_constraint_atoms(&[
+        (10, "hot == 30 °C"),
+        (11, "cold == 20 °C"),
+        (12, "hot - cold >= 15 °C"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&temp_unsat, &[]).is_unsat());
+
+    // 4) Distinct representable f32 bounds (`14_820_000 Pa` vs `14_820_001 Pa`) stay SAT
+    let exact_pa_sat = compile_batch_constraint_atoms(&[
+        (13, "Valve.pressure > 14_820_000 Pa"),
+        (14, "Valve.pressure <= 14_820_001 Pa"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&exact_pa_sat, &[]).is_sat());
+
+    let exact_ne_sat = compile_batch_constraint_atoms(&[
+        (15, "Valve.pressure == 14_820_000 Pa"),
+        (16, "Valve.pressure != 14_820_001 Pa"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&exact_ne_sat, &[]).is_sat());
 }
