@@ -163,8 +163,6 @@ fn issue26_allen_interval_disjoint_values_ne_squeeze_and_temporal_isolation() {
 
 #[test]
 fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
-    // Irrelevant decoy edges + 3-hop negative cycle {302, 303, 304}:
-    // x10 - x20 <= 5, x20 - x30 <= -12, x30 - x10 <= 4  => sum = -3 < 0
     let mut edges = Vec::new();
     for i in 0..40u32 {
         edges.push(DifferenceConstraint::unbounded(
@@ -185,7 +183,6 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
     assert!(witness.witness_dense_ids.contains(&303));
     assert!(witness.witness_dense_ids.contains(&304));
 
-    // Verify 256-atom cap safety and average microsecond execution speed.
     let mut full_atoms = Vec::with_capacity(300);
     for i in 0..300u32 {
         full_atoms.push(TypedConstraintAtom::new(
@@ -202,7 +199,6 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
     }
     assert!(full_atoms.len() > MAX_NEIGHBORHOOD_ATOMS);
 
-    // Warm up and measure 200 iterations of 64-atom neighborhood SAT check.
     let bench_slice = &full_atoms[..64];
     let iters = 200u32;
     let t0 = std::time::Instant::now();
@@ -214,7 +210,6 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
         .is_sat());
     }
     let avg_ns = t0.elapsed().as_nanos() / (iters as u128);
-    // Even in unoptimized `dev` profile, stack-only execution stays comfortably microsecond-scale.
     assert!(
         avg_ns < 250_000,
         "unexpectedly slow unoptimized neighborhood check: {avg_ns} ns"
@@ -223,7 +218,6 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
 
 #[test]
 fn issue26_review_audit_regressions() {
-    // 1) Dotted property operands in DiffLe connect to unary property bounds
     let dotted_unsat = compile_batch_constraint_atoms(&[
         (1, "timer.start >= 100 ms"),
         (2, "timer.end <= 110 ms"),
@@ -231,7 +225,6 @@ fn issue26_review_audit_regressions() {
     ]);
     assert!(check_neighborhood_satisfiability(&dotted_unsat, &[]).is_unsat());
 
-    // 2) Property bound `timer.delay` never leaks onto bare `timer`
     let isolated_sat = compile_batch_constraint_atoms(&[
         (4, "timer.delay <= 20 ms"),
         (5, "timer >= 100 ms"),
@@ -239,7 +232,6 @@ fn issue26_review_audit_regressions() {
     ]);
     assert!(check_neighborhood_satisfiability(&isolated_sat, &[]).is_sat());
 
-    // 3) Temperature difference °C / °F / K end-to-end with absolute °C bounds
     let temp_sat = compile_batch_constraint_atoms(&[
         (7, "hot == 30 °C"),
         (8, "cold == 20 °C"),
@@ -254,7 +246,6 @@ fn issue26_review_audit_regressions() {
     ]);
     assert!(check_neighborhood_satisfiability(&temp_unsat, &[]).is_unsat());
 
-    // 4) Distinct representable f32 bounds (`14_820_000 Pa` vs `14_820_001 Pa`) stay SAT
     let exact_pa_sat = compile_batch_constraint_atoms(&[
         (13, "Valve.pressure > 14_820_000 Pa"),
         (14, "Valve.pressure <= 14_820_001 Pa"),
@@ -266,4 +257,123 @@ fn issue26_review_audit_regressions() {
         (16, "Valve.pressure != 14_820_001 Pa"),
     ]);
     assert!(check_neighborhood_satisfiability(&exact_ne_sat, &[]).is_sat());
+}
+
+// ============================================================================
+// Sub-Issue #27 Integration Tests: Minimal Unsatisfiable Core & L0Staging Gate
+// ============================================================================
+
+use babelea::code::muc_trace::{
+    extract_minimal_unsat_core, extract_mucs_for_target, format_unsat_trace,
+    route_incoming_with_muc, verify_muc_minimality, MucStagingGate, WriteTierRoute,
+};
+
+#[test]
+fn issue27_muc_extractor_verifies_subset_minimality_across_2_3_and_4_atom_cores() {
+    let mut records: Vec<(u32, String)> = (0..20u32)
+        .map(|i| (100 + i, format!("Sensor{i}.limit <= 500 Pa")))
+        .collect();
+    records.push((14, "Reactor.pressure <= 14.82 MPa (in 2026)".to_string()));
+    records.push((
+        88,
+        "Reactor.pressure >= 15_000 kPa (from 2026-06 to 2026-08)".to_string(),
+    ));
+
+    let refs: Vec<(u32, &str)> = records.iter().map(|(id, s)| (*id, s.as_str())).collect();
+    let atoms = compile_batch_constraint_atoms(&refs);
+
+    let muc2 = extract_minimal_unsat_core(&atoms, &[]).expect("2-atom MUC");
+    assert!(muc2.verified_minimal);
+    assert_eq!(muc2.dense_ids, vec![14, 88]);
+    assert_eq!(muc2.format_trace(), "[UNSAT #s14 vs #s88]");
+    assert!(verify_muc_minimality(&muc2.dense_ids, &atoms, &[]));
+
+    let diffs = [
+        DifferenceConstraint::unbounded(1, 1, 99, 5.0),
+        DifferenceConstraint::unbounded(4, 2, 1, 50.0),
+        DifferenceConstraint::unbounded(3, 2, 1, -6.0),
+        DifferenceConstraint::unbounded(7, 3, 2, -6.0),
+        DifferenceConstraint::unbounded(9, 1, 3, 10.0),
+    ];
+    let muc3 = extract_minimal_unsat_core(&[], &diffs).expect("3-atom cycle MUC");
+    assert!(muc3.verified_minimal);
+    assert_eq!(muc3.dense_ids, vec![3, 7, 9]);
+    assert_eq!(
+        format_unsat_trace(&muc3.dense_ids),
+        "[UNSAT #s3 vs #s7 vs #s9]"
+    );
+    assert!(verify_muc_minimality(&muc3.dense_ids, &[], &diffs));
+}
+
+#[test]
+fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_store() {
+    let mut gate = MucStagingGate::new();
+
+    let a51 = compile_constraint_atoms(51, "t_decode >= 40 ms");
+    let a52 = compile_constraint_atoms(52, "t_pack - t_decode >= 35 ms");
+    let a53 = compile_constraint_atoms(53, "t_pack <= 60 ms");
+
+    assert_eq!(
+        gate.ingest_record(51, &a51, &[]).route,
+        WriteTierRoute::CommittedStore
+    );
+    assert_eq!(
+        gate.ingest_record(52, &a52, &[]).route,
+        WriteTierRoute::CommittedStore
+    );
+
+    let staged = gate.ingest_record(53, &a53, &[]);
+    assert_eq!(staged.route, WriteTierRoute::L0Staging);
+    assert_eq!(staged.trace.as_deref(), Some("[UNSAT #s51 vs #s52 vs #s53]"));
+    assert!(staged.muc.as_ref().unwrap().verified_minimal);
+    assert_eq!(gate.staged_records.len(), 1);
+    assert_eq!(gate.staged_records[0].staged_atoms, a53);
+
+    let a54 = compile_constraint_atoms(54, "t_pack <= 90 ms");
+    let ok = route_incoming_with_muc(&gate.committed_atoms, &gate.committed_diffs, 54, &a54, &[]);
+    assert_eq!(ok.route, WriteTierRoute::CommittedStore);
+    assert!(ok.muc.is_none());
+
+    let multi = compile_batch_constraint_atoms(&[
+        (1, "A.x <= 10"),
+        (2, "A.x >= 20"),
+        (3, "B.y == 5"),
+        (4, "B.y != 5"),
+    ]);
+    let all_mucs = extract_mucs_for_target(&multi, &[], None, 4);
+    assert_eq!(all_mucs.len(), 2);
+}
+
+#[test]
+fn issue27_review_audit_regressions() {
+    // 1) >256 unrelated committed records must not evict #256 from checking #257
+    let mut gate = MucStagingGate::new();
+    for i in 1..=255u32 {
+        let a = compile_constraint_atoms(i, &format!("Unrelated{i}.cap <= 500 Pa"));
+        assert_eq!(
+            gate.ingest_record(i, &a, &[]).route,
+            WriteTierRoute::CommittedStore
+        );
+    }
+    let a256 = compile_constraint_atoms(256, "Reactor.pressure <= 10 Pa");
+    assert_eq!(
+        gate.ingest_record(256, &a256, &[]).route,
+        WriteTierRoute::CommittedStore
+    );
+
+    let d257 = {
+        let temp_a257 = compile_constraint_atoms(257, "Reactor.pressure >= 20 Pa");
+        gate.ingest_record(257, &temp_a257, &[])
+    };
+    assert_eq!(d257.route, WriteTierRoute::L0Staging);
+    assert_eq!(d257.trace.as_deref(), Some("[UNSAT #s256 vs #s257]"));
+    // 2) Quarantined payload survived temporary slice drop
+    assert_eq!(gate.get_staged_record(257).unwrap().staged_atoms.len(), 1);
+
+    // 3) Pre-existing conflict `{#s1, #s2}` sharing `#s1` with `{#s1, #s3}` still isolates `#s3`
+    let pre = compile_batch_constraint_atoms(&[(1, "A.x <= 10"), (2, "A.x >= 20")]);
+    let inc = compile_constraint_atoms(3, "A.x >= 30");
+    let routed = route_incoming_with_muc(&pre, &[], 3, &inc, &[]);
+    assert_eq!(routed.route, WriteTierRoute::L0Staging);
+    assert_eq!(routed.trace.as_deref(), Some("[UNSAT #s1 vs #s3]"));
 }
