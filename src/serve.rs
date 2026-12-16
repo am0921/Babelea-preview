@@ -1513,7 +1513,15 @@ fn dispatch_tool<T: Tokenizer>(
             if let Some(tier) = trust_tier_opt {
                 if supersede_id.is_none() {
                     let rep = engine
-                        .upsert_fact_with_biba_policy(tokenizer, text, pack, title, Vec::new(), tier)
+                        .upsert_fact_with_biba_policy_options(
+                            tokenizer,
+                            text,
+                            pack,
+                            title,
+                            Vec::new(),
+                            tier,
+                            auto_super,
+                        )
                         .map_err(|e| e.to_string())?;
                     return Ok(obj(vec![
                         (

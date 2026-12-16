@@ -1649,9 +1649,6 @@ fn run_hook_ingest_inner<T: Tokenizer>(
             .map(|d| d.as_millis())
             .unwrap_or(0)
     );
-    engine
-        .append_memory_turn(tok, session_id, &turn_id, rec_day, &raw_text)
-        .map_err(|e| format!("cannot append memory turn to {pack_path}: {e}"))?;
 
     let sanitized_input = if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging
         && raw_text.contains('<')
@@ -1665,6 +1662,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     let mut quarantined_directives = 0usize;
     let mut protected_conflicts = 0usize;
     let mut admitted_facts = 0usize;
+    let mut clean_memory_sentences: Vec<String> = Vec::new();
     for raw in SentenceAtomizer.atomize(&sanitized_input) {
         let st = raw.statement.trim();
         if st.chars().count() >= 6 && !st.ends_with('?') && !st.ends_with('？') {
@@ -1673,11 +1671,29 @@ fn run_hook_ingest_inner<T: Tokenizer>(
                 .map_err(|e| format!("cannot upsert fact into {pack_path}: {e}"))?;
             if rep.quarantined_directive {
                 quarantined_directives += 1;
-            }
-            if rep.disputed_fork {
+            } else if rep.disputed_fork && rep.fact_ids.is_empty() {
                 protected_conflicts += rep.protected_ids.len().max(1);
+            } else {
+                if rep.disputed_fork {
+                    protected_conflicts += rep.protected_ids.len().max(1);
+                }
+                admitted_facts += rep.fact_ids.len();
+                clean_memory_sentences.push(st.to_string());
             }
-            admitted_facts += rep.fact_ids.len();
+        } else if !st.is_empty() {
+            if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging {
+                if let babelea::ingest::ingest_gate::QuarantineVerdict::CleanData(clean) =
+                    babelea::ingest::ingest_gate::quarantine_untrusted_statement(st)
+                {
+                    if !clean.is_empty() {
+                        clean_memory_sentences.push(clean);
+                    }
+                } else {
+                    quarantined_directives += 1;
+                }
+            } else {
+                clean_memory_sentences.push(st.to_string());
+            }
         }
     }
     if quarantined_directives > 0 || protected_conflicts > 0 {
@@ -1690,6 +1706,15 @@ fn run_hook_ingest_inner<T: Tokenizer>(
         );
     }
 
+    // Only persist non-quarantined, non-rejected sentences into episodic MemoryIndex / Neveremem
+    // so quarantined prompt-injection directives can NEVER be re-injected by `hook prefetch`.
+    let clean_memory_text = clean_memory_sentences.join(" ");
+    if !clean_memory_text.is_empty() {
+        engine
+            .append_memory_turn(tok, session_id, &turn_id, rec_day, &clean_memory_text)
+            .map_err(|e| format!("cannot append memory turn to {pack_path}: {e}"))?;
+    }
+
     if wal_path.is_none() {
         engine
             .compact_to_path(tok, pack_p)
@@ -1697,16 +1722,18 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     }
 
     if let Some(mr) = mem_repo {
-        let opts = IngestOptions {
-            today_iso: canonical_iso_date(rec_day),
-            subject_override: None,
-            salience_override: None,
-            audience: None,
-            force_core: false,
-            pin: false,
-        };
-        ingest_raw_text_to_repo(Path::new(mr), &raw_text, &opts)
-            .map_err(|e| format!("cannot ingest into memory repo {mr}: {e}"))?;
+        if !clean_memory_text.is_empty() {
+            let opts = IngestOptions {
+                today_iso: canonical_iso_date(rec_day),
+                subject_override: None,
+                salience_override: None,
+                audience: None,
+                force_core: false,
+                pin: false,
+            };
+            ingest_raw_text_to_repo(Path::new(mr), &clean_memory_text, &opts)
+                .map_err(|e| format!("cannot ingest into memory repo {mr}: {e}"))?;
+        }
     }
     Ok(())
 }
