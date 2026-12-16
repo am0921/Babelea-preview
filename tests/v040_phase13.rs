@@ -534,7 +534,7 @@ fn issue90_l2_verified_and_l3_sovereign_immunity() {
     );
 }
 
-// ============================================================================
+// =====================================================================
 // Issue #91: Local .bpack + .bsrc TTL cache, strict token-budget packing,
 // unresponsive_engines diagnostics, and Bproof offline verification
 // ============================================================================
@@ -736,4 +736,309 @@ fn issue91_strict_token_budget_and_offline_bproof_verification() {
 
     handle.join().expect("server thread finished");
     let _ = std::fs::remove_dir_all(&cache_dir);
+=======
+#[test]
+fn issue89_interim_103_skipped_and_101_rejected() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    let (base_url, handle) = spawn_mock_server(2, move |_target| {
+        let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            let body = r#"{"query":"hints","results":[{"title":"After103","url":"https://example.org/h","content":"ok"}],"unresponsive_engines":[]}"#;
+            let combined = format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            MockReply::Raw(combined.into_bytes())
+        } else {
+            MockReply::Raw(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                    .to_vec(),
+            )
+        }
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let resp = client
+        .search(&RustXngSearchRequest::new("hints"))
+        .expect("103 Early Hints + 200 OK must succeed");
+    assert_eq!(resp.results.len(), 1);
+    assert_eq!(resp.results[0].title, "After103");
+
+    let err = client
+        .search(&RustXngSearchRequest::new("ws"))
+        .expect_err("101 Switching Protocols must be rejected");
+    assert!(
+        matches!(err, RustXngError::MalformedHttp(ref m) if m.contains("101")),
+        "expected MalformedHttp for 101, got {err:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_non_utf8_error_body_preserves_http_status() {
+    let (base_url, handle) = spawn_mock_server(2, |_target| {
+        // Shift_JIS-like invalid UTF-8 bytes in a 503 error page
+        let mut resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html; charset=Shift_JIS\r\nContent-Length: 6\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend_from_slice(&[0x82, 0xA0, 0xFF, 0xFE, 0x82, 0xA2]);
+        MockReply::Raw(resp)
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err_search = client
+        .search(&RustXngSearchRequest::new("sjis"))
+        .expect_err("503 search must return HttpStatus");
+    assert!(
+        matches!(err_search, RustXngError::HttpStatus { status: 503, .. }),
+        "expected HttpStatus 503, got {err_search:?}"
+    );
+
+    let err_cfg = client
+        .fetch_config()
+        .expect_err("503 fetch_config must return HttpStatus");
+    assert!(
+        matches!(err_cfg, RustXngError::HttpStatus { status: 503, .. }),
+        "expected HttpStatus 503, got {err_cfg:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_oversized_response_headers_straddling_64kib_rejected() {
+    let (base_url, handle) = spawn_mock_server(1, |_target| {
+        // Total header section = 65540 bytes (> 64 KiB), straddling the 64 KiB boundary
+        let pad = "x".repeat(65_500);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\n\r\nok"
+        );
+        MockReply::Raw(resp.into_bytes())
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err = client
+        .healthz()
+        .expect_err("headers > 64 KiB must be rejected");
+    assert!(
+        matches!(err, RustXngError::MalformedHttp(ref m) if m.contains("64 KiB")),
+        "expected 64 KiB header error, got {err:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_adversarial_chunked_and_crlf_injection_rejected() {
+    // CRLF injection in base_url
+    assert!(matches!(
+        RustXngClient::new("http://127.0.0.1:29483/foo\r\nX-Injected: 1"),
+        Err(RustXngError::InvalidBaseUrl(_))
+    ));
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    let (base_url, handle) = spawn_mock_server(2, move |_target| {
+        let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            // Signed hex chunk size (+2) must be rejected
+            MockReply::Raw(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n"
+                    .to_vec(),
+            )
+        } else {
+            // Excessive trailer lines (> 64) must be rejected
+            let mut resp = String::from(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n",
+            );
+            for i in 0..70 {
+                resp.push_str(&format!("X-Trailer-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            MockReply::Raw(resp.into_bytes())
+        }
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err1 = client
+        .search(&RustXngSearchRequest::new("plus"))
+        .expect_err("signed chunk size must be rejected");
+    assert!(matches!(err1, RustXngError::MalformedHttp(_)));
+
+    let err2 = client
+        .search(&RustXngSearchRequest::new("trailers"))
+        .expect_err("excessive chunk trailers must be rejected");
+    assert!(matches!(err2, RustXngError::MalformedHttp(_)));
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue90_syndicated_repost_with_different_headline_does_not_promote() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let hits = vec![
+        RustXngResult {
+            title: "Market Watch".to_string(),
+            url: "https://market-alpha.example/story/1".to_string(),
+            content: "Acme will launch Atlas.".to_string(),
+            body: Some("Acme will launch Atlas.".to_string()),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Launch Report".to_string(),
+            url: "https://launch-beta.org/news/2".to_string(),
+            content: "Acme will launch Atlas.".to_string(),
+            body: Some("Acme will launch Atlas.".to_string()),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let report = pipe.ingest_hits(&hits);
+    assert_eq!(
+        report.promoted_l1_count, 0,
+        "identical syndicated body with different headlines must not promote to L1"
+    );
+    assert!(report.claims.iter().all(|c| c.tier == TrustTier::L0Staging));
+}
+
+#[test]
+fn issue90_batch_promotion_syncs_biba_tracker_for_earlier_fact_id() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let claim = "Babelea deterministic cache verifies offline proofs.";
+    let hits = vec![
+        RustXngResult {
+            title: "Source One".to_string(),
+            url: "https://journal-one.example/a".to_string(),
+            content: claim.to_string(),
+            body: Some(
+                "Systems engineers reviewed deterministic indexing and zero-dependency HTTP clients."
+                    .to_string(),
+            ),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Source Two".to_string(),
+            url: "https://journal-two.org/b".to_string(),
+            content: claim.to_string(),
+            body: Some(
+                "Cryptographic auditors inspected Merkle leaf commitments, token budgets, and storage invariants."
+                    .to_string(),
+            ),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let report = pipe.ingest_hits(&hits);
+
+    let first_claim = report
+        .claims
+        .iter()
+        .find(|c| c.source_url == "https://journal-one.example/a" && c.statement == claim)
+        .expect("first domain claim present");
+    assert_eq!(first_claim.tier, TrustTier::L1Corroborated);
+
+    let tracked = pipe
+        .biba_tracker()
+        .get(first_claim.fact_id)
+        .expect("earlier fact_id tracked in BibaConflictTracker");
+    assert_eq!(
+        tracked.tier,
+        TrustTier::L1Corroborated,
+        "BibaConflictTracker must be promoted to L1Corroborated for earlier batch fact_id"
+    );
+}
+
+#[test]
+fn issue90_cold_archived_claim_never_reports_l1_promotion() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::ingest::ingest_gate::GateDecision;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let cfg = QuarantineConfig {
+        default_source_reliability: 0.30, // below default 0.35 normal admission threshold
+        ..QuarantineConfig::default()
+    };
+    let claim = "Quiet village festival happens every autumn.";
+    let hits = vec![
+        RustXngResult {
+            title: "Blog A".to_string(),
+            url: "https://cold-one.example/post".to_string(),
+            content: claim.to_string(),
+            body: Some("Travel notes covering mountain trails, tea houses, and rail passes.".to_string()),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Blog B".to_string(),
+            url: "https://cold-two.org/article".to_string(),
+            content: claim.to_string(),
+            body: Some("Historical survey of regional ceramics, lacquerware, and woodblock printing.".to_string()),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(cfg);
+    let report = pipe.ingest_hits(&hits);
+    assert!(report.archived_cold_count >= 2);
+    assert_eq!(
+        report.promoted_l1_count, 0,
+        "cold-archived claims must never be counted as L1 promotions"
+    );
+    for c in &report.claims {
+        if c.gate_decision == GateDecision::ArchiveCold {
+            assert_eq!(c.tier, TrustTier::ColdArchive);
+            assert!(pipe.biba_tracker().get(c.fact_id).is_none());
+        }
+    }
+}
+
+#[test]
+fn issue90_html_list_items_split_into_separate_claims() {
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let hit = RustXngResult {
+        title: "Office Schedule".to_string(),
+        url: "https://schedule.example/offices".to_string(),
+        content: "<ul><li>London office opens Monday</li><li>Paris office opens Friday</li></ul>"
+            .to_string(),
+        body: None,
+        engine: Some("duckduckgo".to_string()),
+        engines: vec!["duckduckgo".to_string()],
+        score: Some(1.0),
+        published_date: None,
+    };
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let claims = pipe.ingest_hit(&hit);
+    let stmts: Vec<&str> = claims.iter().map(|c| c.statement.as_str()).collect();
+    assert_eq!(
+        stmts,
+        vec!["London office opens Monday", "Paris office opens Friday"],
+        "HTML list items without periods must remain distinct claims"
+    );
 }

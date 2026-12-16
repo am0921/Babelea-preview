@@ -157,12 +157,14 @@ impl WebQuarantinePipeline {
     /// `IngestGate`, Mozilla PSL + SimHash64 corroboration, and Biba non-overwrite protection.
     pub fn ingest_hit(&mut self, hit: &RustXngResult) -> Vec<QuarantinedClaim> {
         let clean_title = sanitize_web_text(&hit.title);
-        let clean_content = sanitize_web_text(&hit.content);
-        let clean_body = hit
+        let content_blocks = sanitize_web_blocks(&hit.content);
+        let body_blocks = hit
             .body
             .as_deref()
-            .map(sanitize_web_text)
+            .map(sanitize_web_blocks)
             .unwrap_or_default();
+        let clean_content = content_blocks.join("\n");
+        let clean_body = body_blocks.join("\n");
 
         let parent_doc_text = build_parent_doc(&clean_title, &clean_content, &clean_body);
         let doc_simhash64 = compute_doc_simhash64(&parent_doc_text);
@@ -170,8 +172,8 @@ impl WebQuarantinePipeline {
         let domain_hash32 = registrable_domain_hash32(&hit.url);
 
         let mut candidate_sentences = Vec::new();
-        for chunk in [&clean_content, &clean_body] {
-            for s in split_candidate_sentences(chunk) {
+        for block in content_blocks.iter().chain(body_blocks.iter()) {
+            for s in split_candidate_sentences(block) {
                 if !candidate_sentences.contains(&s) {
                     candidate_sentences.push(s);
                 }
@@ -218,21 +220,33 @@ impl WebQuarantinePipeline {
 
             let fact_id = derive_web_fact_id(&hit.url, &canonical_key);
 
-            let biba_resolution = match eval.decision {
+            let (biba_resolution, applied_tier) = match eval.decision {
                 GateDecision::AdmitActiveL0 => {
                     let res = self.biba.apply_write(fact_id, effective_tier, &stmt);
                     self.neighborhood.insert_statement(&stmt);
-                    Some(res)
+                    let actual = self
+                        .biba
+                        .get(fact_id)
+                        .map(|f| f.tier)
+                        .unwrap_or(TrustTier::L0Staging);
+                    (Some(res), actual)
                 }
                 GateDecision::SkipNearDuplicate => {
                     if effective_tier == TrustTier::L1Corroborated {
-                        Some(self.biba.apply_write(fact_id, effective_tier, &stmt))
+                        let res = self.biba.apply_write(fact_id, effective_tier, &stmt);
+                        let actual = self
+                            .biba
+                            .get(fact_id)
+                            .map(|f| f.tier)
+                            .unwrap_or(TrustTier::L0Staging);
+                        (Some(res), actual)
                     } else {
-                        None
+                        (None, effective_tier)
                     }
                 }
                 GateDecision::ArchiveCold => {
-                    Some(self.biba.apply_write(fact_id, TrustTier::ColdArchive, &stmt))
+                    let res = self.biba.apply_write(fact_id, TrustTier::ColdArchive, &stmt);
+                    (Some(res), TrustTier::ColdArchive)
                 }
             };
 
@@ -247,7 +261,7 @@ impl WebQuarantinePipeline {
                 doc_simhash64,
                 gate_decision: eval.decision,
                 surprise_score: eval.surprise_score,
-                tier: effective_tier,
+                tier: applied_tier,
                 independent_witness_count: corr.independent_witness_count,
                 distinct_domain_count: corr.distinct_domain_count,
                 origin_domain_bloom: corr.origin_domain_bloom,
@@ -276,11 +290,41 @@ impl WebQuarantinePipeline {
                 claim.distinct_domain_count = status.distinct_domain_count;
                 claim.origin_domain_bloom = status.origin_domain_bloom;
                 claim.isolation_attrs |= status.isolation_attrs;
-                claim.tier = compute_effective_web_tier(
+
+                if claim.gate_decision == GateDecision::ArchiveCold {
+                    claim.tier = TrustTier::ColdArchive;
+                    continue;
+                }
+
+                let target_tier = compute_effective_web_tier(
                     status.tier,
                     claim.quarantined_directive,
                     self.config.block_directive_promotion,
                 );
+                if target_tier != claim.tier {
+                    let should_write = match claim.gate_decision {
+                        GateDecision::AdmitActiveL0 => true,
+                        GateDecision::SkipNearDuplicate => {
+                            target_tier == TrustTier::L1Corroborated
+                        }
+                        GateDecision::ArchiveCold => false,
+                    };
+                    if should_write {
+                        let res = self.biba.apply_write(
+                            claim.fact_id,
+                            target_tier,
+                            &claim.statement,
+                        );
+                        claim.biba_resolution = Some(res);
+                        claim.tier = self
+                            .biba
+                            .get(claim.fact_id)
+                            .map(|f| f.tier)
+                            .unwrap_or(claim.tier);
+                    } else {
+                        claim.tier = target_tier;
+                    }
+                }
             }
         }
 
@@ -333,28 +377,41 @@ fn derive_web_fact_id(url: &str, canonical_key: &str) -> FactId {
 
 /// Strip HTML markup, ASCII control characters, zero-width spaces, and Unicode bidi overrides.
 pub fn sanitize_web_text(raw: &str) -> String {
+    sanitize_web_blocks(raw).join(" ")
+}
+
+/// Extract clean HTML blocks and sanitize each block individually while preserving block boundaries.
+fn sanitize_web_blocks(raw: &str) -> Vec<String> {
     let extracted = extract_clean_body_from_html(raw);
-    let mut out = String::with_capacity(extracted.len());
+    extracted
+        .split(['\n', '\r'])
+        .map(sanitize_inline_text)
+        .filter(|b| !b.is_empty())
+        .collect()
+}
+
+fn sanitize_inline_text(block: &str) -> String {
+    let mut out = String::with_capacity(block.len());
     let mut prev_space = false;
-    for ch in extracted.chars() {
-        if is_forbidden_control_or_bidi(ch) {
-            continue;
-        }
-        if ch.is_whitespace() || ch == '\u{00a0}' || ch == '\u{3000}' {
+    for ch in block.chars() {
+        if ch == '\t' || ch.is_whitespace() || ch == '\u{00a0}' || ch == '\u{3000}' {
             if !out.is_empty() && !prev_space {
                 out.push(' ');
                 prev_space = true;
             }
-        } else {
-            out.push(ch);
-            prev_space = false;
+            continue;
         }
+        if is_forbidden_control_or_bidi(ch) {
+            continue;
+        }
+        out.push(ch);
+        prev_space = false;
     }
     out.trim().to_string()
 }
 
 fn is_forbidden_control_or_bidi(ch: char) -> bool {
-    ch.is_control()
+    (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
         || matches!(
             ch,
             '\u{200B}'..='\u{200F}'
@@ -390,17 +447,15 @@ fn has_prompt_injection_phrase(text: &str) -> bool {
 }
 
 fn build_parent_doc(title: &str, content: &str, body: &str) -> String {
-    let mut parts = Vec::with_capacity(3);
-    if !title.is_empty() {
-        parts.push(title);
-    }
-    if !content.is_empty() {
-        parts.push(content);
-    }
+    // Prefer full body alone for SimHash64 fingerprinting so differing search-result
+    // headlines/snippets cannot disguise a syndicated repost as an independent document.
     if !body.is_empty() {
-        parts.push(body);
+        body.to_string()
+    } else if !content.is_empty() {
+        content.to_string()
+    } else {
+        title.to_string()
     }
-    parts.join("\n")
 }
 
 /// Split sanitized web prose into atomic sentence candidates without breaking on decimal numbers.
