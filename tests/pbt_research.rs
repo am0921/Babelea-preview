@@ -925,6 +925,12 @@ fn live_companion_and_overlay_block_all_research_paths() {
             .as_str(),
         Some("")
     );
+    let side = pack.with_extension("btomb");
+    let mut corrupt = tomb.to_bytes();
+    corrupt[12] ^= 1;
+    fs::write(side, corrupt).unwrap();
+    assert!(ResearchIndex::open(&pack).is_err());
+    assert!(rpc(&mut engine, "query", proof).is_err());
 }
 #[test]
 fn theorem_prerequisites_follow_conclusions_only_in_the_same_block() {
@@ -2088,6 +2094,45 @@ Under \Cref{{a{n}, l{n}}}, the error vanishes."
     }
 
     #[test]
+    fn run_in_theorem_headings_preserve_prerequisite_intent() {
+        for (phrase, targets) in [
+            (
+                r"{\bf Main Rate:} By \Cref{l} and \Cref{r}, it holds.",
+                vec![1],
+            ),
+            (r"\textbf{Part 1:} Under \Cref{a}, it holds.", vec![3]),
+            (r"(i) By \Cref{l}, it holds.", vec![1]),
+            (
+                r"Main Rate: (ii) From \Cref{l} and \Cref{a}, it holds.",
+                vec![1, 3],
+            ),
+            (r"(a) \textbf{Part 1} Given \Cref{a}, it holds.", vec![3]),
+            (r"(1) Suppose \Cref{a} holds.", vec![3]),
+            (r"\textbf{Main Rate}: We assume \Cref{a}.", vec![3]),
+            (r"{\bf Unlike \ref{a}:} By \Cref{l}, it holds.", vec![]),
+            (r"\textbf{Without noise:} Under \Cref{a}, it holds.", vec![]),
+            (r"Main Rate: By \ref{l}, it holds.", vec![]),
+            (r"(ii) Under \Cref{a} is not valid.", vec![]),
+            (r"The result follows: By \Cref{l}, it holds.", vec![]),
+            (r"See \ref{a} By \Cref{l}, it holds.", vec![]),
+            (r"(note) By \Cref{l}, it holds.", vec![]),
+            (
+                r"An unusually long heading with more than forty eight bytes: By \Cref{l}, it holds.",
+                vec![],
+            ),
+        ] {
+            let source = format!(
+                r"\begin{{theorem}}{phrase}\end{{theorem}}
+\begin{{lemma}}\label{{l}}A bound.\end{{lemma}}
+\begin{{remark}}\label{{r}}A comment.\end{{remark}}
+\begin{{assumption}}\label{{a}}Noise is bounded.\end{{assumption}}"
+            );
+            let doc = ResearchDocIR::parse("p.tex", &source).unwrap();
+            assert_eq!(required(&doc, 0), targets, "{phrase}");
+        }
+    }
+
+    #[test]
     fn run_in_notes_stop_before_theorem_bodies() {
         for title in [
             r"Step on $z \in [0, 1)$",
@@ -2240,6 +2285,279 @@ Then $g(z) \in (0, 1]$ holds.
                 assert_eq!(d.occurrences[0].uncertainty_flags, 0);
                 assert!(d.edges.is_empty());
             }
+        }
+    }
+}
+
+mod tex_projects {
+    use super::*;
+    use babelea::research::{
+        ingest,
+        ir::{MACRO_UNEXPANDED, UNRESOLVED_REF},
+        research_diff,
+    };
+
+    fn load(dir: &Temp) -> ResearchIndex {
+        let pack = dir.0.join("out.bpack");
+        let index = ingest(&dir.0, &pack, "math", &NaiveTokenizer).unwrap();
+        let reopened = ResearchIndex::open(&pack).unwrap();
+        assert_eq!(reopened.docs, index.docs);
+        assert_eq!(reopened.shard_digest, index.shard_digest);
+        reopened
+    }
+
+    fn find(idx: &ResearchIndex, name: &str, text: &str) -> u64 {
+        let doc = idx.docs.iter().find(|d| d.doc_id == name).unwrap();
+        doc.occurrences
+            .iter()
+            .find(|o| doc.raw(o).contains(text))
+            .unwrap()
+            .occ_id
+    }
+
+    #[test]
+    fn linked_proofs_bind_only_their_used_notation_and_prerequisites() {
+        let mut rng = pbt::Gen(0x0001_5941);
+        for case in 0..8 {
+            let dir = Temp::new();
+            let write = |id: &str, text: &str| fs::write(dir.0.join(id), text).unwrap();
+            let limit = rng.next() % 100_000;
+            let symbol: String = (0..6)
+                .map(|_| (b'A' + (rng.next() % 26) as u8) as char)
+                .collect();
+            let setup =
+                |n| format!(r"\begin{{assumption}}\label{{ass:1}}$x>{n}$.\end{{assumption}}");
+            let macros = |used, unused| {
+                format!(
+                    r"\newcommand{{\{symbol}}}{{\mathbb{{{used}}}}}
+\newcommand{{\Unused}}{{\mathcal{{{unused}}}}}"
+                )
+            };
+            let (setup_id, import) = if case % 4 < 2 {
+                ("setup.tex", r"\input{setup.tex}")
+            } else {
+                fs::create_dir(dir.0.join("sections")).unwrap();
+                ("sections/setup.tex", r"\input{sections/setup}")
+            };
+            write(setup_id, &setup(limit));
+            write("macros.tex", &macros('R', 'A'));
+            write("notation.sty", r"\newcommand{\Space}{\mathcal{S}}");
+            write(
+                "appendix.tex",
+                &format!(
+                    r"% another symbol \Unused
+\begin{{lemma}}\label{{lem:1}}Under \Cref{{ass:1}}, $\Space\subset \{symbol}$ holds.\end{{lemma}}"
+                ),
+            );
+            let mut imports = [import, r"\include{appendix}"];
+            if case % 2 == 1 {
+                imports.reverse();
+            }
+            write(
+                "main.tex",
+                &format!(
+                    r"\input{{macros}}
+\usepackage{{notation}}
+\begin{{document}}
+{}
+{}
+\begin{{theorem}}\label{{thm:1}}By \Cref{{lem:1}}, convergence follows.\end{{theorem}}
+See \ref{{ass:1}}.
+% babelea:requires lem:1
+\begin{{claim}}A dependent result.\end{{claim}}
+\begin{{theorem}}$x<{limit}$.\end{{theorem}}
+\end{{document}}",
+                    imports[0], imports[1]
+                ),
+            );
+            let old = load(&dir);
+            assert_eq!(old.docs.len(), 4);
+            for doc in &old.docs {
+                let src = fs::read_to_string(dir.0.join(&doc.doc_id)).unwrap();
+                let solo = ResearchDocIR::parse(&doc.doc_id, &src).unwrap();
+                assert_eq!(doc.extracted, solo.extracted);
+                assert_eq!(doc.source_sha256, solo.source_sha256);
+                assert_eq!(
+                    doc.extractor_id.contains("+notation/1-"),
+                    doc.doc_id == "appendix.tex"
+                );
+                assert!(doc
+                    .occurrences
+                    .iter()
+                    .map(|o| (o.occ_id, o.byte_span))
+                    .eq(solo.occurrences.iter().map(|o| (o.occ_id, o.byte_span))));
+            }
+            let a = find(&old, setup_id, "x>");
+            let b = find(&old, "appendix.tex", "Under");
+            let t = find(&old, "main.tex", "By");
+            let other = find(&old, "main.tex", "x<");
+            let mention = find(&old, "main.tex", "See");
+            let explicit = find(&old, "main.tex", "dependent");
+            assert_eq!(old.closure(t).unwrap(), [a, b, t]);
+            assert_eq!(old.closure(explicit).unwrap(), [a, b, explicit]);
+            assert_eq!(old.closure(mention).unwrap(), [mention]);
+            assert_eq!(old.dependencies(mention)[0].kind, DependencyKind::RefersTo);
+            assert_eq!(old.dependencies(mention)[0].to_occ, a);
+            for id in [a, b, t, explicit, mention] {
+                assert_eq!(old.lookup(id).unwrap().1.uncertainty_flags, 0);
+            }
+            let mut ledger = EvidenceLedger::default();
+            let view = old.view(&ledger, Default::default());
+            let frontier = view
+                .frontier(&parse_json(&format!(r#"{{"targets":[{t}]}}"#)).unwrap())
+                .unwrap();
+            let actions = frontier.get("actions").unwrap().as_arr().unwrap();
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].get("occ_id").unwrap().as_u64(), Some(b));
+            assert_eq!(actions[0].get("newly_ready").unwrap().as_u64(), Some(1));
+            let compose = view.compose(&parse_json(&format!(r#"{{"roots":[{t},{other}],"aliases":[[{{"binder_occ":{a},"symbol":"x"}},{{"binder_occ":{other},"symbol":"x"}}]]}}"#)).unwrap()).unwrap();
+            assert_eq!(compose.get("status").unwrap().as_str(), Some("unsat"));
+            let core: BTreeSet<_> = compose
+                .get("core_occ_ids")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .collect();
+            assert_eq!(core, BTreeSet::from([a, other]));
+
+            let rev = ClaimRevision::new(vec![t], "");
+            for r in [&rev, &ClaimRevision::new(vec![other], "")] {
+                ledger
+                    .record_action(
+                        r.clone(),
+                        actor("writer:p:proposer"),
+                        bound(&old, r, propose(BTreeSet::new())),
+                    )
+                    .unwrap();
+            }
+            let check = |drift: bool| {
+                let new = load(&dir);
+                assert!(new.lookup(t).is_some());
+                assert_eq!(old.context_sha256(&rev) != new.context_sha256(&rev), drift);
+                let diff = research_diff(&old, &new, &ledger);
+                let queue = diff.get("recheck_queue").unwrap().as_arr().unwrap();
+                assert_eq!(queue.len(), usize::from(drift));
+                assert_eq!(
+                    diff.get("preserved_revisions")
+                        .unwrap()
+                        .as_arr()
+                        .unwrap()
+                        .len(),
+                    2 - queue.len()
+                );
+                if drift {
+                    assert_eq!(
+                        queue[0].get("reason").unwrap().as_str(),
+                        Some("context_drift")
+                    );
+                    assert_eq!(
+                        queue[0].get("occ_ids").unwrap().as_arr().unwrap()[0].as_u64(),
+                        Some(t)
+                    );
+                }
+            };
+            write("macros.tex", &macros('R', 'B'));
+            check(false);
+            write("macros.tex", &macros('N', 'A'));
+            check(true);
+            write(
+                "macros.tex",
+                &format!(r"{}\renewcommand{{\{symbol}}}{{Z}}", macros('R', 'A')),
+            );
+            check(true);
+            write("macros.tex", &macros('R', 'A'));
+            write(setup_id, &setup(limit + 1));
+            check(true);
+        }
+    }
+
+    #[test]
+    fn literal_imports_only_and_ambiguous_labels_fail_closed() {
+        let dir = Temp::new();
+        let write = |name: &str, text: &str| fs::write(dir.0.join(name), text).unwrap();
+        let driver = r"\usepackage{local}
+\input{macros}
+\begin{document}
+\input{result}
+\include{lemma}
+\end{document}";
+        write("main.tex", driver);
+        write("macros.tex", r"\newcommand{\RR}{\mathbb{R}}");
+        write("local.sty", r"\newcommand{\DD}{\mathcal{D}}");
+        write(
+            "result.tex",
+            r"\begin{theorem}By \Cref{lem:1}, $\RR\DD$ holds.\end{theorem}",
+        );
+        let lemma = r"\begin{lemma}\label{lem:1}Let $x>0$.\end{lemma}";
+        write("lemma.tex", lemma);
+        let old = load(&dir);
+        let root = find(&old, "result.tex", "By");
+        let target = find(&old, "lemma.tex", "Let");
+        assert_eq!(old.closure(root).unwrap(), [target, root]);
+        let flags = || load(&dir).lookup(root).unwrap().1.uncertainty_flags;
+        assert_eq!(flags(), 0);
+        for extra in [
+            r"\input{missing}",
+            r"\input{../lemma}",
+            r"\input{lemma.tex}",
+            r"Text \include{lemma}",
+            r"\input{\file}",
+            r"\input lemma",
+        ] {
+            write(
+                "main.tex",
+                &driver.replace(r"\end{document}", &format!("{extra}\n\\end{{document}}")),
+            );
+            assert_eq!(flags(), MACRO_UNEXPANDED | UNRESOLVED_REF, "{extra}");
+        }
+        write("main.tex", driver);
+        write("lemma.tex", &format!("{lemma}\n\\input {{main}}"));
+        assert_eq!(flags(), MACRO_UNEXPANDED | UNRESOLVED_REF);
+        write("lemma.tex", lemma);
+        write("other.tex", r"\begin{document}Other.\end{document}");
+        assert_eq!(flags(), MACRO_UNEXPANDED | UNRESOLVED_REF);
+        write("other.tex", lemma);
+        assert_eq!(flags(), 0);
+        write(
+            "main.tex",
+            &driver.replace(r"\include{lemma}", "\\include{lemma}\n\\input{other}"),
+        );
+        let duplicate = load(&dir);
+        assert_eq!(
+            duplicate.lookup(root).unwrap().1.uncertainty_flags,
+            UNRESOLVED_REF
+        );
+        assert!(duplicate.dependencies(root).is_empty());
+        write(
+            "main.tex",
+            &driver.replace("usepackage", "usepackage[option]"),
+        );
+        assert_eq!(flags(), MACRO_UNEXPANDED);
+        write("main.tex", driver);
+        for poison in [
+            r"\def\RR{Z}",
+            r"\renewcommand{\DD}{Z}",
+            r"\csname RR\endcsname",
+            r"\catcode",
+            "^^41",
+        ] {
+            write("lemma.tex", &format!("{lemma}\n{poison}"));
+            assert_eq!(flags(), MACRO_UNEXPANDED, "{poison}");
+        }
+    }
+
+    #[test]
+    fn fixed_formatting_preserves_unknown_macro_warnings() {
+        for name in ["rm", "bf", "em", "it", "notag", "nicefrac"] {
+            let doc = ResearchDocIR::parse(
+                "f.tex",
+                &format!(r"First \{name}{{x}}{{y}}. Second \{name}\Unknown."),
+            )
+            .unwrap();
+            assert_eq!(doc.occurrences[0].uncertainty_flags, 0);
+            assert_eq!(doc.occurrences[1].uncertainty_flags, MACRO_UNEXPANDED);
         }
     }
 }

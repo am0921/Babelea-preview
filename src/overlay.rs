@@ -882,18 +882,15 @@ fn today_day() -> Day {
         / 86_400) as Day
 }
 
-fn align_tombstone_to_facts(loaded: Tombstone, num_facts: u32) -> Tombstone {
-    if loaded.num_facts == num_facts {
-        return loaded;
+fn load_shard_tombstone(path: &Path, num_facts: u32) -> io::Result<Tombstone> {
+    let tomb = Tombstone::load_from_path(path)?;
+    if tomb.num_facts != num_facts {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tombstone fact count mismatch",
+        ));
     }
-    let mut resized = Tombstone::new(num_facts);
-    let lim = loaded.num_facts.min(num_facts);
-    for d in 0..lim {
-        if loaded.is_dead(d) {
-            resized.mark_dead(d);
-        }
-    }
-    resized
+    Ok(tomb)
 }
 
 // This heuristic only examines the final clause, so that an earlier
@@ -1081,20 +1078,16 @@ fn load_shards_for_anchor(
             };
 
             let mut tomb = match effective_tp.as_deref() {
-                Some(p) if p.exists() => {
-                    align_tombstone_to_facts(Tombstone::load_from_path(p)?, nfacts)
-                }
+                Some(p) if p.exists() => load_shard_tombstone(p, nfacts)?,
                 _ => Tombstone::new(nfacts),
             };
             if idx == 0 {
                 if let (Some(ptp), Some(mtp)) = (primary_tomb_path, manifest_tp.as_deref()) {
                     if ptp != mtp && mtp.exists() {
-                        if let Ok(extra) = Tombstone::load_from_path(mtp) {
-                            let aligned = align_tombstone_to_facts(extra, nfacts);
-                            for d in 0..nfacts {
-                                if aligned.is_dead(d) {
-                                    tomb.mark_dead(d);
-                                }
+                        let extra = load_shard_tombstone(mtp, nfacts)?;
+                        for d in 0..nfacts {
+                            if extra.is_dead(d) {
+                                tomb.mark_dead(d);
                             }
                         }
                     }
@@ -1165,9 +1158,7 @@ fn load_shards_for_anchor(
         let (bpack, bsig) = try_reuse(bpack_path)?;
         let nfacts = bpack.num_facts();
         let tombstone = match primary_tomb_path {
-            Some(p) if p.exists() => {
-                align_tombstone_to_facts(Tombstone::load_from_path(p)?, nfacts)
-            }
+            Some(p) if p.exists() => load_shard_tombstone(p, nfacts)?,
             _ => Tombstone::new(nfacts),
         };
         let shard0 = OverlayShard {
@@ -1616,6 +1607,27 @@ impl OverlayEngine {
         Ok(true)
     }
 
+    fn refresh_tombstones(&mut self) -> io::Result<bool> {
+        let mut changed = false;
+        for sh in &mut self.shards {
+            let Some(path) = &sh.tombstone_path else {
+                continue;
+            };
+            let sig = file_signature(path);
+            if sig != sh.last_tomb_sig && path.exists() {
+                let external = load_shard_tombstone(path, sh.bpack.num_facts())?;
+                for d in 0..sh.bpack.num_facts() {
+                    if external.is_dead(d) {
+                        sh.tombstone.mark_dead(d);
+                    }
+                }
+                changed = true;
+                sh.last_tomb_sig = sig;
+            }
+        }
+        Ok(changed)
+    }
+
     fn sync_external_changes_locked<T: Tokenizer>(&mut self, tokenizer: &T) -> io::Result<bool> {
         if self.pending_compaction.is_some() {
             return if self.wal_path.is_some() {
@@ -1707,23 +1719,7 @@ impl OverlayEngine {
             return Ok(true);
         }
 
-        let mut changed = false;
-        for sh in &mut self.shards {
-            if let Some(ref tp) = sh.tombstone_path {
-                if file_signature(tp) != sh.last_tomb_sig && tp.exists() {
-                    if let Ok(ext_tomb) = Tombstone::load_from_path(tp) {
-                        let ext_tomb = align_tombstone_to_facts(ext_tomb, sh.bpack.num_facts());
-                        for d in 0..sh.bpack.num_facts() {
-                            if ext_tomb.is_dead(d) {
-                                sh.tombstone.mark_dead(d);
-                            }
-                        }
-                        changed = true;
-                    }
-                    sh.last_tomb_sig = file_signature(tp);
-                }
-            }
-        }
+        let mut changed = self.refresh_tombstones()?;
 
         if let Some(wp) = self.wal_path.clone() {
             if wp.exists() && cur_wal_len > self.wal_read_offset {
@@ -2700,23 +2696,7 @@ impl OverlayEngine {
                 }
             }
         }
-        let mut external_tomb_changed = false;
-        for sh in &mut self.shards {
-            if let Some(ref tp) = sh.tombstone_path {
-                if file_signature(tp) != sh.last_tomb_sig && tp.exists() {
-                    external_tomb_changed = true;
-                    if let Ok(ext_tomb) = Tombstone::load_from_path(tp) {
-                        let ext_tomb = align_tombstone_to_facts(ext_tomb, sh.bpack.num_facts());
-                        for d in 0..sh.bpack.num_facts() {
-                            if ext_tomb.is_dead(d) {
-                                sh.tombstone.mark_dead(d);
-                            }
-                        }
-                    }
-                    sh.last_tomb_sig = file_signature(tp);
-                }
-            }
-        }
+        let external_tomb_changed = self.refresh_tombstones()?;
         if external_tomb_changed {
             if let Some(pending) = self.pending_compaction.as_mut() {
                 pending.external_conflict = true;
@@ -2848,24 +2828,26 @@ impl OverlayEngine {
 
     /// Fetch the raw token sequence for any [`OverlayHit`] without re-tokenizing.
     pub fn hit_tokens(&self, hit: &OverlayHit) -> Vec<TokenId> {
+        let mut out = Vec::new();
+        self.hit_tokens_into(hit, &mut out);
+        out
+    }
+
+    fn hit_tokens_into(&self, hit: &OverlayHit, out: &mut Vec<TokenId>) {
+        out.clear();
         if let Some((idx, dense_id)) = shard_and_dense_of(hit.source) {
-            return self
-                .shards
-                .get(idx)
-                .filter(|sh| {
-                    !sh.visible_tombstone().is_dead(dense_id)
-                        && sh
-                            .bpack
-                            .fact_meta_v2(dense_id)
-                            .is_some_and(|m| m.fact_id_hash == hit.fact_id)
-                })
-                .map(|sh| sh.bpack.fact_tokens(dense_id))
-                .unwrap_or_default();
+            if let Some(sh) = self.shards.get(idx).filter(|sh| {
+                !sh.visible_tombstone().is_dead(dense_id)
+                    && sh
+                        .bpack
+                        .fact_meta_v2(dense_id)
+                        .is_some_and(|m| m.fact_id_hash == hit.fact_id)
+            }) {
+                sh.bpack.fact_tokens_into(dense_id, out);
+            }
+        } else if let Some(f) = self.delta_store.get(hit.fact_id) {
+            out.extend_from_slice(&f.block.tokens);
         }
-        self.delta_store
-            .get(hit.fact_id)
-            .map(|f| f.block.tokens.clone())
-            .unwrap_or_default()
     }
 
     /// Decode one hit's text via `tokenizer`.
@@ -3121,22 +3103,30 @@ impl OverlayEngine {
         // 3) Zero-dictionary Cross-Script Katakana <-> ASCII Metaphone Bridge with Shard Bloom pruning.
         // Suppress phonetic fallback for query terms that already have exact lexical matches in top hits.
         let raw_q_phon = crate::reasoning::extract_phonetic_tokens(query_text);
+        let mut decoded = HashMap::new();
         let q_phon = if !raw_q_phon.is_empty()
             && !merged.is_empty()
             && !crate::reasoning::phonetic_bridge_disabled()
         {
             let mut lex_top: Vec<&OverlayHit> = merged.values().collect();
             lex_top.sort_by(|a, b| b.score.total_cmp(&a.score));
-            let lex_texts: Vec<String> = lex_top
-                .into_iter()
-                .take(top_k.max(8))
+            lex_top.truncate(top_k.max(8));
+            let lex_texts: Vec<_> = lex_top
+                .iter()
                 .map(|h| self.hit_text(tokenizer, h))
                 .collect();
-            crate::reasoning::filter_phonetic_tokens_for_lexical_matches(
+            let phons = crate::reasoning::filter_phonetic_tokens_for_lexical_matches(
                 query_text,
                 &raw_q_phon,
                 &lex_texts,
-            )
+            );
+            decoded.extend(
+                lex_top
+                    .into_iter()
+                    .zip(lex_texts)
+                    .map(|(h, t)| (h.fact_id, (h.source, t))),
+            );
+            phons
         } else {
             raw_q_phon
         };
@@ -3242,8 +3232,15 @@ impl OverlayEngine {
 
         let q_matcher = crate::reasoning::QueryContentMatcher::new(query_text);
         let q_bloom = q_matcher.disjunctive_bloom40();
-        let mut results: Vec<OverlayHit> = merged
-            .into_values()
+        // Ranking is complete. Acceptance depends only on one hit and the immutable inputs.
+        let mut results: Vec<OverlayHit> = merged.into_values().collect();
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.fact_id.cmp(&b.fact_id))
+        });
+        let results = results
+            .into_iter()
             .filter(|h| {
                 if self
                     .delta_store
@@ -3264,7 +3261,11 @@ impl OverlayEngine {
                         return false;
                     }
                 }
-                if q_matcher.matches_fact(&self.hit_text(tokenizer, h)) {
+                let text = decoded
+                    .remove(&h.fact_id)
+                    .filter(|(src, _)| *src == h.source)
+                    .map_or_else(|| self.hit_text(tokenizer, h), |(_, s)| s);
+                if q_matcher.matches_fact(&text) {
                     return true;
                 }
                 match shard_and_dense_of(h.source) {
@@ -3285,14 +3286,8 @@ impl OverlayEngine {
                     }),
                 }
             })
+            .take(top_k)
             .collect();
-        results.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.fact_id.cmp(&b.fact_id))
-        });
-        results.truncate(top_k);
 
         let stats = OverlaySearchStats {
             base_stats: mstats.stats,
@@ -3421,64 +3416,7 @@ impl OverlayEngine {
         min_score: f64,
         stats: OverlaySearchStats,
     ) -> OverlayPack {
-        let relevant: Vec<OverlayHit> = hits
-            .iter()
-            .filter(|h| h.anchor_matched || h.score >= min_score)
-            .cloned()
-            .collect();
-
-        if relevant.is_empty() || budget_tokens == 0 {
-            return OverlayPack {
-                hits: Vec::new(),
-                tokens: Vec::new(),
-                text: String::new(),
-                total_tokens: 0,
-                base_hits: 0,
-                delta_hits: 0,
-                gated_empty: true,
-                stats,
-            };
-        }
-
-        let delim = tokenizer.delimiter();
-        let mut selected = Vec::new();
-        let mut out_tokens = Vec::new();
-        let mut base_hits = 0usize;
-        let mut delta_hits = 0usize;
-        let mut seen_tokens: HashSet<Vec<TokenId>> = HashSet::new();
-
-        for hit in relevant {
-            let toks = self.hit_tokens(&hit);
-            if toks.is_empty() || !seen_tokens.insert(toks.clone()) {
-                continue;
-            }
-            let delim_cost = if selected.is_empty() { 0 } else { 1 };
-            if out_tokens.len() + delim_cost + toks.len() > budget_tokens {
-                continue;
-            }
-            if delim_cost == 1 {
-                out_tokens.push(delim);
-            }
-            out_tokens.extend_from_slice(&toks);
-            match hit.source {
-                OverlaySource::Base { .. } | OverlaySource::Shard { .. } => base_hits += 1,
-                OverlaySource::Delta => delta_hits += 1,
-            }
-            selected.push(hit);
-        }
-
-        let text = tokenizer.decode(&out_tokens);
-        let total_tokens = out_tokens.len();
-        OverlayPack {
-            hits: selected,
-            tokens: out_tokens,
-            text,
-            total_tokens,
-            base_hits,
-            delta_hits,
-            gated_empty: total_tokens == 0,
-            stats,
-        }
+        self.pack_filtered(tokenizer, hits, budget_tokens, min_score, None, stats)
     }
 
     /// Pack hits into an exact token budget while suppressing near-duplicate paraphrases
@@ -3492,25 +3430,30 @@ impl OverlayEngine {
         dedup_threshold: f64,
         stats: OverlaySearchStats,
     ) -> OverlayPack {
-        let relevant: Vec<OverlayHit> = hits
+        self.pack_filtered(
+            tokenizer,
+            hits,
+            budget_tokens,
+            min_score,
+            Some(dedup_threshold),
+            stats,
+        )
+    }
+
+    fn pack_filtered<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        hits: &[OverlayHit],
+        budget_tokens: usize,
+        min_score: f64,
+        near: Option<f64>,
+        stats: OverlaySearchStats,
+    ) -> OverlayPack {
+        let mut relevant = hits
             .iter()
             .filter(|h| h.anchor_matched || h.score >= min_score)
-            .cloned()
-            .collect();
-
-        if relevant.is_empty() || budget_tokens == 0 {
-            return OverlayPack {
-                hits: Vec::new(),
-                tokens: Vec::new(),
-                text: String::new(),
-                total_tokens: 0,
-                base_hits: 0,
-                delta_hits: 0,
-                gated_empty: true,
-                stats,
-            };
-        }
-
+            .peekable();
+        let gated = budget_tokens == 0 || relevant.peek().is_none();
         let delim = tokenizer.delimiter();
         let mut selected = Vec::new();
         let mut out_tokens = Vec::new();
@@ -3519,33 +3462,42 @@ impl OverlayEngine {
         let mut seen_tokens: HashSet<Vec<TokenId>> = HashSet::new();
         let mut dedup_pool: Vec<crate::text_norm::DedupSignature> = Vec::new();
 
+        let mut toks = Vec::new();
         for hit in relevant {
-            let toks = self.hit_tokens(&hit);
-            if toks.is_empty() || !seen_tokens.insert(toks.clone()) {
+            if out_tokens.len() >= budget_tokens {
+                break;
+            }
+            self.hit_tokens_into(hit, &mut toks);
+            if toks.is_empty()
+                || out_tokens.len() + usize::from(!selected.is_empty()) + toks.len() > budget_tokens
+                || seen_tokens.contains(&toks)
+            {
                 continue;
             }
-            let delim_cost = if selected.is_empty() { 0 } else { 1 };
-            if out_tokens.len() + delim_cost + toks.len() > budget_tokens {
-                continue;
+            if let Some(threshold) = near {
+                let sig = crate::text_norm::DedupSignature::from_text(&tokenizer.decode(&toks));
+                if sig.is_near_duplicate_of(&dedup_pool, threshold) {
+                    continue;
+                }
+                dedup_pool.push(sig);
             }
-            let decoded = tokenizer.decode(&toks);
-            let sig = crate::text_norm::DedupSignature::from_text(&decoded);
-            if sig.is_near_duplicate_of(&dedup_pool, dedup_threshold) {
-                continue;
-            }
-            dedup_pool.push(sig);
-            if delim_cost == 1 {
+            if !selected.is_empty() {
                 out_tokens.push(delim);
             }
             out_tokens.extend_from_slice(&toks);
+            seen_tokens.insert(std::mem::take(&mut toks));
             match hit.source {
                 OverlaySource::Base { .. } | OverlaySource::Shard { .. } => base_hits += 1,
                 OverlaySource::Delta => delta_hits += 1,
             }
-            selected.push(hit);
+            selected.push(hit.clone());
         }
 
-        let text = tokenizer.decode(&out_tokens);
+        let text = if gated {
+            String::new()
+        } else {
+            tokenizer.decode(&out_tokens)
+        };
         let total_tokens = out_tokens.len();
         OverlayPack {
             hits: selected,
@@ -6095,22 +6047,11 @@ impl OverlayEngine {
                 };
 
             let mut out = Vec::new();
-            let p_mult = crate::federated::FederatedMount::domain_multiplier(
-                q,
-                crate::federated::PackDomain::General,
-            );
-            let p_live = self.stats().total_live;
-            let (p_hits, _) = self.search(tokenizer, q, anc, None, k);
-            for mut h in p_hits {
-                let raw_sc = h.score;
-                let toks = self.hit_tokens(&h);
-                let dec = tokenizer.decode(&toks);
-                let (boosted, gate_sc) = score_adjust(raw_sc, p_mult, p_live, &dec);
-                h.score = boosted;
-                out.push(("primary".to_string(), h, gate_sc, toks));
-            }
-            for (m_name, m_dom, m_eng) in &self.peer_mounts {
-                let mult = crate::federated::FederatedMount::domain_multiplier(q, *m_dom);
+            for (m_name, m_dom, m_eng) in
+                std::iter::once(("primary", crate::federated::PackDomain::General, self))
+                    .chain(self.peer_mounts.iter().map(|(n, d, e)| (n.as_str(), *d, e)))
+            {
+                let mult = crate::federated::FederatedMount::domain_multiplier(q, m_dom);
                 let m_live = m_eng.stats().total_live;
                 let (m_hits, _) = m_eng.search(tokenizer, q, anc, None, k);
                 for mut h in m_hits {
@@ -6119,7 +6060,7 @@ impl OverlayEngine {
                     let dec = tokenizer.decode(&toks);
                     let (boosted, gate_sc) = score_adjust(raw_sc, mult, m_live, &dec);
                     h.score = boosted;
-                    out.push((m_name.clone(), h, gate_sc, toks));
+                    out.push((m_name.to_owned(), h, gate_sc, toks));
                 }
             }
             out.sort_by(|a, b| {

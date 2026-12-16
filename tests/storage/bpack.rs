@@ -2319,7 +2319,7 @@ fn issue_64_wand_pivot_tiebreak_and_high_score_rounding() {
 }
 
 #[test]
-fn issue_64_tombstone_bounds_and_trailing_padding_mask() {
+fn issue_64_tombstone_bounds_and_nonzero_padding_rejection() {
     let mut tomb = Tombstone::new(5);
     // Out-of-bounds dense_ids within the same 64-bit word and beyond must be ignored.
     tomb.mark_dead(5);
@@ -2337,27 +2337,27 @@ fn issue_64_tombstone_bounds_and_trailing_padding_mask() {
     assert!(tomb.is_dead(4));
     assert_eq!(tomb.dead_count(), 2);
 
-    // Save to disk, inject stray high padding bits in the trailing word, and verify
-    // load_from_path masks them off cleanly.
     let tp = temp_path("issue64_tomb_padding.btomb");
     tomb.save_to_path(&tp).unwrap();
-    let mut raw = std::fs::read(&tp).unwrap();
-    assert_eq!(raw.len(), 20); // 12-byte header + 1 u64 word
-    let mut word = u64::from_le_bytes(raw[12..20].try_into().unwrap());
-    word |= !((1u64 << 5) - 1); // set all 59 trailing padding bits
-    raw[12..20].copy_from_slice(&word.to_le_bytes());
-    std::fs::write(&tp, &raw).unwrap();
-
     let loaded = Tombstone::load_from_path(&tp).unwrap();
-    assert_eq!(
-        loaded.dead_count(),
-        2,
-        "trailing padding bits must be masked on load"
-    );
+    assert_eq!(loaded, tomb);
+    assert_eq!(loaded.dead_count(), 2);
     assert!(loaded.is_dead(0));
     assert!(loaded.is_dead(4));
     assert!(!loaded.is_dead(5));
     assert!(!loaded.is_dead(63));
+
+    // Even a correctly checksummed bitmap cannot carry stray high bits.
+    let mut raw = std::fs::read(&tp).unwrap();
+    assert_eq!(raw.len(), 28);
+    raw[19] |= 0x80;
+    let checksum = babelea::fact::fnv1a(&raw[..20]);
+    raw[20..].copy_from_slice(&checksum.to_le_bytes());
+    std::fs::write(&tp, raw).unwrap();
+    assert_eq!(
+        Tombstone::load_from_path(&tp).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
 
     let _ = std::fs::remove_file(&tp);
 }

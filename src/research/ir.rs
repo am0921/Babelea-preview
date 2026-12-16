@@ -5,7 +5,7 @@ use crate::atomize::{find_inline_math_end_on_line, is_non_terminal_period};
 use crate::crypto::hash256;
 use crate::ingest::html_clean::research_html;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 pub const OCR_AMBIGUOUS: u16 = 1;
@@ -173,6 +173,16 @@ fn explicit_requirement(prefix: &str) -> bool {
 }
 impl ResearchDocIR {
     pub fn parse(doc_id: &str, source: &str) -> Result<Self, String> {
+        let (mut doc, adapter) = Self::scan(doc_id, source, None)?;
+        adapter.labels.resolve(&mut doc, adapter.refs)?;
+        Ok(doc)
+    }
+
+    fn scan<'a>(
+        doc_id: &str,
+        source: &str,
+        shared: Option<&'a Notation>,
+    ) -> Result<(Self, Adapter<'a>), String> {
         let ext = doc_id
             .rsplit_once('.')
             .map_or("", |(_, ext)| ext)
@@ -195,7 +205,11 @@ impl ResearchDocIR {
         };
         let mut adapter = Adapter::default();
         if tex {
-            tex_body(&mut text, &mut directives, &mut adapter.notation);
+            tex_body(
+                &mut text,
+                &mut directives,
+                shared.is_none().then(|| adapter.notation.to_mut()),
+            );
         }
         if text.len() > u32::MAX as usize || doc_id.is_empty() {
             return Err("invalid document ID or extracted length".into());
@@ -217,8 +231,24 @@ impl ResearchDocIR {
             occurrences: vec![],
             edges: vec![],
         };
+        if let Some(names) = shared {
+            adapter.notation = Cow::Borrowed(names);
+            let used: BTreeMap<_, _> = controls(&doc.extracted)
+                .filter_map(|name| Some((name, names.get(name)?.as_ref()?)))
+                .collect();
+            if !used.is_empty() {
+                let mut h = crate::crypto::Hasher256::new();
+                for (name, decl) in used {
+                    h.update(&hash256(name.as_bytes()));
+                    h.update(&hash256(decl.as_bytes()));
+                }
+                doc.extractor_id.push_str("+notation/1-");
+                doc.extractor_id
+                    .push_str(&crate::crypto::hex_encode_32(&h.finalize()));
+            }
+        }
         adapter.scan(&mut doc, directives)?;
-        Ok(doc)
+        Ok((doc, adapter))
     }
     pub fn raw(&self, o: &Occurrence) -> &str {
         &self.extracted[o.byte_span.0 as usize..o.byte_span.1 as usize]
@@ -259,14 +289,23 @@ enum RefIntent {
     Directive,
 }
 
+// None marks a declaration whose meaning is unsafe or ambiguous.
+type Notation = HashMap<String, Option<String>>;
+type Reference = (usize, Rc<str>, RefIntent);
+
 #[derive(Default)]
-struct Adapter {
-    notation: HashMap<String, bool>,
+struct Labels {
+    bindings: HashMap<String, LabelBinding>,
+    informal: HashSet<u64>,
+}
+
+#[derive(Default)]
+struct Adapter<'a> {
+    notation: Cow<'a, Notation>,
     scopes: Vec<Scope>,
     last_claim: Option<u64>,
-    labels: HashMap<String, LabelBinding>,
-    informal: std::collections::HashSet<u64>,
-    refs: Vec<(usize, Rc<str>, RefIntent)>,
+    labels: Labels,
+    refs: Vec<Reference>,
     table_header: Vec<Option<u64>>,
     pending_labels: Vec<(String, bool)>,
 }
@@ -457,13 +496,16 @@ fn continues_after_period(text: &str, dot: usize) -> bool {
     }
 }
 
-impl Adapter {
+impl Labels {
     fn bind(&mut self, name: String, targets: Vec<u64>, formal: bool) {
-        self.labels
+        self.bindings
             .entry(name)
             .and_modify(|v| v.targets.clear())
             .or_insert(LabelBinding { targets, formal });
     }
+}
+
+impl Adapter<'_> {
     fn heading(&mut self, doc: &mut ResearchDocIR, level: usize, name: &str) {
         while self.scopes.len() > 1 {
             let frame = self.scopes.last().unwrap();
@@ -506,13 +548,14 @@ impl Adapter {
             let old = self.scopes.remove(pos);
             self.scopes.truncate(pos);
             if matches!(env, "remark" | "example") {
-                self.informal
+                self.labels
+                    .informal
                     .extend(doc.occurrences[old.start..].iter().map(|o| o.occ_id));
                 self.last_claim = old.owner;
             }
             if !old.group.is_empty() {
                 let members = &doc.occurrences[old.start..];
-                let targets: Vec<_> = members
+                let mut targets: Vec<_> = members
                     .iter()
                     .filter(|o| {
                         !o.is_local()
@@ -528,11 +571,24 @@ impl Adapter {
                     })
                     .map(|o| o.occ_id)
                     .collect();
+                // A single premise-shaped sentence can itself be the entire lemma.
+                if targets.is_empty() && theorem_env(env) {
+                    targets.extend(
+                        members
+                            .iter()
+                            .filter(|o| {
+                                !o.is_local()
+                                    && o.scope_path.len() == pos
+                                    && o.role == OccurrenceRole::Claim
+                            })
+                            .map(|o| o.occ_id),
+                    );
+                }
                 if targets.len() > 128 {
                     Self::flag_from(doc, old.start)
                 } else {
                     for label in old.group {
-                        self.bind(label, targets.clone(), formal_env(env))
+                        self.labels.bind(label, targets.clone(), formal_env(env))
                     }
                 }
             }
@@ -624,8 +680,8 @@ impl Adapter {
                 .split(|c: char| !c.is_ascii_alphabetic())
                 .next()
                 .unwrap();
-            if let Some(safe) = self.notation.get(word) {
-                if !safe {
+            if let Some(decl) = self.notation.get(word) {
+                if decl.is_none() {
                     occ.uncertainty_flags |= MACRO_UNEXPANDED;
                 }
                 continue;
@@ -709,7 +765,7 @@ impl Adapter {
             .expect("scanner emitted a valid nonempty UTF-8 range");
         occ.occ_id = id;
         for (label, formal) in std::mem::take(&mut self.pending_labels) {
-            self.bind(label, vec![id], formal);
+            self.labels.bind(label, vec![id], formal);
         }
         let mut link = |target, kind| {
             doc.edges.push(DependencyEdge {
@@ -790,7 +846,7 @@ impl Adapter {
         }
     }
     fn scan(
-        mut self,
+        &mut self,
         doc: &mut ResearchDocIR,
         directives: Vec<(usize, bool, String)>,
     ) -> Result<(), String> {
@@ -899,7 +955,7 @@ impl Adapter {
                             self.end(doc, &name)
                         } else if let Some(id) = postfix_target {
                             let formal = self.scopes.last().is_some_and(|f| formal_env(&f.env));
-                            self.bind(name, vec![id], formal);
+                            self.labels.bind(name, vec![id], formal);
                         } else if self.scopes.last().is_some_and(|f| {
                             !f.env.is_empty()
                                 && f.env != "proof"
@@ -992,10 +1048,16 @@ impl Adapter {
             }
             self.refs.push((i, label.into(), RefIntent::Directive));
         }
-        for (i, label, intent) in self.refs {
+        Ok(())
+    }
+}
+
+impl Labels {
+    fn resolve(&self, doc: &mut ResearchDocIR, refs: Vec<Reference>) -> Result<(), String> {
+        for (i, label, intent) in refs {
             let o = &mut doc.occurrences[i];
             if let Some(binding) = self
-                .labels
+                .bindings
                 .get(label.as_ref())
                 .filter(|v| !v.targets.is_empty() && !v.targets.contains(&o.occ_id))
             {
@@ -1026,7 +1088,7 @@ impl Adapter {
                 o.uncertainty_flags |= UNRESOLVED_REF
             }
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         doc.edges
             .retain(|e| seen.insert((e.from_occ, e.to_occ, e.kind as u8)));
         Ok(())
@@ -1132,6 +1194,64 @@ fn preceding_reference(s: &str) -> Option<&str> {
         .then(|| s[..j].trim_end())
 }
 
+fn strip_item_label(p: &str) -> &str {
+    let Some((label, rest)) = p.strip_prefix('(').and_then(|s| s.split_once(") ")) else {
+        return p;
+    };
+    if (1..=4).contains(&label.len())
+        && (label.bytes().all(|c| c.is_ascii_digit())
+            || label.len() == 1 && label.as_bytes()[0].is_ascii_alphabetic()
+            || label.bytes().all(|c| b"ivx".contains(&c)))
+    {
+        rest
+    } else {
+        p
+    }
+}
+
+// Accept a short title and an item marker in either order. In particular,
+// an arbitrary command ending in '}' (such as a reference) is not a title.
+fn strip_run_in(p: &str) -> &str {
+    let p = strip_item_label(p);
+    let Some(end) = p.find("} ").or_else(|| p.find(": ")) else {
+        return p;
+    };
+    if end > 48 {
+        return p;
+    }
+    let head = p[..=end].trim_end_matches(':');
+    let title = if let Some(group) = head.strip_suffix('}') {
+        let tags = [
+            r"{\bf ",
+            r"{\it ",
+            r"{\em ",
+            r"\textbf{",
+            r"\textit{",
+            r"\emph{",
+        ];
+        let Some(text) = tags.into_iter().find_map(|tag| group.strip_prefix(tag)) else {
+            return p;
+        };
+        text.trim_end_matches(':')
+    } else {
+        head
+    };
+    if title.is_empty()
+        || !title
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+        || title.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "we" | "is" | "are" | "holds" | "follows" | "implies" | "requires" | "fails"
+            )
+        })
+    {
+        return p;
+    }
+    strip_item_label(&p[end + 2..])
+}
+
 fn mandatory_ref(prefix: &str, word: &str, suffix: &str) -> bool {
     // A bare "By \ref" stays informational. Bound the context scan even
     // when an unbroken paragraph contains thousands of commands.
@@ -1221,7 +1341,7 @@ fn mandatory_ref(prefix: &str, word: &str, suffix: &str) -> bool {
     let verb = p
         .rsplit_once(" and ")
         .filter(|(prev, _)| preceding_reference(prev.trim_end_matches(',')).is_some())
-        .map_or(p, |(_, local)| local);
+        .map_or_else(|| strip_run_in(p), |(_, local)| local);
     match verb {
         "under" | "given" | "assuming" | "assume" | "requires" | "we assume" => true,
         "suppose" => {
@@ -1341,7 +1461,7 @@ fn safe_notation(mut s: &str) -> bool {
         .any(|w| matches!(w, "no" | "not" | "never"))
 }
 
-fn safe_declaration(name: &str, after_name: &str) -> bool {
+fn notation_body<'a>(name: &str, after_name: &'a str) -> Option<&'a str> {
     if super::math_rel::known_control(name)
         || bibliography(name)
         || changes_meaning(name)
@@ -1372,36 +1492,35 @@ fn safe_declaration(name: &str, after_name: &str) -> bool {
                 | "example"
         )
     {
-        return false;
+        return None;
     }
     // A parameter count or default between the name and body is unsupported.
-    let Some(body) = after_name
+    let body = after_name
         .trim_start()
         .strip_prefix('}')
-        .and_then(|s| s.trim_start().strip_prefix('{'))
-    else {
-        return false;
-    };
+        .and_then(|s| s.trim_start().strip_prefix('{'))?;
     let mut depth = 0;
     for (i, c) in body.char_indices().take(129) {
         match c {
             '{' => depth += 1,
-            '}' if depth == 0 => return safe_notation(&body[..i]),
+            '}' if depth == 0 => return safe_notation(&body[..i]).then_some(&body[..i]),
             '}' => depth -= 1,
             _ => {}
         }
     }
-    false
+    None
 }
+
+const BEGIN: &str = r"\begin{document}";
+const MAX_PREAMBLE: usize = 16_384;
 
 // Record safe names without substituting bytes, so source spans and explicit
 // requires directives retain their offsets. No TeX execution or include I/O.
 fn tex_body(
     text: &mut String,
     directives: &mut [(usize, bool, String)],
-    notation: &mut HashMap<String, bool>,
+    notation: Option<&mut Notation>,
 ) {
-    const BEGIN: &str = r"\begin{document}";
     let Some((pre, raw)) = text.split_once(BEGIN) else {
         return;
     };
@@ -1419,60 +1538,302 @@ fn tex_body(
     for (pos, _, _) in directives {
         *pos -= offset;
     }
-    if pre.len() <= 16_384 && !raw.contains(BEGIN) && !text.contains("^^") {
+    if let Some(notation) = notation
+        .filter(|_| pre.len() <= MAX_PREAMBLE && !raw.contains(BEGIN) && !text.contains("^^"))
+    {
         let dynamic = body
             .split('\\')
             .skip(1)
             .any(|s| changes_meaning(control(s).0));
-        let mut untrusted = dynamic;
-        let mut depth = 0usize;
-        let mut tail = pre;
-        while let Some(c) = tail.chars().next() {
-            tail = &tail[c.len_utf8()..];
-            match c {
-                '{' => depth += 1,
-                '}' if depth == 0 => untrusted = true,
-                '}' => depth -= 1,
-                '\\' => {
-                    let (word, rest) = control(tail);
-                    tail = rest;
-                    if word.is_empty() {
-                        if let Some(next) = tail.chars().next() {
-                            tail = &tail[next.len_utf8()..];
-                        }
-                        continue;
-                    }
-                    if !changes_meaning(word) {
-                        continue;
-                    }
-                    if matches!(word, "input" | "include" | "catcode" | "csname") {
-                        untrusted = true;
-                        continue;
-                    }
-                    let arg = rest.strip_prefix('*').unwrap_or(rest).trim_start();
-                    let braced = arg.strip_prefix('{').map(str::trim_start);
-                    let Some(name_arg) = braced.unwrap_or(arg).strip_prefix('\\') else {
-                        continue;
-                    };
-                    let (name, rest) = control(name_arg);
-                    if name.is_empty() || name.len() > 32 {
-                        continue;
-                    }
-                    let safe = depth == 0
-                        && braced.is_some()
-                        && matches!(word, "newcommand" | "DeclareMathOperator")
-                        && safe_declaration(name, rest);
-                    notation
-                        .entry(name.to_owned())
-                        .and_modify(|v| *v = false)
-                        .or_insert(safe);
-                }
-                _ => {}
-            }
-        }
-        if untrusted || depth != 0 {
-            notation.values_mut().for_each(|v| *v = false);
+        if !declarations(pre, true, notation) || dynamic {
+            notation.values_mut().for_each(|v| *v = None);
         }
     }
     *text = body.into();
+}
+
+// Scan every declaration, including unsafe ones. Later definitions can only
+// revoke trust. A malformed or dynamic component poisons the entire project.
+fn declarations(pre: &str, preamble: bool, notation: &mut Notation) -> bool {
+    let mut untrusted = pre.contains("^^");
+    let mut depth = 0usize;
+    let mut tail = pre;
+    while let Some(c) = tail.chars().next() {
+        tail = &tail[c.len_utf8()..];
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => untrusted = true,
+            '}' => depth -= 1,
+            '\\' => {
+                let (word, rest) = control(tail);
+                tail = rest;
+                if word.is_empty() {
+                    if let Some(next) = tail.chars().next() {
+                        tail = &tail[next.len_utf8()..];
+                    }
+                    continue;
+                }
+                if matches!(
+                    word,
+                    "expandafter" | "scantokens" | "endinput" | "makeatletter"
+                ) || (preamble && depth == 0 && word.starts_with("if") && word != "iff")
+                {
+                    untrusted = true;
+                }
+                if !changes_meaning(word) {
+                    continue;
+                }
+                if matches!(word, "input" | "include" | "catcode" | "csname") {
+                    untrusted = true;
+                    continue;
+                }
+                let arg = rest.strip_prefix('*').unwrap_or(rest).trim_start();
+                let braced = arg.strip_prefix('{').map(str::trim_start);
+                let Some(name_arg) = braced.unwrap_or(arg).strip_prefix('\\') else {
+                    untrusted = true;
+                    continue;
+                };
+                let (name, rest) = control(name_arg);
+                if name.is_empty() || name.len() > 32 {
+                    continue;
+                }
+                let decl = if preamble
+                    && depth == 0
+                    && braced.is_some()
+                    && matches!(word, "newcommand" | "DeclareMathOperator")
+                {
+                    notation_body(name, rest).map(|body| {
+                        let star = if tail.starts_with('*') { "*" } else { "" };
+                        format!(r"\{word}{star}{{{body}}}")
+                    })
+                } else {
+                    None
+                };
+                notation
+                    .entry(name.to_owned())
+                    .and_modify(|v| *v = None)
+                    .or_insert(decl);
+            }
+            _ => {}
+        }
+    }
+    !untrusted && depth == 0
+}
+
+#[derive(Default)]
+struct Project {
+    members: BTreeSet<String>,
+    notation: Notation,
+}
+
+// A doubled backslash is a line break, not the start of a control word.
+fn controls(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || loop {
+        let (_, tail) = text.split_once('\\')?;
+        let (word, rest) = control(tail);
+        if !word.is_empty() {
+            text = rest;
+            return Some(word);
+        }
+        text = &rest[rest.chars().next()?.len_utf8()..];
+    })
+}
+
+fn has_import(s: &str) -> bool {
+    controls(s).any(|w| matches!(w, "input" | "include" | "includeonly"))
+}
+
+fn import_id(arg: &str, ext: &str) -> Option<String> {
+    if !key(arg)
+        || arg.contains([':', '\\'])
+        || arg.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    let mut id = arg.to_owned();
+    if !id.ends_with(ext) {
+        id.push_str(ext);
+    }
+    Some(id)
+}
+
+// Import names are keys in the caller's bounded, already enumerated input.
+// No TeX command can cause another file to be opened.
+fn project_plan(inputs: &BTreeMap<String, String>) -> Option<Project> {
+    let mut drivers = inputs.iter().filter_map(|(id, source)| {
+        if !id.to_ascii_lowercase().ends_with(".tex") || !source.contains(BEGIN) {
+            return None;
+        }
+        let (text, _) = tex_source(source, true);
+        text.contains(BEGIN).then_some((id, text))
+    });
+    let (root, text) = drivers.next()?;
+    let (pre, body) = text.split_once(BEGIN)?;
+    if drivers.next().is_some()
+        || root.contains(['/', '\\'])
+        || pre.len() > MAX_PREAMBLE
+        || body.contains(BEGIN)
+    {
+        return None;
+    }
+    if let Some((_, trailing)) = body.split_once(r"\end{document}") {
+        if !trailing.trim().is_empty() {
+            return None;
+        }
+    }
+    let mut project = Project::default();
+    project.members.insert(root.clone());
+    let mut seen = project.members.clone();
+    let mut trusted = true;
+    let has_styles = inputs.keys().any(|id| id.ends_with(".sty"));
+    for (preamble, source) in [(true, pre), (false, body)] {
+        let mut local = String::new();
+        let mut depth = 0usize;
+        for line in source.lines() {
+            let t = line.trim();
+            let id = if has_import(t) {
+                let (word, arg, end) = command(t)?;
+                if depth != 0
+                    || !matches!(word, "input" | "include")
+                    || end != t.len()
+                    || t[1 + word.len()..].starts_with('*')
+                {
+                    return None;
+                }
+                import_id(arg, ".tex")?
+            } else if let Some(rest) = t
+                .strip_prefix(r"\usepackage")
+                .or_else(|| t.strip_prefix(r"\RequirePackage"))
+            {
+                trusted &= depth == 0;
+                let rest = rest.trim_start();
+                let options = rest.starts_with('[');
+                let args = if options {
+                    rest[note(rest)?..].trim_start()
+                } else {
+                    rest
+                };
+                let Some(list) = args.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                    trusted = false;
+                    continue;
+                };
+                let mut style = None;
+                for package in list.split(',') {
+                    let Some(id) = import_id(package.trim(), ".sty") else {
+                        trusted = false;
+                        continue;
+                    };
+                    if inputs.contains_key(&id) {
+                        trusted &= preamble && !options && !list.contains(',');
+                        style = Some(id);
+                    }
+                }
+                let Some(id) = style else { continue };
+                id
+            } else {
+                // A literal line inside a macro body is not a direct import.
+                let mut chars = line.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '{' => depth += 1,
+                        '}' => depth = depth.checked_sub(1)?,
+                        _ => {}
+                    }
+                }
+                local.push_str(line);
+                local.push('\n');
+                continue;
+            };
+            if !seen.insert(id.clone()) {
+                return None;
+            }
+            let content = tex_source(inputs.get(&id)?, true).0;
+            if content.contains(BEGIN)
+                || has_import(&content)
+                || (preamble && content.len() > MAX_PREAMBLE)
+            {
+                return None;
+            }
+            if !preamble && id.ends_with(".tex") {
+                project.members.insert(id);
+            }
+            // Indirect package loading cannot authorize project-wide notation.
+            if has_styles
+                && controls(&content).any(|w| matches!(w, "usepackage" | "RequirePackage"))
+            {
+                trusted = false;
+            }
+            trusted &= declarations(&content, preamble, &mut project.notation);
+        }
+        if depth != 0 {
+            return None;
+        }
+        if has_styles && controls(&local).any(|w| matches!(w, "usepackage" | "RequirePackage")) {
+            trusted = false;
+        }
+        trusted &= declarations(&local, preamble, &mut project.notation);
+    }
+    if seen.len() < 2 {
+        return None;
+    }
+    // A redefined built-in inside a notation body (e.g. \mathbb) is unsafe too.
+    let shadowed: Vec<_> = project
+        .notation
+        .iter()
+        .filter(|(_, decl)| {
+            decl.as_ref()
+                .is_some_and(|s| controls(s).any(|word| project.notation.contains_key(word)))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in shadowed {
+        project.notation.insert(name, None);
+    }
+    if !trusted {
+        project.notation.values_mut().for_each(|v| *v = None);
+    }
+    Some(project)
+}
+
+pub(super) fn project_docs(inputs: BTreeMap<String, String>) -> Result<Vec<ResearchDocIR>, String> {
+    let project = project_plan(&inputs).unwrap_or_default();
+    let mut labels = Labels::default();
+    let mut pending = Vec::new();
+    let mut docs = Vec::new();
+    let (mut count, mut edges, mut refs) = (0, 0, 0);
+    for (id, source) in inputs {
+        if id.to_ascii_lowercase().ends_with(".sty") {
+            continue;
+        }
+        let doc = if project.members.contains(&id) {
+            let (doc, adapter) = ResearchDocIR::scan(&id, &source, Some(&project.notation))?;
+            for (key, binding) in adapter.labels.bindings {
+                labels.bind(key, binding.targets, binding.formal);
+            }
+            labels.informal.extend(adapter.labels.informal);
+            refs += adapter.refs.len();
+            pending.push((docs.len(), adapter.refs));
+            doc
+        } else {
+            ResearchDocIR::parse(&id, &source)?
+        };
+        count += doc.occurrences.len();
+        edges += doc.edges.len();
+        if count > 250_000 || edges + refs > 1_000_000 {
+            return Err("research graph exceeds import limits".into());
+        }
+        docs.push(doc);
+    }
+    for (i, refs) in pending {
+        edges -= docs[i].edges.len();
+        labels.resolve(&mut docs[i], refs)?;
+        edges += docs[i].edges.len();
+        if edges > 1_000_000 {
+            return Err("research graph exceeds import limits".into());
+        }
+    }
+    Ok(docs)
 }

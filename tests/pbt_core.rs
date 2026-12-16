@@ -665,8 +665,56 @@ fn dropping_compaction_cleans_staged_files_and_corrupt_tombs_fail_closed() {
     for f in std::fs::read_dir(&dir.0).unwrap() {
         assert!(!f.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
     }
+    let side = path.with_extension("btomb");
+    let mut live = OverlayEngine::open(&path, Some(&side)).unwrap();
+    let mut corrupt = Tombstone::new(pack.num_facts()).to_bytes();
+    corrupt[12] ^= 1;
+    std::fs::write(&side, &corrupt).unwrap();
+    assert!(Tombstone::for_pack(&path, &pack).is_err());
+    assert!(OverlayEngine::open(&path, Some(&side)).is_err());
+    assert!(live.sync_external_changes(tok()).is_err());
+    assert!(live
+        .tombstone_fact(pack.fact_meta_v2(0).unwrap().fact_id_hash)
+        .is_err());
+    assert_eq!(std::fs::read(&side).unwrap(), corrupt);
     std::fs::write(path.with_extension("btomb"), b"corrupt").unwrap();
     assert!(Tombstone::for_pack(&path, &pack).is_err());
+}
+
+#[test]
+fn overlay_rejects_valid_tombstones_for_a_different_fact_count() {
+    let (pack, _) = build(&["A single fact."]);
+    let dir = Temp::new();
+    let base = dir.0.join("base.bpack");
+    let side = dir.0.join("base.btomb");
+    std::fs::write(&base, pack.as_bytes()).unwrap();
+    let mut live = OverlayEngine::open(&base, Some(&side)).unwrap();
+    let mismatch = |err: std::io::Error| {
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "tombstone fact count mismatch");
+    };
+    for count in [0, pack.num_facts() + 1] {
+        Tombstone::new(count).save_to_path(&side).unwrap();
+        mismatch(live.sync_external_changes(tok()).unwrap_err());
+        mismatch(OverlayEngine::open(&base, Some(&side)).err().unwrap());
+    }
+    let manifest = BmanifestV3::from(&Bmanifest {
+        entries: vec![BmanifestEntry {
+            shard_id: 0,
+            level: 2,
+            bpack_rel: "base.bpack".into(),
+            btomb_rel: "base.btomb".into(),
+        }],
+        next_shard_id: 1,
+        ..Default::default()
+    });
+    std::fs::write(base.with_extension("bmanifest"), manifest.encode().unwrap()).unwrap();
+    mismatch(OverlayEngine::open(&base, None).err().unwrap());
+    let primary = dir.0.join("primary.btomb");
+    Tombstone::new(pack.num_facts())
+        .save_to_path(&primary)
+        .unwrap();
+    mismatch(OverlayEngine::open(&base, Some(&primary)).err().unwrap());
 }
 
 #[test]
@@ -910,6 +958,49 @@ fn inline_proofs_are_detached_and_cannot_validate_as_engine_evidence() {
 }
 
 #[test]
+fn tombstone_wire_matches_bits_and_rejects_every_single_bit_error() {
+    let mut rng = pbt::Gen(0xb70b3e5);
+    let boundaries = [0, 1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257];
+    for case in 0..128 {
+        let n = boundaries
+            .get(case)
+            .copied()
+            .unwrap_or_else(|| rng.next() as u32 % 1024);
+        let mut bitmap = Tombstone::new(n);
+        let mut bits = vec![false; n as usize];
+        for _ in 0..n * 3 {
+            let i = rng.next() as u32 % n;
+            bits[i as usize] = rng.next() & 1 != 0;
+            if bits[i as usize] {
+                bitmap.mark_dead(i);
+            } else {
+                bitmap.revive(i);
+            }
+        }
+        let mut bytes = bitmap.to_bytes();
+        let decoded = Tombstone::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.num_facts, n);
+        assert_eq!(decoded.dead_count(), bits.iter().filter(|&&b| b).count());
+        assert!((0..n).map(|i| decoded.is_dead(i)).eq(bits));
+        assert_eq!(decoded.to_bytes(), bytes);
+        for end in 0..bytes.len() {
+            assert!(Tombstone::from_bytes(&bytes[..end]).is_err());
+            for bit in 0..8 {
+                bytes[end] ^= 1 << bit;
+                assert!(
+                    Tombstone::from_bytes(&bytes).is_err(),
+                    "n={n}, byte={end}, bit={bit}"
+                );
+                bytes[end] ^= 1 << bit;
+            }
+        }
+        bytes.push(rng.next() as u8);
+        assert!(Tombstone::from_bytes(&bytes).is_err());
+    }
+    assert!(Tombstone::from_bytes(b"BTOMB\0\x01\0\0\0\0\0").is_err());
+}
+
+#[test]
 fn source_slices_match_str_boundaries_and_recheck_changed_pages() {
     use std::io::{Seek, SeekFrom, Write};
     let dir = Temp::new();
@@ -923,6 +1014,14 @@ fn source_slices_match_str_boundaries_and_recheck_changed_pages() {
         }
         BsrcStore::write(&path, &text).unwrap();
         let store = BsrcStore::open(&path).unwrap();
+        assert_eq!(store.as_str(), text);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(BsrcStore::from_bytes(bytes.clone()).unwrap().as_str(), text);
+        for end in 0..bytes.len() {
+            assert!(BsrcStore::from_bytes(bytes[..end].to_vec()).is_err());
+        }
+        bytes.push(rng.next() as u8);
+        assert!(BsrcStore::from_bytes(bytes).is_err());
         for i in 0..=text.len() + 1 {
             for j in i..=text.len() + 1 {
                 assert_eq!(
@@ -1973,4 +2072,190 @@ mod overlay_support {
         assert!(e.tombstone_fact(mapped).unwrap());
         assert!(!e.is_fact_alive(conclusion));
     }
+}
+
+#[test]
+fn multi_shard_ranking_and_budget_packing_match_exhaustive_selection() {
+    use babelea::{
+        overlay::{OverlayHit, OverlaySource},
+        text_norm::DedupSignature,
+    };
+    let groups = [
+        [
+            "Orchid router monitors the gateway.",
+            "Orchid router monitors the gateway daily.",
+            "Stripe billing webhook.",
+            "Stale Orchid secret.",
+        ],
+        [
+            "Orchid router does not monitor the gateway.",
+            "Vega router reports latency.",
+            "カメラのストラップです。",
+            "Orchid cache records latency.",
+        ],
+        [
+            "Orchid router records 30 events.",
+            "Orchid router records 31 events.",
+            "Orchid cache never fails.",
+            "Vega gateway logs.",
+        ],
+    ];
+    let mut stale = 0;
+    let mut layouts = vec![];
+    for order in [[0, 1, 2], [2, 0, 1]] {
+        let dir = Temp::new();
+        let mut manifest = BmanifestV3::from(&Bmanifest {
+            next_shard_id: 3,
+            entries: (0..3)
+                .map(|shard_id| BmanifestEntry {
+                    shard_id,
+                    level: 2,
+                    bpack_rel: format!("{shard_id}.bpack"),
+                    btomb_rel: format!("{shard_id}.btomb"),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        for (entry, i) in manifest.entries.iter_mut().zip(order) {
+            let (pack, ids) = build(&groups[i]);
+            std::fs::write(dir.0.join(&entry.bpack_rel), pack.as_bytes()).unwrap();
+            if i == 0 {
+                stale = ids[3];
+                let mut tomb = Tombstone::new(pack.num_facts());
+                let d = (0..pack.num_facts())
+                    .find(|&d| pack.fact_meta_v2(d).unwrap().fact_id_hash == stale)
+                    .unwrap();
+                tomb.mark_dead(d);
+                tomb.save_to_path(&dir.0.join(&entry.btomb_rel)).unwrap();
+            } else if i == 2 {
+                entry.trust_tier = TrustTier::L1Corroborated;
+            }
+        }
+        std::fs::write(dir.0.join("0.bmanifest"), manifest.encode().unwrap()).unwrap();
+        let mut engine = OverlayEngine::open(&dir.0.join("0.bpack"), None).unwrap();
+        for text in [
+            "Orchid cache reports latency.",
+            "Orchid router records 31 events today.",
+            "バックアップを毎晩実行します。",
+            "Vega reports 30 events.",
+        ] {
+            engine
+                .upsert_fact(tok(), text, "live", None, vec![], None)
+                .unwrap();
+        }
+        layouts.push((engine, dir));
+    }
+    let engine = &layouts[0].0;
+    let oracle = &layouts[1].0;
+    let key = |h: &OverlayHit| {
+        (
+            h.fact_id,
+            h.score.to_bits(),
+            h.anchor_matched,
+            h.source == OverlaySource::Delta,
+        )
+    };
+    let mut rng = pbt::Gen(0x0f02_abcd);
+    let queries = [
+        "Orchid router",
+        "Vega",
+        "backup",
+        "Stripe billing",
+        "Orchid",
+        "latency",
+        "absentxyz",
+        "オーキッド",
+    ];
+    let mut saw_phonetic = false;
+    let mut saw_anchor = false;
+    for i in 0..160 {
+        let query = queries[i % queries.len()];
+        let mask = [
+            u8::MAX,
+            TrustTier::L1Corroborated.bit_mask(),
+            TrustTier::L2Verified.bit_mask(),
+        ][rng.next() as usize % 3];
+        let anchors = match rng.next() % 4 {
+            0 => vec![],
+            1 => vec![" router".into()],
+            2 => vec!["Orchid".into(), " cache".into()],
+            _ => vec!["absentxyz".into()],
+        };
+        // With anchors the mapped candidate window is at least 32, so all
+        // shards fit even at k=1. Keep that same window without anchors.
+        let k = if anchors.is_empty() {
+            32
+        } else {
+            rng.next() as usize % 12
+        };
+        let full = oracle
+            .search_with_trust_mask(tok(), query, &anchors, None, mask, 64)
+            .0;
+        let (mut hits, stats) = if mask == u8::MAX {
+            engine.search(tok(), query, &anchors, None, k)
+        } else {
+            engine.search_with_trust_mask(tok(), query, &anchors, None, mask, k)
+        };
+        assert!(
+            hits.iter().map(key).eq(full.iter().take(k).map(key)),
+            "{query} {mask} {k}"
+        );
+        for (h, expected) in hits.iter().zip(&full) {
+            assert_ne!(h.fact_id, stale);
+            assert_ne!(engine.hit_provenance(h).2.bit_mask() & mask, 0);
+            assert_eq!(engine.hit_tokens(h), oracle.hit_tokens(expected));
+            let text = engine.hit_text(tok(), h);
+            saw_anchor |= h.anchor_matched;
+            saw_phonetic |= query == "backup" && text.contains("バックアップ");
+            if query == "Stripe billing" {
+                assert!(!text.contains("ストラップ"));
+            }
+        }
+        hits.extend_from_within(..);
+        let budget = [0, 1, 9, 16, 32, 128, rng.next() as usize % 96][rng.next() as usize % 7];
+        let min_score = [0.0, 2.0, f64::INFINITY][rng.next() as usize % 3];
+        for near in [None, Some(0.55), Some(1.0)] {
+            let packed = if let Some(threshold) = near {
+                engine.pack_hits_dedup(tok(), &hits, budget, min_score, threshold, stats)
+            } else {
+                engine.pack_hits(tok(), &hits, budget, min_score, stats)
+            };
+            // Eager selection oracle, with independent exact and fuzzy sets.
+            let mut seen = BTreeSet::new();
+            let mut pool = vec![];
+            let mut tokens = vec![];
+            let mut chosen = vec![];
+            for h in &hits {
+                if !h.anchor_matched && h.score < min_score {
+                    continue;
+                }
+                let block = engine.hit_tokens(h);
+                if !seen.insert(block.clone())
+                    || tokens.len() + usize::from(!tokens.is_empty()) + block.len() > budget
+                {
+                    continue;
+                }
+                if let Some(threshold) = near {
+                    let sig = DedupSignature::from_text(&tok().decode(&block));
+                    if sig.is_near_duplicate_of(&pool, threshold) {
+                        continue;
+                    }
+                    pool.push(sig);
+                }
+                if !tokens.is_empty() {
+                    tokens.push(tok().delimiter());
+                }
+                tokens.extend(block);
+                chosen.push(key(h));
+            }
+            assert_eq!(packed.tokens, tokens);
+            assert_eq!(packed.text, tok().decode(&tokens));
+            assert_eq!(packed.gated_empty, tokens.is_empty());
+            assert_eq!(packed.total_tokens, tokens.len());
+            assert_eq!(packed.delta_hits, chosen.iter().filter(|v| v.3).count());
+            assert_eq!(packed.base_hits, chosen.len() - packed.delta_hits);
+            assert_eq!(packed.hits.iter().map(key).collect::<Vec<_>>(), chosen);
+        }
+    }
+    assert!(saw_anchor && saw_phonetic);
 }

@@ -421,7 +421,7 @@ pub struct Tombstone {
     bits: Vec<u64>,
 }
 
-const BTOMB_MAGIC: [u8; 8] = *b"BTOMB\x00\x01\x00";
+const BTOMB_MAGIC: [u8; 8] = *b"BTOMB\x00\x02\x00";
 
 impl Tombstone {
     pub fn new(num_facts: u32) -> Self {
@@ -488,32 +488,47 @@ impl Tombstone {
         count
     }
 
-    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
-        let mut out = Vec::with_capacity(12 + self.bits.len() * 8);
+    // The u32 count determines the exact number of bitmap words.
+    fn encoded_len(num_facts: u32) -> usize {
+        12 + (num_facts as usize).div_ceil(64) * 8 + 8
+    }
+
+    /// Encode a v2 bitmap with an FNV-1a trailer covering the header and words.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::encoded_len(self.num_facts));
         out.extend_from_slice(&BTOMB_MAGIC);
         out.extend_from_slice(&self.num_facts.to_le_bytes());
-        for &w in &self.bits {
+        for w in &self.bits {
             out.extend_from_slice(&w.to_le_bytes());
         }
-        write_atomic_bytes(path, &out)
+        out.extend_from_slice(&fnv1a(&out).to_le_bytes());
+        out
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        write_atomic_bytes(path, &self.to_bytes())
     }
 
     /// A missing sidecar means no deletions. A malformed sidecar must
     /// never turn a revoked fact back into a live one.
     pub fn for_pack(path: &Path, pack: &Bpack) -> io::Result<Option<Self>> {
+        Self::for_count(path, pack.num_facts())
+    }
+
+    pub(crate) fn for_count(path: &Path, num_facts: u32) -> io::Result<Option<Self>> {
         let side = path.with_extension("btomb");
         let meta = match side.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        if !meta.is_file() || meta.len() != 12 + u64::from(pack.num_facts()).div_ceil(64) * 8 {
+        if !meta.is_file() || meta.len() != Self::encoded_len(num_facts) as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid .btomb sidecar",
             ));
         }
         let tomb = Self::load_from_path(&side)?;
-        if tomb.num_facts != pack.num_facts() {
+        if tomb.num_facts != num_facts {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 ".btomb count mismatch",
@@ -523,39 +538,30 @@ impl Tombstone {
     }
 
     pub fn load_from_path(path: &Path) -> io::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        if bytes.len() < 12 || bytes[0..8] != BTOMB_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid .btomb header",
-            ));
+        Self::from_bytes(&std::fs::read(path)?)
+    }
+
+    /// Reject incomplete, noncanonical or corrupt bitmaps, including unchecked v1 files.
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+        if bytes.len() < 12 || bytes[..8] != BTOMB_MAGIC {
+            return Err(invalid("invalid .btomb header"));
         }
         let num_facts = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let expected_words = (num_facts as usize)
-            .checked_add(63)
-            .map(|n| n / 64)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid .btomb fact count")
-            })?;
-        let expected_len = expected_words
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(12))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "overflow in .btomb size"))?;
-        if bytes.len() != expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated .btomb payload",
-            ));
+        if bytes.len() != Self::encoded_len(num_facts) {
+            return Err(invalid("invalid .btomb size"));
         }
-        let mut bits = Vec::with_capacity(expected_words);
-        for chunk in bytes[12..].chunks_exact(8) {
-            bits.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+        let (body, checksum) = bytes.split_at(bytes.len() - 8);
+        if checksum != fnv1a(body).to_le_bytes() {
+            return Err(invalid(".btomb checksum mismatch"));
         }
-        let rem = (num_facts as usize) % 64;
-        if rem != 0 {
-            if let Some(last) = bits.last_mut() {
-                *last &= (1u64 << rem) - 1;
-            }
+        let bits: Vec<_> = body[12..]
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect();
+        let rem = num_facts % 64;
+        if rem != 0 && bits.last().is_some_and(|word| word >> rem != 0) {
+            return Err(invalid("nonzero .btomb padding"));
         }
         Ok(Self { num_facts, bits })
     }
@@ -3462,8 +3468,9 @@ impl Bpack {
     ) -> (Vec<u32>, Vec<TokenId>) {
         let mut selected = Vec::new();
         let mut out = Vec::new();
+        let mut toks = Vec::new();
         for hit in hits {
-            let toks = self.fact_tokens(hit.dense_id);
+            self.fact_tokens_into(hit.dense_id, &mut toks);
             let delim_cost = if selected.is_empty() { 0 } else { 1 };
             if out.len() + delim_cost + toks.len() > budget_tokens {
                 continue;
@@ -5565,10 +5572,10 @@ impl BsrcStore {
                 "overflow in .bsrc payload end",
             ));
         };
-        if slice.len() < payload_end {
+        if slice.len() != payload_end {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "truncated .bsrc payload",
+                "invalid .bsrc payload length",
             ));
         }
         let payload = &slice[BSRC_HEADER_LEN..payload_end];

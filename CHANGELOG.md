@@ -39,6 +39,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added grouped theorem and assumption labels, bounded citation syntax, and conservative recognition of zero-argument TeX notation. Research HTML now preserves headings and proof boundaries and distinguishes document links, citations and claim references.
 - Grouped integration tests into six Cargo targets and added stateful overlay and cross-format research properties.
 
+### Wave F
+
+- Ranked fully scored overlay hits before decoding candidates for content checks. Reused decoded text and token buffers across search and budget packing.
+- **Breaking change** — `.btomb` v2 checksums the fact count and bitmap. Readers reject unchecked v1 files, invalid padding and length mismatches. Rebuild old sidecars from trusted deletion records before upgrading. Removing them can restore deleted facts. `.bsrc` now rejects trailing bytes.
+- Linked labels and safe preamble notation across directly imported LaTeX files. Proof contexts track the declarations each member uses. Fixed labels on single-sentence premise lemmas and recognized six formatting controls.
+- Added sidecar corruption, multi-shard retrieval and project revision tests. Adjusted the storage timing check for mapped and synchronous file opens on shared runners.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

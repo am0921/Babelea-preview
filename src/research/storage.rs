@@ -12,9 +12,9 @@ use crate::fact::{word_hashes, Fact, FactKind, SourceRef};
 use crate::index::Index;
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"BRES\x01\0\0\0";
 #[derive(Debug)]
@@ -282,22 +282,13 @@ impl ResearchIndex {
         Self::open_locked(path)
     }
     pub(super) fn load_tomb(&mut self, path: &Path) -> Result<(), String> {
-        let side = path.with_extension("btomb");
-        self.tombstone = match side.symlink_metadata() {
-            Ok(m)
-                if m.is_file()
-                    && m.len() == 12 + (self.locations.len() as u64).div_ceil(64) * 8 =>
-            {
-                let t =
-                    crate::bpack::Tombstone::load_from_path(&side).map_err(|e| e.to_string())?;
-                if t.num_facts as usize != self.locations.len() {
-                    return Err("tombstone generation mismatch".into());
-                }
-                Some(t)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            _ => return Err("invalid research tombstone".into()),
-        };
+        let count = self
+            .locations
+            .len()
+            .try_into()
+            .map_err(|_| "too many research occurrences")?;
+        self.tombstone =
+            crate::bpack::Tombstone::for_count(path, count).map_err(|e| e.to_string())?;
         Ok(())
     }
     pub(super) fn open_locked(path: &Path) -> Result<Self, String> {
@@ -506,7 +497,7 @@ fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
             && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 matches!(
                     e.to_ascii_lowercase().as_str(),
-                    "md" | "markdown" | "tex" | "latex" | "txt" | "html" | "htm"
+                    "md" | "markdown" | "tex" | "latex" | "sty" | "txt" | "html" | "htm"
                 )
             })
         {
@@ -577,7 +568,7 @@ fn normalized_output(path: &Path) -> std::io::Result<PathBuf> {
         }
     };
     for component in absolute.strip_prefix(prefix).unwrap().components() {
-        if component == std::path::Component::ParentDir {
+        if component == Component::ParentDir {
             resolved.pop();
         } else {
             resolved.push(component);
@@ -598,14 +589,19 @@ pub fn ingest<T: Tokenizer>(
     tok: &T,
 ) -> Result<ResearchIndex, String> {
     let mut paths = BTreeSet::new();
-    let root = if input.is_dir() {
+    let directory = input.is_dir();
+    let root = if directory {
         files(input, &mut paths)?;
         input
     } else {
         paths.insert(input.to_path_buf());
         input.parent().unwrap_or(Path::new(""))
     };
-    let mut docs = vec![];
+    let canonical_root = directory
+        .then(|| root.canonicalize())
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mut inputs = BTreeMap::new();
     let mut outputs = [
         path.to_owned(),
         path.with_extension("bsrc"),
@@ -616,18 +612,27 @@ pub fn ingest<T: Tokenizer>(
         *output = normalized_output(output).map_err(|e| e.to_string())?;
     }
     let mut remaining = 64 * 1024 * 1024_u64;
-    let mut count = 0;
-    let mut edges = 0;
     for file in paths {
+        // Document IDs are hashed and matched against literal TeX import names.
         let id = file
             .strip_prefix(root)
             .map_err(|e| e.to_string())?
-            .to_str()
-            .ok_or("invalid document path")?;
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => name.to_str(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("invalid document path")?
+            .join("/");
         let src = file.canonicalize().map_err(|e| e.to_string())?;
         let meta = src.metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() {
-            return Err("expected regular research document".into());
+        if !meta.is_file()
+            || canonical_root
+                .as_ref()
+                .is_some_and(|root| !src.starts_with(root))
+        {
+            return Err("expected regular research document inside import root".into());
         }
         for output in &outputs {
             if output == &src || same_file_identity(&src, output) {
@@ -639,20 +644,15 @@ pub fn ingest<T: Tokenizer>(
             return Err("research import exceeds 64 MiB".into());
         }
         let mut source = String::new();
-        fs::File::open(&file)
+        fs::File::open(&src)
             .and_then(|f| f.take(remaining + 1).read_to_string(&mut source))
             .map_err(|e| format!("{id}: {e}"))?;
         remaining = remaining
             .checked_sub(source.len() as u64)
             .ok_or("research import exceeds 64 MiB")?;
-        let doc = ResearchDocIR::parse(id, &source)?;
-        count += doc.occurrences.len();
-        edges += doc.edges.len();
-        if count > 250_000 || edges > 1_000_000 {
-            return Err("research graph exceeds import limits".into());
-        }
-        docs.push(doc);
+        inputs.insert(id, source);
     }
+    let docs = super::ir::project_docs(inputs)?;
     if docs.is_empty() {
         return Err("no supported research files".into());
     }

@@ -121,6 +121,7 @@ pub(super) fn known_control(word: &str) -> bool {
             | "bmod" | "pmod" | "mod" | "sqrt" | "frac" | "dfrac" | "tfrac" | "binom"
             | "dbinom" | "tbinom" | "choose" | "over" | "limits" | "nolimits" | "substack"
             // Fonts, accents, delimiters and spacing
+            | "rm" | "bf" | "em" | "it" | "notag" | "nicefrac"
             | "mathbb" | "mathcal" | "mathrm" | "mathbf" | "mathit" | "mathfrak" | "mathsf"
             | "mathtt" | "mathscr" | "boldsymbol" | "bm" | "text" | "textrm" | "textbf"
             | "textit" | "emph" | "operatorname" | "mathop" | "mathrel" | "mathbin"

@@ -526,6 +526,9 @@ pub fn pack<T: Tokenizer>(
     scored: &[(FactId, f64)],
     cfg: &PackConfig,
 ) -> Pack {
+    let decoded = std::cell::LazyCell::new(|| tokenizer.decode(query_tokens));
+    let query_text = std::cell::LazyCell::new(|| decoded.to_lowercase());
+    let content_query = std::cell::LazyCell::new(|| content_query_tokens(tokenizer, query_tokens));
     // Relevance gate (SPEC §8): a candidate is evidence only if its
     // content score reaches the threshold AND the overlap is more
     // than one stray word — at least two distinct shared content
@@ -542,7 +545,6 @@ pub fn pack<T: Tokenizer>(
     // ("good" at 12.59 through "Wikipedia is a digital public
     // good."). Both failure modes are measured, not hypothetical.
     if cfg.min_top_score > 0.0 {
-        let content_query = content_query_tokens(tokenizer, query_tokens);
         // Japanese-side calibration (SPEC §11.7): on the batch-3
         // alias store, Japanese relevant and unrelated queries are
         // inseparable by content score (relevant median 24.0,
@@ -576,10 +578,7 @@ pub fn pack<T: Tokenizer>(
         // whole alias, only an alias fragment. Candidates without
         // registered predicate structure, and non-CJK queries,
         // keep the token-evidence rule above unchanged.
-        let query_has_cjk = tokenizer
-            .decode(query_tokens)
-            .chars()
-            .any(crate::text_norm::is_cjk);
+        let query_has_cjk = decoded.chars().any(crate::text_norm::is_cjk);
         let passes = scored
             .iter()
             .filter(|(_, s)| s.is_finite() && *s >= 0.0)
@@ -751,7 +750,6 @@ pub fn pack<T: Tokenizer>(
             // still decide whether it packs.
             // `BABELEA_DERIVED_FLOOR_EXEMPT=0` disables it.
             let exempt_enabled = !pack_env!("BABELEA_DERIVED_FLOOR_EXEMPT").is_ok_and(|v| v == "0");
-            let query_text = tokenizer.decode(query_tokens).to_lowercase();
             // Cycle 80 owner-companion floor exemption (see
             // BABELEA_PACK_OWNER_COMPANION below): the gain-only
             // form priced identical everywhere on sealed
@@ -908,15 +906,11 @@ pub fn pack<T: Tokenizer>(
         && (cfg.entity_saturation < 1.0 || cfg.min_marginal_gain_ratio > 0.0)
     {
         let query_set: std::collections::HashSet<_> = query_tokens.iter().copied().collect();
-        let content_query = content_query_tokens(tokenizer, query_tokens);
-        let query_words: Vec<String> = tokenizer
-            .decode(query_tokens)
-            .to_lowercase()
+        let query_words: Vec<String> = query_text
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|w| w.chars().count() >= 3 && !crate::retrieve::is_function_word(w))
             .map(|w| w.to_string())
             .collect();
-        let query_text = tokenizer.decode(query_tokens).to_lowercase();
         let derived_evidence = !pack_env!("BABELEA_DERIVED_EVIDENCE").is_ok_and(|v| v == "0");
         candidates
             .iter()
