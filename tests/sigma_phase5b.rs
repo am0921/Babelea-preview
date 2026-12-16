@@ -54,6 +54,16 @@ fn issue_14_multilingual_fst_resolves_9_languages_under_50us_per_query() {
         }
     }
 
+    // Verify Arabic proclitic compound (`وقاعدة البيانات`) & Unicode NBSP/newline multi-word resolution.
+    assert!(fst
+        .resolve_text_concepts("وقاعدة\u{00A0}البيانات")
+        .iter()
+        .any(|m| m.concept_id == concepts::DATABASE));
+    assert!(fst
+        .resolve_text_concepts("base de\u{00A0}\n données")
+        .iter()
+        .any(|m| m.concept_id == concepts::DATABASE));
+
     // Verify < 50 µs average query lookup latency across 1,000 multilingual queries.
     let iterations = 1_000usize;
     let start = Instant::now();
@@ -308,6 +318,23 @@ fn issue_15_cross_script_convergence_across_katakana_latin_cyrillic_hangul() {
     assert_eq!(
         universal_phonetic_skeleton("algorithme"),
         universal_phonetic_skeleton("algoritmo")
+    );
+
+    // Verify French NFD cedilla, mixed-script handakuten/dakuten, and voiced Wa-row parity.
+    assert_eq!(
+        universal_phonetic_skeleton("Franc\u{0327}ois"),
+        universal_phonetic_skeleton("François")
+    );
+    assert_eq!(universal_phonetic_skeleton("Webページ"), None);
+    assert_eq!(universal_phonetic_skeleton("Webヘ\u{309A}ーシ\u{3099}"), None);
+    assert_eq!(universal_phonetic_skeleton("Webﾍﾟｰｼﾞ"), None);
+    assert_eq!(
+        universal_phonetic_skeleton("ワ\u{3099}イオリン"),
+        universal_phonetic_skeleton("ヷイオリン")
+    );
+    assert_eq!(
+        universal_phonetic_skeleton("Аҫҡын"),
+        universal_phonetic_skeleton("Аскино")
     );
 
     // 3. Cyrillic extended range U+0400..U+04FF & Hangul arithmetic Jamo check.

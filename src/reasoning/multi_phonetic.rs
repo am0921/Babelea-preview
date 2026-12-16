@@ -395,7 +395,12 @@ fn is_combining_mark(c: char) -> bool {
 #[inline]
 fn classify_single_char_script(c: char) -> Option<PhoneticScript> {
     let cp = c as u32;
-    if c.is_ascii_alphabetic() || matches!(cp, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
+    if c.is_ascii_alphabetic()
+        || matches!(
+            cp,
+            0x00C0..=0x024F | 0x1E00..=0x1EFF | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A
+        )
+    {
         if cp == 0x00D7 || cp == 0x00F7 {
             return None; // × and ÷ inside Latin-1 Supplement
         }
@@ -404,7 +409,7 @@ fn classify_single_char_script(c: char) -> Option<PhoneticScript> {
         Some(PhoneticScript::Katakana)
     } else if matches!(cp, 0x0400..=0x04FF) {
         Some(PhoneticScript::Cyrillic)
-    } else if matches!(cp, 0xAC00..=0xD7A3 | 0x3131..=0x314E | 0x1100..=0x1112) {
+    } else if matches!(cp, 0xAC00..=0xD7A3 | 0x3131..=0x314E | 0x1100..=0x11FF) {
         Some(PhoneticScript::Hangul)
     } else {
         None
@@ -530,6 +535,10 @@ const fn katakana_char_phoneme(ch: char) -> u8 {
 const fn apply_dakuten(base: char) -> Option<char> {
     match base {
         'ウ' => Some('ヴ'),
+        'ワ' => Some('ヷ'),
+        'ヰ' => Some('ヸ'),
+        'ヱ' => Some('ヹ'),
+        'ヲ' => Some('ヺ'),
         'カ' | 'キ' | 'ク' | 'ケ' | 'コ' | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ' | 'タ' | 'チ'
         | 'ツ' | 'テ' | 'ト' | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => {
             char::from_u32(base as u32 + 1)
@@ -622,9 +631,15 @@ pub const fn fold_latin_extended_char(c: char) -> ([u8; 2], u8, bool) {
         return ([c.to_ascii_lowercase() as u8, 0], 1, false);
     }
     let cp = c as u32;
+    if cp >= 0xFF21 && cp <= 0xFF3A {
+        return ([(b'a' + (cp - 0xFF21) as u8), 0], 1, false);
+    }
+    if cp >= 0xFF41 && cp <= 0xFF5A {
+        return ([(b'a' + (cp - 0xFF41) as u8), 0], 1, false);
+    }
     if cp >= 0x0300 && cp <= 0x036F {
-        // Combining diaeresis U+0308 marks NFD umlaut (`u\u{0308}` -> `ü`).
-        return ([0, 0], 0, cp == 0x0308);
+        // Combining diaeresis U+0308 / double acute U+030B marks NFD front-rounded umlaut (`u\u{0308}` -> `ü`, `u\u{030B}` -> `ű`).
+        return ([0, 0], 0, cp == 0x0308 || cp == 0x030B);
     }
     // Latin-1 Supplement (U+00C0..=U+00FF)
     if cp >= 0x00C0 && cp <= 0x00FF {
@@ -754,8 +769,25 @@ fn project_latin_word(word: &str, out: &mut PhoneticSkeletonBuf) {
     let mut folded = [0u8; 96];
     let mut n = 0usize;
     let mut has_umlaut = false;
+    let mut last_base_was_c = false;
 
     for ch in word.chars() {
+        let cp = ch as u32;
+        if (0x0300..=0x036F).contains(&cp) {
+            if cp == 0x0308 || cp == 0x030B {
+                has_umlaut = true;
+            }
+            // Decomposed combining cedilla (`c\u{0327}` -> `ç`) and Slavic/Romance palatalized
+            // `c` marks (`ć, ĉ, ċ, č` -> `U+0301, U+0302, U+0307, U+030C`) map `c -> s`,
+            // preserving exact NFC == NFD equivalence (e.g. `François` == `Franc\u{0327}ois`).
+            if last_base_was_c
+                && n > 0
+                && matches!(cp, 0x0327 | 0x0301 | 0x0302 | 0x0307 | 0x030C)
+            {
+                folded[n - 1] = b's';
+            }
+            continue;
+        }
         let (pair, cnt, uml) = fold_latin_extended_char(ch);
         if uml {
             has_umlaut = true;
@@ -766,6 +798,7 @@ fn project_latin_word(word: &str, out: &mut PhoneticSkeletonBuf) {
                 n += 1;
             }
         }
+        last_base_was_c = cnt == 1 && pair[0] == b'c';
     }
     if n == 0 {
         return;
@@ -923,25 +956,56 @@ pub const fn cyrillic_char_phoneme(c: char) -> u8 {
     // Fold extended Cyrillic pre/post subranges (U+0400..=U+040F, U+0450..=U+04FF)
     // onto their canonical index in the 64-entry constant sound table.
     let idx: usize = match cp {
-        // Ё/ё, Є/є -> Е (5)
+        // Ѐ/ѐ, Ё/ё, Є/є -> Е (5)
         0x0400 | 0x0401 | 0x0404 | 0x0450 | 0x0451 | 0x0454 => 5,
-        // Ђ/ђ, Ћ/ћ -> Ч (23)
-        0x0402 | 0x040B | 0x0452 | 0x045B => 23,
-        // Ѓ/ѓ, Ќ/ќ, Ґ/ґ, Қ/қ, Ҟ/ҟ, Ҡ/ҡ -> Г/К (3 / 10 -> both b'k')
-        0x0403 | 0x040C | 0x0453 | 0x045C | 0x0490..=0x0495 | 0x049A..=0x04A1 => 10,
-        // Ѕ/ѕ, Џ/џ -> З/Ж (7)
-        0x0405 | 0x040F | 0x0455 | 0x045F | 0x0496..=0x0499 => 7,
-        // І/і, Ї/ї, Ј/ј -> И (8)
-        0x0406..=0x0408 | 0x0456..=0x0458 => 8,
-        // Љ/љ -> Л (11)
-        0x0409 | 0x0459 => 11,
-        // Њ/њ, Ң/ң -> Н (13)
-        0x040A | 0x045A | 0x04A2..=0x04A5 => 13,
-        // Ў/ў, Ү/ү, Ұ/ұ -> В/У (0x040E/0x045E Belarusian ў is labial glide -> В=2; Kazakh ү/ұ -> У=19)
-        0x040E | 0x045E => 2,
+        // Ђ/ђ, Ћ/ћ, Ҵ/ҵ, Ҷ/ҷ, Ҹ/ҹ, Ҽ/ҽ, Ҿ/ҿ, Ӌ/ӌ, Ӵ/ӵ -> Ч/Ц (23 -> b's')
+        0x0402
+        | 0x040B
+        | 0x0452
+        | 0x045B
+        | 0x04B4..=0x04B9
+        | 0x04BC..=0x04BF
+        | 0x04CB..=0x04CC
+        | 0x04F4..=0x04F5 => 23,
+        // Ѓ/ѓ, Ќ/ќ, Ҁ/ҁ, Ґ/ґ, Ғ/ғ, Ҕ/ҕ, Қ/қ, Ҝ/ҝ, Ҟ/ҟ, Ҡ/ҡ, Ӄ/ӄ, Ӷ/ӷ, Ӻ/ӻ -> Г/К (10 -> b'k')
+        0x0403
+        | 0x040C
+        | 0x0453
+        | 0x045C
+        | 0x0480..=0x0481
+        | 0x0490..=0x0495
+        | 0x049A..=0x04A1
+        | 0x04C3..=0x04C4
+        | 0x04F6..=0x04F7
+        | 0x04FA..=0x04FB => 10,
+        // Ѕ/ѕ, Џ/џ, Ѯ/ѯ, Җ/җ, Ҙ/ҙ, Ҫ/ҫ (Bashkir/Chuvash), Ӂ/ӂ (Moldovan), Ӝ/ӝ, Ӟ/ӟ, Ӡ/ӡ -> З/Ж/С (7 -> b's')
+        0x0405
+        | 0x040F
+        | 0x0455
+        | 0x045F
+        | 0x046E..=0x046F
+        | 0x0496..=0x0499
+        | 0x04AA..=0x04AB
+        | 0x04C1..=0x04C2
+        | 0x04DC..=0x04E1 => 7,
+        // І/і, Ї/ї, Ј/ј, Ѝ/ѝ, Ҋ/ҋ -> И (8 -> 0)
+        0x0406..=0x0408 | 0x040D | 0x0456..=0x0458 | 0x045D | 0x048A..=0x048B => 8,
+        // Љ/љ, Ӆ/ӆ -> Л (11 -> b'r')
+        0x0409 | 0x0459 | 0x04C5..=0x04C6 => 11,
+        // Ҏ/ҏ -> Р (16 -> b'r')
+        0x048E..=0x048F => 16,
+        // Ӎ/ӎ -> М (12 -> b'm')
+        0x04CD..=0x04CE => 12,
+        // Њ/њ, Ң/ң, Ҥ/ҥ, Ӈ/ӈ, Ӊ/ӊ -> Н (13 -> b'n')
+        0x040A | 0x045A | 0x04A2..=0x04A5 | 0x04C7..=0x04CA => 13,
+        // Ў/ў, Ѱ/ѱ, Ѳ/ѳ, Ҧ/ҧ -> В/П/Ф (2 -> b'b')
+        0x040E | 0x045E | 0x0470..=0x0473 | 0x04A6..=0x04A7 => 2,
+        // Ҭ/ҭ -> Т (18 -> b't')
+        0x04AC..=0x04AD => 18,
+        // Ү/ү, Ұ/ұ -> У (19 -> 0)
         0x04AE..=0x04B1 => 19,
-        // Һ/һ, Ҳ/ҳ -> Х (21)
-        0x04B2..=0x04B3 | 0x04BA..=0x04BB => 21,
+        // Ҳ/ҳ, Һ/һ, Ӽ/ӽ, Ӿ/ӿ -> Х (21 -> b'h')
+        0x04B2..=0x04B3 | 0x04BA..=0x04BB | 0x04FC..=0x04FF => 21,
         _ => return 0,
     };
     CYRILLIC_SOUND_TABLE_64[idx]
@@ -951,6 +1015,17 @@ fn project_cyrillic_word(word: &str, out: &mut PhoneticSkeletonBuf) {
     let mut chars = ['\0'; 64];
     let mut len = 0usize;
     for ch in word.chars() {
+        if ch == '\u{0306}' && len > 0 {
+            // Recompose NFD breve on Cyrillic `У/у` -> `Ў/ў` (`b'b'`) and `Ж/ж` -> `Ӂ/ӂ` (`b's'`).
+            match chars[len - 1] {
+                'У' => chars[len - 1] = 'Ў',
+                'у' => chars[len - 1] = 'ў',
+                'Ж' => chars[len - 1] = 'Ӂ',
+                'ж' => chars[len - 1] = 'ӂ',
+                _ => {}
+            }
+            continue;
+        }
         if (0x0400..=0x04FF).contains(&(ch as u32)) && len < chars.len() {
             chars[len] = ch;
             len += 1;
@@ -975,7 +1050,7 @@ fn project_cyrillic_word(word: &str, out: &mut PhoneticSkeletonBuf) {
 }
 
 // ============================================================================
-// 4. Hangul Arithmetic Jamo Decomposition (`U+AC00..=U+D7A3`)
+// 4. Hangul Arithmetic Jamo Decomposition (`U+AC00..=U+D7A3`, NFD `U+1100..=U+11FF`)
 // ============================================================================
 
 /// Arithmetic decomposition of a precomposed Hangul syllable `U+AC00..=U+D7A3`
@@ -995,9 +1070,18 @@ pub const fn decompose_hangul_syllable(ch: char) -> Option<(u8, u8, u8)> {
 
 fn project_hangul_word(word: &str, out: &mut PhoneticSkeletonBuf) {
     for ch in word.chars() {
+        let cp = ch as u32;
         if let Some((init, _med, fin)) = decompose_hangul_syllable(ch) {
             out.push_dedup(HANGUL_INITIAL_TABLE[init as usize]);
             let fin_pair = HANGUL_FINAL_TABLE[fin as usize];
+            out.push_dedup(fin_pair[0]);
+            out.push_dedup(fin_pair[1]);
+        } else if (0x1100..=0x1112).contains(&cp) {
+            // NFD conjoining Hangul Choseong (initial Jamo).
+            out.push_dedup(HANGUL_INITIAL_TABLE[(cp - 0x1100) as usize]);
+        } else if (0x11A8..=0x11C2).contains(&cp) {
+            // NFD conjoining Hangul Jongseong (final batchim Jamo).
+            let fin_pair = HANGUL_FINAL_TABLE[(cp - 0x11A7) as usize];
             out.push_dedup(fin_pair[0]);
             out.push_dedup(fin_pair[1]);
         } else {
@@ -1018,59 +1102,51 @@ fn project_hangul_word(word: &str, out: &mut PhoneticSkeletonBuf) {
     }
 }
 
-fn project_mixed_word(word: &str, out: &mut PhoneticSkeletonBuf) {
-    let mut latin_run = [0u8; 64];
-    let mut latin_len = 0usize;
-    let mut latin_umlaut = false;
+#[inline]
+fn dispatch_script_run(script: PhoneticScript, slice: &str, out: &mut PhoneticSkeletonBuf) {
+    match script {
+        PhoneticScript::Latin => project_latin_word(slice, out),
+        PhoneticScript::Katakana => project_katakana_word(slice, out),
+        PhoneticScript::Cyrillic => project_cyrillic_word(slice, out),
+        PhoneticScript::Hangul => project_hangul_word(slice, out),
+        PhoneticScript::Mixed => {}
+    }
+}
 
-    for ch in word.chars() {
+fn project_mixed_word(word: &str, out: &mut PhoneticSkeletonBuf) {
+    // Partition `word` into contiguous per-script `&str` slices (zero heap allocation),
+    // keeping combining diacritics (`U+0300..=U+036F`, `U+3099`, `U+309A`) and halfwidth
+    // dakuten/handakuten (`U+FF9E`, `U+FF9F`) attached to their preceding base run so
+    // NFC, NFD, and NFKC/halfwidth mixed-script words produce identical skeletons.
+    let mut run_script: Option<PhoneticScript> = None;
+    let mut run_start = 0usize;
+
+    for (byte_idx, ch) in word.char_indices() {
         if is_combining_mark(ch) {
-            if ch as u32 == 0x0308 {
-                latin_umlaut = true;
-            }
             continue;
         }
         match classify_single_char_script(ch) {
-            Some(PhoneticScript::Latin) => {
-                let (pair, cnt, uml) = fold_latin_extended_char(ch);
-                if uml {
-                    latin_umlaut = true;
+            Some(sc) => match run_script {
+                None => {
+                    run_script = Some(sc);
+                    run_start = byte_idx;
                 }
-                for &b in &pair[..cnt as usize] {
-                    if latin_len < latin_run.len() {
-                        latin_run[latin_len] = b;
-                        latin_len += 1;
-                    }
+                Some(prev) if prev == sc => {}
+                Some(prev) => {
+                    dispatch_script_run(prev, &word[run_start..byte_idx], out);
+                    run_script = Some(sc);
+                    run_start = byte_idx;
                 }
-            }
-            other => {
-                if latin_len > 0 {
-                    project_folded_latin_slice(&latin_run[..latin_len], latin_umlaut, out);
-                    latin_len = 0;
-                    latin_umlaut = false;
-                }
-                match other {
-                    Some(PhoneticScript::Katakana) => {
-                        out.push_dedup(katakana_char_phoneme(halfwidth_katakana_to_fullwidth(ch)));
-                    }
-                    Some(PhoneticScript::Cyrillic) => {
-                        out.push_dedup(cyrillic_char_phoneme(ch));
-                    }
-                    Some(PhoneticScript::Hangul) => {
-                        if let Some((init, _med, fin)) = decompose_hangul_syllable(ch) {
-                            out.push_dedup(HANGUL_INITIAL_TABLE[init as usize]);
-                            let fp = HANGUL_FINAL_TABLE[fin as usize];
-                            out.push_dedup(fp[0]);
-                            out.push_dedup(fp[1]);
-                        }
-                    }
-                    _ => {}
+            },
+            None => {
+                if let Some(prev) = run_script.take() {
+                    dispatch_script_run(prev, &word[run_start..byte_idx], out);
                 }
             }
         }
     }
-    if latin_len > 0 {
-        project_folded_latin_slice(&latin_run[..latin_len], latin_umlaut, out);
+    if let Some(prev) = run_script {
+        dispatch_script_run(prev, &word[run_start..], out);
     }
 }
 
@@ -1125,5 +1201,86 @@ mod tests {
                 "3-phoneme guard should reject short/acronym token {short_or_acronym:?}"
             );
         }
+    }
+
+    #[test]
+    fn nfc_nfd_halfwidth_parity_for_french_cedilla_extended_cyrillic_katakana_va_and_mixed_words() {
+        // 1. French cedilla (`François` vs NFD `Franc\u{0327}ois` -> `"brns"`):
+        assert_eq!(
+            universal_phonetic_skeleton_str("François").as_deref(),
+            Some("brns")
+        );
+        assert_eq!(
+            universal_phonetic_skeleton("Franc\u{0327}ois"),
+            universal_phonetic_skeleton("François")
+        );
+        assert_eq!(
+            universal_phonetic_skeleton("C\u{030C}apek"),
+            universal_phonetic_skeleton("Čapek")
+        );
+
+        // 2. Extended Cyrillic Bashkir `Аҫҡын` == Russian `Аскино` (`"skn"`), plus `Ӂ/ӂ` & `Ў/ў` NFD parity:
+        assert_eq!(
+            universal_phonetic_skeleton_str("Аҫҡын").as_deref(),
+            Some("skn")
+        );
+        assert_eq!(
+            universal_phonetic_skeleton("Аҫҡын"),
+            universal_phonetic_skeleton("Аскино")
+        );
+        assert_eq!(cyrillic_char_phoneme('Ҫ'), b's');
+        assert_eq!(cyrillic_char_phoneme('ҫ'), b's');
+        assert_eq!(cyrillic_char_phoneme('Ӂ'), b's');
+        assert_eq!(cyrillic_char_phoneme('ӂ'), b's');
+        assert_eq!(
+            universal_phonetic_skeleton("ӂемчуг"),
+            universal_phonetic_skeleton("ж\u{0306}емчуг")
+        );
+        assert_eq!(
+            universal_phonetic_skeleton("Ўзбекистон"),
+            universal_phonetic_skeleton("У\u{0306}збекистон")
+        );
+
+        // 3. Mixed-script Latin+Katakana NFC / NFD / halfwidth dakuten & handakuten parity:
+        assert_eq!(universal_phonetic_skeleton("Webページ"), None);
+        assert_eq!(universal_phonetic_skeleton("Webヘ\u{309A}ーシ\u{3099}"), None);
+        assert_eq!(universal_phonetic_skeleton("Webﾍﾟｰｼﾞ"), None);
+
+        let web_srv = universal_phonetic_skeleton("Webサーバー");
+        assert_eq!(
+            universal_phonetic_skeleton_str("Webサーバー").as_deref(),
+            Some("bsb")
+        );
+        assert_eq!(universal_phonetic_skeleton("Webサーハ\u{3099}ー"), web_srv);
+        assert_eq!(universal_phonetic_skeleton("Webｻｰﾊﾞｰ"), web_srv);
+        assert_eq!(
+            universal_phonetic_skeleton("Franc\u{0327}oisアルコ\u{3099}リス\u{3099}ム"),
+            universal_phonetic_skeleton("Françoisアルゴリズム")
+        );
+
+        // 4. Voiced Wa-row Katakana (`ヷ/ヸ/ヹ/ヺ` vs NFD `ワ\u{3099}`..`ヲ\u{3099}`):
+        assert_eq!(
+            universal_phonetic_skeleton_str("ヷイオリン").as_deref(),
+            Some("brn")
+        );
+        assert_eq!(
+            universal_phonetic_skeleton("ワ\u{3099}イオリン"),
+            universal_phonetic_skeleton("ヷイオリン")
+        );
+        assert_eq!(
+            universal_phonetic_skeleton("ﾜﾞｲｵﾘﾝ"),
+            universal_phonetic_skeleton("ヷイオリン")
+        );
+        for (pre, base) in [('ヷ', 'ワ'), ('ヸ', 'ヰ'), ('ヹ', 'ヱ'), ('ヺ', 'ヲ')] {
+            let nfc = format!("{pre}イオリン");
+            let nfd = format!("{base}\u{3099}イオリン");
+            assert_eq!(universal_phonetic_skeleton(&nfd), universal_phonetic_skeleton(&nfc));
+        }
+
+        // 5. NFD conjoining Hangul Jamo (`알고리즘` decomposed -> `"rkrsm"`):
+        assert_eq!(
+            universal_phonetic_skeleton("\u{110B}\u{1161}\u{11AF}\u{1100}\u{1169}\u{1105}\u{1175}\u{110C}\u{1173}\u{11B7}"),
+            universal_phonetic_skeleton("알고리즘")
+        );
     }
 }

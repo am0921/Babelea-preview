@@ -245,26 +245,59 @@ impl TerminalPayload {
     }
 }
 
+#[inline]
+fn is_arabic_diacritic_or_tatweel(c: char) -> bool {
+    matches!(c as u32, 0x0640 | 0x064B..=0x065F | 0x0670)
+}
+
 /// Normalizes a surface token for deterministic cross-lingual FST lookup:
 /// - Folds fullwidth ASCII alphanumerics (`Ａ..Ｚ`, `ａ..ｚ`, `０..９`) to halfwidth
+/// - Collapses contiguous Unicode whitespace runs (NBSP, tabs, newlines, ideographic spaces) to `' '`
 /// - Lowercases all Unicode alphabetic characters
-/// - Strips Arabic tatweel (`U+0640`) and surrounding non-alphanumeric punctuation
+/// - Strips Arabic tatweel (`U+0640`), optional harakat, and surrounding non-alphanumeric punctuation
 pub fn normalize_concept_surface(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric());
     if trimmed.is_empty() {
         return Cow::Borrowed("");
     }
-    let needs_transform = trimmed.chars().any(|c| {
-        c.is_uppercase()
-            || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '\u{0640}')
-    });
+    let mut prev_ws = false;
+    let mut needs_transform = false;
+    for c in trimmed.chars() {
+        if c.is_whitespace() {
+            if c != ' ' || prev_ws {
+                needs_transform = true;
+                break;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+            if c.is_uppercase()
+                || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+                || is_arabic_diacritic_or_tatweel(c)
+            {
+                needs_transform = true;
+                break;
+            }
+        }
+    }
     if !needs_transform {
         return Cow::Borrowed(trimmed);
     }
     let mut out = String::with_capacity(trimmed.len());
+    let mut last_was_space = false;
     for c in trimmed.chars() {
+        if is_arabic_diacritic_or_tatweel(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !out.is_empty() && !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        last_was_space = false;
         match c {
-            '\u{0640}' => {}
             '０'..='９' => out.push((b'0' + (c as u32 - '０' as u32) as u8) as char),
             'Ａ'..='Ｚ' => out.push((b'a' + (c as u32 - 'Ａ' as u32) as u8) as char),
             'ａ'..='ｚ' => out.push((b'a' + (c as u32 - 'ａ' as u32) as u8) as char),
@@ -274,6 +307,9 @@ pub fn normalize_concept_surface(raw: &str) -> Cow<'_, str> {
                 }
             }
         }
+    }
+    if out.ends_with(' ') {
+        out.pop();
     }
     Cow::Owned(out)
 }
@@ -515,8 +551,8 @@ impl ConceptPivotFst {
                 return stemmed;
             }
         }
-        // Basic European/Russian/Arabic inflection fallback (plural -s/-en/-es, Arabic definite article "ال").
-        for ar_pre in ["وال", "بال", "فال", "كال", "لل", "ال", "و", "ب", "ف"] {
+        // Basic European/Russian/Arabic inflection fallback (plural -s/-en/-es, Arabic definite/conjunction proclitics).
+        for ar_pre in ["و", "ف", "ب", "ل", "ك", "ال", "وال", "بال", "فال", "كال", "لل"] {
             if let Some(stripped) = norm.strip_prefix(ar_pre) {
                 if stripped.chars().count() >= 3 {
                     let ar = self.lookup_exact(stripped);
@@ -543,6 +579,64 @@ impl ConceptPivotFst {
     /// unsegmented JA/ZH runs + multi-word phrases like `"base de données"` / `"قاعدة البيانات"`)
     /// in linear $O(|T|)$ time, returning deduplicated [`ConceptMatch`]es sorted deterministically.
     pub fn resolve_text_concepts(&self, text: &str) -> Vec<ConceptMatch> {
+        self.scan_text_concepts(text, true)
+    }
+
+    /// Scans document text in linear $O(|T|)$ time, preserving every matched token/compound
+    /// occurrence so per-document BM25 term frequency (`tf`) reflects repeated mentions.
+    pub fn resolve_document_concept_occurrences(&self, text: &str) -> Vec<ConceptMatch> {
+        self.scan_text_concepts(text, false)
+    }
+
+    #[inline]
+    fn longest_fst_prefix_match(
+        &self,
+        norm: &str,
+        start_idx: usize,
+        start_ch: char,
+    ) -> Option<(usize, ConceptLookupResult)> {
+        let bytes = norm.as_bytes();
+        let mut state = 0usize;
+        let mut longest: Option<(usize, ConceptLookupResult)> = None;
+        let mut cur = start_idx;
+        while cur < bytes.len() {
+            let b = bytes[cur];
+            let b_off = (self.base[state] as isize) + (b as isize) + 1;
+            if b_off <= 0 {
+                break;
+            }
+            let next = b_off as usize;
+            if next >= self.check.len() || self.check[next] != state as i32 {
+                break;
+            }
+            state = next;
+            cur += 1;
+            if norm.is_char_boundary(cur) {
+                let tid = self.term_idx[state];
+                if (tid as usize) < self.outputs.len() {
+                    let end_is_cjk = if bytes[cur - 1] < 0x80 {
+                        false
+                    } else {
+                        is_cjk_or_kana_char(norm[..cur].chars().next_back().unwrap_or(start_ch))
+                    };
+                    let next_is_non_cjk_word = if cur >= bytes.len() {
+                        false
+                    } else if bytes[cur] < 0x80 {
+                        bytes[cur].is_ascii_alphanumeric()
+                    } else {
+                        norm[cur..].chars().next().is_some_and(is_word_char_non_cjk)
+                    };
+                    if end_is_cjk || !next_is_non_cjk_word {
+                        let res = self.outputs[tid as usize].to_lookup_result();
+                        longest = Some((cur, res));
+                    }
+                }
+            }
+        }
+        longest
+    }
+
+    fn scan_text_concepts(&self, text: &str, deduplicate: bool) -> Vec<ConceptMatch> {
         if text.is_empty() || self.base.is_empty() {
             return Vec::new();
         }
@@ -550,9 +644,6 @@ impl ConceptPivotFst {
         let bytes = norm.as_bytes();
         let mut out: Vec<ConceptMatch> = Vec::with_capacity(8);
 
-        // Pass 1: Double-Array prefix scan at valid start boundaries (CJK character boundaries
-        // or alphabetic word starts), enforcing word-end boundaries for alphabetic scripts so
-        // short prefixes never false-match inside longer unrelated words.
         let mut idx = 0usize;
         let mut prev_non_cjk_word = false;
         while idx < bytes.len() {
@@ -569,58 +660,14 @@ impl ConceptPivotFst {
             let valid_start = is_cjk || (is_alnum && !prev_non_cjk_word);
 
             if valid_start {
-                let mut state = 0usize;
-                let mut longest_cjk: Option<(usize, ConceptLookupResult)> = None;
-                let mut cur = idx;
-                let mut matched_exact_word = false;
-                while cur < bytes.len() {
-                    let b = bytes[cur];
-                    let b_off = (self.base[state] as isize) + (b as isize) + 1;
-                    if b_off <= 0 {
-                        break;
-                    }
-                    let next = b_off as usize;
-                    if next >= self.check.len() || self.check[next] != state as i32 {
-                        break;
-                    }
-                    state = next;
-                    cur += 1;
-                    if norm.is_char_boundary(cur) {
-                        let tid = self.term_idx[state];
-                        if (tid as usize) < self.outputs.len() {
-                            let end_is_cjk = if bytes[cur - 1] < 0x80 {
-                                false
-                            } else {
-                                is_cjk_or_kana_char(norm[..cur].chars().next_back().unwrap_or(ch))
-                            };
-                            let next_is_non_cjk_word = if cur >= bytes.len() {
-                                false
-                            } else if bytes[cur] < 0x80 {
-                                bytes[cur].is_ascii_alphanumeric()
-                            } else {
-                                norm[cur..].chars().next().is_some_and(is_word_char_non_cjk)
-                            };
-                            if end_is_cjk || !next_is_non_cjk_word {
-                                let res = self.outputs[tid as usize].to_lookup_result();
-                                if is_cjk && end_is_cjk {
-                                    longest_cjk = Some((cur, res));
-                                } else {
-                                    record_lookup_matches_vec(&mut out, res);
-                                    matched_exact_word = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some((end_pos, res)) = longest_cjk {
-                    record_lookup_matches_vec(&mut out, res);
-                    if end_pos > idx + ch_len {
-                        prev_non_cjk_word = false;
-                        idx = end_pos;
-                        continue;
-                    }
-                } else if !is_cjk && is_alnum && !matched_exact_word {
-                    // Fallback morphological/clitic lookup only for non-CJK words that had no exact FST hit.
+                if let Some((end_pos, res)) = self.longest_fst_prefix_match(&norm, idx, ch) {
+                    emit_lookup_matches(&mut out, res, deduplicate);
+                    let next_idx = end_pos.max(idx + ch_len);
+                    prev_non_cjk_word = false;
+                    idx = next_idx;
+                    continue;
+                } else if !is_cjk && is_alnum {
+                    // Find current non-CJK word boundary `[idx..w_end]`.
                     let mut w_end = idx + ch_len;
                     while w_end < bytes.len() {
                         if bytes[w_end] < 0x80 {
@@ -638,8 +685,39 @@ impl ConceptPivotFst {
                             }
                         }
                     }
-                    let res = self.lookup_token_normalized(&norm[idx..w_end]);
-                    record_lookup_matches_vec(&mut out, res);
+
+                    // If the word carries an attached Arabic proclitic conjunction/preposition
+                    // (e.g. `وقاعدة البيانات` -> `و` + `قاعدة البيانات`), re-run the multi-word
+                    // FST prefix scan immediately after the proclitic so compounds match cleanly.
+                    let word = &norm[idx..w_end];
+                    if !word.is_ascii() {
+                        let mut best_ar_compound: Option<(usize, ConceptLookupResult)> = None;
+                        for ar_pre in ["و", "ف", "ب", "ل", "ك", "ال", "وال", "بال", "فال", "كال", "لل"] {
+                            if let Some(rem_word) = word.strip_prefix(ar_pre) {
+                                if rem_word.chars().count() >= 3 {
+                                    let sub_idx = idx + ar_pre.len();
+                                    let sub_ch = rem_word.chars().next().unwrap_or(ch);
+                                    if let Some((end_pos, res)) =
+                                        self.longest_fst_prefix_match(&norm, sub_idx, sub_ch)
+                                    {
+                                        if best_ar_compound.is_none_or(|(prev_end, _)| end_pos > prev_end) {
+                                            best_ar_compound = Some((end_pos, res));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((end_pos, res)) = best_ar_compound {
+                            emit_lookup_matches(&mut out, res, deduplicate);
+                            prev_non_cjk_word = false;
+                            idx = end_pos.max(w_end);
+                            continue;
+                        }
+                    }
+
+                    // Fallback single-word morphological / suffix lookup.
+                    let res = self.lookup_token_normalized(word);
+                    emit_lookup_matches(&mut out, res, deduplicate);
                     prev_non_cjk_word = false;
                     idx = w_end;
                     continue;
@@ -650,11 +728,13 @@ impl ConceptPivotFst {
             idx += ch_len;
         }
 
-        out.sort_by(|a, b| {
-            b.decay_alpha
-                .total_cmp(&a.decay_alpha)
-                .then_with(|| a.concept_id.0.cmp(&b.concept_id.0))
-        });
+        if deduplicate {
+            out.sort_by(|a, b| {
+                b.decay_alpha
+                    .total_cmp(&a.decay_alpha)
+                    .then_with(|| a.concept_id.0.cmp(&b.concept_id.0))
+            });
+        }
         out
     }
 
@@ -899,7 +979,7 @@ impl ConceptPivotFst {
             }
             return ConceptLookupResult::empty();
         }
-        for ar_pre in ["وال", "بال", "فال", "كال", "لل", "ال", "و", "ب", "ف"] {
+        for ar_pre in ["و", "ف", "ب", "ل", "ك", "ال", "وال", "بال", "فال", "كال", "لل"] {
             if let Some(stripped) = norm.strip_prefix(ar_pre) {
                 if stripped.chars().count() >= 3 {
                     let ar = self.lookup_exact(stripped);
@@ -920,6 +1000,15 @@ impl ConceptPivotFst {
             }
         }
         ConceptLookupResult::empty()
+    }
+}
+
+#[inline]
+fn emit_lookup_matches(out: &mut Vec<ConceptMatch>, res: ConceptLookupResult, deduplicate: bool) {
+    if deduplicate {
+        record_lookup_matches_vec(out, res);
+    } else {
+        out.extend_from_slice(res.as_slice());
     }
 }
 
@@ -948,26 +1037,79 @@ fn is_word_char_non_cjk(c: char) -> bool {
 
 fn normalize_text_for_scan(text: &str) -> Cow<'_, str> {
     if text.is_ascii() {
-        if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        let bytes = text.as_bytes();
+        let mut prev_space = false;
+        let mut needs_ascii_norm = false;
+        for &b in bytes {
+            if b.is_ascii_uppercase()
+                || matches!(b, b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+                || (b == b' ' && prev_space)
+            {
+                needs_ascii_norm = true;
+                break;
+            }
+            prev_space = b == b' ';
+        }
+        if !needs_ascii_norm {
             return Cow::Borrowed(text);
         }
-        return Cow::Owned(text.to_ascii_lowercase());
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut last_space = false;
+        for &b in bytes {
+            if b.is_ascii_whitespace() {
+                if !last_space {
+                    out.push(b' ');
+                    last_space = true;
+                }
+            } else {
+                out.push(b.to_ascii_lowercase());
+                last_space = false;
+            }
+        }
+        return Cow::Owned(String::from_utf8(out).unwrap_or_default());
     }
-    let needs_norm = text.chars().any(|c| {
-        c.is_uppercase()
-            || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' | '　' | '\u{0640}')
-    });
+
+    let mut prev_ws = false;
+    let mut needs_norm = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if c != ' ' || prev_ws {
+                needs_norm = true;
+                break;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+            if c.is_uppercase()
+                || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+                || is_arabic_diacritic_or_tatweel(c)
+            {
+                needs_norm = true;
+                break;
+            }
+        }
+    }
     if !needs_norm {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
+    let mut last_space = false;
     for c in text.chars() {
+        if is_arabic_diacritic_or_tatweel(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        last_space = false;
         match c {
-            '\u{0640}' => {}
             '０'..='９' => out.push((b'0' + (c as u32 - '０' as u32) as u8) as char),
             'Ａ'..='Ｚ' => out.push((b'a' + (c as u32 - 'Ａ' as u32) as u8) as char),
             'ａ'..='ｚ' => out.push((b'a' + (c as u32 - 'ａ' as u32) as u8) as char),
-            '　' => out.push(' '),
             _ => {
                 for lc in c.to_lowercase() {
                     out.push(lc);
@@ -1181,7 +1323,7 @@ impl ConceptCsrIndex {
         span_len: u32,
         fst: &ConceptPivotFst,
     ) -> u32 {
-        let matches = fst.resolve_text_concepts(verbatim_text);
+        let matches = fst.resolve_document_concept_occurrences(verbatim_text);
         self.add_fact_with_concepts(fact_id, verbatim_text, span_start, span_len, &matches)
     }
 
@@ -1360,7 +1502,23 @@ impl ConceptCsrIndex {
         }
         debug_assert!(self.finalized, "ConceptCsrIndex::finalize() must be called before search");
 
-        let q_ids: Vec<ConceptId> = query_concepts.iter().map(|m| m.concept_id).collect();
+        // Deduplicate query concepts (retaining max decay_alpha per ConceptId).
+        let mut dedup_q: Vec<ConceptMatch> = Vec::with_capacity(query_concepts.len());
+        for qm in query_concepts {
+            let clamped = clamp_pivot_decay(qm.decay_alpha);
+            if let Some(existing) = dedup_q.iter_mut().find(|x| x.concept_id == qm.concept_id) {
+                if clamped > existing.decay_alpha {
+                    existing.decay_alpha = clamped;
+                }
+            } else {
+                dedup_q.push(ConceptMatch {
+                    concept_id: qm.concept_id,
+                    decay_alpha: clamped,
+                });
+            }
+        }
+
+        let q_ids: Vec<ConceptId> = dedup_q.iter().map(|m| m.concept_id).collect();
         stats.shard_bloom_checked = true;
         if !shard_bloom64k_may_contain_any(&self.shard_bloom, &q_ids) {
             stats.shard_bloom_passed = false;
@@ -1370,8 +1528,8 @@ impl ConceptCsrIndex {
 
         struct WandCursor<'a> {
             list: &'a ConceptPostingList,
-            q_weight: f32,
-            upper_bound: f32,
+            q_weight: f64,
+            upper_bound: f64,
             block_idx: usize,
             post_idx: usize,
             cur_doc: u32,
@@ -1429,24 +1587,24 @@ impl ConceptCsrIndex {
             }
 
             #[inline]
-            fn current_block_upper_bound(&self) -> f32 {
+            fn current_block_upper_bound(&self) -> f64 {
                 if self.block_idx < self.list.blocks.len() {
-                    self.list.blocks[self.block_idx].max_score * self.q_weight
+                    (self.list.blocks[self.block_idx].max_score as f64) * self.q_weight
                 } else {
                     0.0
                 }
             }
         }
 
-        let mut cursors: Vec<WandCursor<'_>> = Vec::with_capacity(query_concepts.len());
-        for qm in query_concepts {
+        let mut cursors: Vec<WandCursor<'_>> = Vec::with_capacity(dedup_q.len());
+        for qm in &dedup_q {
             if let Some(list) = self.lists.get(&qm.concept_id) {
                 if !list.postings.is_empty() {
-                    let qw = clamp_pivot_decay(qm.decay_alpha);
+                    let qw = qm.decay_alpha as f64;
                     cursors.push(WandCursor {
                         list,
                         q_weight: qw,
-                        upper_bound: list.max_score * qw,
+                        upper_bound: (list.max_score as f64) * qw,
                         block_idx: 0,
                         post_idx: 0,
                         cur_doc: list.postings[0].doc_id,
@@ -1459,23 +1617,23 @@ impl ConceptCsrIndex {
         }
 
         let mut top_hits: Vec<(u32, f64, Vec<ConceptId>)> = Vec::with_capacity(top_k + 1);
-        let mut threshold = 0.0f32;
+        let mut threshold = 0.0f64;
 
         loop {
-            cursors.sort_by_key(|c| c.cur_doc);
+            cursors.sort_by_key(|c| (c.cur_doc, c.list.concept_id));
             if cursors[0].cur_doc == u32::MAX {
                 break;
             }
 
             // Find WAND pivot cursor where cumulative list upper bounds surpass `threshold`.
-            let mut cum_ub = 0.0f32;
+            let mut cum_ub = 0.0f64;
             let mut pivot_idx = None;
             for (i, c) in cursors.iter().enumerate() {
                 if c.cur_doc == u32::MAX {
                     break;
                 }
                 cum_ub += c.upper_bound;
-                if cum_ub > threshold {
+                if top_hits.len() < top_k || cum_ub > threshold {
                     pivot_idx = Some(i);
                     break;
                 }
@@ -1486,8 +1644,8 @@ impl ConceptCsrIndex {
             let pivot_doc = cursors[p_idx].cur_doc;
 
             if cursors[0].cur_doc == pivot_doc {
-                // Check tighter Block-Max sum across all cursors positioned at or before `pivot_doc`.
-                let mut block_ub = 0.0f32;
+                // Check tighter Block-Max sum across all cursors positioned at `pivot_doc`.
+                let mut block_ub = 0.0f64;
                 let mut end_same = p_idx + 1;
                 while end_same < cursors.len() && cursors[end_same].cur_doc == pivot_doc {
                     end_same += 1;
@@ -1496,8 +1654,10 @@ impl ConceptCsrIndex {
                     block_ub += c.current_block_upper_bound();
                 }
 
-                if block_ub <= threshold {
-                    // Block-Max skip: advance cursors out of the non-competitive block!
+                if top_hits.len() >= top_k && block_ub <= threshold {
+                    // Block-Max skip: clamp skip target by `next_cursor_doc` so skipping a
+                    // non-competitive block never jumps over an intermediate doc where another
+                    // concept cursor joins (`src/bpack.rs:3043` invariant).
                     let mut next_doc = u32::MAX;
                     for c in &cursors[..end_same] {
                         if c.block_idx < c.list.blocks.len() {
@@ -1507,7 +1667,10 @@ impl ConceptCsrIndex {
                             }
                         }
                     }
-                    let target = next_doc.max(pivot_doc.saturating_add(1));
+                    let next_cursor_doc = cursors.get(end_same).map_or(u32::MAX, |c| c.cur_doc);
+                    let target = next_doc
+                        .min(next_cursor_doc)
+                        .max(pivot_doc.saturating_add(1));
                     for c in &mut cursors[..end_same] {
                         c.advance_to(target, &mut stats);
                     }
@@ -1531,7 +1694,7 @@ impl ConceptCsrIndex {
                 for c in &mut cursors[..end_same] {
                     if c.cur_doc == pivot_doc {
                         let posting = c.list.postings[c.post_idx];
-                        score += (posting.score as f64) * (c.q_weight as f64);
+                        score += (posting.score as f64) * c.q_weight;
                         matched.push(c.list.concept_id);
                         stats.postings_evaluated += 1;
                         c.step_next();
@@ -1539,7 +1702,7 @@ impl ConceptCsrIndex {
                 }
                 matched.sort_unstable();
 
-                if top_hits.len() < top_k || (score as f32) > threshold {
+                if top_hits.len() < top_k || score > threshold {
                     top_hits.push((pivot_doc, score, matched));
                     top_hits.sort_by(|a, b| {
                         b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
@@ -1548,7 +1711,7 @@ impl ConceptCsrIndex {
                         top_hits.truncate(top_k);
                     }
                     if top_hits.len() == top_k {
-                        threshold = top_hits[top_k - 1].1 as f32;
+                        threshold = top_hits[top_k - 1].1;
                     }
                 }
             } else {
@@ -2112,7 +2275,7 @@ fn builtin_multilingual_synsets() -> &'static [ConceptSynset<'static>] {
                 "copia de seguridad", "respaldo",
                 "백업", "스냅샷",
                 "резервная копия", "бэкап", "снимок",
-                "نسخ احتياطي", "نسخة احتياطية",
+                "نسخ احتياطي", "نسخة احتياطية", "النسخ الاحتياطي", "النسخة الاحتياطية",
             ],
         },
         ConceptSynset {
@@ -2352,7 +2515,7 @@ fn builtin_multilingual_synsets() -> &'static [ConceptSynset<'static>] {
                 "replicación", "sincronización",
                 "복제", "동기화",
                 "репликация", "синхронизация",
-                "نسخ متماثل", "مزامنة",
+                "نسخ متماثل", "النسخ المتماثل", "مزامنة",
             ],
         },
     ]
@@ -2421,5 +2584,140 @@ mod tests {
         let mid = bad.len() / 2;
         bad[mid] ^= 0x55;
         assert_eq!(ConceptPivotFst::from_bytes(&bad), Err(ConceptCsrError::ChecksumMismatch));
+    }
+
+    #[test]
+    fn block_max_wand_never_skips_intermediate_joining_cursor_and_matches_exhaustive_bm25() {
+        let fst = ConceptPivotFst::builtin();
+        let mut csr = ConceptCsrIndex::new();
+
+        // Doc 0: 5-word "server" doc establishing initial threshold (~0.59).
+        csr.add_fact(10_000, "server alpha beta gamma delta", 0, 10, &fst);
+        // Doc 1: 20-word "server" doc starting a low-max-score block.
+        csr.add_fact(
+            10_001,
+            "server w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19",
+            0,
+            10,
+            &fst,
+        );
+        // Doc 2: 5-word doc matching BOTH "server" AND "database" (true top-1 hit!).
+        csr.add_fact(10_002, "server database alpha beta gamma", 0, 10, &fst);
+        // Docs 3..127: 20-word "server" docs filling out block 0.
+        for i in 3..128u64 {
+            csr.add_fact(
+                10_000 + i,
+                "server w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19",
+                0,
+                10,
+                &fst,
+            );
+        }
+        // Doc 128: 1-word "server" doc in block 1.
+        csr.add_fact(10_128, "server", 0, 6, &fst);
+        // Docs 129..255: 20-word "database" docs.
+        for i in 129..256u64 {
+            csr.add_fact(
+                10_000 + i,
+                "database w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19",
+                0,
+                10,
+                &fst,
+            );
+        }
+        csr.finalize();
+
+        let hits = csr.search("server database", &fst, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].fact_id, 10_002,
+            "Block-Max WAND must not skip past intermediate multi-concept join doc 10_002"
+        );
+        assert_eq!(
+            hits[0].matched_concepts,
+            vec![concepts::DATABASE, concepts::SERVER]
+        );
+
+        // Verify exact Top-10 equivalence against exhaustive brute-force scoring over all docs.
+        let q = fst.resolve_text_concepts("server database");
+        let (wand_top10, _) = csr.search_concepts(&q, 10);
+        let mut brute: Vec<(u32, f64)> = (0..csr.num_facts() as u32)
+            .filter_map(|doc_id| {
+                let mut s = 0.0f64;
+                for qm in &q {
+                    if let Some(list) = csr.lists.get(&qm.concept_id) {
+                        if let Ok(idx) = list.postings.binary_search_by_key(&doc_id, |p| p.doc_id) {
+                            s += (list.postings[idx].score as f64) * (qm.decay_alpha as f64);
+                        }
+                    }
+                }
+                (s > 0.0).then_some((doc_id, s))
+            })
+            .collect();
+        brute.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        brute.truncate(10);
+        let wand_pairs: Vec<(u32, f64)> = wand_top10
+            .iter()
+            .map(|h| (h.dense_doc_id, h.score))
+            .collect();
+        assert_eq!(wand_pairs.len(), brute.len());
+        for ((wd, ws), (bd, bs)) in wand_pairs.iter().zip(brute.iter()) {
+            assert_eq!(wd, bd);
+            assert!((ws - bs).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn document_indexing_preserves_repeated_concept_term_frequency() {
+        let fst = ConceptPivotFst::builtin();
+        let mut csr = ConceptCsrIndex::new();
+        csr.add_fact(1, "database cache cache", 0, 20, &fst);
+        csr.add_fact(2, "database database cache", 0, 23, &fst);
+        csr.finalize();
+
+        let hits = csr.search("database", &fst, 2);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].fact_id, 2,
+            "document with 2 occurrences of 'database' must outscore same-length doc with 1 occurrence"
+        );
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn arabic_proclitics_and_unicode_whitespace_resolve_multi_word_compounds() {
+        let fst = ConceptPivotFst::builtin();
+
+        // Attached Arabic conjunction/preposition on multi-word compounds:
+        for ar_query in [
+            "وقاعدة البيانات",
+            "بقاعدة البيانات",
+            "فقاعدة البيانات",
+            "لقاعدة البيانات",
+            "قاعدة\u{00A0}البيانات",
+        ] {
+            let resolved = fst.resolve_text_concepts(ar_query);
+            assert!(
+                resolved.iter().any(|m| m.concept_id == concepts::DATABASE),
+                "expected DATABASE from {ar_query:?}, got {resolved:?}"
+            );
+        }
+
+        let ar_deadline = fst.resolve_text_concepts("والموعد النهائي");
+        assert!(ar_deadline.iter().any(|m| m.concept_id == concepts::DEADLINE));
+
+        // Unicode NBSP (U+00A0), newlines, tabs, and multiple spaces inside multi-word compounds:
+        for fr_es in [
+            "base de\u{00A0}données",
+            "base\n  de\tdonnées",
+            "base\u{202F}de\u{00A0}datos",
+            "secret\r\n  key",
+        ] {
+            let resolved = fst.resolve_text_concepts(fr_es);
+            assert!(
+                !resolved.is_empty(),
+                "expected multi-word concept match across Unicode whitespace for {fr_es:?}"
+            );
+        }
     }
 }
