@@ -62,8 +62,11 @@ pub const DEFAULT_CL100K_BVOCAB_FILENAME: &str = "cl100k_base.bvocab";
 /// 1. `$BABELEA_BVOCAB_PATH` (if set: direct file path, or `<dir>/<filename>` if a directory)
 /// 2. `$XDG_DATA_HOME/babelea/<filename>`
 /// 3. `$HOME/.local/share/babelea/<filename>` and `$HOME/.babelea/<filename>`
-/// 4. `./.babelea/<filename>` and `./<filename>`
-/// 5. `<exe_dir>/<filename>` and `<exe_dir>/bvocab/<filename>`
+/// 4. `<exe_dir>/<filename>` and `<exe_dir>/bvocab/<filename>`
+///
+/// Current working directory paths are intentionally excluded from implicit
+/// discovery so an untrusted project directory cannot override the active
+/// tokenizer (set `$BABELEA_BVOCAB_PATH` explicitly to opt in).
 pub fn standard_bvocab_search_paths(filename: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut push_unique = |p: PathBuf| {
@@ -105,9 +108,6 @@ pub fn standard_bvocab_search_paths(filename: &str) -> Vec<PathBuf> {
             push_unique(home_path.join(".babelea").join(filename));
         }
     }
-
-    push_unique(PathBuf::from(".babelea").join(filename));
-    push_unique(PathBuf::from(filename));
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -195,29 +195,58 @@ impl BvocabTokenizer {
         Self::from_file(&resolved).map(Some)
     }
 
+    /// Returns `true` if this `.bvocab` tokenizer matches the `o200k_base` model profile
+    /// (delimiter `199_999`, `PreTokenizerMode::O200k`, and not tagged as `cl100k`).
+    pub fn matches_o200k(&self) -> bool {
+        self.delimiter() == O200K_DELIMITER
+            && self.codec.pre_tokenizer_mode() == bvocab::PreTokenizerMode::O200k
+            && !self.id().to_ascii_lowercase().starts_with("cl100k")
+    }
+
+    /// Returns `true` if this `.bvocab` tokenizer matches the `cl100k_base` model profile
+    /// (delimiter `100_257`, `PreTokenizerMode::Cl100k`, and not tagged as `o200k`).
+    pub fn matches_cl100k(&self) -> bool {
+        self.delimiter() == CL100K_DELIMITER
+            && self.codec.pre_tokenizer_mode() == bvocab::PreTokenizerMode::Cl100k
+            && !self.id().to_ascii_lowercase().starts_with("o200k")
+    }
+
     /// Discover and load the first valid `.bvocab` file matching `filename`
     /// across [`standard_bvocab_search_paths`].
     pub fn discover(filename: &str) -> Option<Self> {
+        Self::discover_matching(filename, |_| true)
+    }
+
+    /// Discover and load the first valid `.bvocab` file matching `filename` and `predicate`
+    /// across [`standard_bvocab_search_paths`].
+    pub fn discover_matching<F>(filename: &str, predicate: F) -> Option<Self>
+    where
+        F: Fn(&Self) -> bool,
+    {
         for candidate in standard_bvocab_search_paths(filename) {
             if candidate.is_file() {
                 if let Ok(tok) = Self::from_file(&candidate) {
-                    return Some(tok);
+                    if predicate(&tok) {
+                        return Some(tok);
+                    }
                 }
             }
         }
         None
     }
 
-    /// Discover and load an `o200k_base` `.bvocab` file from `$BABELEA_BVOCAB_PATH`
-    /// or standard search paths.
+    /// Discover and load an `o200k_base`-compatible `.bvocab` file from
+    /// `$BABELEA_BVOCAB_PATH` or standard search paths, skipping vocabularies
+    /// built for other models (such as `cl100k_base`).
     pub fn discover_o200k() -> Option<Self> {
-        Self::discover(DEFAULT_O200K_BVOCAB_FILENAME)
+        Self::discover_matching(DEFAULT_O200K_BVOCAB_FILENAME, Self::matches_o200k)
     }
 
-    /// Discover and load a `cl100k_base` `.bvocab` file from `$BABELEA_BVOCAB_PATH`
-    /// or standard search paths.
+    /// Discover and load a `cl100k_base`-compatible `.bvocab` file from
+    /// `$BABELEA_BVOCAB_PATH` or standard search paths, skipping vocabularies
+    /// built for other models (such as `o200k_base`).
     pub fn discover_cl100k() -> Option<Self> {
-        Self::discover(DEFAULT_CL100K_BVOCAB_FILENAME)
+        Self::discover_matching(DEFAULT_CL100K_BVOCAB_FILENAME, Self::matches_cl100k)
     }
 
     /// Process-wide cached `o200k_base` `.bvocab` tokenizer discovered on first call.
@@ -366,11 +395,18 @@ mod zero_dep_bijective {
     const NUM2_BASE: u32 = NUM3_BASE + 1_000; // 1256..1356 (100)
     const ALPHA3_BASE: u32 = NUM2_BASE + 100; // 1356..21039 (27^3 = 19,683)
     const ASCII2_BASE: u32 = ALPHA3_BASE + 19_683; // 21039..30255 (96^2 = 9,216)
-    const CJK_BASE: u32 = ASCII2_BASE + 9_216; // 30255..58927 (U+3000..=U+9FFF)
-    const CJK_START: u32 = 0x3000;
-    const CJK_END: u32 = 0x9FFF;
-    const CJK_COUNT: u32 = CJK_END - CJK_START + 1;
-    const CJK_LIMIT: u32 = CJK_BASE + CJK_COUNT;
+    // Bijective single-token mapping for all non-ASCII BMP characters
+    // (Cyrillic, Hangul, CJK, Greek, Arabic, Hebrew, Latin Extended, etc.),
+    // excluding UTF-16 surrogate range U+D800..=U+DFFF.
+    const BMP_LOW_BASE: u32 = ASCII2_BASE + 9_216; // 30255..85423 (U+0080..=U+D7FF)
+    const BMP_LOW_START: u32 = 0x0080;
+    const BMP_LOW_END: u32 = 0xD7FF;
+    const BMP_LOW_COUNT: u32 = BMP_LOW_END - BMP_LOW_START + 1;
+    const BMP_HIGH_BASE: u32 = BMP_LOW_BASE + BMP_LOW_COUNT; // 85423..93615 (U+E000..=U+FFFF)
+    const BMP_HIGH_START: u32 = 0xE000;
+    const BMP_HIGH_END: u32 = 0xFFFF;
+    const BMP_HIGH_COUNT: u32 = BMP_HIGH_END - BMP_HIGH_START + 1;
+    const BMP_HIGH_LIMIT: u32 = BMP_HIGH_BASE + BMP_HIGH_COUNT;
 
     #[inline]
     fn alpha27(b: u8) -> Option<u32> {
@@ -462,8 +498,10 @@ mod zero_dep_bijective {
                             encode_ascii_chunk(&piece.as_bytes()[s..offset], &mut out);
                         }
                         let cp = ch as u32;
-                        if (CJK_START..=CJK_END).contains(&cp) {
-                            out.push(CJK_BASE + (cp - CJK_START));
+                        if (BMP_LOW_START..=BMP_LOW_END).contains(&cp) {
+                            out.push(BMP_LOW_BASE + (cp - BMP_LOW_START));
+                        } else if (BMP_HIGH_START..=BMP_HIGH_END).contains(&cp) {
+                            out.push(BMP_HIGH_BASE + (cp - BMP_HIGH_START));
                         } else {
                             let mut buf = [0u8; 4];
                             for &b in ch.encode_utf8(&mut buf).as_bytes() {
@@ -502,12 +540,18 @@ mod zero_dep_bijective {
                 raw.push(unalpha27(v / 729));
                 raw.push(unalpha27((v / 27) % 27));
                 raw.push(unalpha27(v % 27));
-            } else if t < CJK_BASE {
+            } else if t < BMP_LOW_BASE {
                 let v = t - ASCII2_BASE;
                 raw.push(0x20 + (v / 96) as u8);
                 raw.push(0x20 + (v % 96) as u8);
-            } else if t < CJK_LIMIT {
-                let cp = CJK_START + (t - CJK_BASE);
+            } else if t < BMP_HIGH_BASE {
+                let cp = BMP_LOW_START + (t - BMP_LOW_BASE);
+                if let Some(ch) = char::from_u32(cp) {
+                    let mut buf = [0u8; 4];
+                    raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            } else if t < BMP_HIGH_LIMIT {
+                let cp = BMP_HIGH_START + (t - BMP_HIGH_BASE);
                 if let Some(ch) = char::from_u32(cp) {
                     let mut buf = [0u8; 4];
                     raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
@@ -1164,6 +1208,85 @@ mod tests {
         assert!(paths
             .iter()
             .any(|p| p.ends_with(DEFAULT_O200K_BVOCAB_FILENAME)));
+        // CWD relative paths must not appear in implicit search paths.
+        assert!(!paths.contains(&PathBuf::from(DEFAULT_O200K_BVOCAB_FILENAME)));
+        assert!(!paths.contains(&PathBuf::from(".babelea").join(DEFAULT_O200K_BVOCAB_FILENAME)));
+    }
+
+    #[test]
+    fn discover_o200k_and_cl100k_reject_cross_model_bvocab() {
+        let dir = std::env::temp_dir().join(format!(
+            "babelea_tok_cross_model_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let base_entries: Vec<(Vec<u8>, u32)> =
+            (0u32..=255u32).map(|b| (vec![b as u8], b)).collect();
+        let o200k_codec = bvocab::BvocabCodec::from_rank_entries(&base_entries, O200K_DELIMITER)
+            .with_id("o200k_base:test")
+            .with_delimiter_text("<|endoftext|>")
+            .with_pre_tokenizer(bvocab::PreTokenizerMode::O200k);
+        let cl100k_codec = bvocab::BvocabCodec::from_rank_entries(&base_entries, CL100K_DELIMITER)
+            .with_id("cl100k_base:test")
+            .with_delimiter_text("<|endoftext|>")
+            .with_pre_tokenizer(bvocab::PreTokenizerMode::Cl100k);
+
+        let o200k_tok = BvocabTokenizer::from_codec(o200k_codec.clone());
+        let cl100k_tok = BvocabTokenizer::from_codec(cl100k_codec.clone());
+        assert!(o200k_tok.matches_o200k());
+        assert!(!o200k_tok.matches_cl100k());
+        assert!(cl100k_tok.matches_cl100k());
+        assert!(!cl100k_tok.matches_o200k());
+
+        let cl_path = dir.join("cl100k_base.bvocab");
+        let o2_path = dir.join("o200k_base.bvocab");
+        std::fs::write(&cl_path, cl100k_codec.to_bvocab_bytes()).unwrap();
+        std::fs::write(&o2_path, o200k_codec.to_bvocab_bytes()).unwrap();
+
+        let prev = std::env::var_os(BVOCAB_ENV_VAR);
+        std::env::set_var(BVOCAB_ENV_VAR, &cl_path);
+        assert!(
+            BvocabTokenizer::discover_o200k()
+                .map(|t| t.matches_o200k())
+                .unwrap_or(true),
+            "discover_o200k must never return a cl100k vocabulary"
+        );
+        let got_cl = BvocabTokenizer::discover_cl100k().expect("discover cl100k from env");
+        assert!(got_cl.matches_cl100k());
+
+        std::env::set_var(BVOCAB_ENV_VAR, &o2_path);
+        assert!(
+            BvocabTokenizer::discover_cl100k()
+                .map(|t| t.matches_cl100k())
+                .unwrap_or(true),
+            "discover_cl100k must never return an o200k vocabulary"
+        );
+        let got_o2 = BvocabTokenizer::discover_o200k().expect("discover o200k from env");
+        assert!(got_o2.matches_o200k());
+
+        if let Some(v) = prev {
+            std::env::set_var(BVOCAB_ENV_VAR, v);
+        } else {
+            std::env::remove_var(BVOCAB_ENV_VAR);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn o200k_roundtrips_hangul_cyrillic_greek_and_emoji() {
+        let tok = O200kTokenizer::new();
+        for sample in [
+            "서울은 대한민국의 수도입니다.",
+            "Москва является столицей России.",
+            "Αθήνα είναι η πρωτεύουσα της Ελλάδας.",
+            "Café résumé naïve 🚀✨",
+        ] {
+            let ids = tok.encode_text(sample);
+            assert!(!ids.contains(&tok.delimiter()));
+            assert_eq!(tok.decode(&ids), sample);
+        }
     }
 }
 
