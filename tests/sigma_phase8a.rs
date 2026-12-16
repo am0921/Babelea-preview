@@ -358,3 +358,293 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
     );
     assert!(counting.total_decodes() <= 1);
 }
+
+// ============================================================================
+// Sub-Issue #34: Zero-Retokenize 3-Way Epistemic Merge Integration Tests
+// ============================================================================
+
+use babelea::federated::epistemic_merge::{
+    three_way_merge_epistemic, three_way_merge_epistemic_with_tokenizer, EpistemicBranchInput,
+    DISPUTED_BY_TAG,
+};
+
+#[test]
+fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_conflict_fork() {
+    let tok = O200kTokenizer::new();
+
+    // 50 surviving unchanged base facts + 1 retracted by `ours` + 1 retracted by `theirs`
+    // + 1 corroborated across domains (`L0 -> L1`) + 1 divergently updated (`14.82 MPa` -> `12.0 MPa` vs `16.5 MPa`).
+    let mut base_stmts: Vec<(String, Option<String>)> = (0..50)
+        .map(|i| {
+            (
+                format!("Surviving base knowledge clause_{i:03} remains invariant across nodes."),
+                None,
+            )
+        })
+        .collect();
+    let retract_by_ours = "Deprecated endpoint v1_legacy_auth accepts plaintext tokens.";
+    let retract_by_theirs = "Temporary maintenance window override_flag_7 is active.";
+    let corroborated_base = " Cryogenic helium loop stability threshold is 4.2 K.";
+    let conflict_base = "Primary hydraulic accumulator pressure limit is 14.82 MPa.";
+
+    base_stmts.push((retract_by_ours.to_string(), None));
+    base_stmts.push((retract_by_theirs.to_string(), None));
+    base_stmts.push((corroborated_base.trim().to_string(), None));
+    base_stmts.push((
+        conflict_base.to_string(),
+        Some("spec/hydraulic_accumulator".to_string()),
+    ));
+
+    // `ours`: drops `retract_by_ours`, keeps `retract_by_theirs`, keeps `corroborated_base`,
+    // updates `14.82 MPa -> 12.0 MPa`, adds `ours_only_add`, and adds `convergent_add` (domain bit 0b0010).
+    let ours_only_add = "Node-East telemetry exporter flushes every 500 ms.";
+    let convergent_add = "Distributed quorum heartbeat timeout is 1500 ms.";
+    let conflict_ours = "Primary hydraulic accumulator pressure limit is 12.0 MPa.";
+
+    let mut ours_stmts: Vec<(String, Option<String>)> = (0..50)
+        .map(|i| {
+            (
+                format!("Surviving base knowledge clause_{i:03} remains invariant across nodes."),
+                None,
+            )
+        })
+        .collect();
+    ours_stmts.push((retract_by_theirs.to_string(), None));
+    ours_stmts.push((corroborated_base.trim().to_string(), None));
+    ours_stmts.push((
+        conflict_ours.to_string(),
+        Some("spec/hydraulic_accumulator".to_string()),
+    ));
+    ours_stmts.push((ours_only_add.to_string(), None));
+    ours_stmts.push((convergent_add.to_string(), None));
+
+    // `theirs`: keeps `retract_by_ours`, tombstones `retract_by_theirs`, keeps `corroborated_base`
+    // (corroborated by domain bit 0b0100!), updates `14.82 MPa -> 16.5 MPa`, adds `theirs_only_add`,
+    // and independently adds `convergent_add` (domain bit 0b1000).
+    let theirs_only_add = "Node-West standby replica listens on port 9443.";
+    let conflict_theirs = "Primary hydraulic accumulator pressure limit is 16.5 MPa.";
+
+    let mut theirs_stmts: Vec<(String, Option<String>)> = (0..50)
+        .map(|i| {
+            (
+                format!("Surviving base knowledge clause_{i:03} remains invariant across nodes."),
+                None,
+            )
+        })
+        .collect();
+    theirs_stmts.push((retract_by_ours.to_string(), None));
+    theirs_stmts.push((retract_by_theirs.to_string(), None)); // will be tombstoned via `theirs_tomb`!
+    theirs_stmts.push((corroborated_base.trim().to_string(), None));
+    theirs_stmts.push((
+        conflict_theirs.to_string(),
+        Some("spec/hydraulic_accumulator".to_string()),
+    ));
+    theirs_stmts.push((theirs_only_add.to_string(), None));
+    theirs_stmts.push((convergent_add.to_string(), None));
+
+    fn to_refs(v: &[(String, Option<String>)]) -> Vec<(&str, Option<&str>)> {
+        v.iter().map(|(s, t)| (s.as_str(), t.as_deref())).collect()
+    }
+
+    let base_pack = compile_snapshot(&tok, "shared_spec", 20600, &to_refs(&base_stmts));
+    let ours_pack = compile_snapshot(&tok, "shared_spec", 20601, &to_refs(&ours_stmts));
+    let theirs_pack = compile_snapshot(&tok, "shared_spec", 20601, &to_refs(&theirs_stmts));
+
+    // Tombstone `retract_by_theirs` in `theirs_tomb`.
+    let retract_theirs_dense = (0..theirs_pack.num_facts())
+        .find(|&d| theirs_pack.fact_tokens(d) == tok.encode_text(retract_by_theirs))
+        .expect("retract_by_theirs in theirs_pack");
+    let mut theirs_tomb = Tombstone::new(theirs_pack.num_facts());
+    theirs_tomb.mark_dead(retract_theirs_dense);
+
+    // Build `origin_domain_bloom` sidecars for `corroborated_base` and `convergent_add`.
+    let fid_for_stmt = |pack: &Bpack, stmt: &str| -> FactId {
+        let target_toks = tok.encode_text(stmt);
+        (0..pack.num_facts())
+            .find_map(|d| {
+                (pack.fact_tokens(d) == target_toks)
+                    .then(|| pack.fact_meta_v2(d).unwrap().fact_id_hash)
+            })
+            .expect("fact id in pack")
+    };
+    let corr_id = fid_for_stmt(&base_pack, corroborated_base.trim());
+    let conv_id = fid_for_stmt(&ours_pack, convergent_add);
+
+    let mut base_sc = EpistemicSidecarMap::new();
+    base_sc.insert(
+        corr_id,
+        FactEpistemicSidecar {
+            trust_tier: TrustTier::L0,
+            origin_domain_bloom: 0b0001, // 1 domain in base -> L0
+            ..Default::default()
+        },
+    );
+
+    let mut ours_sc = EpistemicSidecarMap::new();
+    ours_sc.insert(
+        corr_id,
+        FactEpistemicSidecar {
+            trust_tier: TrustTier::L0,
+            origin_domain_bloom: 0b0001,
+            ..Default::default()
+        },
+    );
+    ours_sc.insert(
+        conv_id,
+        FactEpistemicSidecar {
+            trust_tier: TrustTier::L0,
+            origin_domain_bloom: 0b0010, // Node-East domain
+            ..Default::default()
+        },
+    );
+
+    let mut theirs_sc = EpistemicSidecarMap::new();
+    theirs_sc.insert(
+        corr_id,
+        FactEpistemicSidecar {
+            trust_tier: TrustTier::L0,
+            origin_domain_bloom: 0b0100, // Node-West independent corroboration!
+            ..Default::default()
+        },
+    );
+    theirs_sc.insert(
+        conv_id,
+        FactEpistemicSidecar {
+            trust_tier: TrustTier::L0,
+            origin_domain_bloom: 0b1000, // Node-West independent observation!
+            ..Default::default()
+        },
+    );
+
+    let counting = CountingTokenizer::new(&tok);
+    let merged = three_way_merge_epistemic_with_tokenizer(
+        EpistemicBranchInput::new(&base_pack).with_sidecars(Some(&base_sc)),
+        EpistemicBranchInput::new(&ours_pack).with_sidecars(Some(&ours_sc)),
+        EpistemicBranchInput::new(&theirs_pack)
+            .with_tombstone(Some(&theirs_tomb))
+            .with_sidecars(Some(&theirs_sc)),
+        Some(&counting),
+        &BuildOptions::default(),
+    )
+    .expect("3-way epistemic merge succeeds");
+
+    // 1. CRITICAL CountingTokenizer verification:
+    //    - 0 BPE re-encode calls across ALL facts!
+    //    - 0 BPE decode calls on all 51 surviving base facts!
+    assert_eq!(
+        counting.total_encodes(),
+        0,
+        "3-way merge must perform ZERO BPE re-encode calls!"
+    );
+    assert_eq!(merged.stats.bpe_reencodes_performed, 0);
+    assert_eq!(merged.stats.bpe_decodes_on_surviving_base, 0);
+    assert_eq!(merged.stats.surviving_base_facts, 51); // 50 clauses + corroborated_base
+    assert_eq!(
+        counting.total_decodes(),
+        merged.stats.bpe_decodes_on_changed_deltas
+    );
+    assert_eq!(
+        counting.total_decodes(),
+        5,
+        "only the 5 changed delta facts (1 retired base + 2 ours deltas + 2 theirs deltas) decoded; 51 surviving base facts = 0 decodes!"
+    );
+
+    // 2. Verify clean single-sided retractions & additions + lossless preservation of BOTH conflict fork facts:
+    //    51 surviving base + 1 ours_only + 1 theirs_only + 1 convergent_add + 2 conflict fork facts = 56 live facts!
+    assert_eq!(merged.merged_bpack.num_facts(), 56);
+    merged
+        .merged_bpack
+        .verify_integrity()
+        .expect("merged .bpack v2 checksums valid");
+
+    let has_stmt = |stmt: &str| -> bool {
+        let t = tok.encode_text(stmt);
+        (0..merged.merged_bpack.num_facts()).any(|d| merged.merged_bpack.fact_tokens(d) == t)
+    };
+    assert!(!has_stmt(retract_by_ours), "ours-only retraction must be applied");
+    assert!(
+        !has_stmt(retract_by_theirs),
+        "theirs-only tombstone retraction must be applied"
+    );
+    assert!(
+        !has_stmt(conflict_base),
+        "superseded base fact (14.82 MPa) must be retired"
+    );
+    assert!(has_stmt(ours_only_add), "ours-only addition preserved");
+    assert!(has_stmt(theirs_only_add), "theirs-only addition preserved");
+    assert!(has_stmt(convergent_add), "convergent addition preserved");
+    assert!(
+        has_stmt(conflict_ours) && has_stmt(conflict_theirs),
+        "BOTH divergent single-valued branch facts (12.0 MPa and 16.5 MPa) must be losslessly preserved!"
+    );
+
+    // 3. Verify `origin_domain_bloom` union (`popcnt >= 2`) auto-promoted `L0 -> L1` for both `corr_id` and `conv_id`.
+    assert_eq!(merged.trust_promotions.len(), 2);
+    let corr_merged_sc = merged.merged_sidecars.get(&corr_id).unwrap();
+    assert_eq!(corr_merged_sc.origin_domain_bloom, 0b0101);
+    assert_eq!(corr_merged_sc.origin_domain_bloom.count_ones(), 2);
+    assert_eq!(corr_merged_sc.trust_tier, TrustTier::L1);
+
+    let conv_merged_sc = merged.merged_sidecars.get(&conv_id).unwrap();
+    assert_eq!(conv_merged_sc.origin_domain_bloom, 0b1010);
+    assert_eq!(conv_merged_sc.origin_domain_bloom.count_ones(), 2);
+    assert_eq!(conv_merged_sc.trust_tier, TrustTier::L1);
+
+    // 4. Verify explicit `MergeConflictFork { base_fact, ours_fact, theirs_fact }`.
+    assert_eq!(merged.conflict_forks.len(), 1);
+    let fork = &merged.conflict_forks[0];
+    assert_eq!(fork.disputed_tag, DISPUTED_BY_TAG);
+    assert_eq!(
+        fork.base_fact
+            .as_ref()
+            .and_then(|f| f.numeric_value.as_deref()),
+        Some("14.82 MPa")
+    );
+    assert_eq!(fork.ours_fact.numeric_value.as_deref(), Some("12.0 MPa"));
+    assert_eq!(fork.theirs_fact.numeric_value.as_deref(), Some("16.5 MPa"));
+
+    // 5. Verifymerged `.bpack` searchability via Block-Max WAND without re-indexing!
+    let q_toks = tok.encode_text("hydraulic accumulator pressure limit MPa");
+    let (hits, _) = merged
+        .merged_bpack
+        .search_block_max_wand(&q_toks, None, None, 4);
+    assert!(hits.len() >= 2);
+}
+
+#[test]
+fn issue_34_pure_binary_three_way_merge_without_tokenizer_runs_with_zero_bpe_calls() {
+    let tok = O200kTokenizer::new();
+    let base = compile_snapshot(
+        &tok,
+        "p",
+        20600,
+        &[("Boiler feedwater valve threshold is 14.82 MPa.", None)],
+    );
+    let ours = compile_snapshot(
+        &tok,
+        "p",
+        20601,
+        &[("Boiler feedwater valve threshold is 12.0 MPa.", None)],
+    );
+    let theirs = compile_snapshot(
+        &tok,
+        "p",
+        20601,
+        &[("Boiler feedwater valve threshold is 16.5 MPa.", None)],
+    );
+
+    let res = three_way_merge_epistemic(
+        EpistemicBranchInput::new(&base),
+        EpistemicBranchInput::new(&ours),
+        EpistemicBranchInput::new(&theirs),
+        &BuildOptions::default(),
+    )
+    .expect("pure binary 3-way merge succeeds");
+
+    assert_eq!(res.merged_bpack.num_facts(), 2);
+    assert_eq!(res.conflict_forks.len(), 1);
+    assert!(res.conflict_forks[0].base_fact.is_some());
+    assert_eq!(res.stats.bpe_reencodes_performed, 0);
+    assert_eq!(res.stats.bpe_decodes_on_surviving_base, 0);
+    assert_eq!(res.stats.bpe_decodes_on_changed_deltas, 0);
+}
