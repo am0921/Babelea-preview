@@ -163,7 +163,7 @@ assert!(pack.total_tokens <= 500);
 
 ## 状態
 
-Babelea v0.2.0ベース ＋ Preview（phase 5〜9 / Sigma）＋ 自動研究モード（Research Mode v2、`src/research/`）。
+Babelea v0.2.0ベース ＋ Preview（phase 5〜9 / Sigma）＋ 自動研究モード（Research Mode v2、`crates/babelea-research/src/research/`）。
 
 ## ドキュメント
 

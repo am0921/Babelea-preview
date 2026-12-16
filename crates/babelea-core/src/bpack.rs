@@ -35,7 +35,7 @@ use crate::tokenizer::Tokenizer;
 use std::collections::{BinaryHeap, HashMap};
 #[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 
 pub const BPACK_MAGIC_V1: [u8; 8] = *b"BPACK\x00\x01\x00";
@@ -515,7 +515,7 @@ impl Tombstone {
         Self::for_count(path, pack.num_facts())
     }
 
-    pub(crate) fn for_count(path: &Path, num_facts: u32) -> io::Result<Option<Self>> {
+    pub fn for_count(path: &Path, num_facts: u32) -> io::Result<Option<Self>> {
         let side = path.with_extension("btomb");
         let meta = match side.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -568,7 +568,9 @@ impl Tombstone {
 }
 
 /// Backing buffer for `Bpack`: read-only POSIX `mmap` on Unix, or owned bytes.
-pub(crate) enum Backing {
+pub struct Backing(BackingKind);
+
+enum BackingKind {
     #[cfg(all(unix, target_pointer_width = "64"))]
     Mmap {
         ptr: *mut u8,
@@ -584,10 +586,13 @@ unsafe impl Send for Backing {}
 unsafe impl Sync for Backing {}
 
 impl Backing {
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
+    pub fn owned(bytes: Vec<u8>) -> Self {
+        Self(BackingKind::Owned(bytes))
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
             #[cfg(all(unix, target_pointer_width = "64"))]
-            Backing::Mmap { ptr, len } => {
+            BackingKind::Mmap { ptr, len } => {
                 if *len == 0 {
                     &[]
                 } else {
@@ -596,7 +601,7 @@ impl Backing {
                     unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) }
                 }
             }
-            Backing::Owned(v) => v.as_slice(),
+            BackingKind::Owned(v) => v.as_slice(),
         }
     }
 }
@@ -604,7 +609,7 @@ impl Backing {
 impl Drop for Backing {
     fn drop(&mut self) {
         #[cfg(all(unix, target_pointer_width = "64"))]
-        if let Backing::Mmap { ptr, len } = self {
+        if let BackingKind::Mmap { ptr, len } = &mut self.0 {
             if *len > 0 {
                 extern "C" {
                     fn munmap(addr: *mut core::ffi::c_void, length: usize) -> core::ffi::c_int;
@@ -618,58 +623,7 @@ impl Drop for Backing {
     }
 }
 
-/// Atomically write `bytes` to `path` via a unique same-directory temp file,
-/// `sync_all()`, and `rename`, preserving existing `mmap`ped inodes (avoiding
-/// `SIGBUS` / torn reads in concurrent readers).
-pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let (tmp_path, mut f) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".tmp.{}.{}", std::process::id(), seq));
-        let tmp = std::path::PathBuf::from(name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(f) => break (tmp, f),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let write_res = (|| -> io::Result<()> {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        // Move the handle into this closure so even an early error closes it
-        // before cleanup or publication on filesystems with sharing locks.
-        drop(f);
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    File::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
-    Ok(())
-}
+pub use crate::fs_lock::write_atomic_bytes;
 
 /// Truncate a UTF-8 string to at most `max_bytes` bytes without splitting a scalar value.
 #[inline]
@@ -707,7 +661,7 @@ fn validate_mmap_len(raw_len: u64) -> io::Result<usize> {
 }
 
 #[cfg(all(unix, target_pointer_width = "64"))]
-pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
+pub fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     use core::ffi::{c_int, c_void};
     use std::os::unix::io::AsRawFd;
     const PROT_READ: c_int = 1;
@@ -764,13 +718,13 @@ pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
         }
     }
 
-    Ok(Backing::Mmap { ptr, len })
+    Ok(Backing(BackingKind::Mmap { ptr, len }))
 }
 
 #[cfg(not(all(unix, target_pointer_width = "64")))]
-pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
+pub fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     validate_mmap_len(std::fs::metadata(path)?.len())?;
-    Ok(Backing::Owned(std::fs::read(path)?))
+    Ok(Backing::owned(std::fs::read(path)?))
 }
 
 /// Options controlling `.bpack` compilation.
@@ -2097,7 +2051,7 @@ impl Bpack {
 
     /// Construct a `Bpack` directly from owned bytes, verifying full header and payload integrity.
     pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
-        Self::from_backing(Backing::Owned(bytes), true)
+        Self::from_backing(Backing::owned(bytes), true)
     }
 
     fn from_backing(backing: Backing, verify_full_payload: bool) -> io::Result<Self> {
@@ -2480,7 +2434,7 @@ impl Bpack {
         self.backing.as_slice()
     }
 
-    pub(crate) fn section_slice(&self, tag: u32) -> &[u8] {
+    pub fn section_slice(&self, tag: u32) -> &[u8] {
         match self.sections.get(&tag) {
             Some(&(off, len)) => &self.backing.as_slice()[off..off + len],
             None => &[],
@@ -2894,7 +2848,7 @@ impl Bpack {
     }
 
     /// One forward arc per active relation, excluding the reverse lookup entries.
-    pub(crate) fn live_relations<'a>(
+    pub fn live_relations<'a>(
         &'a self,
         tombstone: &'a Tombstone,
     ) -> impl Iterator<Item = (u32, u64, RelationKind, u64)> + 'a {
@@ -2997,12 +2951,12 @@ impl Bpack {
     }
 
     #[inline]
-    pub(crate) fn raw_token_arena_slice(&self) -> &[u8] {
+    pub fn raw_token_arena_slice(&self) -> &[u8] {
         self.section_slice(TAG_TOKEN_ARENA)
     }
 
     #[inline]
-    pub(crate) fn raw_title_bytes(&self, meta: &FactMetaV2) -> &[u8] {
+    pub fn raw_title_bytes(&self, meta: &FactMetaV2) -> &[u8] {
         if meta.title_len == 0 {
             return &[];
         }
@@ -3019,7 +2973,7 @@ impl Bpack {
     }
 
     #[inline]
-    pub(crate) fn raw_alias_payload_slice(&self, dense_id: u32) -> &[u8] {
+    pub fn raw_alias_payload_slice(&self, dense_id: u32) -> &[u8] {
         if dense_id >= self.header.num_facts {
             return &[];
         }
@@ -4295,7 +4249,7 @@ type V1DecodeFn<'a> = &'a dyn Fn(&[TokenId]) -> String;
 
 // In a resolved three-way merge each mask excludes unselected rows.
 // Unlike LSM tombstones, excluded rows must not shadow a selected peer.
-pub(crate) fn merge_selected<T: Tokenizer>(
+pub fn merge_selected<T: Tokenizer>(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     tokenizer: Option<&T>,
     opts: &BuildOptions,
@@ -5547,7 +5501,7 @@ impl BsrcStore {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
-        Self::from_backing(Backing::Owned(bytes))
+        Self::from_backing(Backing::owned(bytes))
     }
 
     fn from_backing(backing: Backing) -> io::Result<Self> {
@@ -5829,12 +5783,6 @@ mod u3_tests {
         bad_bsrc.extend_from_slice(&u64::MAX.to_le_bytes());
         bad_bsrc.extend_from_slice(&0u64.to_le_bytes());
         assert!(BsrcStore::from_bytes(bad_bsrc).is_err());
-
-        // Malformed .bmem with u64::MAX stem_dir_offset
-        let mut bad_bmem = vec![0u8; 48];
-        bad_bmem[..8].copy_from_slice(b"BMEM\x00\x02\x00\x00");
-        bad_bmem[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(crate::memory::MappedMemoryPack::from_bytes(bad_bmem).is_err());
     }
 
     #[test]

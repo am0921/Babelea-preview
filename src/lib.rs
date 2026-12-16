@@ -8,32 +8,13 @@
 //! reader is a replaceable component behind the [`reader::Reader`]
 //! trait.
 
-pub mod atomize;
-pub mod bpack;
-pub mod code;
-pub mod crypto;
-pub mod derive;
-pub mod entities;
-pub mod fact;
-pub mod federated;
-pub mod index;
-pub mod ingest;
-pub mod memory;
-pub mod neveremem;
-pub mod normalize;
-pub mod overlay;
-pub mod pack;
-pub mod reader;
-pub mod reasoning;
-pub mod repack;
-pub mod research;
-pub mod resolve;
-pub mod retrieve;
-pub mod serialize;
+pub use babelea_core::{
+    atomize, bpack, crypto, derive, entities, fact, index, normalize, pack, pbt, reader, reasoning,
+    repack, resolve, retrieve, serialize, store, text_norm, tokenizer,
+};
+pub use babelea_engine::{code, federated, ingest, memory, neveremem, overlay};
+pub use babelea_research::research;
 pub mod serve;
-pub mod store;
-pub mod text_norm;
-pub mod tokenizer;
 pub mod tune;
 
 use fact::TokenId;

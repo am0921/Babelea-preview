@@ -1,5 +1,4 @@
-#[path = "common/pbt.rs"]
-mod pbt;
+use babelea::pbt;
 use babelea::{
     atomize::SentenceAtomizer,
     bpack::{

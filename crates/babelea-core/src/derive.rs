@@ -657,13 +657,13 @@ fn compose_predicates(a: RelationKind, b: RelationKind) -> Option<RelationKind> 
 /// A mapped arc uses exact surfaces when the binding is reversible. Otherwise
 /// the compact CSR keys are the only available entity identity.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum RelationEntity {
+pub enum RelationEntity {
     Surface(String),
     Hash(u64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct SupportArc {
+pub struct SupportArc {
     pub src: RelationEntity,
     pub kind: RelationKind,
     pub dst: RelationEntity,
@@ -684,7 +684,7 @@ impl From<&RelationEdge> for SupportArc {
 // Different live paths can establish the same statement over different
 // intervals. Keep those paths distinct until composition is complete.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) struct SupportEdge {
+pub struct SupportEdge {
     pub arc: SupportArc,
     pub valid_from: Option<Day>,
     pub valid_to: Option<Day>,
@@ -693,7 +693,7 @@ pub(crate) struct SupportEdge {
 
 /// Each round reads only the preceding round, so a chain cannot traverse
 /// more than the materializer's depth cap. Never seed from a derived cycle.
-pub(crate) fn close_support(
+pub fn close_support(
     base_edges: HashSet<SupportEdge>,
     direct: &HashSet<String>,
 ) -> (HashSet<SupportArc>, HashSet<String>) {
@@ -1109,7 +1109,7 @@ pub fn retract_derived(store: &mut Store, index: &mut Index, dead: &HashSet<Fact
 
 /// A frozen premise may have moved out of L0 during async compaction.
 /// Local facts, including superseded ones, shadow any external copy.
-pub(crate) fn retract_derived_with_external(
+pub fn retract_derived_with_external(
     store: &mut Store,
     index: &mut Index,
     dead: &HashSet<FactId>,

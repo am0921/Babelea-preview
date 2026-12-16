@@ -8,12 +8,74 @@ use crate::bpack::{
 };
 use crate::entities::extract_entities_with_spans;
 use crate::fact::{fnv1a, Entity, FactId, TokenId};
-use crate::overlay::{is_safe_manifest_filename, Bmanifest, BmanifestEntry, BmemManifestEntry};
 use crate::resolve::find_dates;
 use crate::tokenizer::NaiveTokenizer;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+
+/// One `.bpack` shard record inside a CRC-verified `.bmanifest` directory file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BmanifestEntry {
+    pub shard_id: u64,
+    pub level: u8,
+    pub bpack_rel: String,
+    pub btomb_rel: String,
+}
+
+/// One `.bmem` v3 `mmap` conversational shard record inside `.bmanifest` (`BMAN v2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BmemManifestEntry {
+    pub mem_shard_id: u64,
+    pub level: u8,
+    pub bmem_rel: String,
+}
+
+/// CRC-verified multi-shard LSM manifest (`<stem>.bmanifest`, `BMAN v2` with `v1` read compatibility).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bmanifest {
+    pub generation: u64,
+    pub next_shard_id: u64,
+    pub entries: Vec<BmanifestEntry>,
+    pub next_mem_shard_id: u64,
+    pub mem_entries: Vec<BmemManifestEntry>,
+}
+
+/// Strictly validates that `name` is a single normal basename with zero directory traversal.
+pub fn is_safe_manifest_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+impl Bmanifest {
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        BmanifestV3::from(self).encode_version(false)
+    }
+
+    pub fn decode(buf: &[u8]) -> io::Result<Self> {
+        BmanifestV3::decode(buf).map(|m| m.to_legacy_bmanifest())
+    }
+
+    pub fn load_from_path(path: &Path) -> io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        Self::decode(&bytes)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        let bytes = self.encode()?;
+        crate::bpack::write_atomic_bytes(path, &bytes)
+    }
+}
 
 /// Legacy `BMAN v1` header magic (`8` bytes).
 pub const BMAN_V1_MAGIC: [u8; 8] = *b"BMAN\x00\x01\x00\x00";

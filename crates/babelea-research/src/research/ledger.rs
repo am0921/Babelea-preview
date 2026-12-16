@@ -3,8 +3,8 @@
 pub use super::governance::*;
 use super::{field, id, ids, num, string};
 use crate::crypto::{hash256, hex_encode_32};
-use crate::overlay::StoreLockGuard;
-use crate::serve::{obj, parse_json, JsonVal};
+use crate::fs_lock::StoreLockGuard;
+use crate::json::{obj, parse_json, JsonVal};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};

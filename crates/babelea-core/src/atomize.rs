@@ -21,7 +21,7 @@ fn is_terminator(c: char) -> bool {
 /// If `open_b` (`source.as_bytes()[open_b] == b'$'`) opens a matched inline `$...$` or `$$...$$`
 /// LaTeX span on the current line (rejecting bare currency amounts such as `"$5. Next $10."`),
 /// returns the byte offset immediately after the closing `$` / `$$`.
-pub(crate) fn find_inline_math_end_on_line(bytes: &[u8], open_b: usize) -> Option<usize> {
+pub fn find_inline_math_end_on_line(bytes: &[u8], open_b: usize) -> Option<usize> {
     if open_b > 0 && bytes[open_b - 1] == b'\\' {
         return None;
     }
@@ -91,7 +91,7 @@ fn is_arxiv_archive_prefix(prefix: &[u8]) -> bool {
     PREFIXES.iter().any(|p| prefix.eq_ignore_ascii_case(p))
 }
 
-pub(crate) fn is_non_terminal_period(bytes: &[u8], dot_b: usize) -> bool {
+pub fn is_non_terminal_period(bytes: &[u8], dot_b: usize) -> bool {
     let prev = if dot_b > 0 {
         Some(bytes[dot_b - 1])
     } else {

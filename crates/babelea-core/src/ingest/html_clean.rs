@@ -1025,7 +1025,7 @@ fn research_tag(raw: &str, cursor: &mut usize) -> Option<(String, bool, usize)> 
 }
 
 // Research-only converter. Reuse the production tag/attribute, entity and MathML readers.
-pub(crate) fn research_html(raw: &str) -> Result<String, String> {
+pub fn research_html(raw: &str) -> Result<String, String> {
     if raw.len() > 16 * 1024 * 1024 {
         return Err("oversize HTML".into());
     }

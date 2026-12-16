@@ -2,7 +2,7 @@
 //! and trusted ledger files constitute the authority boundary.
 use super::{array, closed, field, id, ids, num, string};
 use crate::crypto::{hex_decode_32, hex_encode_32};
-use crate::serve::{obj, parse_json, JsonVal as J};
+use crate::json::{obj, parse_json, JsonVal as J};
 use std::{collections::BTreeSet, str::FromStr};
 
 type Hash = [u8; 32];
@@ -16,11 +16,7 @@ fn hash(v: &J, key: &str) -> Result<Hash, String> {
     }
     hex_decode_32(s).map_err(|_| format!("invalid {key}"))
 }
-fn key(s: &str) -> bool {
-    (1..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-}
+use babelea_core::identity::key;
 fn bounded(s: &str) -> Result<(), String> {
     if s.len() > 4096 {
         return Err("text exceeds 4 KiB".into());
@@ -151,77 +147,7 @@ impl FromStr for Scope {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub enum Role {
-    Proposer,
-    Auditor,
-    Verifier,
-    Reporter,
-}
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct Actor {
-    pub principal: String,
-    pub family: String,
-    pub role: Role,
-}
-impl Actor {
-    pub fn anonymous() -> Self {
-        Self {
-            principal: "anonymous".into(),
-            family: "anonymous".into(),
-            role: Role::Reporter,
-        }
-    }
-    fn validate(&self) -> Result<(), String> {
-        if !key(&self.principal) || !key(&self.family) {
-            return Err("invalid actor".into());
-        }
-        Ok(())
-    }
-    pub(crate) fn json(&self) -> J {
-        obj(vec![
-            ("principal", J::Str(self.principal.clone())),
-            ("family", J::Str(self.family.clone())),
-            ("role", J::Str(format!("{:?}", self.role).to_lowercase())),
-        ])
-    }
-    pub(crate) fn parse(v: &J) -> Result<Self, String> {
-        format!(
-            "{}:{}:{}",
-            string(v, "family")?,
-            string(v, "principal")?,
-            string(v, "role")?
-        )
-        .parse()
-    }
-}
-impl FromStr for Actor {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        let mut parts = s.splitn(3, ':');
-        let family = parts.next().unwrap();
-        let principal = parts.next().ok_or("expected family:principal:role")?;
-        let role = match parts
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "proposer" => Role::Proposer,
-            "auditor" => Role::Auditor,
-            "verifier" => Role::Verifier,
-            "reporter" => Role::Reporter,
-            _ => return Err("invalid actor role".into()),
-        };
-        let a = Self {
-            principal: principal.into(),
-            family: family.into(),
-            role,
-        };
-        a.validate()?;
-        Ok(a)
-    }
-}
+pub use babelea_core::identity::{Actor, Role};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ReportOutcome {

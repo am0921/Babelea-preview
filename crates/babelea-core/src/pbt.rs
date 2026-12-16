@@ -2,6 +2,7 @@
 //! Properties return a stable failure name. Domain adapters must be total.
 pub struct Gen(pub u64);
 impl Gen {
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut x = self.0;

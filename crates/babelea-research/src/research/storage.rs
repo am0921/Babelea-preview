@@ -270,7 +270,7 @@ impl ResearchIndex {
         // The sidecar is the commit record. An interrupted or mixed generation
         // cannot pass both digest checks below.
         let _lock =
-            crate::overlay::StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
+            crate::fs_lock::StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
         BsrcStore::write(&path.with_extension("bsrc"), &source).map_err(|e| e.to_string())?;
         write_atomic_bytes(path, &bytes).map_err(|e| e.to_string())?;
         write_atomic_bytes(&path.with_extension("bres"), &buf).map_err(|e| e.to_string())
@@ -278,7 +278,7 @@ impl ResearchIndex {
 
     pub fn open(path: &Path) -> Result<Self, String> {
         let _lock =
-            crate::overlay::StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
+            crate::fs_lock::StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
         Self::open_locked(path)
     }
     pub(super) fn load_tomb(&mut self, path: &Path) -> Result<(), String> {

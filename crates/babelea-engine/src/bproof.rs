@@ -654,7 +654,7 @@ impl OverlayEngine {
         Ok(())
     }
 
-    pub(crate) fn proof_tree(&self) -> Result<Arc<BsrcMerkleTree>, BproofError> {
+    pub fn proof_tree(&self) -> Result<Arc<BsrcMerkleTree>, BproofError> {
         let mut cache = self
             .proof_cache
             .lock()
@@ -695,7 +695,7 @@ impl BsrcMerkleTree {
         Self::from_source(SourceBytes::Inline(source_bytes.to_vec()))
     }
 
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         self.source.bytes()
     }
 

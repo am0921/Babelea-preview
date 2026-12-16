@@ -47,17 +47,10 @@ pub use context::research_diff;
 pub mod frontier;
 mod governance;
 mod resident;
-use crate::serve::JsonVal as J;
-pub(crate) use resident::Resident;
+use crate::json::JsonVal as J;
+pub use resident::Resident;
 
-fn field<'a>(v: &'a J, key: &str) -> Result<&'a J, String> {
-    v.get(key).ok_or_else(|| format!("missing {key}"))
-}
-fn string<'a>(v: &'a J, key: &str) -> Result<&'a str, String> {
-    field(v, key)?
-        .as_str()
-        .ok_or_else(|| format!("invalid {key}"))
-}
+use babelea_core::json::{field, string};
 fn closed(v: &J, keys: &[&str]) -> Result<(), String> {
     for key in v.as_obj().ok_or("expected object")?.keys() {
         if !keys.contains(&key.as_str()) {
@@ -87,7 +80,7 @@ fn ids(it: impl IntoIterator<Item = u64>) -> J {
     J::Arr(it.into_iter().map(num).collect())
 }
 
-use crate::{bpack::Tombstone, crypto::hex_encode_32, serve::obj};
+use crate::{bpack::Tombstone, crypto::hex_encode_32, json::obj};
 
 /// A single immutable read of the graph, evidence and live overlay.
 pub struct ResearchView<'a> {

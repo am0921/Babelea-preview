@@ -6,6 +6,7 @@
 //! different derived store.
 
 use crate::fact::{fnv1a, TokenBlock, TokenId};
+use std::sync::OnceLock;
 
 pub trait Tokenizer {
     /// Tokenizer identity, e.g. `"qwen3-bpe:2026-01"`.
@@ -40,14 +41,18 @@ pub trait Tokenizer {
 /// Facts are encoded with `encode_ordinary`, so text is never parsed
 /// for special tokens and a fact's encoding depends only on its own
 /// bytes.
+#[derive(Clone, Copy)]
 pub struct O200kTokenizer {
-    bpe: tiktoken_rs::CoreBPE,
+    bpe: &'static tiktoken_rs::CoreBPE,
 }
 
 impl O200kTokenizer {
     /// Load the o200k_base BPE ranks. Returns `None` if loading fails.
     pub fn try_new() -> Option<Self> {
-        tiktoken_rs::o200k_base().ok().map(|bpe| Self { bpe })
+        static BPE: OnceLock<Option<tiktoken_rs::CoreBPE>> = OnceLock::new();
+        BPE.get_or_init(|| tiktoken_rs::o200k_base().ok())
+            .as_ref()
+            .map(|bpe| Self { bpe })
     }
 
     /// Load the o200k_base BPE ranks, panicking on failure.
@@ -88,7 +93,7 @@ impl Tokenizer for O200kTokenizer {
     /// sequence fails UTF-8 validation, fall back to decoding token
     /// by token and skipping the ones that fail on their own.
     fn decode(&self, tokens: &[TokenId]) -> String {
-        decode_bpe_lossy(&self.bpe, tokens.to_vec())
+        decode_bpe_lossy(self.bpe, tokens.to_vec())
     }
 
     /// `<|endoftext|>` (199999). Collision is structurally impossible:
@@ -356,6 +361,17 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o200k_constructors_share_the_same_ranks() {
+        let first = O200kTokenizer::new();
+        let second = std::thread::spawn(O200kTokenizer::try_new)
+            .join()
+            .unwrap()
+            .unwrap();
+        assert!(std::ptr::eq(first.bpe, second.bpe));
+        assert!(std::ptr::eq(first.bpe, O200kTokenizer::default().bpe));
+    }
 
     #[test]
     fn o200k_delimiter_is_endoftext() {

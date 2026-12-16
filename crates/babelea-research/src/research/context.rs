@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     crypto::{hash256, hex_encode_32, Hasher256},
-    serve::obj,
+    json::obj,
 };
 use std::collections::BTreeSet;
 

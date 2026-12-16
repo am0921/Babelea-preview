@@ -163,7 +163,7 @@ These are historical memory retrieval results. Run `babelea bench library.bpack 
 
 ## Status
 
-Babelea v0.2.0 base + Preview (phase 5–9 / Sigma) + Research Mode v2 (`src/research/`).
+Babelea v0.2.0 base + Preview (phase 5–9 / Sigma) + Research Mode v2 (`crates/babelea-research/src/research/`).
 
 ## Docs
 

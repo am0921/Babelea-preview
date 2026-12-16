@@ -5,7 +5,7 @@ use super::{
     ir::{DependencyKind, UNRESOLVED_REF},
     num, ResearchView, J,
 };
-use crate::serve::obj;
+use crate::json::obj;
 use std::collections::VecDeque;
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum State {

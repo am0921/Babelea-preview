@@ -1,7 +1,7 @@
 //! Per-engine cache. Metadata is a change detector for a previously verified
 //! generation, never a substitute for verification on first load.
 use super::{EvidenceLedger, ResearchIndex};
-use crate::overlay::{OverlayEngine, StoreLockGuard};
+use crate::{bpack::Bpack, fs_lock::StoreLockGuard};
 use std::{fs, path::Path, sync::Arc};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,18 +39,14 @@ impl Signature {
     }
 }
 #[derive(Default)]
-pub(crate) struct Resident {
+pub struct Resident {
     pack: Option<([Signature; 3], Arc<ResearchIndex>)>,
     base: std::sync::Weak<crate::bpack::Bpack>,
     tomb: Option<Signature>,
     pub ledger: EvidenceLedger,
 }
 impl Resident {
-    pub fn index(
-        &mut self,
-        path: &Path,
-        engine: &OverlayEngine,
-    ) -> Result<Arc<ResearchIndex>, String> {
+    pub fn index(&mut self, path: &Path, base: &Arc<Bpack>) -> Result<Arc<ResearchIndex>, String> {
         let _lock = StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
         let sig = |ext| {
             Signature::new(
@@ -64,7 +60,7 @@ impl Resident {
             Err(e) => return Err(e.to_string()),
         };
         if let Some((old, index)) = &mut self.pack {
-            if old == &generation && self.base.ptr_eq(&Arc::downgrade(&engine.shards()[0].bpack)) {
+            if old == &generation && self.base.ptr_eq(&Arc::downgrade(base)) {
                 if tomb != self.tomb {
                     Arc::get_mut(index)
                         .ok_or("busy research generation")?
@@ -75,15 +71,17 @@ impl Resident {
             }
         }
         let index = Arc::new(ResearchIndex::open_locked(path)?);
-        if engine.base().num_facts() as usize != index.locations.len()
-            || index.dense.iter().enumerate().any(|(i, &k)| {
-                engine.base().fact_meta_v2(i as u32).map(|m| m.fact_id_hash) != Some(k)
-            })
+        if base.num_facts() as usize != index.locations.len()
+            || index
+                .dense
+                .iter()
+                .enumerate()
+                .any(|(i, &k)| base.fact_meta_v2(i as u32).map(|m| m.fact_id_hash) != Some(k))
         {
             return Err("research generation differs from the loaded base pack".into());
         }
         self.tomb = tomb;
-        self.base = Arc::downgrade(&engine.shards()[0].bpack);
+        self.base = Arc::downgrade(base);
         self.pack = Some((generation, index.clone()));
         Ok(index)
     }

@@ -37,7 +37,7 @@ const WAL_TAG_TOMBSTONE: u8 = 2;
 const WAL_TAG_MEMORY_TURN: u8 = 3;
 
 // Local upserts (including legacy WAL frames) are verified local writes.
-pub(crate) const LOCAL_WRITE_TIER: TrustTier = TrustTier::L2Verified;
+pub const LOCAL_WRITE_TIER: TrustTier = TrustTier::L2Verified;
 
 /// Origin of a hit returned by [`OverlayEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,48 +112,9 @@ impl Default for LsmConfig {
     }
 }
 
-/// One `.bpack` shard record inside a CRC-verified `.bmanifest` directory file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BmanifestEntry {
-    pub shard_id: u64,
-    pub level: u8,
-    pub bpack_rel: String,
-    pub btomb_rel: String,
-}
-
-/// One `.bmem` v3 `mmap` conversational shard record inside `.bmanifest` (`BMAN v2`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BmemManifestEntry {
-    pub mem_shard_id: u64,
-    pub level: u8,
-    pub bmem_rel: String,
-}
-
-/// CRC-verified multi-shard LSM manifest (`<stem>.bmanifest`, `BMAN v2` with `v1` read compatibility).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Bmanifest {
-    pub generation: u64,
-    pub next_shard_id: u64,
-    pub entries: Vec<BmanifestEntry>,
-    pub next_mem_shard_id: u64,
-    pub mem_entries: Vec<BmemManifestEntry>,
-}
-
-/// Strictly validates that `name` is a single normal basename with zero directory traversal.
-pub fn is_safe_manifest_filename(name: &str) -> bool {
-    if name.is_empty()
-        || name.len() > 255
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-    {
-        return false;
-    }
-    let mut comps = Path::new(name).components();
-    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
-}
+pub use crate::ingest::biba_manifest::{
+    is_safe_manifest_filename, Bmanifest, BmanifestEntry, BmemManifestEntry,
+};
 
 /// Derive the `.bmanifest` path corresponding to an anchor `.bpack` path.
 pub fn manifest_path_for(bpack_path: &Path) -> PathBuf {
@@ -173,12 +134,7 @@ pub fn bmem_path_for(bpack_path: &Path) -> PathBuf {
     }
 }
 
-fn anchor_parent_dir(anchor_path: &Path) -> PathBuf {
-    match anchor_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    }
-}
+use babelea_core::fs_lock::anchor_parent_dir;
 
 fn anchor_stem_prefix(anchor_path: &Path) -> io::Result<String> {
     let fname = anchor_path
@@ -212,26 +168,6 @@ fn shard_btomb_rel(anchor_path: &Path, shard_id: u64) -> io::Result<String> {
 fn mem_shard_rel(anchor_path: &Path, mem_shard_id: u64) -> io::Result<String> {
     let stem = anchor_stem_prefix(anchor_path)?;
     Ok(format!("{stem}.m{mem_shard_id:08x}.bmem"))
-}
-
-impl Bmanifest {
-    pub fn encode(&self) -> io::Result<Vec<u8>> {
-        BmanifestV3::from(self).encode_version(false)
-    }
-
-    pub fn decode(buf: &[u8]) -> io::Result<Self> {
-        BmanifestV3::decode(buf).map(|m| m.to_legacy_bmanifest())
-    }
-
-    pub fn load_from_path(path: &Path) -> io::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        Self::decode(&bytes)
-    }
-
-    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
-        let bytes = self.encode()?;
-        crate::bpack::write_atomic_bytes(path, &bytes)
-    }
 }
 
 /// One immutable `mmap`-backed `.bpack` shard + per-shard `.btomb` bitset in [`OverlayEngine`].
@@ -443,240 +379,7 @@ fn wal_ino_and_len(path: &Path) -> (u64, u64) {
         .unwrap_or((0, 0))
 }
 
-pub(crate) struct StoreLockGuard {
-    #[cfg(any(unix, windows))]
-    _file: Option<File>,
-    #[cfg(all(not(unix), not(windows)))]
-    lock_path: Option<PathBuf>,
-}
-
-impl StoreLockGuard {
-    fn lock_path(anchor: &Path) -> io::Result<PathBuf> {
-        let mut name = anchor.as_os_str().to_owned();
-        name.push(".lock");
-        let path = PathBuf::from(name);
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        Ok(path)
-    }
-
-    #[cfg(any(unix, windows))]
-    fn open_lock(anchor: &Path) -> io::Result<File> {
-        let path = Self::lock_path(anchor)?;
-        match path.symlink_metadata() {
-            Ok(meta) if !meta.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid lock file",
-                ));
-            }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = file.metadata()?;
-            let entry = path.symlink_metadata()?;
-            if !meta.is_file()
-                || meta.nlink() != 1
-                || (meta.dev(), meta.ino()) != (entry.dev(), entry.ino())
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ambiguous lock file",
-                ));
-            }
-        }
-        Ok(file)
-    }
-
-    fn acquire_pair(anchor: Option<PathBuf>, out: &Path) -> io::Result<Vec<Self>> {
-        let mut paths = Vec::new();
-        for path in anchor.as_deref().into_iter().chain([out]) {
-            let dir = anchor_parent_dir(path);
-            std::fs::create_dir_all(&dir)?;
-            let name = path.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "invalid compaction target")
-            })?;
-            paths.push(dir.canonicalize()?.join(name));
-        }
-        paths.sort();
-        paths.dedup();
-        paths.iter().map(|p| Self::acquire(Some(p))).collect()
-    }
-
-    pub(crate) fn acquire(anchor: Option<&Path>) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            const LOCK_EX: i32 = 2;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            if let Some(p) = anchor {
-                let f = Self::open_lock(p)?;
-                loop {
-                    let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
-                    if rc == 0 {
-                        break;
-                    }
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-                return Ok(Self { _file: Some(f) });
-            }
-            Ok(Self { _file: None })
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-            #[repr(C)]
-            struct Overlapped {
-                internal: usize,
-                internal_high: usize,
-                offset: u32,
-                offset_high: u32,
-                h_event: *mut std::ffi::c_void,
-            }
-            extern "system" {
-                fn LockFileEx(
-                    h_file: *mut std::ffi::c_void,
-                    dw_flags: u32,
-                    dw_reserved: u32,
-                    n_number_of_bytes_to_lock_low: u32,
-                    n_number_of_bytes_to_lock_high: u32,
-                    lp_overlapped: *mut Overlapped,
-                ) -> i32;
-            }
-            if let Some(p) = anchor {
-                let f = Self::open_lock(p)?;
-                let mut ov = Overlapped {
-                    internal: 0,
-                    internal_high: 0,
-                    offset: 0,
-                    offset_high: 0,
-                    h_event: std::ptr::null_mut(),
-                };
-                let ok = unsafe {
-                    LockFileEx(
-                        f.as_raw_handle(),
-                        LOCKFILE_EXCLUSIVE_LOCK,
-                        0,
-                        u32::MAX,
-                        u32::MAX,
-                        &mut ov,
-                    )
-                };
-                if ok == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                return Ok(Self { _file: Some(f) });
-            }
-            Ok(Self { _file: None })
-        }
-        #[cfg(all(not(unix), not(windows)))]
-        {
-            if let Some(p) = anchor {
-                let lock_path = Self::lock_path(p)?;
-                let deadline = Instant::now() + std::time::Duration::from_secs(30);
-                loop {
-                    match OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(&lock_path)
-                    {
-                        Ok(mut f) => {
-                            let _ = writeln!(f, "{}", std::process::id());
-                            return Ok(Self {
-                                lock_path: Some(lock_path),
-                            });
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                            // Age cannot prove ownership or distinguish a replacement.
-                            if Instant::now() >= deadline {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    format!("timed out waiting for lock {}", lock_path.display()),
-                                ));
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(5));
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            Ok(Self { lock_path: None })
-        }
-    }
-}
-
-impl Drop for StoreLockGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            const LOCK_UN: i32 = 8;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            if let Some(ref f) = self._file {
-                unsafe {
-                    let _ = flock(f.as_raw_fd(), LOCK_UN);
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            #[repr(C)]
-            struct Overlapped {
-                internal: usize,
-                internal_high: usize,
-                offset: u32,
-                offset_high: u32,
-                h_event: *mut std::ffi::c_void,
-            }
-            extern "system" {
-                fn UnlockFileEx(
-                    h_file: *mut std::ffi::c_void,
-                    dw_reserved: u32,
-                    n_number_of_bytes_to_unlock_low: u32,
-                    n_number_of_bytes_to_unlock_high: u32,
-                    lp_overlapped: *mut Overlapped,
-                ) -> i32;
-            }
-            if let Some(ref f) = self._file {
-                let mut ov = Overlapped {
-                    internal: 0,
-                    internal_high: 0,
-                    offset: 0,
-                    offset_high: 0,
-                    h_event: std::ptr::null_mut(),
-                };
-                unsafe {
-                    let _ = UnlockFileEx(f.as_raw_handle(), 0, u32::MAX, u32::MAX, &mut ov);
-                }
-            }
-        }
-        #[cfg(all(not(unix), not(windows)))]
-        {
-            if let Some(ref lp) = self.lock_path {
-                let _ = std::fs::remove_file(lp);
-            }
-        }
-    }
-}
+pub use babelea_core::fs_lock::{write_atomic_bytes, write_bytes_atomic, StoreLockGuard};
 
 const MAX_OVERLAY_SESSIONS: usize = 1024;
 
@@ -691,8 +394,11 @@ struct WalUpsertEntry {
 }
 
 pub struct OverlayEngine {
-    pub(crate) research: std::sync::Mutex<crate::research::Resident>,
-    pub(crate) research_actor: Option<crate::research::ledger::Actor>,
+    // The facade supplies its resident state lazily, once per engine.
+    resident: std::sync::OnceLock<
+        Box<dyn std::any::Any + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe>,
+    >,
+    research_actor: Option<babelea_core::identity::Actor>,
     shards: Vec<OverlayShard>,
     mem_shards: Vec<OverlayMemoryShard>,
     bpack_path: Option<PathBuf>,
@@ -722,8 +428,8 @@ pub struct OverlayEngine {
     next_delta_salt: u64,
     pending_compaction: Option<PendingCompaction>,
     sessions: HashMap<String, OverlaySessionState>,
-    pub(crate) proof_cache: std::sync::Mutex<Option<crate::serve::bproof::CachedSource>>,
-    pub(crate) workspace_cache: Option<crate::serve::sigma_rpc::WorkspaceCache>,
+    pub(crate) proof_cache: std::sync::Mutex<Option<crate::bproof::CachedSource>>,
+    pub(crate) workspace_cache: Option<crate::workspace::WorkspaceCache>,
     peer_mounts: Vec<(String, crate::federated::PackDomain, OverlayEngine)>,
 }
 
@@ -1198,10 +904,6 @@ fn load_shards_for_anchor(
     }
 }
 
-fn write_bytes_atomic(target: &Path, bytes: &[u8], _tag: &str) -> io::Result<()> {
-    crate::bpack::write_atomic_bytes(target, bytes)
-}
-
 impl OverlayEngine {
     /// Open an immutable `.bpack` (and any companion `.bmanifest` LSM shard hierarchy)
     /// via `mmap` and attach an optional `.btomb` sidecar.
@@ -1217,7 +919,7 @@ impl OverlayEngine {
         let mpath = manifest_path_for(bpack_path);
         let default_bmem_sig = file_signature(&bmem_path_for(bpack_path));
         Ok(Self {
-            research: Default::default(),
+            resident: Default::default(),
             research_actor: None,
             shards: loaded.shards,
             mem_shards: loaded.mem_shards,
@@ -1440,7 +1142,7 @@ impl OverlayEngine {
             phonetic_index: std::sync::OnceLock::new(),
         };
         Self {
-            research: Default::default(),
+            resident: Default::default(),
             research_actor: None,
             shards: vec![shard0],
             mem_shards: Vec::new(),
@@ -1487,8 +1189,27 @@ impl OverlayEngine {
     }
 
     /// Bind a host-supplied identity for research governance calls.
-    pub fn bind_research_actor(&mut self, actor: crate::research::ledger::Actor) {
+    pub fn bind_research_actor(&mut self, actor: babelea_core::identity::Actor) {
         self.research_actor = Some(actor);
+    }
+
+    #[doc(hidden)]
+    pub fn research_actor(&self) -> Option<&babelea_core::identity::Actor> {
+        self.research_actor.as_ref()
+    }
+
+    /// A single extension slot for the host's resident cache. A conflicting
+    /// type fails closed instead of overwriting a live generation.
+    #[doc(hidden)]
+    pub fn resident_cache<T>(&self) -> Option<&std::sync::Mutex<T>>
+    where
+        T: Default + Send + 'static,
+    {
+        let cache: &dyn std::any::Any = self
+            .resident
+            .get_or_init(|| Box::new(std::sync::Mutex::new(T::default())))
+            .as_ref();
+        cache.downcast_ref()
     }
 
     pub fn base(&self) -> &Bpack {
@@ -6398,7 +6119,7 @@ mod tests {
         crate::ingest::ingest(
             &mut st,
             &mut ix,
-            &crate::atomize::SentenceAtomizer,
+            &babelea_core::atomize::SentenceAtomizer,
             tok.as_ref(),
             "Base fact alpha.",
             "base",
@@ -6826,7 +6547,7 @@ mod tests {
         crate::ingest::ingest(
             &mut st,
             &mut ix,
-            &crate::atomize::SentenceAtomizer,
+            &babelea_core::atomize::SentenceAtomizer,
             tok.as_ref(),
             "Base fact alpha.",
             "base",
@@ -7806,7 +7527,7 @@ mod tests {
         let base_ids = crate::ingest::ingest(
             &mut st,
             &mut ix,
-            &crate::atomize::SentenceAtomizer,
+            &babelea_core::atomize::SentenceAtomizer,
             &tok,
             "Legacy gateway routes traffic to alpha-node.",
             "net",

@@ -2377,7 +2377,7 @@ impl MappedMemoryPack {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> std::io::Result<Self> {
-        Self::from_backing(crate::bpack::Backing::Owned(bytes))
+        Self::from_backing(crate::bpack::Backing::owned(bytes))
     }
 
     fn from_backing(backing: crate::bpack::Backing) -> std::io::Result<Self> {
@@ -4752,6 +4752,15 @@ fn select_excerpts<'a, K: Copy + Eq + std::hash::Hash, T: Tokenizer>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_overflow_header_returns_invalid_data_without_panic() {
+        // Malformed .bmem with u64::MAX stem_dir_offset
+        let mut bad_bmem = vec![0u8; 48];
+        bad_bmem[..8].copy_from_slice(b"BMEM\x00\x02\x00\x00");
+        bad_bmem[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(crate::memory::MappedMemoryPack::from_bytes(bad_bmem).is_err());
+    }
+
     use super::*;
     use crate::tokenizer::O200kTokenizer;
 

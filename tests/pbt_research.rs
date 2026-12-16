@@ -1,7 +1,6 @@
 //! Differential properties against independent finite-order, history replay,
 //! and transitive-closure oracles. The generators shrink by failure class.
-#[path = "common/pbt.rs"]
-mod pbt;
+use babelea::pbt;
 use babelea::{
     overlay::OverlayEngine,
     research::{

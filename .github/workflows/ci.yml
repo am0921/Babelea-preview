@@ -44,22 +44,51 @@ jobs:
           import os
           import subprocess
           import tomllib
+          from pathlib import Path
 
-          with open("Cargo.toml", "rb") as manifest:
-              cargo = tomllib.load(manifest)
-          if set(cargo.get("dependencies", {})) != {"tiktoken-rs"}:
-              raise SystemExit("Only tiktoken-rs is allowed in [dependencies]")
-          if cargo.get("package", {}).get("build", False) is not False or os.path.lexists("build.rs"):
-              raise SystemExit("Cargo build scripts are not allowed")
-          if os.path.lexists(".cargo"):
-              raise SystemExit("Repository-local Cargo configuration is not allowed")
-          for table in [cargo, *cargo.get("target", {}).values()]:
-              if table.get("build-dependencies") or table.get("build_dependencies"):
-                  raise SystemExit("Build dependencies are not allowed")
-              if "dev-dependencies" in table or "dev_dependencies" in table:
-                  raise SystemExit("Dev dependencies are not allowed")
-              if table is not cargo and table.get("dependencies"):
-                  raise SystemExit("Target-specific dependencies are not allowed")
+          # Check the exact workspace before invoking Cargo. An unchecked path
+          # dependency can otherwise add a member implicitly.
+          members = {"babelea": Path(".")}
+          for name in ("babelea-core", "babelea-engine", "babelea-research"):
+              members[name] = Path("crates", name)
+          external = set()
+          if Path("crates").is_symlink() or os.path.lexists("crates/.cargo"):
+              raise SystemExit("Invalid workspace directory or local Cargo configuration")
+          for name, directory in members.items():
+              manifest = directory / "Cargo.toml"
+              if directory.is_symlink() or manifest.is_symlink():
+                  raise SystemExit(f"{manifest}: symlinked workspace paths are not allowed")
+              with manifest.open("rb") as source:
+                  cargo = tomllib.load(source)
+              if name == "babelea":
+                  workspace = cargo["workspace"]
+                  paths = workspace["members"]
+                  if sorted(paths) != sorted(p.as_posix() for p in members.values()) or set(workspace) - {"members", "resolver"}:
+                      raise SystemExit("Unexpected workspace configuration")
+              elif "workspace" in cargo:
+                  raise SystemExit(f"{manifest}: nested workspace")
+              package = cargo["package"]
+              if package["name"] != name or package["rust-version"] != "1.85" or package["edition"] != "2021":
+                  raise SystemExit(f"{manifest}: unexpected package or Rust compatibility")
+              if package.get("build", False) is not False or os.path.lexists(directory / "build.rs"):
+                  raise SystemExit(f"{manifest}: build scripts are not allowed")
+              if os.path.lexists(directory / ".cargo"):
+                  raise SystemExit(f"{manifest}: local Cargo configuration is not allowed")
+              forbidden = {"dev-dependencies", "dev_dependencies", "build-dependencies",
+                           "build_dependencies", "target", "patch", "replace", "project"}
+              if forbidden.intersection(cargo):
+                  raise SystemExit(f"{manifest}: forbidden Cargo table")
+              for dep, spec in cargo.get("dependencies", {}).items():
+                  if dep == "tiktoken-rs" and name == "babelea-core" and spec == "0.7":
+                      external.add(dep)
+                      continue
+                  allowed = members.keys() - {"babelea"} if name == "babelea" else {"babelea-core"}
+                  if (dep not in allowed or dep == name or not isinstance(spec, dict)
+                          or set(spec) - {"path", "version"}
+                          or spec.get("path") != Path(os.path.relpath(members[dep], directory)).as_posix()):
+                      raise SystemExit(f"{manifest}: unexpected dependency {dep}")
+          if external != {"tiktoken-rs"}:
+              raise SystemExit("Expected tiktoken-rs as the only external dependency")
 
           def git(*args):
               return subprocess.check_output(["git", *args])
@@ -111,8 +140,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
 
   msrv:
     needs: changes
@@ -129,7 +158,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv-1.85
-      - run: cargo check --locked --all-targets
+      - run: cargo check --workspace --locked --all-targets
 
   test:
     needs: changes
@@ -146,9 +175,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --locked --release --all-targets
+      - run: cargo test --workspace --locked --release --all-targets
       - name: Exercise debug assertions and overflow checks
-        if: runner.os == 'Linux'
+        if: matrix.os == 'ubuntu-24.04-arm'
         run: cargo test --locked --test pbt_core --test pbt_research
 
   hermes:
