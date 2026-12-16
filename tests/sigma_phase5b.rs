@@ -459,3 +459,147 @@ fn issue_16_bounded_ppmi_sketch_cap_parenthetical_discovery_merge_and_csr_wire()
         Err(PpmiCsrError::UnexpectedTag(17))
     );
 }
+
+// ============================================================================
+// Sub-Issue #17: Script-Aware Unicode N-grams & Fertility-Normalized Packing
+// ============================================================================
+
+#[test]
+fn issue_17_unicode_script_ngrams_fix_3byte_utf8_bias_across_cjk_thai_arabic_devanagari() {
+    use babelea::reasoning::fertility_norm::{
+        unicode_ngram_jaccard, unicode_script_ngrams,
+    };
+    use babelea::text_norm::char_trigrams;
+
+    // 1. Disjoint pairs in 3-byte UTF-8 scripts (CJK, Thai, Devanagari) and 2-byte Arabic:
+    //    `unicode_script_ngrams` yields 0.0 overlap, whereas byte-level `char_trigrams` suffers
+    //    spurious collisions on UTF-8 lead bytes.
+    let disjoint_pairs = [
+        ("データベース暗号化", "請求書支払期限"),
+        ("核心数据库备份", "年度预算审批流"),
+        ("ระบบฐานข้อมูล", "ยอดเงินสดสุทธิ"),
+        ("डेटाबेस एन्क्रिप्शन", "वार्षिक बजट अनुमोदन"),
+        ("تشفير مفتاح", "جدول عقود"),
+    ];
+    for (a, b) in &disjoint_pairs {
+        assert_eq!(
+            unicode_ngram_jaccard(a, b),
+            0.0,
+            "expected 0.0 codepoint n-gram overlap on disjoint pair ({a}, {b})"
+        );
+    }
+    // Confirm Thai 3-byte UTF-8 window actually collided under legacy byte trigrams:
+    assert!(
+        char_trigrams("ระบบฐานข้อมูล")
+            .intersection(&char_trigrams("ยอดเงินสดสุทธิ"))
+            .count()
+            > 0
+    );
+
+    // 2. True partial lexical overlap produces positive, symmetric similarity across all scripts.
+    let related_pairs = [
+        ("データベースの暗号化鍵", "暗号化鍵のローテーション"),
+        ("การเข้ารหัสฐานข้อมูล", "ฐานข้อมูลและการเข้ารหัส"),
+        ("डेटाबेस एन्क्रिप्शन कुंजी", "एन्क्रिप्शन कुंजी रोटेशन"),
+        ("تشفير قاعدة البيانات", "قاعدة البيانات المشفرة"),
+    ];
+    for (a, b) in &related_pairs {
+        let sim = unicode_ngram_jaccard(a, b);
+        assert!(
+            sim > 0.15,
+            "expected meaningful positive overlap for related pair ({a}, {b}), got {sim}"
+        );
+        assert!(!unicode_script_ngrams(a).is_empty());
+    }
+}
+
+#[test]
+fn issue_17_fertility_normalized_selector_eliminates_bias_and_strictly_obeys_budget_100_to_500() {
+    use babelea::reasoning::fertility_norm::{
+        effective_information_cost, expected_script_fertility, select_fair_multilingual_budget,
+        select_unnormalized_raw_budget, verify_hard_budget_sweep_invariants,
+        MultilingualBudgetCandidate,
+    };
+    use babelea::tokenizer::{O200kTokenizer, Tokenizer};
+
+    let tok = O200kTokenizer::new();
+
+    // Build a balanced multilingual corpus of 24 semantically parallel technical facts
+    // across 8 scripts (EN, JA, ZH, KO, RU, AR, HI/Devanagari, TH/Thai) with equal intrinsic
+    // information utility (1.0), measured with real `o200k_base` BPE token counts!
+    let statements: &[(u64, &str)] = &[
+        // English (baseline fertility = 1.0)
+        (1, "Production database encryption keys rotate automatically every ninety days under hardware security policy."),
+        (2, "Authentication session tokens expire fifteen minutes after issuance unless refreshed by mutual TLS."),
+        (3, "Primary cluster replication maintains synchronous quorum across three availability zones for zero data loss."),
+        (4, "Incremental backup snapshots archive compressed transaction logs to immutable cold object storage nightly."),
+        (5, "Gateway rate limiting enforces strict per-tenant throughput quotas during regional failover events."),
+        (6, "Audit telemetry streams signed authorization decisions to the compliance ledger in real time."),
+        // Japanese
+        (7, "本番データベースの暗号化鍵はハードウェアセキュリティポリシーに基づき90日ごとに自動更新される。"),
+        (8, "認証セッショントークンは相互TLSで更新されない限り発行から15分後に失効する。"),
+        (9, "プライマリクラスタのレプリケーションは3つのアベイラビリティゾーン間で同期クォーラムを維持する。"),
+        // Chinese
+        (10, "生产环境数据库加密密钥根据硬件安全策略每九十天自动轮换一次。"),
+        (11, "身份验证会话令牌在签发十五分钟后自动过期以确保访问安全。"),
+        (12, "主集群复制在三个可用区之间维持同步多数派共识以防止数据丢失。"),
+        // Korean
+        (13, "운영 데이터베이스 암호화 키는 하드웨어 보안 정책에 따라 90일마다 자동으로 교체됩니다."),
+        (14, "인증 세션 토큰은 상호 TLS로 갱신되지 않는 한 발급 후 15분 뒤에 만료됩니다."),
+        (15, "기본 클러스터 복제는 데이터 손실 방지를 위해 세 개의 가용 영역 간 동기식 쿼럼을 유지합니다."),
+        // Russian
+        (16, "Ключи шифрования промышленной базы данных автоматически ротируются каждые девяносто дней."),
+        (17, "Сессионные токены аутентификации истекают через пятнадцать минут после выпуска сервером."),
+        (18, "Репликация основного кластера поддерживает синхронный кворум между тремя зонами доступности."),
+        // Arabic
+        (19, "تتم تدوير مفاتيح تشفير قاعدة البيانات الإنتاجية تلقائيا كل تسعين يوما وفق سياسة الأمان."),
+        (20, "تنتهي صلاحية رموز جلسة المصادقة بعد خمس عشرة دقيقة من إصدارها ما لم يتم تجديدها."),
+        (21, "يحافظ النسخ المتماثل للعنقود الأساسي على نصاب متزامن عبر ثلاث مناطق توافر لمنع فقدان البيانات."),
+        // Hindi (Devanagari)
+        (22, "उत्पादन डेटाबेस एन्क्रिप्शन कुंजियाँ सुरक्षा नीति के तहत हर नब्बे दिनों में स्वचालित रूप से बदलती हैं।"),
+        (23, "प्रमाणीकरण सत्र टोकन जारी होने के पंद्रह मिनट बाद स्वतः समाप्त हो जाते हैं।"),
+        // Thai
+        (24, "กุญแจการเข้ารหัสฐานข้อมูลการผลิตจะหมุนเวียนโดยอัตโนมัติทุกเก้าสิบวันตามนโยบายความปลอดภัย"),
+        (25, "โทเค็นเซสชันการยืนยันตัวตนจะหมดอายุภายในสิบห้านาทีหลังจากออกเว้นแต่จะได้รับการต่ออายุ"),
+    ];
+
+    let candidates: Vec<MultilingualBudgetCandidate<'_>> = statements
+        .iter()
+        .map(|&(id, text)| {
+            let raw_bpe_tokens = tok.encode_text(text).len();
+            let eff = effective_information_cost(text, raw_bpe_tokens);
+            let fert = expected_script_fertility(text);
+            assert!((eff - (raw_bpe_tokens as f64 / fert)).abs() < 1e-12);
+            MultilingualBudgetCandidate {
+                id,
+                text,
+                raw_bpe_tokens,
+                utility: 1.0,
+            }
+        })
+        .collect();
+
+    // Exhaustively verify EVERY integer budget B in [100, 500]:
+    // - Strict hard budget: sum(c_raw) <= B at every single B in 100..=500
+    // - Eliminates BPE fertility bias against non-Latin scripts compared to raw-token cost!
+    let (fair_non_latin, raw_non_latin) =
+        verify_hard_budget_sweep_invariants(&candidates, 100, 500)
+            .expect("hard budget [100, 500] and multilingual fairness invariants must hold");
+    assert!(
+        fair_non_latin > raw_non_latin,
+        "expected fertility normalization to select more non-Latin facts ({fair_non_latin} > {raw_non_latin})"
+    );
+
+    // Spot-check B = 150 where English facts alone (~105 raw tokens for all 6 EN facts) would
+    // monopolize 100% of top slots under unnormalized `utility / raw_bpe_tokens`.
+    let raw_150 = select_unnormalized_raw_budget(&candidates, 150);
+    let fair_150 = select_fair_multilingual_budget(&candidates, 150);
+    assert!(raw_150.total_raw_bpe_tokens <= 150);
+    assert!(fair_150.total_raw_bpe_tokens <= 150);
+    assert!(
+        fair_150.per_script_counts.len() > raw_150.per_script_counts.len(),
+        "expected greater script diversity at B=150: fair={:?} vs raw={:?}",
+        fair_150.per_script_counts,
+        raw_150.per_script_counts
+    );
+}
