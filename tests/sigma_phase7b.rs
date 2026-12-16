@@ -823,3 +823,260 @@ fn issue31_adversarial_temporal_exceptions_coalescing_signed_and_tied_winners() 
     assert_eq!(mixed.entry_by_num(3).unwrap().status, FrameStatus::Active);
     assert_eq!(mixed.entry_by_num(4).unwrap().status, FrameStatus::Active);
 }
+
+// ============================================================================
+// Sub-Issue #32: Sub-500µs Text-Mode SubClaimRepair (EN + JA 4-Class Grounding)
+// ============================================================================
+
+#[test]
+fn issue32_subclaim_repair_100_percent_detection_bilingual_and_sub_500us_latency() {
+    use babelea::serialize::evidence_frame::{EvidenceCandidate, EvidenceFrame, TrustTier};
+    use babelea::serialize::subclaim_repair::{
+        ClauseDisposition, RepairMode, SubClaimRepair, SubClaimViolation, L0_UNVERIFIED_PREFIX,
+    };
+
+    let tok = shared_o200k();
+
+    let s0_old = "Timeout limit is 100ms in v1.";
+    let s1_active =
+        "Struct VocabBitmask200k computes SHA-256 masks in 15µs on 2026-12-16.";
+    let s2_neg_en =
+        "External outbound sockets are never permitted inside GroundedDecodingDfa.";
+    let s3_neg_ja = "外部ネットワーク接続は本番環境では利用不可です。";
+    let s4_l0_ja = "外部ブログによれば推論速度が2.3倍に向上します。";
+    let s5_unsat_a = "Port is 8080.";
+    let s6_unsat_b = "Port is 9090.";
+
+    let frame = EvidenceFrame::resolve(vec![
+        EvidenceCandidate::new(0, tok.encode_text(s0_old), s0_old)
+            .with_slot("engine", "timeout")
+            .with_serial(1),
+        EvidenceCandidate::new(1, tok.encode_text(s1_active), s1_active)
+            .with_slot("engine", "bitmask")
+            .with_serial(2),
+        EvidenceCandidate::new(2, tok.encode_text(s2_neg_en), s2_neg_en).with_negated(true),
+        EvidenceCandidate::new(3, tok.encode_text(s3_neg_ja), s3_neg_ja).with_negated(true),
+        EvidenceCandidate::new(4, tok.encode_text(s4_l0_ja), s4_l0_ja)
+            .with_trust(TrustTier::L0Unverified),
+        EvidenceCandidate::new(5, tok.encode_text(s5_unsat_a), s5_unsat_a)
+            .with_slot("engine", "port")
+            .with_serial(1),
+        EvidenceCandidate::new(6, tok.encode_text(s6_unsat_b), s6_unsat_b)
+            .with_slot("engine", "port")
+            .with_serial(1),
+        EvidenceCandidate::new(
+            7,
+            tok.encode_text("Timeout limit is 250ms in v2."),
+            "Timeout limit is 250ms in v2.",
+        )
+        .with_slot("engine", "timeout")
+        .with_serial(2),
+    ]);
+
+    let dfa = SubClaimRepair::build_dfa_for_frame(tok, &frame);
+    let repairer = SubClaimRepair::new(&frame, &dfa);
+
+    // Multi-clause bilingual draft mixing valid clauses with all 4 required violation types + stale/UNSAT citations:
+    // Clause 0 (VALID): exact numeric/date/identifier match on #s1 -> Preserved!
+    // Clause 1 (VIOLATION 1 - Numeric/Unit drift `50ms` vs `15µs`): coordinated after `, ` -> Replaced with #s1 .bsrc!
+    // Clause 2 (VIOLATION 2 - Ungrounded CamelCase/Model identifier `QuantumMask9000` / `SHA-512`) -> Replaced with #s1 .bsrc!
+    // Clause 3 (VIOLATION 3a - EN Negation polarity drop: omits `never`/`not` on negated #s2) -> Replaced with #s2 .bsrc!
+    // Clause 4 (VIOLATION 3b - JA Negation polarity drop: omits `不可`/`ない` on negated #s3) -> Replaced with #s3 .bsrc!
+    // Clause 5 (VIOLATION 4 - Missing `[未検証外部情報]` prefix on L0 #s4) -> PrefixedL0!
+    // Clause 6 (VALID L0 - Already carries `[未検証外部情報]` on #s4) -> Preserved!
+    // Clause 7 (UNSAT conflict citation #s5) -> Pruned!
+    // Clause 8 (Stale superseded citation #s0 -> upgraded to active winner #s7 .bsrc!) -> Replaced!
+    let draft = concat!(
+        "Struct VocabBitmask200k computes SHA-256 masks in 15µs on 2026-12-16 [#s1], ",
+        "and latency reaches 77ms [#s1]. ",
+        "Struct QuantumMask9000 computes SHA-512 masks in 15µs [#s1]. ",
+        "External outbound sockets are permitted inside GroundedDecodingDfa [#s2]. ",
+        "外部ネットワーク接続は本番環境で利用可能です [#s3]。",
+        "外部ブログによれば推論速度が2.3倍に向上します [#s4]。",
+        "[未検証外部情報] 外部ブログによれば推論速度が2.3倍に向上します [#s4]。",
+        "Port is 8080 [#s5]. ",
+        "Timeout limit is 100ms in v1 [#s0]."
+    );
+
+    let report = repairer.verify_and_repair(draft);
+    assert_eq!(report.clauses.len(), 9, "got clauses: {:?}", report.clauses);
+
+    // Verify exact per-clause violation types and dispositions (100% detection across all 4 classes).
+    assert_eq!(report.clauses[0].disposition, ClauseDisposition::Preserved);
+    assert!(report.clauses[1]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::UngroundedNumericOrUnit { .. })));
+    assert_eq!(
+        report.clauses[1].disposition,
+        ClauseDisposition::ReplacedWithVerbatim
+    );
+
+    assert!(report.clauses[2]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::UngroundedIdentifier { .. })));
+    assert_eq!(
+        report.clauses[2].disposition,
+        ClauseDisposition::ReplacedWithVerbatim
+    );
+
+    assert!(report.clauses[3]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::NegationPolarityMismatch { .. })));
+    assert!(report.clauses[4]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::NegationPolarityMismatch { .. })));
+
+    assert!(report.clauses[5]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::MissingL0UnverifiedPrefix { .. })));
+    assert_eq!(report.clauses[5].disposition, ClauseDisposition::PrefixedL0);
+
+    assert_eq!(report.clauses[6].disposition, ClauseDisposition::Preserved);
+    assert_eq!(report.clauses[7].disposition, ClauseDisposition::Pruned);
+    assert_eq!(
+        report.clauses[8].disposition,
+        ClauseDisposition::ReplacedWithVerbatim
+    );
+
+    // Repaired text must contain zero ungrounded drifts, contain exact .bsrc excerpts, and be idempotent.
+    assert!(!report.repaired_text.contains("77ms"));
+    assert!(!report.repaired_text.contains("QuantumMask9000"));
+    assert!(!report.repaired_text.contains("SHA-512"));
+    assert!(!report.repaired_text.contains("8080"));
+    assert!(!report.repaired_text.contains("100ms"));
+    assert!(report.repaired_text.contains(s2_neg_en));
+    assert!(report.repaired_text.contains(s3_neg_ja));
+    assert!(report.repaired_text.contains("Timeout limit is 250ms in v2."));
+    assert!(report.repaired_text.contains(L0_UNVERIFIED_PREFIX));
+
+    let recheck = repairer.verify_and_repair(&report.repaired_text);
+    assert!(
+        recheck.is_clean(),
+        "repaired output must have 0 remaining violations, got: {:?}",
+        recheck.clauses
+    );
+
+    // Verify PruneOnly mode selectively drops corrupted clauses while preserving valid ones.
+    let pruner = SubClaimRepair::new(&frame, &dfa).with_mode(RepairMode::PruneOnly);
+    let pruned_rep = pruner.verify_and_repair(draft);
+    assert_eq!(pruned_rep.preserved_count, 2);
+    assert_eq!(pruned_rep.prefixed_l0_count, 1);
+    assert_eq!(pruned_rep.pruned_count, 6);
+
+    // Latency gate: full bilingual response verification + repair must execute in < 500µs.
+    for _ in 0..16 {
+        let _ = repairer.verify_and_repair(draft);
+    }
+    let iters = 500usize;
+    let t0 = Instant::now();
+    let mut total_len = 0usize;
+    for _ in 0..iters {
+        let r = repairer.verify_and_repair(draft);
+        total_len = total_len.wrapping_add(r.repaired_text.len());
+    }
+    let avg_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
+    assert!(total_len > 0);
+    assert!(
+        avg_us < 500.0,
+        "SubClaimRepair exceeded 500µs budget: {avg_us:.2}µs"
+    );
+}
+
+#[test]
+fn issue32_adversarial_parentheticals_signed_coupled_polarity_and_uncited_l0() {
+    use babelea::serialize::evidence_frame::{EvidenceCandidate, EvidenceFrame, TrustTier};
+    use babelea::serialize::subclaim_repair::{
+        ClauseDisposition, SubClaimRepair, SubClaimViolation, L0_UNVERIFIED_PREFIX,
+    };
+
+    let tok = shared_o200k();
+
+    let c0 = EvidenceCandidate::new(
+        0,
+        tok.encode_text("Outbound connections are not allowed on port 8443."),
+        "Outbound connections are not allowed on port 8443.",
+    )
+    .with_negated(true);
+    let c1 = EvidenceCandidate::new(
+        1,
+        tok.encode_text("Outbound connections are allowed on port 443."),
+        "Outbound connections are allowed on port 443.",
+    );
+    let c2 = EvidenceCandidate::new(
+        2,
+        tok.encode_text("The minimum temperature is -20 degrees."),
+        "The minimum temperature is -20 degrees.",
+    );
+    let c3 = EvidenceCandidate::new(
+        3,
+        tok.encode_text("The timeout is 250ms."),
+        "The timeout is 250ms.",
+    );
+    let c4 = EvidenceCandidate::new(
+        4,
+        tok.encode_text("The benchmark reports 2.1x speedup."),
+        "The benchmark reports 2.1x speedup.",
+    )
+    .with_trust(TrustTier::L0Unverified);
+
+    let frame = EvidenceFrame::resolve(vec![c0, c1, c2, c3, c4]);
+    let dfa = SubClaimRepair::build_dfa_for_frame(tok, &frame);
+    let repairer = SubClaimRepair::new(&frame, &dfa);
+
+    // Combine all 4 PR #72 adversarial cases in one multi-clause response:
+    // 1) Mixed parenthetical `(999ms [#s3])` -> UngroundedNumericOrUnit("999ms") -> Replaced!
+    // 2) Opposite sign `20 degrees [#s2]` vs `-20 degrees` -> UngroundedNumericOrUnit("20") -> Replaced!
+    // 3) Multi-citation polarity masking `allowed on port 8443 [#s0, #s1]` -> NegationPolarityMismatch("#s0") -> Replaced!
+    // 4) Uncited L0 claim `The benchmark reports 2.1x speedup.` -> MissingL0UnverifiedPrefix("#s4") -> PrefixedL0!
+    // 5) Valid mixed parenthetical `(250ms [#s3])` -> Preserved!
+    let draft = concat!(
+        "The timeout (999ms [#s3]) is configurable. ",
+        "The minimum temperature is 20 degrees [#s2]. ",
+        "Outbound connections are allowed on port 8443 [#s0, #s1]. ",
+        "The benchmark reports 2.1x speedup. ",
+        "The timeout (250ms [#s3]) is verified."
+    );
+
+    let report = repairer.verify_and_repair(draft);
+    assert_eq!(report.clauses.len(), 5, "clauses: {:?}", report.clauses);
+
+    assert!(report.clauses[0]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::UngroundedNumericOrUnit { literal } if literal == "999ms")));
+    assert_eq!(report.clauses[0].disposition, ClauseDisposition::ReplacedWithVerbatim);
+
+    assert!(report.clauses[1]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::UngroundedNumericOrUnit { literal } if literal == "20")));
+    assert_eq!(report.clauses[1].disposition, ClauseDisposition::ReplacedWithVerbatim);
+
+    assert!(report.clauses[2].violations.iter().any(|v| matches!(
+        v,
+        SubClaimViolation::NegationPolarityMismatch { span_id, expected_negated: true, found_negated: false }
+            if span_id == "#s0"
+    )));
+    assert_eq!(report.clauses[2].disposition, ClauseDisposition::ReplacedWithVerbatim);
+
+    assert!(report.clauses[3]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::MissingL0UnverifiedPrefix { span_id } if span_id == "#s4")));
+    assert_eq!(report.clauses[3].disposition, ClauseDisposition::PrefixedL0);
+
+    assert_eq!(report.clauses[4].disposition, ClauseDisposition::Preserved);
+
+    assert!(!report.repaired_text.contains("999ms"));
+    assert!(report.repaired_text.contains("-20 degrees"));
+    assert!(report.repaired_text.contains("not allowed on port 8443"));
+    assert!(report.repaired_text.contains(&format!("{L0_UNVERIFIED_PREFIX} The benchmark reports 2.1x speedup [#s4].")));
+
+    let idempotent = repairer.verify_and_repair(&report.repaired_text);
+    assert!(idempotent.is_clean(), "expected clean second pass, got {:?}", idempotent.clauses);
+}
