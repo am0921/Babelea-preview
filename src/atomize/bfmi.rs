@@ -1359,6 +1359,68 @@ impl BfmiIndex {
         }
     }
 
+    /// Inspect a corpus match `[pos, pos + pat_len)` against the monotone fact span table:
+    /// - Appends any `dense_id` whose span completely encloses `[pos, pos + pat_len)` to `enclosed_out`.
+    /// - Appends `(rel_start, rel_end)` (`0 <= rel_start < rel_end <= pat_len`, strictly smaller
+    ///   than `0..pat_len`) for any fact span that partially overlaps `[pos, pos + pat_len)` to `clipped_out`.
+    /// - Returns the total number of overlapping fact spans (enclosed + partial).
+    pub(crate) fn inspect_pos_fact_overlaps(
+        &self,
+        pos: usize,
+        pat_len: usize,
+        enclosed_out: &mut Vec<u32>,
+        clipped_out: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        let num_spans = self.header.num_spans as usize;
+        if num_spans == 0 || pat_len == 0 {
+            return 0;
+        }
+        let pos_u64 = pos as u64;
+        let end_u64 = pos_u64.saturating_add(pat_len as u64);
+
+        // Upper-bound binary search: first entry with `span_start >= end_u64`.
+        let mut lo = 0usize;
+        let mut hi = num_spans;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (s, _, _, _) = self.span_entry_at(mid);
+            if s < end_u64 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        let mut overlap_count = 0usize;
+        let mut k = lo;
+        while k > 0 {
+            k -= 1;
+            let (s, e, prefix_max_end, dense_id) = self.span_entry_at(k);
+            if prefix_max_end <= pos_u64 {
+                break;
+            }
+            if e <= pos_u64 {
+                continue;
+            }
+            overlap_count += 1;
+            if s <= pos_u64 && end_u64 <= e {
+                if !enclosed_out.contains(&dense_id) {
+                    enclosed_out.push(dense_id);
+                }
+            } else {
+                let ov_s = s.max(pos_u64);
+                let ov_e = e.min(end_u64);
+                if ov_s < ov_e {
+                    let sub = ((ov_s - pos_u64) as usize, (ov_e - pos_u64) as usize);
+                    if !clipped_out.contains(&sub) {
+                        clipped_out.push(sub);
+                    }
+                }
+            }
+        }
+        overlap_count
+    }
+
     /// Map an already-located half-open BWT interval `[sp, ep)` of a valid UTF-8 pattern of
     /// length `pat_byte_len` directly to distinct `dense_id`s via $O(\log N_{\text{facts}})$
     /// span lookup without re-running backward search, probing at most `max_row_probes` rows.

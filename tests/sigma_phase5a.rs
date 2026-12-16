@@ -342,3 +342,64 @@ fn issue_11_bwt_mem_multilingual_arabic_thai_japanese_rust_chem_sub_millisecond(
     let fused = fuse_wand_and_bwt_mem_hits(&wand_stub, &rust_mem_hits, 0.75, 4);
     assert_eq!(fused[0].0, 3);
 }
+
+#[test]
+fn issue_11_bwt_mem_fact_level_maximality_survives_whitespace_cross_fact_and_nonfact_quotes() {
+    use babelea::atomize::bwt_mem::{rank_dense_ids_bwt_mem, BwtMemConfig};
+
+    // 1. Devin exact reproducer: SentenceAtomizer trims inter-fact whitespace out of fact spans.
+    let corpus = "Alice likes tea. Bob works hard! Carol studies rust.";
+    let raw_facts = SentenceAtomizer.atomize(corpus);
+    assert_eq!(raw_facts.len(), 3);
+    let spans: Vec<(usize, usize)> = raw_facts.iter().map(|f| f.source_span).collect();
+    let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(corpus, &spans)).unwrap();
+    let cfg = BwtMemConfig::default();
+
+    // Leading/trailing whitespace copied from raw source must NOT wipe out single-fact recall.
+    let clean_bob = rank_dense_ids_bwt_mem(&bfmi, "Bob works hard!", &cfg, 5);
+    let lead_ws_bob = rank_dense_ids_bwt_mem(&bfmi, " Bob works hard!", &cfg, 5);
+    let both_ws_bob = rank_dense_ids_bwt_mem(&bfmi, " Bob works hard! ", &cfg, 5);
+    assert_eq!(clean_bob.len(), 1);
+    assert_eq!(clean_bob[0].dense_id, 1);
+    assert_eq!(lead_ws_bob, clean_bob);
+    assert_eq!(both_ws_bob, clean_bob);
+
+    // Multi-fact quote spanning across Fact 0 and Fact 1 must recall BOTH facts without dropping either,
+    // and each fact must score strictly its own maximal in-fact match (zero double-counting).
+    let cross_hits = rank_dense_ids_bwt_mem(&bfmi, "Alice likes tea. Bob works hard!", &cfg, 5);
+    let hit_ids: Vec<u32> = cross_hits.iter().map(|h| h.dense_id).collect();
+    assert!(hit_ids.contains(&0) && hit_ids.contains(&1), "cross_hits = {cross_hits:?}");
+    let bob_in_cross = cross_hits.iter().find(|h| h.dense_id == 1).unwrap();
+    assert_eq!(bob_in_cross.matched_mems, 1);
+    assert_eq!(bob_in_cross.matched_chars, "Bob works hard!".chars().count());
+
+    // 2. Adversarial cross-boundary partial shadow: `"Hi. Bob!\nBob"` where `" Bob"` occurs ONLY
+    // across the inter-fact space before Fact 1, while Fact 2 (`"Bob"`) is preceded by `'\n'`.
+    let shadow_corpus = "Hi. Bob!\nBob";
+    let shadow_facts = SentenceAtomizer.atomize(shadow_corpus);
+    assert_eq!(shadow_facts.len(), 3);
+    let shadow_spans: Vec<(usize, usize)> = shadow_facts.iter().map(|f| f.source_span).collect();
+    let shadow_bfmi =
+        BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(shadow_corpus, &shadow_spans)).unwrap();
+    let shadow_cfg = BwtMemConfig {
+        tau: 0.0,
+        ..BwtMemConfig::default()
+    };
+    let shadow_hits = rank_dense_ids_bwt_mem(&shadow_bfmi, " Bob", &shadow_cfg, 5);
+    let mut shadow_ids: Vec<u32> = shadow_hits.iter().map(|h| h.dense_id).collect();
+    shadow_ids.sort_unstable();
+    assert_eq!(shadow_ids, vec![1, 2], "must recall both Bob! and Bob: {shadow_hits:?}");
+
+    // 3. Adversarial unindexed header region in .bsrc: `"## Reactor Policy\n"` is outside `spans`,
+    // while Fact 0 (`"Reactor Policy applies strictly."`) is inside `spans`.
+    let hdr_doc = "## Reactor Policy\nReactor Policy applies strictly.";
+    let f0_start = hdr_doc.find("Reactor Policy applies").unwrap();
+    let hdr_bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(
+        hdr_doc,
+        &[(f0_start, hdr_doc.len())],
+    ))
+    .unwrap();
+    let hdr_hits = rank_dense_ids_bwt_mem(&hdr_bfmi, "## Reactor Policy\n", &cfg, 5);
+    assert_eq!(hdr_hits.len(), 1);
+    assert_eq!(hdr_hits[0].dense_id, 0);
+}
