@@ -40,6 +40,12 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum chunk size header line length in bytes.
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 
+/// Maximum number of consecutive 1xx interim responses tolerated before a final response.
+const MAX_INTERIM_RESPONSES: usize = 8;
+
+/// Maximum number of chunked trailer header lines tolerated after the terminating `0` chunk.
+const MAX_TRAILER_LINES: usize = 64;
+
 /// Errors returned by [`RustXngClient`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RustXngError {
@@ -482,15 +488,16 @@ impl RustXngClient {
     /// Issue `GET /config` and verify that the JSON `version` field starts with `"RustXNG"`.
     pub fn fetch_config(&self) -> Result<RustXngServiceConfig, RustXngError> {
         let raw = self.get_raw("/config")?;
-        let body_str = String::from_utf8(raw.body)
-            .map_err(|e| RustXngError::MalformedHttp(format!("non-UTF-8 /config body: {e}")))?;
         if !(200..300).contains(&raw.status_code) {
+            let lossy = String::from_utf8_lossy(&raw.body);
             return Err(RustXngError::HttpStatus {
                 status: raw.status_code,
                 reason: raw.reason,
-                body_preview: preview_body(&body_str),
+                body_preview: preview_body(&lossy),
             });
         }
+        let body_str = String::from_utf8(raw.body)
+            .map_err(|e| RustXngError::MalformedHttp(format!("non-UTF-8 /config body: {e}")))?;
         let json = parse_json(&body_str).map_err(RustXngError::JsonParseError)?;
         let version = json
             .get("version")
@@ -518,15 +525,16 @@ impl RustXngClient {
     pub fn search(&self, req: &RustXngSearchRequest) -> Result<RustXngSearchResponse, RustXngError> {
         let path_and_query = req.to_path_and_query();
         let raw = self.get_raw(&path_and_query)?;
-        let body_str = String::from_utf8(raw.body)
-            .map_err(|e| RustXngError::MalformedHttp(format!("non-UTF-8 /search body: {e}")))?;
         if !(200..300).contains(&raw.status_code) {
+            let lossy = String::from_utf8_lossy(&raw.body);
             return Err(RustXngError::HttpStatus {
                 status: raw.status_code,
                 reason: raw.reason,
-                body_preview: preview_body(&body_str),
+                body_preview: preview_body(&lossy),
             });
         }
+        let body_str = String::from_utf8(raw.body)
+            .map_err(|e| RustXngError::MalformedHttp(format!("non-UTF-8 /search body: {e}")))?;
         let json = parse_json(&body_str).map_err(RustXngError::JsonParseError)?;
         parse_search_response(&json, &req.query)
     }
@@ -621,56 +629,85 @@ fn read_http_response<R: Read>(
 ) -> Result<RawHttpResponse, RustXngError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let mut interim_count = 0usize;
 
-    let header_end = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        if buf.len() > MAX_HEADER_BYTES {
+    let (status_code, reason, headers, leftover) = loop {
+        let header_end = loop {
+            if let Some(pos) = find_header_end(&buf) {
+                if pos + 4 <= MAX_HEADER_BYTES {
+                    break pos;
+                }
+                return Err(RustXngError::MalformedHttp(
+                    "HTTP response headers exceeded 64 KiB limit".to_string(),
+                ));
+            }
+            if buf.len() >= MAX_HEADER_BYTES {
+                return Err(RustXngError::MalformedHttp(
+                    "HTTP response headers exceeded 64 KiB limit".to_string(),
+                ));
+            }
+            let n = reader.read(&mut tmp).map_err(classify_io_error)?;
+            if n == 0 {
+                return Err(RustXngError::MalformedHttp(
+                    "EOF before end of HTTP response headers".to_string(),
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let (status_code, reason, headers) = {
+            let header_bytes = &buf[..header_end];
+            let header_str = std::str::from_utf8(header_bytes).map_err(|e| {
+                RustXngError::MalformedHttp(format!("invalid UTF-8 in headers: {e}"))
+            })?;
+            let mut lines = header_str.split("\r\n");
+            let status_line = lines.next().ok_or_else(|| {
+                RustXngError::MalformedHttp("missing HTTP status line".to_string())
+            })?;
+            let (status_code, reason) = parse_status_line(status_line)?;
+
+            let mut headers: BTreeMap<String, String> = BTreeMap::new();
+            for line in lines {
+                if line.is_empty() {
+                    continue;
+                }
+                let Some((name, val)) = line.split_once(':') else {
+                    return Err(RustXngError::MalformedHttp(format!(
+                        "malformed header line: '{line}'"
+                    )));
+                };
+                let key = name.trim().to_ascii_lowercase();
+                let value = val.trim().to_string();
+                headers
+                    .entry(key)
+                    .and_modify(|existing| {
+                        existing.push_str(", ");
+                        existing.push_str(&value);
+                    })
+                    .or_insert(value);
+            }
+            (status_code, reason, headers)
+        };
+
+        buf.drain(..header_end + 4);
+
+        if status_code == 101 {
             return Err(RustXngError::MalformedHttp(
-                "HTTP response headers exceeded 64 KiB limit".to_string(),
+                "HTTP 101 Switching Protocols is not supported".to_string(),
             ));
         }
-        let n = reader.read(&mut tmp).map_err(classify_io_error)?;
-        if n == 0 {
-            return Err(RustXngError::MalformedHttp(
-                "EOF before end of HTTP response headers".to_string(),
-            ));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let header_bytes = &buf[..header_end];
-    let leftover = buf[header_end + 4..].to_vec();
-
-    let header_str = std::str::from_utf8(header_bytes)
-        .map_err(|e| RustXngError::MalformedHttp(format!("invalid UTF-8 in headers: {e}")))?;
-    let mut lines = header_str.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| RustXngError::MalformedHttp("missing HTTP status line".to_string()))?;
-    let (status_code, reason) = parse_status_line(status_line)?;
-
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    for line in lines {
-        if line.is_empty() {
+        if (100..200).contains(&status_code) {
+            interim_count += 1;
+            if interim_count > MAX_INTERIM_RESPONSES {
+                return Err(RustXngError::MalformedHttp(
+                    "too many 1xx interim HTTP responses".to_string(),
+                ));
+            }
             continue;
         }
-        let Some((name, val)) = line.split_once(':') else {
-            return Err(RustXngError::MalformedHttp(format!(
-                "malformed header line: '{line}'"
-            )));
-        };
-        let key = name.trim().to_ascii_lowercase();
-        let value = val.trim().to_string();
-        headers
-            .entry(key)
-            .and_modify(|existing| {
-                existing.push_str(", ");
-                existing.push_str(&value);
-            })
-            .or_insert(value);
-    }
+
+        break (status_code, reason, headers, buf);
+    };
 
     let is_chunked = headers
         .get("transfer-encoding")
@@ -680,7 +717,9 @@ fn read_http_response<R: Read>(
         })
         .unwrap_or(false);
 
-    let body = if is_chunked {
+    let body = if status_code == 204 || status_code == 304 {
+        Vec::new()
+    } else if is_chunked {
         read_chunked_body(reader, leftover, max_body_bytes)?
     } else if let Some(cl_val) = headers.get("content-length") {
         let content_len: usize = cl_val.trim().parse().map_err(|_| {
@@ -708,7 +747,7 @@ fn parse_status_line(line: &str) -> Result<(u16, String), RustXngError> {
     let version = parts
         .next()
         .ok_or_else(|| RustXngError::MalformedHttp("empty status line".to_string()))?;
-    if !version.starts_with("HTTP/1.") {
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(RustXngError::MalformedHttp(format!(
             "unsupported HTTP version '{version}'"
         )));
@@ -716,6 +755,11 @@ fn parse_status_line(line: &str) -> Result<(u16, String), RustXngError> {
     let status_str = parts
         .next()
         .ok_or_else(|| RustXngError::MalformedHttp("missing HTTP status code".to_string()))?;
+    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RustXngError::MalformedHttp(format!(
+            "invalid HTTP status code '{status_str}'"
+        )));
+    }
     let status_code = status_str.parse::<u16>().map_err(|_| {
         RustXngError::MalformedHttp(format!("invalid HTTP status code '{status_str}'"))
     })?;
@@ -869,21 +913,28 @@ fn read_chunked_body<R: Read>(
             .next()
             .unwrap_or("")
             .trim();
-        if size_hex.is_empty() {
-            return Err(RustXngError::MalformedHttp(
-                "empty chunk size line".to_string(),
-            ));
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RustXngError::MalformedHttp(format!(
+                "invalid hex chunk size '{size_hex}'"
+            )));
         }
         let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
             RustXngError::MalformedHttp(format!("invalid hex chunk size '{size_hex}'"))
         })?;
 
         if chunk_size == 0 {
-            // Consume optional trailer headers until empty CRLF line.
+            // Consume optional trailer headers until empty CRLF line (bounded to prevent DoS).
+            let mut trailer_lines = 0usize;
             loop {
                 let trailer = br.read_line_crlf(MAX_CHUNK_LINE_BYTES)?;
                 if trailer.is_empty() {
                     break;
+                }
+                trailer_lines += 1;
+                if trailer_lines > MAX_TRAILER_LINES {
+                    return Err(RustXngError::MalformedHttp(
+                        "too many chunked trailer header lines".to_string(),
+                    ));
                 }
             }
             break;
