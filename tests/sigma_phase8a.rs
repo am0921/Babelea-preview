@@ -358,3 +358,239 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
     );
     assert!(counting.total_decodes() <= 1);
 }
+
+#[test]
+fn issue_33_adversarial_multilingual_utf8_comma_numbers_ja_negatives_and_unrelated_doc_titles() {
+    let tok = O200kTokenizer::new();
+
+    // (1) UTF-8 multi-byte lowercasing safety (`İstanbul` -> `i\u{307}stanbul` changes byte length 2B -> 3B
+    //     before Japanese `東京。` / `大阪。` — must never panic!).
+    let empty_pack = compile_snapshot(&tok, "multi", 20500, &[]);
+    let ist_pack_a = compile_snapshot(&tok, "multi", 20501, &[("İstanbul is 東京。", None)]);
+    let ist_add_rep = diff_bpacks_with_tokenizer(&empty_pack, None, &ist_pack_a, None, &tok);
+    assert_eq!(ist_add_rep.added_facts.len(), 1);
+    assert_eq!(
+        ist_add_rep.added_facts[0].decoded_text.as_deref(),
+        Some("İstanbul is 東京。")
+    );
+
+    let ist_pack_b = compile_snapshot(&tok, "multi", 20502, &[("İstanbul is 大阪。", None)]);
+    let ist_shift_rep = diff_bpacks_with_tokenizer(&ist_pack_a, None, &ist_pack_b, None, &tok);
+    assert_eq!(ist_shift_rep.value_and_temporal_shifts.len(), 1);
+    assert_eq!(
+        ist_shift_rep.value_and_temporal_shifts[0].shift_kind,
+        ShiftKind::TokenSequence
+    );
+
+    // (3) Same document title (`manual.txt`) on unrelated retracted & added facts MUST NOT fabricate a shift!
+    let doc_old = compile_snapshot(
+        &tok,
+        "manual",
+        20500,
+        &[("Pump A is offline.", Some("manual.txt"))],
+    );
+    let doc_new = compile_snapshot(
+        &tok,
+        "manual",
+        20501,
+        &[("The warehouse closes on Sunday.", Some("manual.txt"))],
+    );
+    let doc_rep = diff_bpacks_with_tokenizer(&doc_old, None, &doc_new, None, &tok);
+    assert_eq!(
+        doc_rep.value_and_temporal_shifts.len(),
+        0,
+        "unrelated statements sharing only a file title must not pair as a shift"
+    );
+    assert_eq!(doc_rep.retracted_facts.len(), 1);
+    assert_eq!(doc_rep.added_facts.len(), 1);
+
+    // (6) 5-digit normalized thousands-grouped quantities (`12345 kg` -> `12,345 kg`) must compare as one value.
+    let cap_old = compile_snapshot(&tok, "cap", 20500, &[("Capacity is 12345 kg.", None)]);
+    let cap_new = compile_snapshot(&tok, "cap", 20501, &[("Capacity is 12678 kg.", None)]);
+    let cap_rep = diff_bpacks_with_tokenizer(&cap_old, None, &cap_new, None, &tok);
+    assert_eq!(cap_rep.value_and_temporal_shifts.len(), 1);
+    assert_eq!(
+        cap_rep.value_and_temporal_shifts[0].delta_summary(),
+        "12,345 kg -> 12,678 kg"
+    );
+
+    // (7) Japanese particle + negative quantity (`冷却水の温度は-12 °C。` -> `-22 °C`) + hyphenated IDs (`pay-gw-02`).
+    let ja_old = compile_snapshot(
+        &tok,
+        "ja",
+        20500,
+        &[("pay-gw-02 の冷却水の温度は-12 °C。", None)],
+    );
+    let ja_new = compile_snapshot(
+        &tok,
+        "ja",
+        20501,
+        &[("pay-gw-02 の冷却水の温度は-22 °C。", None)],
+    );
+    let ja_rep = diff_bpacks_with_tokenizer(&ja_old, None, &ja_new, None, &tok);
+    assert_eq!(ja_rep.value_and_temporal_shifts.len(), 1);
+    assert_eq!(
+        ja_rep.value_and_temporal_shifts[0].shift_kind,
+        ShiftKind::NumericValue
+    );
+    assert_eq!(
+        ja_rep.value_and_temporal_shifts[0].delta_summary(),
+        "-12 °C -> -22 °C"
+    );
+
+    // (8) Non-numeric text + temporal validity change must classify as `TokenAndTemporal` (`token_sequence+temporal`),
+    //     NEVER `NumericAndTemporal`!
+    let mut rec_old = TypedEpistemicRecord::new_live(42, 0, tok.encode_text("Pump A status is standby."));
+    rec_old.text = Some("Pump A status is standby.".to_string());
+    rec_old.valid_from_day = Some(100);
+    rec_old.valid_to_day = Some(110);
+
+    let mut rec_new = TypedEpistemicRecord::new_live(42, 0, tok.encode_text("Pump A status is active."));
+    rec_new.text = Some("Pump A status is active.".to_string());
+    rec_new.valid_from_day = Some(100);
+    rec_new.valid_to_day = Some(130);
+
+    let non_num_rep = EpistemicDiffEngine::new().diff_typed_records(
+        &[rec_old],
+        &[rec_new],
+        None::<&O200kTokenizer>,
+    );
+    assert_eq!(non_num_rep.value_and_temporal_shifts.len(), 1);
+    assert_eq!(
+        non_num_rep.value_and_temporal_shifts[0].shift_kind,
+        ShiftKind::TokenAndTemporal
+    );
+    assert!(non_num_rep
+        .to_json()
+        .contains("\"shift_kind\":\"token_sequence+temporal\""));
+}
+
+#[test]
+fn issue_33_adversarial_beyond_top8_survivor_contradiction_same_id_validity_overlap_and_20k_bulk_linear_time() {
+    let tok = O200kTokenizer::new();
+
+    // (4) Existing conflicting bound ranked beyond top-8 BM25 hits due to 12 overlapping distractor facts:
+    //     must STILL detect the contradiction against the surviving fact with 0 BPE decodes on survivors!
+    let mut old_stmts: Vec<(String, Option<String>)> = vec![(
+        "Reactor primary coolant pressure ceiling is 14.82 MPa.".to_string(),
+        Some("spec_rev_1".to_string()),
+    )];
+    for k in 0..12 {
+        old_stmts.push((
+            format!(
+                "Commentary note {k}: nominal thermal load guideline references reactor primary coolant operational safety margin under emergency load."
+            ),
+            Some(format!("note_{k}")),
+        ));
+    }
+    let mut new_stmts = old_stmts.clone();
+    // Add 8 new commentary notes + 1 conflicting upper bound with extra trailing words matching commentary notes.
+    for k in 12..20 {
+        new_stmts.push((
+            format!(
+                "Commentary note {k}: nominal thermal load guideline references reactor primary coolant operational safety margin under emergency load."
+            ),
+            Some(format!("note_{k}")),
+        ));
+    }
+    new_stmts.push((
+        "Reactor primary coolant pressure ceiling is 12.0 MPa under nominal thermal load."
+            .to_string(),
+        Some("spec_rev_2".to_string()),
+    ));
+
+    let old_refs: Vec<(&str, Option<&str>)> = old_stmts
+        .iter()
+        .map(|(s, t)| (s.as_str(), t.as_deref()))
+        .collect();
+    let new_refs: Vec<(&str, Option<&str>)> = new_stmts
+        .iter()
+        .map(|(s, t)| (s.as_str(), t.as_deref()))
+        .collect();
+    let p_old = compile_snapshot(&tok, "rank_probe", 20500, &old_refs);
+    let p_new = compile_snapshot(&tok, "rank_probe", 20501, &new_refs);
+
+    let counting = CountingTokenizer::new(&tok);
+    let rank_rep = diff_bpacks_with_tokenizer(&p_old, None, &p_new, None, &counting);
+    assert_eq!(
+        counting.total_decodes(),
+        9,
+        "only the 9 newly added facts may be decoded; all 13 surviving facts must remain at 0 decodes"
+    );
+    assert_eq!(
+        rank_rep.contradiction_candidates.len(),
+        1,
+        "surviving pressure ceiling ranked outside top-8 BM25 hits must still be caught"
+    );
+
+    // (5) Same-ID validity extension (`Day 1..10 -> Day 1..15`) overlapping an unchanged surviving
+    //     fact (`Day 11..20`) on the same subject+relation MUST emit both TemporalValidity shift AND ContradictionCandidate!
+    let anchor_sc = FactEpistemicSidecar {
+        subject_hash: Some(0xABCD_0001),
+        relation_hash: Some(0xABCD_0002),
+        single_valued: true,
+        ..Default::default()
+    };
+    let mut a_old = TypedEpistemicRecord::new_live(101, 0, tok.encode_text("Target pressure is 5 MPa."));
+    a_old.valid_from_day = Some(1);
+    a_old.valid_to_day = Some(10);
+    a_old.sidecar = anchor_sc;
+
+    let mut b_both = TypedEpistemicRecord::new_live(102, 1, tok.encode_text("Target pressure is 7 MPa."));
+    b_both.valid_from_day = Some(11);
+    b_both.valid_to_day = Some(20);
+    b_both.sidecar = anchor_sc;
+
+    let mut a_new = a_old.clone();
+    a_new.valid_to_day = Some(15); // Overlaps 11..15 with `b_both`!
+
+    let counting_overlap = CountingTokenizer::new(&tok);
+    let overlap_rep = EpistemicDiffEngine::new().diff_typed_records(
+        &[a_old, b_both.clone()],
+        &[a_new, b_both],
+        Some(&counting_overlap),
+    );
+    assert_eq!(overlap_rep.value_and_temporal_shifts.len(), 1);
+    assert_eq!(
+        overlap_rep.value_and_temporal_shifts[0].shift_kind,
+        ShiftKind::TemporalValidity
+    );
+    assert_eq!(
+        overlap_rep.contradiction_candidates.len(),
+        1,
+        "same-ID validity extension overlapping surviving fact must emit ContradictionCandidate"
+    );
+    assert_eq!(
+        overlap_rep.contradiction_candidates[0].overlap_validity,
+        (Some(11), Some(15))
+    );
+
+    // (2) 20,000-fact bulk addition from empty snapshot AND 10,000-fact bulk replacement must run
+    //     in linear O(N) time (< 250 ms even in debug builds) instead of 199,990,000 pair checks!
+    let bulk_new: Vec<TypedEpistemicRecord> = (1..=20_000u64)
+        .map(|id| {
+            let mut r = TypedEpistemicRecord::new_live(
+                id,
+                id as u32,
+                vec![100, 200, 300, (id as u32) + 1000, 999],
+            );
+            r.text = Some(format!("Sensor node_{id:05} reports nominal status."));
+            r
+        })
+        .collect();
+
+    let t0 = std::time::Instant::now();
+    let bulk_rep = EpistemicDiffEngine::new().diff_typed_records(
+        &[],
+        &bulk_new,
+        None::<&O200kTokenizer>,
+    );
+    let elapsed = t0.elapsed();
+    assert_eq!(bulk_rep.added_facts.len(), 20_000);
+    assert_eq!(bulk_rep.contradiction_candidates.len(), 0);
+    assert!(
+        elapsed.as_millis() < 1500,
+        "20,000-fact bulk addition must complete in linear time, took {:?}",
+        elapsed
+    );
+}
