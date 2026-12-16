@@ -466,3 +466,5 @@ mod tests {
         assert!(enc.contains(&128));
     }
 }
+
+pub mod bvocab;
