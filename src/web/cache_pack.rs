@@ -277,6 +277,22 @@ impl WebCachePacker {
         T: Tokenizer,
         F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
     {
+        self.execute_with_fetcher_mode(req, tokenizer, now_epoch_secs, false, fetch_fn)
+    }
+
+    /// Provider-agnostic cache execution with explicit `force_refresh` control (`web-sync` mode).
+    pub fn execute_with_fetcher_mode<T, F>(
+        &self,
+        req: &RustXngSearchRequest,
+        tokenizer: &T,
+        now_epoch_secs: u64,
+        force_refresh: bool,
+        fetch_fn: F,
+    ) -> Result<WebSearchPackedResult, WebCacheError>
+    where
+        T: Tokenizer,
+        F: FnOnce() -> Result<RustXngSearchResponse, RustXngError>,
+    {
         fs::create_dir_all(&self.config.cache_dir)?;
         let key = cache_key_for_request(req);
         let bpack_path = self.config.cache_dir.join(format!("{key}.bpack"));
@@ -284,8 +300,9 @@ impl WebCachePacker {
         let bproof_path = self.config.cache_dir.join(format!("{key}.bproof"));
         let meta_path = self.config.cache_dir.join(format!("{key}.meta.json"));
 
-        // 1. Check warm TTL cache.
-        if self.config.ttl_secs > 0
+        // 1. Check warm TTL cache unless force_refresh is requested.
+        if !force_refresh
+            && self.config.ttl_secs > 0
             && bpack_path.exists()
             && bsrc_path.exists()
             && meta_path.exists()
