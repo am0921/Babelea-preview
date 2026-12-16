@@ -204,7 +204,7 @@ fn research_mcp_accepts_mixed_radices_without_partial_writes() {
     let calls = [
         (
             "record_witness",
-            format!(r#""occ_id":"0x{a:x}","outcome":"formal""#),
+            format!(r#""occ_id":"0x{a:x}","outcome":"env_fail""#),
         ),
         (
             "record_witness",
@@ -216,11 +216,11 @@ fn research_mcp_accepts_mixed_radices_without_partial_writes() {
         ("inspect_claim", format!(r#""occ_id":"{a}""#)),
         (
             "record_witness",
-            format!(r#""occ_ids":["0x{b:x}","0x+{a:x}"],"outcome":"formal""#),
+            format!(r#""occ_ids":["0x{b:x}","0x+{a:x}"],"outcome":"env_fail""#),
         ),
         (
             "record_witness",
-            format!(r#""occ_ids":[{a},"0x10000000000000000"],"outcome":"formal""#),
+            format!(r#""occ_ids":[{a},"0x10000000000000000"],"outcome":"env_fail""#),
         ),
         ("inspect_claim", r#""occ_id":"0x""#.into()),
     ];

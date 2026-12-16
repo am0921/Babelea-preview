@@ -1,7 +1,7 @@
 use babelea::bpack::{Bpack, BsrcStore};
 use babelea::research::{
     ir::{DependencyKind, OccurrenceRole::*, PROOF_LOCAL, UNRESOLVED_REF},
-    ledger::{ResearchFeatures10, Witness, CONFLICT},
+    ledger::{Action, CheckOutcome, ResearchFeatures10, Witness, CONFLICT},
     math_rel::{extract_relations as rel, MathRelOp::*},
     ClaimRevision, EvidenceLedger, Outcome, QueryOptions, ResearchDocIR, ResearchIndex,
     ResearchMode,
@@ -54,6 +54,41 @@ fn query(idx: &ResearchIndex, q: &str) -> String {
         QueryOptions::default(),
         &NaiveTokenizer,
     )
+}
+
+fn propose(ledger: &mut EvidenceLedger, rev: &ClaimRevision) -> u64 {
+    ledger
+        .record_action(
+            rev.clone(),
+            "astra:writer:proposer".parse().unwrap(),
+            Action::Propose {
+                subject_sha256: [1; 32],
+                answers: Default::default(),
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .epoch
+}
+
+fn check(ledger: &mut EvidenceLedger, rev: ClaimRevision, outcome: CheckOutcome) {
+    let proposal = ledger
+        .state(&rev)
+        .proposal
+        .unwrap_or_else(|| propose(ledger, &rev));
+    ledger
+        .record_action(
+            rev,
+            "host:runner:verifier".parse().unwrap(),
+            Action::Check {
+                proposal,
+                subject_sha256: [1; 32],
+                plan_sha256: [2; 32],
+                result_sha256: [3; 32],
+                outcome,
+            },
+        )
+        .unwrap();
 }
 
 #[test]
@@ -445,21 +480,25 @@ fn proof_eligibility_is_exact_and_distinct_from_environment_and_copy_ranks() {
     };
     assert!(proof(&ledger).is_empty());
     for (i, outcome) in [
-        (0, FormallyChecked),
-        (0, CounterexampleFound),
-        (1, FormallyChecked),
-        (1, EnvFailureRetryable),
-        (2, FormallyChecked),
-        (4, ReproducedUnderScope),
+        (0, CheckOutcome::FormalPass),
+        (0, CheckOutcome::Refuted),
+        (1, CheckOutcome::FormalPass),
+        (2, CheckOutcome::FormalPass),
+        (4, CheckOutcome::Reproduced),
     ] {
-        ledger
-            .record(
-                ClaimRevision::new(vec![id(&idx, i)], ""),
-                outcome,
-                Witness::default(),
-            )
-            .unwrap();
+        check(
+            &mut ledger,
+            ClaimRevision::new(vec![id(&idx, i)], ""),
+            outcome,
+        );
     }
+    ledger
+        .record(
+            ClaimRevision::new(vec![id(&idx, 1)], ""),
+            EnvFailureRetryable,
+            Witness::default(),
+        )
+        .unwrap();
     let out = proof(&ledger);
     let premises = out
         .lines()
@@ -481,6 +520,16 @@ fn proof_eligibility_is_exact_and_distinct_from_environment_and_copy_ranks() {
             ClaimRevision::new(vec![id(&idx, 2)], ""),
             Revoked,
             Witness::default(),
+        )
+        .unwrap();
+    assert_eq!(proof(&ledger).matches("[Premise ").count(), 2);
+    let rev = ClaimRevision::new(vec![id(&idx, 2)], "");
+    let proposal = ledger.state(&rev).proposal.unwrap();
+    ledger
+        .record_action(
+            rev,
+            "astra:writer:proposer".parse().unwrap(),
+            Action::Withdraw { proposal },
         )
         .unwrap();
     assert_eq!(proof(&ledger).matches("[Premise ").count(), 1);
@@ -659,12 +708,28 @@ fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
         ledger.to_str().unwrap(),
         "--occ",
         &oid,
+        "--action",
+        "propose",
+        "--actor",
+        "astra:writer:proposer",
+        "--subject-sha256",
+        &"01".repeat(32),
+    ]);
+    cli(&[
+        "research-check",
+        ledger.to_str().unwrap(),
+        "--occ",
+        &oid,
+        "--proposal",
+        "1",
+        "--subject-sha256",
+        &"01".repeat(32),
+        "--plan-sha256",
+        &"02".repeat(32),
+        "--artifact-file",
+        pack,
         "--outcome",
-        "formal",
-        "--artifact",
-        "xyz",
-        "--verifier",
-        "checker",
+        "formal_pass",
     ]);
     let out = cli(&[
         "research-query",
@@ -677,10 +742,10 @@ fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
         "--top-k",
         "1",
         "--budget",
-        "63",
+        "192",
     ]);
-    assert!(out.contains("FormallyChecked"));
-    assert!(O200kTokenizer::new().encode_text(&out).len() <= 63);
+    assert!(out.contains("Check(FormalPass)"));
+    assert!(O200kTokenizer::new().encode_text(&out).len() <= 192);
     assert!(!out.ends_with('\n'));
     let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_string();
     let call = |name: &str, args: &str| {
@@ -756,17 +821,26 @@ fn precise_operands_do_not_match_by_greek_name_or_decimal_alone() {
     assert_eq!(rel("a+-b<c"), rel("c > a + -b"));
     let mut ledger = EvidenceLedger::default();
     for (scope, outcome) in [
-        ("α=2", Outcome::FormallyChecked),
-        ("α=20", Outcome::CounterexampleFound),
+        ("α=2", CheckOutcome::FormalPass),
+        ("α=20", CheckOutcome::Refuted),
     ] {
-        ledger
-            .record(
-                ClaimRevision::new(vec![id(&idx, 0)], scope),
-                outcome,
-                Witness::default(),
-            )
-            .unwrap();
+        check(
+            &mut ledger,
+            ClaimRevision::new(vec![id(&idx, 0)], scope),
+            outcome,
+        );
     }
+    assert!(idx
+        .view(&ledger, "α=2".parse().unwrap())
+        .query(
+            "sequence",
+            QueryOptions {
+                mode: ResearchMode::Proof,
+                ..Default::default()
+            },
+            &NaiveTokenizer
+        )
+        .contains("Premise"));
     let proof = |q| {
         idx.query(
             q,
@@ -778,7 +852,7 @@ fn precise_operands_do_not_match_by_greek_name_or_decimal_alone() {
             &NaiveTokenizer,
         )
     };
-    assert!(proof("sequence α=2").contains("Premise"));
+    assert!(proof("sequence α=2").is_empty());
     assert!(proof("sequence α=20").is_empty());
     assert!(proof("sequence").is_empty());
 }
@@ -1066,13 +1140,11 @@ fn proof_accepts_standard_tex_but_rejects_unknown_macros() {
     );
     let mut ledger = EvidenceLedger::default();
     for oid in idx.dense_ids() {
-        ledger
-            .record(
-                ClaimRevision::new(vec![oid], ""),
-                Outcome::FormallyChecked,
-                Witness::default(),
-            )
-            .unwrap();
+        check(
+            &mut ledger,
+            ClaimRevision::new(vec![oid], ""),
+            CheckOutcome::FormalPass,
+        );
     }
     let out = idx.query(
         "spectral",
@@ -1149,7 +1221,7 @@ fn joint_witness_cli_hex_and_mcp_id_arrays_are_atomic() {
     ]);
     let call = |input: &str| {
         format!(
-            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"babelea_research_record_witness","arguments":{{{input},"outcome":"formal"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"babelea_research_record_witness","arguments":{{{input},"outcome":"inconclusive"}}}}}}"#
         )
     };
     let results = rpc(

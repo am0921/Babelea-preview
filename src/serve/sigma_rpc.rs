@@ -436,20 +436,19 @@ fn research_schemas() -> Vec<JsonVal> {
     );
     let mut record = tool_schema(
         "babelea_research_record_witness",
-        "Append an event for exactly one occ_id or a joint revision given by occ_ids.",
+        "Append a host-bound proposal, audit, withdrawal or observational report. Anonymous callers may only report. Machine checks are host CLI only.",
         vec![
             ledger,
-            (
-                "outcome",
-                "string",
-                "formal, reproduced, counterexample, env_fail, inconclusive or revoke.",
-            ),
-            ("scope", "string", "Conditions for this revision."),
-            ("artifact", "string", "Artifact digest."),
-            ("verifier", "string", "Verifier identity."),
-            ("note", "string", "Witness details."),
+            ("action", "string", "propose, challenge, accept, withdraw or report (default)."),
+            ("subject_sha256", "string", "SHA-256 of the proposed subject."),
+            ("answers", "array", "Exact pending challenge epochs."),
+            ("proposal", "string", "Target proposal epoch."),
+            ("objection", "string", "Challenge text."),
+            ("outcome", "string", "Reports allow env_fail, inconclusive or counterexample_candidate."),
+            ("artifact_sha256", "string", "Optional report artifact digest."),
+            ("note", "string", "Report details or proposal response."),
         ],
-        &["outcome"],
+        &[],
     );
     let mut inspect = tool_schema(
         "babelea_research_inspect_claim",
@@ -475,7 +474,7 @@ fn research_schemas() -> Vec<JsonVal> {
                     ("type", JsonVal::Str("array".into())),
                     ("items", occ.clone()),
                     ("minItems", JsonVal::UInt(1)),
-                    ("maxItems", JsonVal::UInt(MAX_RPC_PROOF_BATCH as u64)),
+                    ("maxItems", JsonVal::UInt(128)),
                 ]),
             );
             let alternatives = ["occ_id", "occ_ids"]
@@ -490,7 +489,7 @@ fn research_schemas() -> Vec<JsonVal> {
             input.insert("oneOf".into(), JsonVal::Arr(alternatives));
         }
     }
-    vec![
+    let mut tools = vec![
         tool_schema(
             "babelea_research_query",
             "Retrieve research claims with prerequisites and relevant evidence from the bound pack.",
@@ -505,7 +504,141 @@ fn research_schemas() -> Vec<JsonVal> {
         ),
         record,
         inspect,
-    ]
+        tool_schema(
+            "babelea_research_compose",
+            "Check the dense-real fragment of mandatory guards and return an inclusion-minimal conflict core.",
+            vec![
+                ledger,
+                ("roots", "array", "2..32 distinct root occurrence IDs."),
+                ("aliases", "array", "Groups of equivalent bound symbols."),
+                ("confirmed_atoms", "array", "Hypothetical real constraints with source occurrence IDs."),
+                ("scopes", "array", "Typed experimental conditions by source occurrence."),
+            ],
+            &["roots"],
+        ),
+        tool_schema(
+            "babelea_research_frontier",
+            "Rank checks, retries and challenge resolutions over mandatory dependencies.",
+            vec![
+                ledger,
+                ("targets", "array", "Optional target occurrence IDs."),
+                ("requires", "array", "Explicit conjunctive prerequisite edges."),
+                ("limit", "integer", "1..100 actions."),
+            ],
+            &[],
+        ),
+    ];
+    let object = |fields: Vec<(&str, JsonVal)>| {
+        let required = fields
+            .iter()
+            .map(|(k, _)| JsonVal::Str((*k).into()))
+            .collect();
+        obj(vec![
+            ("type", JsonVal::Str("object".into())),
+            ("properties", obj(fields)),
+            ("required", JsonVal::Arr(required)),
+            ("additionalProperties", JsonVal::Bool(false)),
+        ])
+    };
+    let text = obj(vec![("type", JsonVal::Str("string".into()))]);
+    let binding = object(vec![
+        ("slot", text.clone()),
+        ("dimension", text.clone()),
+        ("value", text.clone()),
+    ]);
+    let symbol = object(vec![("binder_occ", occ.clone()), ("symbol", text.clone())]);
+    let scalar = obj(vec![(
+        "oneOf",
+        JsonVal::Arr(vec![
+            object(vec![("decimal", text.clone())]),
+            object(vec![("symbol", symbol.clone())]),
+        ]),
+    )]);
+    let atom = object(vec![
+        ("occ_id", occ.clone()),
+        ("lhs", scalar.clone()),
+        (
+            "op",
+            obj(vec![(
+                "enum",
+                JsonVal::Arr(
+                    ["lt", "le", "eq", "ne"]
+                        .into_iter()
+                        .map(|s| JsonVal::Str(s.into()))
+                        .collect(),
+                ),
+            )]),
+        ),
+        ("rhs", scalar),
+    ]);
+    for tool in &mut tools {
+        let JsonVal::Obj(t) = tool else {
+            unreachable!()
+        };
+        let Some(JsonVal::Obj(input)) = t.get_mut("inputSchema") else {
+            unreachable!()
+        };
+        let Some(JsonVal::Obj(props)) = input.get_mut("properties") else {
+            unreachable!()
+        };
+        props.insert(
+            "snapshot".into(),
+            object(vec![
+                ("shard_sha256", text.clone()),
+                ("ledger_head_sha256", text.clone()),
+            ]),
+        );
+        props.insert(
+            "scope".into(),
+            obj(vec![
+                (
+                    "type",
+                    JsonVal::Arr(vec![
+                        JsonVal::Str("string".into()),
+                        JsonVal::Str("array".into()),
+                    ]),
+                ),
+                ("items", binding.clone()),
+                (
+                    "description",
+                    JsonVal::Str(
+                        "Explicit slot.dimension=value assignments or an array of bindings.".into(),
+                    ),
+                ),
+            ]),
+        );
+        for field in [
+            "aliases",
+            "confirmed_atoms",
+            "scopes",
+            "requires",
+            "roots",
+            "targets",
+            "answers",
+        ] {
+            if let Some(JsonVal::Obj(prop)) = props.get_mut(field) {
+                prop.insert(
+                    "items".into(),
+                    match field {
+                        "roots" | "targets" | "answers" => occ.clone(),
+                        "aliases" => obj(vec![
+                            ("type", JsonVal::Str("array".into())),
+                            ("items", symbol.clone()),
+                        ]),
+                        "scopes" => {
+                            object(vec![("occ_id", occ.clone()), ("binding", binding.clone())])
+                        }
+                        "confirmed_atoms" => atom.clone(),
+                        "requires" => {
+                            object(vec![("claim", occ.clone()), ("premise", occ.clone())])
+                        }
+                        _ => unreachable!(),
+                    },
+                );
+            }
+        }
+    }
+    tools
 }
 
 fn parse_occ_id_val(value: &JsonVal, field: &str) -> Result<u64, String> {
@@ -517,11 +650,15 @@ fn parse_occ_id_val(value: &JsonVal, field: &str) -> Result<u64, String> {
     .ok_or_else(|| format!("invalid '{field}': expected unsigned 64-bit integer, decimal string or 0x/0X hexadecimal string"))
 }
 
-fn research_method(method: &str) -> Option<&str> {
+pub(super) fn research_method(method: &str) -> Option<&str> {
     let name = method
         .strip_prefix("babelea_research_")
         .or_else(|| method.strip_prefix("babelea/research_"))?;
-    matches!(name, "query" | "record_witness" | "inspect_claim").then_some(name)
+    matches!(
+        name,
+        "query" | "record_witness" | "inspect_claim" | "compose" | "frontier"
+    )
+    .then_some(name)
 }
 
 fn research_rpc<T: Tokenizer>(
@@ -531,7 +668,8 @@ fn research_rpc<T: Tokenizer>(
     args: &JsonVal,
 ) -> Result<JsonVal, String> {
     use crate::research::{
-        ledger::Witness, ClaimRevision, EvidenceLedger, QueryOptions, ResearchIndex,
+        ledger::{Action, Actor, Scope},
+        ClaimRevision, QueryOptions,
     };
     let bound = engine
         .bpack_path()
@@ -582,13 +720,52 @@ fn research_rpc<T: Tokenizer>(
         "jsonl"
     };
     let ledger_path = resolve_bound_sidecar_path(engine, raw, "ledger_path", ext)?;
-    let idx = ResearchIndex::open(&path)?;
-    if engine.base().num_facts() as usize != idx.cold.families.len()
-        || idx.dense_ids().into_iter().enumerate().any(|(dense, id)| {
-            engine.base().fact_meta_v2(dense as u32).map(|m| m.fact_id_hash) != Some(id)
-        })
-    {
-        return Err("research generation differs from the loaded base pack".into());
+    let mut cache = engine
+        .research
+        .lock()
+        .map_err(|_| "research cache unavailable")?;
+    let idx = cache.index(&path, engine)?;
+    let ledger = &mut cache.ledger;
+    let mut fields = args.as_obj().ok_or("expected arguments")?.clone();
+    for key in [
+        "bsrc_path",
+        "bres_path",
+        "bpack_path",
+        "bound_bpack_path",
+        "ledger_path",
+        "ledger_file",
+        "ledger",
+        "toggles",
+    ] {
+        fields.remove(key);
+    }
+    if let Some(revision) = fields.remove("revision") {
+        if !matches!(method, "record_witness" | "inspect_claim") {
+            return Err("unexpected revision".into());
+        }
+        for (key, v) in revision.as_obj().ok_or("invalid revision")? {
+            if !matches!(key.as_str(), "scope" | "occ_ids")
+                || fields.insert(key.clone(), v.clone()).is_some()
+            {
+                return Err("invalid revision field".into());
+            }
+        }
+    }
+    let scope = Scope::parse(fields.remove("scope").as_ref())?;
+    let expected = fields.remove("snapshot");
+    if method != "record_witness" || expected.is_some() {
+        ledger.reload(&ledger_path)?
+    }
+    let view = idx
+        .view(ledger, scope.clone())
+        .with_overlay(engine.tombstone());
+    if expected.as_ref().is_some_and(|v| *v != view.snapshot()) {
+        return Err("stale research snapshot".into());
+    }
+    match method {
+        "compose" => return view.compose(&JsonVal::Obj(fields)),
+        "frontier" => return view.frontier(&JsonVal::Obj(fields)),
+        _ => {}
     }
     if method == "query" {
         let query = string("query")?;
@@ -606,106 +783,78 @@ fn research_rpc<T: Tokenizer>(
         }
         options.budget_tokens = limit("budget_tokens", options.budget_tokens, MAX_BUDGET_TOKENS)?;
         options.top_k = limit("top_k", options.top_k, MAX_TOP_K)?;
-        let ledger = EvidenceLedger::open(&ledger_path)?;
-        let rendered = idx.query(query, &ledger, options, tok);
+        if fields
+            .keys()
+            .any(|k| !matches!(k.as_str(), "query" | "mode" | "budget_tokens" | "top_k"))
+        {
+            return Err("unknown query field".into());
+        }
+        let rendered = view.query(query, options, tok);
         return Ok(obj(vec![
             (
                 "total_tokens",
                 JsonVal::UInt(tok.encode_text(&rendered).len() as u64),
             ),
+            ("snapshot", view.snapshot()),
             ("rendered", JsonVal::Str(rendered)),
             ("ledger_epoch", JsonVal::UInt(ledger.epoch())),
         ]));
     }
-    let single = args.get("occ_id").or_else(|| args.get("occ"));
-    let missing = "occurrence missing from bound research shard";
-    if method == "record_witness" {
-        let ids = match (single, args.get("occ_ids")) {
-            (Some(value), None) => vec![parse_occ_id_val(value, "occ_id")?],
-            (None, Some(values)) => {
-                let values = values.as_arr().ok_or("occ_ids must be an array")?;
-                if !(1..=MAX_RPC_PROOF_BATCH).contains(&values.len()) {
-                    return Err(format!("expected 1..={MAX_RPC_PROOF_BATCH} occurrence IDs"));
-                }
-                values
-                    .iter()
-                    .map(|v| parse_occ_id_val(v, "occ_ids"))
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            _ => return Err("supply exactly one of occ_id or occ_ids".into()),
-        };
-        if ids.iter().any(|&id| idx.lookup(id).is_none()) {
-            return Err(missing.into());
-        }
-        let lock = format!("{}.lock", ledger_path.display());
-        resolve_bound_sidecar_path(engine, &lock, "ledger lock", "lock")?;
-        let revision = ClaimRevision::new(ids, string("scope")?);
-        let witness = Witness {
-            artifact: string("artifact")?.into(),
-            verifier: string("verifier")?.into(),
-            note: string("note")?.into(),
-        };
-        return EvidenceLedger::append(
-            &ledger_path,
-            revision,
-            string("outcome")?.parse()?,
-            witness,
-        )
-        .map(|e| e.json());
+    let values = match (
+        fields.remove("occ_id"),
+        fields.remove("occ"),
+        fields.remove("occ_ids"),
+    ) {
+        (Some(v), None, None) | (None, Some(v), None) => vec![parse_occ_id_val(&v, "occ_id")?],
+        (None, None, Some(JsonVal::Arr(a))) if (1..=128).contains(&a.len()) => a
+            .iter()
+            .map(|v| parse_occ_id_val(v, "occ_ids"))
+            .collect::<Result<_, _>>()?,
+        _ => return Err("supply occ_id or 1..=128 occ_ids".into()),
+    };
+    if values.iter().any(|&id| idx.lookup(id).is_none()) {
+        return Err("unknown occurrence".into());
     }
-    let id = parse_occ_id_val(single.ok_or("missing occ_id")?, "occ_id")?;
-    let (doc, o) = idx.lookup(id).ok_or(missing)?;
-    let ledger = EvidenceLedger::open(&ledger_path)?;
-    let deps = idx
-        .dependencies(id)
-        .iter()
-        .map(|e| {
-            obj(vec![
-                ("kind", JsonVal::Str(format!("{:?}", e.kind))),
-                ("to_occ", JsonVal::Str(e.to_occ.to_string())),
-            ])
-        })
-        .collect();
-    Ok(obj(vec![
-        ("doc_id", JsonVal::Str(doc.doc_id.clone())),
-        ("occ_id", JsonVal::Str(id.to_string())),
-        (
-            "source_sha256",
-            JsonVal::Str(hex_encode_32(&doc.source_sha256)),
-        ),
-        (
-            "extracted_sha256",
-            JsonVal::Str(hex_encode_32(&doc.extracted_sha256)),
-        ),
-        ("extractor_id", JsonVal::Str(doc.extractor_id.clone())),
-        (
-            "structure_version",
-            JsonVal::UInt(doc.structure_version.into()),
-        ),
-        (
-            "scope_path",
-            JsonVal::Arr(o.scope_path.iter().cloned().map(JsonVal::Str).collect()),
-        ),
-        ("role", JsonVal::Str(format!("{:?}", o.role))),
-        ("text", JsonVal::Str(doc.raw(o).to_owned())),
-        (
-            "byte_span",
-            JsonVal::Arr(vec![
-                JsonVal::UInt(o.byte_span.0.into()),
-                JsonVal::UInt(o.byte_span.1.into()),
-            ]),
-        ),
-        (
-            "uncertainty_flags",
-            JsonVal::UInt(o.uncertainty_flags.into()),
-        ),
-        ("dependencies", JsonVal::Arr(deps)),
-        ("ledger_epoch", JsonVal::UInt(ledger.epoch())),
-        (
-            "events",
-            JsonVal::Arr(ledger.for_occ(id).map(|e| e.json()).collect()),
-        ),
-    ]))
+    if method == "inspect_claim" {
+        if !fields.is_empty() {
+            return Err("unexpected inspect field".into());
+        }
+        return view.inspect_revision(&values);
+    }
+    let nested = if matches!(fields.get("action"), Some(JsonVal::Obj(_))) {
+        fields.remove("action")
+    } else {
+        fields.remove("event")
+    };
+    let input = if let Some(event) = nested {
+        if !fields.is_empty() {
+            return Err("mixed event formats".into());
+        }
+        event
+    } else {
+        let kind = fields
+            .remove("action")
+            .unwrap_or_else(|| JsonVal::Str("report".into()));
+        if fields.insert("kind".into(), kind).is_some() {
+            return Err("supply action or event.kind".into());
+        }
+        JsonVal::Obj(fields)
+    };
+    let event = Action::parse(&input, false)?;
+    let actor = engine
+        .research_actor
+        .clone()
+        .unwrap_or_else(Actor::anonymous);
+    let revision = ClaimRevision::scoped(values, scope.clone())?;
+    let expected_head = expected.map(|_| ledger.head());
+    let saved =
+        ledger.append_action(&ledger_path, revision.clone(), actor, event, expected_head)?;
+    let JsonVal::Obj(mut out) = saved.json() else {
+        unreachable!()
+    };
+    out.insert("state".into(), ledger.state(&revision).json());
+    out.insert("snapshot".into(), idx.view(ledger, scope).snapshot());
+    Ok(JsonVal::Obj(out))
 }
 
 fn biba_to_frame_trust(t: BibaTrustTier) -> FrameTrustTier {
@@ -1244,6 +1393,9 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
     let toggles = SigmaFeatureToggles::from_env();
     let effective_toggles = toggles.with_json_overrides(args.get("toggles"))?;
     if let Some(name) = research_method(method) {
+        engine
+            .sync_external_changes(tokenizer)
+            .map_err(|e| e.to_string())?;
         return research_rpc(engine, tokenizer, name, args);
     }
     match method {

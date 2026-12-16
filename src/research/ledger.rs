@@ -1,18 +1,20 @@
 //! SHA-256 chained, canonical JSON Lines. An epoch is a record count.
 //! Integrity checks detect corruption, not rollback by a trusted writer.
+pub use super::governance::*;
+use super::{field, id, ids, num, string};
 use crate::crypto::{hash256, hex_encode_32};
 use crate::overlay::StoreLockGuard;
-use crate::serve::{parse_json, JsonVal};
+use crate::serve::{obj, parse_json, JsonVal};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ClaimRevision {
     pub occ_ids: Vec<u64>,
-    pub scope: String,
+    pub scope: Scope,
 }
 impl ClaimRevision {
     pub fn new(mut occ_ids: Vec<u64>, scope: impl Into<String>) -> Self {
@@ -20,8 +22,19 @@ impl ClaimRevision {
         occ_ids.dedup();
         Self {
             occ_ids,
-            scope: scope.into(),
+            scope: {
+                let s = scope.into();
+                s.parse().unwrap_or_else(|_| Scope::legacy(&s))
+            },
         }
+    }
+    pub fn scoped(mut occ_ids: Vec<u64>, scope: Scope) -> Result<Self, String> {
+        if !(1..=128).contains(&occ_ids.len()) {
+            return Err("expected 1..=128 occurrences".into());
+        }
+        occ_ids.sort_unstable();
+        occ_ids.dedup();
+        Ok(Self { occ_ids, scope })
     }
     pub fn revision_id(&self) -> [u8; 32] {
         let ids: Vec<_> = self
@@ -29,7 +42,7 @@ impl ClaimRevision {
             .iter()
             .flat_map(|id| id.to_le_bytes())
             .collect();
-        super::digest(&[b"claim-v1", &ids, self.scope.as_bytes()])
+        super::digest(&[b"claim-v1", &ids, self.scope.legacy_text().as_bytes()])
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +81,7 @@ pub struct Witness {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvidenceEvent {
     pub epoch: u64,
+    pub governance: Option<(Actor, Action)>,
     pub revision: ClaimRevision,
     pub outcome: Outcome,
     pub witness: Witness,
@@ -77,6 +91,22 @@ pub struct EvidenceEvent {
 impl EvidenceEvent {
     fn payload(&self) -> BTreeMap<String, JsonVal> {
         use JsonVal::*;
+        if let Some((actor, event)) = &self.governance {
+            return BTreeMap::from([
+                ("version".into(), UInt(2)),
+                ("epoch".into(), num(self.epoch)),
+                ("previous".into(), Str(hex_encode_32(&self.previous))),
+                (
+                    "revision".into(),
+                    obj(vec![
+                        ("occ_ids", ids(self.revision.occ_ids.iter().copied())),
+                        ("scope", self.revision.scope.json()),
+                    ]),
+                ),
+                ("actor".into(), actor.json()),
+                ("event".into(), event.json()),
+            ]);
+        }
         BTreeMap::from([
             ("version".into(), UInt(1)),
             ("epoch".into(), UInt(self.epoch)),
@@ -94,7 +124,7 @@ impl EvidenceEvent {
                     .map(|id| Str(id.to_string()))
                     .collect()),
             ),
-            ("scope".into(), Str(self.revision.scope.clone())),
+            ("scope".into(), Str(self.revision.scope.legacy_text())),
             ("outcome".into(), Str(format!("{:?}", self.outcome))),
             ("artifact".into(), Str(self.witness.artifact.clone())),
             ("verifier".into(), Str(self.witness.verifier.clone())),
@@ -115,7 +145,10 @@ pub struct EvidenceLedger {
     resident: std::sync::OnceLock<ResearchProjection>,
     events: Vec<EvidenceEvent>,
     by_occ: HashMap<u64, Vec<usize>>,
-    active: BTreeMap<ClaimRevision, Vec<usize>>,
+    active: HashMap<ClaimRevision, Vec<usize>>,
+    refutations: HashMap<u64, std::collections::HashSet<Scope>>,
+    states: HashMap<ClaimRevision, State>,
+    disk: Option<(PathBuf, super::resident::Signature)>,
 }
 impl EvidenceLedger {
     pub fn epoch(&self) -> u64 {
@@ -131,11 +164,38 @@ impl EvidenceLedger {
             .flatten()
             .map(|&i| &self.events[i])
     }
+    // Inspect keeps the entire chain. Retrieval must not render superseded
+    // approvals or earlier passes as current support for a new proposal.
+    fn relevant(&self, e: &EvidenceEvent) -> bool {
+        let Some((_, action)) = &e.governance else {
+            return true;
+        };
+        let s = &self.states[&e.revision];
+        match action {
+            Action::Propose { .. } => s.proposal == Some(e.epoch),
+            Action::Challenge { .. } => s.pending.contains(&e.epoch),
+            Action::Accept { proposal } => s.reviewed && s.proposal == Some(*proposal),
+            Action::Withdraw { .. } => s.proposal.is_none(),
+            Action::Report { .. } => true,
+            Action::Check {
+                proposal, outcome, ..
+            } => match outcome {
+                CheckOutcome::Refuted => true,
+                CheckOutcome::CheckFailed => s.pending.contains(&e.epoch),
+                CheckOutcome::FormalPass => s.proposal == Some(*proposal) && s.proof_eligible(),
+                CheckOutcome::Reproduced => {
+                    s.proposal == Some(*proposal) && s.reproduced && !s.refuted
+                }
+                CheckOutcome::EnvFail => s.proposal == Some(*proposal) && s.retryable,
+            },
+        }
+    }
     pub fn current(&self, id: u64) -> impl Iterator<Item = &EvidenceEvent> {
         self.for_occ(id).filter(|e| {
             self.active[&e.revision]
                 .binary_search(&((e.epoch - 1) as usize))
                 .is_ok()
+                && self.relevant(e)
         })
     }
     pub fn mask(&self, r: &ClaimRevision) -> u16 {
@@ -144,6 +204,7 @@ impl EvidenceLedger {
             .get(r)
             .into_iter()
             .flatten()
+            .filter(|&&i| self.relevant(&self.events[i]))
             .fold(0, |m, &i| m | self.events[i].outcome as u16);
         if bits & Outcome::CounterexampleFound as u16 != 0
             && bits & (Outcome::FormallyChecked as u16 | Outcome::ReproducedUnderScope as u16) != 0
@@ -153,86 +214,288 @@ impl EvidenceLedger {
             bits
         }
     }
+    pub(super) fn conflicting_refutation(&self, id: u64, scope: &Scope) -> bool {
+        self.refutations.get(&id).is_some_and(|set| {
+            scope.is_empty() || set.contains(scope) || set.contains(&Scope::default())
+        })
+    }
+    pub fn state(&self, revision: &ClaimRevision) -> State {
+        self.states.get(revision).cloned().unwrap_or_default()
+    }
+    pub fn head(&self) -> [u8; 32] {
+        self.events.last().map(|e| e.sha256).unwrap_or_default()
+    }
+    fn prepare(
+        &self,
+        revision: ClaimRevision,
+        governance: Option<(Actor, Action)>,
+        outcome: Outcome,
+        witness: Witness,
+    ) -> Result<(EvidenceEvent, Option<State>), String> {
+        if !(1..=128).contains(&revision.occ_ids.len())
+            || revision.occ_ids.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err("expected 1..=128 sorted occurrences".into());
+        }
+        if [&witness.note, &witness.artifact, &witness.verifier]
+            .iter()
+            .any(|v| v.len() > 4096)
+            || revision
+                .scope
+                .bindings()
+                .iter()
+                .any(|v| v.value.len() > 4096)
+            || governance.is_none() && revision.scope.legacy_text().len() > 4096
+        {
+            return Err("oversized witness".into());
+        }
+        let epoch = self.epoch() + 1;
+        let state = if let Some((actor, action)) = &governance {
+            let mut state = self.state(&revision);
+            state.apply(epoch, actor, action)?;
+            Some(state)
+        } else {
+            None
+        };
+        let mut event = EvidenceEvent {
+            epoch,
+            revision,
+            governance,
+            outcome,
+            witness,
+            previous: self.head(),
+            sha256: [0; 32],
+        };
+        event.sha256 = hash256(JsonVal::Obj(event.payload()).to_json_string().as_bytes());
+        Ok((event, state))
+    }
+    fn prepare_action(
+        &self,
+        revision: ClaimRevision,
+        actor: Actor,
+        action: Action,
+    ) -> Result<(EvidenceEvent, Option<State>), String> {
+        // Legacy masks are retrieval hints. Only State can authorize a premise.
+        use Action::*;
+        use Outcome::*;
+        let mut w = Witness::default();
+        let outcome = match &action {
+            Propose { note, .. } => {
+                w.note = note.clone();
+                Inconclusive
+            }
+            Challenge { objection, .. } => {
+                w.note = objection.clone();
+                CounterexampleFound
+            }
+            Accept { .. } => Inconclusive,
+            Withdraw { .. } => Revoked,
+            Report {
+                outcome,
+                note,
+                artifact_sha256,
+            } => {
+                w.note = note.clone();
+                if let Some(a) = artifact_sha256 {
+                    w.artifact = hex_encode_32(a)
+                }
+                match outcome {
+                    ReportOutcome::EnvFail => EnvFailureRetryable,
+                    ReportOutcome::Inconclusive => Inconclusive,
+                    ReportOutcome::CounterexampleCandidate => CounterexampleFound,
+                }
+            }
+            Check {
+                outcome,
+                result_sha256,
+                ..
+            } => {
+                w.artifact = hex_encode_32(result_sha256);
+                w.verifier = actor.principal.clone();
+                match outcome {
+                    CheckOutcome::FormalPass => FormallyChecked,
+                    CheckOutcome::Reproduced => ReproducedUnderScope,
+                    CheckOutcome::CheckFailed | CheckOutcome::Refuted => CounterexampleFound,
+                    CheckOutcome::EnvFail => EnvFailureRetryable,
+                }
+            }
+        };
+        self.prepare(revision, Some((actor, action)), outcome, w)
+    }
+    fn commit(&mut self, (e, state): (EvidenceEvent, Option<State>)) -> &EvidenceEvent {
+        self.disk = None;
+        self.resident.take();
+        let i = self.events.len();
+        for &id in &e.revision.occ_ids {
+            self.by_occ.entry(id).or_default().push(i)
+        }
+        if let Some(state) = state {
+            if state.refuted && e.revision.occ_ids.len() == 1 {
+                self.refutations
+                    .entry(e.revision.occ_ids[0])
+                    .or_default()
+                    .insert(e.revision.scope.clone());
+            }
+            self.states.insert(e.revision.clone(), state);
+        }
+        let active = self.active.entry(e.revision.clone()).or_default();
+        if e.governance.is_none() && e.outcome == Outcome::Revoked {
+            active.retain(|&j| self.events[j].governance.is_some());
+        }
+        active.push(i);
+        self.events.push(e);
+        &self.events[i]
+    }
+    /// Legacy records are observations, never checker receipts.
     pub fn record(
         &mut self,
         revision: ClaimRevision,
         outcome: Outcome,
         witness: Witness,
     ) -> Result<&EvidenceEvent, String> {
-        if revision.occ_ids.is_empty() || revision.occ_ids.windows(2).any(|w| w[0] >= w[1]) {
-            return Err("expected a nonempty sorted set of occurrences".into());
-        }
-        let mut e = EvidenceEvent {
-            epoch: self.epoch() + 1,
-            previous: self.events.last().map(|e| e.sha256).unwrap_or_default(),
-            revision,
-            outcome,
-            witness,
-            sha256: [0; 32],
+        let event = self.prepare(revision, None, outcome, witness)?;
+        Ok(self.commit(event))
+    }
+    pub fn record_action(
+        &mut self,
+        revision: ClaimRevision,
+        actor: Actor,
+        action: Action,
+    ) -> Result<&EvidenceEvent, String> {
+        let event = self.prepare_action(revision, actor, action)?;
+        Ok(self.commit(event))
+    }
+    fn replay(&mut self, line: &str) -> Result<(), String> {
+        let row = parse_json(line)?;
+        let legacy = match field(&row, "version")? {
+            JsonVal::UInt(1) => true,
+            JsonVal::UInt(2) => false,
+            _ => return Err("unsupported ledger version".into()),
         };
-        e.sha256 = hash256(JsonVal::Obj(e.payload()).to_json_string().as_bytes());
-        self.resident.take();
-        let i = self.events.len();
-        for &id in &e.revision.occ_ids {
-            self.by_occ.entry(id).or_default().push(i)
+        let rev = if legacy {
+            &row
+        } else {
+            field(&row, "revision")?
+        };
+        let occurrences = super::array(rev, "occ_ids", 128)?
+            .iter()
+            .map(id)
+            .collect::<Result<_, _>>()?;
+        let scope = if legacy {
+            Scope::legacy(string(rev, "scope")?)
+        } else {
+            Scope::parse(rev.get("scope"))?
+        };
+        let r = ClaimRevision::scoped(occurrences, scope)?;
+        let next = if legacy {
+            self.prepare(
+                r,
+                None,
+                string(&row, "outcome")?.parse()?,
+                Witness {
+                    artifact: string(&row, "artifact")?.into(),
+                    verifier: string(&row, "verifier")?.into(),
+                    note: string(&row, "note")?.into(),
+                },
+            )?
+        } else {
+            self.prepare_action(
+                r,
+                Actor::parse(field(&row, "actor")?)?,
+                Action::parse(field(&row, "event")?, true)?,
+            )?
+        };
+        if next.0.json().to_json_string() != line {
+            return Err(format!("invalid ledger chain at epoch {}", next.0.epoch));
         }
-        let active = self.active.entry(e.revision.clone()).or_default();
-        // Revocation invalidates earlier evidence only for this exact revision.
-        if outcome == Outcome::Revoked {
-            active.clear()
-        }
-        active.push(i);
-        self.events.push(e);
-        Ok(&self.events[i])
+        self.commit(next);
+        Ok(())
     }
     pub fn open(path: &Path) -> Result<Self, String> {
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e.to_string()),
-        };
-        if !raw.is_empty() && !raw.ends_with('\n') {
-            return Err("incomplete evidence ledger".into());
-        }
         let mut ledger = Self::default();
-        for line in raw.split_terminator('\n') {
-            let row = parse_json(line)?;
-            let string = |k: &str| {
-                row.get(k)
-                    .and_then(JsonVal::as_str)
-                    .ok_or_else(|| format!("missing {k} in ledger"))
-            };
-            let ids = row
-                .get("occ_ids")
-                .and_then(JsonVal::as_arr)
-                .ok_or("missing occurrence IDs")?
-                .iter()
-                .map(|x| x.as_u64().ok_or("invalid occurrence ID"))
-                .collect::<Result<Vec<_>, _>>()?;
-            let rev = ClaimRevision::new(ids, string("scope")?);
-            let witness = Witness {
-                artifact: string("artifact")?.into(),
-                verifier: string("verifier")?.into(),
-                note: string("note")?.into(),
-            };
-            let e = ledger.record(rev, string("outcome")?.parse()?, witness)?;
-            if e.json().to_json_string() != line {
-                return Err(format!("invalid ledger chain at epoch {}", e.epoch));
-            }
-        }
+        ledger.reload(path)?;
         Ok(ledger)
     }
-    /// Re-read the tail under the same interprocess lock as the append.
-    pub fn append(
-        path: &Path,
-        revision: ClaimRevision,
-        outcome: Outcome,
-        witness: Witness,
-    ) -> Result<EvidenceEvent, String> {
+    pub fn reload(&mut self, path: &Path) -> Result<(), String> {
         let _lock = StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
-        let mut ledger = Self::open(path)?;
-        let event = ledger.record(revision, outcome, witness)?;
-        let line = event.json().to_json_string() + "\n";
+        self.reload_locked(path)
+    }
+    fn reload_locked(&mut self, path: &Path) -> Result<(), String> {
+        if let Err(e) = self.refresh(path) {
+            // Never leave a partially replayed snapshot available to readers.
+            *self = Self::default();
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn refresh(&mut self, path: &Path) -> Result<(), String> {
+        let sig = match fs::symlink_metadata(path) {
+            Ok(m) => super::resident::Signature::new(&m)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if self.disk.is_some() || !self.events.is_empty() {
+                    *self = Self::default()
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let cached = self
+            .disk
+            .as_ref()
+            .filter(|(p, _)| p == path)
+            .map(|(_, s)| s);
+        if cached == Some(&sig) {
+            return Ok(());
+        }
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        // Writers are trusted to append under the lock. Verify the old boundary
+        // before accepting growth, replay replacements and same-size edits.
+        let mut offset = 0;
+        if let Some(prev) = cached.filter(|old| old.same_file(&sig) && old.len < sig.len) {
+            if let Some(last) = self.events.last() {
+                let expected = last.json().to_json_string() + "\n";
+                let mut buf = vec![0; expected.len()];
+                file.seek(SeekFrom::Start(prev.len - expected.len() as u64))
+                    .and_then(|_| file.read_exact(&mut buf))
+                    .map_err(|e| e.to_string())?;
+                if buf == expected.as_bytes() {
+                    offset = prev.len;
+                } else {
+                    // Truncating and rewriting in place can preserve the inode
+                    // while growing the file. Verify the new chain from epoch 1.
+                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        if offset == 0 {
+            *self = Self::default()
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .by_ref()
+                .take(128 * 1024)
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            self.replay(
+                line.strip_suffix('\n')
+                    .ok_or("incomplete or oversized ledger line")?,
+            )?;
+        }
+        self.disk = Some((path.to_owned(), sig));
+        Ok(())
+    }
+    fn persist(
+        &mut self,
+        path: &Path,
+        event: (EvidenceEvent, Option<State>),
+    ) -> Result<EvidenceEvent, String> {
+        let line = event.0.json().to_json_string() + "\n";
         let mut file = OpenOptions::new()
             .append(true)
             .create(true)
@@ -241,7 +504,38 @@ impl EvidenceLedger {
         file.write_all(line.as_bytes())
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
-        Ok(event.clone())
+        let sig = super::resident::Signature::new(&file.metadata().map_err(|e| e.to_string())?)?;
+        let saved = self.commit(event).clone();
+        self.disk = Some((path.to_owned(), sig));
+        Ok(saved)
+    }
+    pub fn append(
+        path: &Path,
+        revision: ClaimRevision,
+        outcome: Outcome,
+        witness: Witness,
+    ) -> Result<EvidenceEvent, String> {
+        let _lock = StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
+        let mut ledger = Self::default();
+        ledger.reload_locked(path)?;
+        let event = ledger.prepare(revision, None, outcome, witness)?;
+        ledger.persist(path, event)
+    }
+    pub fn append_action(
+        &mut self,
+        path: &Path,
+        revision: ClaimRevision,
+        actor: Actor,
+        action: Action,
+        expected_head: Option<[u8; 32]>,
+    ) -> Result<EvidenceEvent, String> {
+        let _lock = StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
+        self.reload_locked(path)?;
+        if expected_head.is_some_and(|h| h != self.head()) {
+            return Err("stale ledger snapshot".into());
+        }
+        let event = self.prepare_action(revision, actor, action)?;
+        self.persist(path, event)
     }
     /// The dense order must match the shard's fact table. Bits across scopes
     /// are retrieval hints only. Eligibility always checks a full revision.
@@ -307,8 +601,16 @@ pub struct ResearchFeatures10 {
 }
 impl ResearchFeatures10 {
     pub fn set(&mut self, axis: usize, value: u8) {
-        self.values[axis] = value;
+        self.try_set(axis, value)
+            .expect("invalid research feature axis")
+    }
+    pub fn try_set(&mut self, axis: usize, value: u8) -> Result<(), String> {
+        *self
+            .values
+            .get_mut(axis)
+            .ok_or("invalid research feature axis")? = value;
         self.observed |= 1 << axis;
+        Ok(())
     }
     /// Missing axes contribute neither positive nor negative evidence.
     pub fn utility(&self) -> f64 {

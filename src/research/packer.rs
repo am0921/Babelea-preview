@@ -3,7 +3,7 @@ use super::cold_start::named_anchors;
 use super::ir::{inline_condition, DependencyKind, OccurrenceRole, UNRESOLVED_REF};
 use super::ledger::{EvidenceEvent, EvidenceLedger, Outcome, ResearchFeatures10};
 use super::math_rel::{extract_relations, number_len, operator, subscripts, symbol, MathRelation};
-use super::ResearchIndex;
+use super::{ResearchIndex, ResearchView};
 use crate::text_norm::content_stems;
 use crate::tokenizer::Tokenizer;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -158,12 +158,27 @@ fn negative(o: Outcome) -> bool {
 }
 
 fn event_text(e: &EvidenceEvent) -> String {
-    let mut text = format!("{:?}", e.outcome);
+    use super::ledger::{Action, ReportOutcome};
+    let mut text = match &e.governance {
+        None => format!("LegacyReport({:?})", e.outcome),
+        Some((_, action)) => match action {
+            Action::Check { outcome, .. } => format!("Check({outcome:?})"),
+            Action::Report {
+                outcome: ReportOutcome::EnvFail,
+                ..
+            } => "Report(EnvFailureRetryable)".into(),
+            Action::Report { outcome, .. } => format!("Report({outcome:?})"),
+            Action::Propose { .. } => format!("Proposal #{}", e.epoch),
+            Action::Challenge { proposal, .. } => format!("Challenge to #{proposal}"),
+            Action::Accept { proposal } => format!("Accepted #{proposal}"),
+            Action::Withdraw { proposal } => format!("Withdrawn #{proposal}"),
+        },
+    };
     if e.revision.occ_ids.len() > 1 {
         text.push_str(&format!(" joint_occ={:?}", e.revision.occ_ids));
     }
     for (key, value) in [
-        ("scope", &e.revision.scope),
+        ("scope", &e.revision.scope.legacy_text()),
         ("artifact", &e.witness.artifact),
         ("verifier", &e.witness.verifier),
         ("note", &e.witness.note),
@@ -199,55 +214,6 @@ impl Matches {
 }
 
 impl ResearchIndex {
-    /// A positive record applies only to its own revision. Other scopes
-    /// remain visible as evidence, never as unconditional authorization.
-    fn premise(&self, id: u64, ledger: &EvidenceLedger, query: &str) -> bool {
-        if self.lookup(id).unwrap().1.uncertainty_flags != 0 {
-            return false;
-        }
-        let current = || ledger.current(id).filter(|e| e.revision.occ_ids == [id]);
-        let mut blocked = HashSet::new();
-        let mut checked = HashSet::new();
-        for event in current() {
-            let scope = event.revision.scope.as_str();
-            match event.outcome {
-                Outcome::FormallyChecked => {
-                    checked.insert(scope);
-                }
-                Outcome::CounterexampleFound => {
-                    blocked.insert(scope);
-                }
-                _ => {}
-            }
-        }
-        // Never use a general claim to bypass a scoped counterexample.
-        if blocked.contains("") {
-            return false;
-        }
-        checked.into_iter().any(|scope| {
-            if scope.is_empty() {
-                return blocked.is_empty();
-            }
-            if blocked.contains(scope) {
-                return false;
-            }
-            let matches_scope = |text: &str| {
-                text == scope
-                    || text.match_indices(scope).any(|(i, _)| {
-                        let left = &text[..i];
-                        let right = &text[i + scope.len()..];
-                        (left.is_empty() || left.ends_with(char::is_whitespace))
-                            && (right.is_empty() || right.starts_with(char::is_whitespace))
-                    })
-            };
-            matches_scope(query)
-                || self.dependencies(id).iter().any(|d| {
-                    d.kind == DependencyKind::Requires
-                        && matches_scope(self.text(d.to_occ).trim_end_matches('.'))
-                })
-        })
-    }
-
     /// Expand hits on prerequisites to the claims that consume them.
     fn dependents(&self, seed: u64) -> BTreeSet<u64> {
         let mut ids = BTreeSet::new();
@@ -276,14 +242,17 @@ impl ResearchIndex {
         ledger: &EvidenceLedger,
         options: QueryOptions,
     ) -> Vec<Candidate> {
-        self.rank_matches(query, &Matches::requested(query), ledger, options)
+        self.rank_matches(
+            &Matches::requested(query),
+            &self.view(ledger, Default::default()),
+            options,
+        )
     }
 
     fn rank_matches(
         &self,
-        query: &str,
         requested: &Matches,
-        ledger: &EvidenceLedger,
+        view: &ResearchView,
         options: QueryOptions,
     ) -> Vec<Candidate> {
         if options.top_k == 0 {
@@ -295,6 +264,9 @@ impl ResearchIndex {
             operands.extend(terms(&r.lhs));
             operands.extend(terms(&r.rhs));
             for &seed in self.math.lookup(r) {
+                if view.dead(seed) {
+                    continue;
+                }
                 for id in self.dependents(seed) {
                     matches.entry(id).or_default().math.insert(r.clone());
                 }
@@ -302,6 +274,9 @@ impl ResearchIndex {
         }
         for w in &requested.words {
             for &seed in self.words.get(w).into_iter().flatten() {
+                if view.dead(seed) {
+                    continue;
+                }
                 // A variable alone is a lexical lead on its own occurrence.
                 // Do not propagate it through an unmatched prerequisite.
                 if operands.contains(w) {
@@ -313,16 +288,16 @@ impl ResearchIndex {
                 }
             }
         }
-        let projection = self.resident_projection(ledger);
+        let projection = self.resident_projection(view.ledger);
         let mut candidates = vec![];
         for (id, hits) in matches {
             let (_, o) = self.lookup(id).unwrap();
-            if o.is_local() || o.role == OccurrenceRole::StandingAssumption {
+            if view.dead(id) || o.is_local() || o.role == OccurrenceRole::StandingAssumption {
                 continue;
             }
             let mask = projection.epistemic_mask[self.locations[&id].2];
             if options.mode == ResearchMode::Proof
-                && (mask & Outcome::FormallyChecked as u16 == 0 || !self.premise(id, ledger, query))
+                && (mask & Outcome::FormallyChecked as u16 == 0 || !view.proof_eligible(id))
             {
                 continue;
             }
@@ -447,30 +422,23 @@ impl ResearchIndex {
         possible
     }
 
-    fn bundle(
-        &self,
-        c: Candidate,
-        query: &str,
-        ledger: &EvidenceLedger,
-        mode: ResearchMode,
-    ) -> Option<Bundle> {
+    fn bundle(&self, c: Candidate, view: &ResearchView, mode: ResearchMode) -> Option<Bundle> {
         use OccurrenceRole::*;
         let mut ids = self.closure(c.occ_id)?;
-        if mode == ResearchMode::Proof
-            && ids.iter().any(|&id| {
-                let o = self.lookup(id).unwrap().1;
-                o.uncertainty_flags != 0
-                    || !matches!(o.role, StandingAssumption | Definition)
-                        && !self.premise(id, ledger, query)
-            })
-        {
+        let ledger = view.ledger;
+        if ids.iter().any(|&id| {
+            view.dead(id) || mode == ResearchMode::Proof && !view.supported(id, c.occ_id)
+        }) {
             return None;
         }
         let direct = ids.len();
         let leads = self.related(&ids, ledger);
         let mut unique: HashSet<_> = ids.iter().copied().collect();
         for id in leads {
-            if let Some(chain) = self.closure(id) {
+            if let Some(chain) = self
+                .closure(id)
+                .filter(|chain| chain.iter().all(|&n| !view.dead(n)))
+            {
                 ids.extend(chain.into_iter().filter(|k| unique.insert(*k)))
             }
         }
@@ -501,7 +469,7 @@ impl ResearchIndex {
                 line.push_str("\n  ");
                 line.push_str(&event_text(e));
             }
-            lines.push((id, line));
+            lines.push((id, line, 0));
             if i < direct {
                 info.extend(terms(&text).into_iter().map(Information::Word));
                 info.extend(
@@ -533,7 +501,8 @@ impl ResearchIndex {
                 matches!(
                     e.outcome,
                     Outcome::ReproducedUnderScope | Outcome::FormallyChecked
-                ) && !e.witness.verifier.is_empty()
+                ) && e.governance.is_some()
+                    && !e.witness.verifier.is_empty()
                     && !e.witness.artifact.is_empty()
             })
             .map(|e| &e.witness.verifier)
@@ -542,14 +511,7 @@ impl ResearchIndex {
             features.set(4, evidence.len().saturating_mul(64).min(255) as u8)
         }
         features.set(5, (c.score * 32.).min(255.) as u8);
-        features.set(
-            6,
-            if self.premise(id, ledger, query) {
-                0
-            } else {
-                192
-            },
-        );
+        features.set(6, if view.premise(id) { 0 } else { 192 });
         features.set(
             7,
             if ids.len() > direct || ledger.current(id).any(|e| negative(e.outcome)) {
@@ -599,14 +561,31 @@ impl ResearchIndex {
         tok: &T,
         observe: impl Fn(u64, ResearchFeatures10) -> ResearchFeatures10,
     ) -> String {
+        self.view(ledger, Default::default())
+            .pack(query, options, tok, observe)
+    }
+}
+impl ResearchView<'_> {
+    pub fn query<T: Tokenizer>(&self, query: &str, options: QueryOptions, tok: &T) -> String {
+        self.pack(query, options, tok, |_, f| f)
+    }
+    fn pack<T: Tokenizer>(
+        &self,
+        query: &str,
+        options: QueryOptions,
+        tok: &T,
+        observe: impl Fn(u64, ResearchFeatures10) -> ResearchFeatures10,
+    ) -> String {
+        let ledger = self.ledger;
         if options.budget_tokens == 0 {
             return String::new();
         }
         let requested = Matches::requested(query);
         let mut bundles: Vec<_> = self
-            .rank_matches(query, &requested, ledger, options)
+            .index
+            .rank_matches(&requested, self, options)
             .into_iter()
-            .filter_map(|c| self.bundle(c, query, ledger, options.mode))
+            .filter_map(|c| self.index.bundle(c, self, options.mode))
             .collect();
         let formulas: BTreeSet<_> = requested
             .math
@@ -617,7 +596,19 @@ impl ResearchIndex {
         let mut rendered = String::new();
         let mut included = HashSet::new();
         let mut seen = BTreeSet::new();
-        let mut cost = 0;
+        // Estimate each distinct rendered line once. A line may be a
+        // prerequisite of several candidates or a differently tagged lead.
+        let mut costs = HashMap::new();
+        for b in &mut bundles {
+            for (_, line, n) in &mut b.lines {
+                *n = *costs
+                    .entry(line.as_str())
+                    .or_insert_with(|| tok.encode_text(line).len());
+            }
+        }
+        drop(costs);
+        let mut cost = 0usize;
+        let mut boundaries = vec![];
         while !bundles.is_empty() {
             let covered =
                 !formulas.is_empty() && formulas.is_subset(&seen) && keywords.is_subset(&seen);
@@ -640,35 +631,52 @@ impl ResearchIndex {
                 if new == 0 && b.c.family_rank > 1 && ledger.for_occ(b.c.occ_id).next().is_none() {
                     continue;
                 }
-                let mut trial = rendered.clone();
-                for (id, line) in &b.lines {
-                    if included.contains(id) {
-                        continue;
-                    }
-                    if !trial.is_empty() {
-                        trial.push('\n')
-                    }
-                    trial.push_str(line);
-                }
-                let total = tok.encode_text(&trial).len();
-                if total > options.budget_tokens {
+                let added: usize = b
+                    .lines
+                    .iter()
+                    .filter(|(id, _, _)| !included.contains(id))
+                    .map(|x| x.2)
+                    .sum();
+                if cost.saturating_add(added) > options.budget_tokens {
                     continue;
                 }
                 let mut features = b.features;
                 features.set(8, (255 * new / b.info.len().max(1)) as u8);
                 let utility = observe(b.c.occ_id, features).utility();
-                let score = b.c.score * utility / (total.saturating_sub(cost).max(1) as f64).sqrt();
+                let score = b.c.score * utility / (added.max(1) as f64).sqrt();
                 if score > gain {
                     gain = score;
-                    best = Some((i, trial, total))
+                    best = Some((i, added))
                 }
             }
-            let Some((i, trial, total)) = best else { break };
-            rendered = trial;
-            cost = total;
+            let Some((i, added)) = best else { break };
             let b = bundles.remove(i);
+            boundaries.push(rendered.len());
+            for (id, line, _) in b.lines {
+                if included.insert(id) {
+                    if !rendered.is_empty() {
+                        rendered.push('\n')
+                    }
+                    rendered.push_str(&line)
+                }
+            }
+            cost += added;
             seen.extend(b.info);
-            included.extend(b.lines.into_iter().map(|x| x.0));
+        }
+        // Token boundaries can change across newlines. Verify the whole answer
+        // once, then search complete bundle prefixes only if it overflowed.
+        if tok.encode_text(&rendered).len() > options.budget_tokens {
+            let mut lo = 0;
+            let mut hi = boundaries.len();
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if tok.encode_text(&rendered[..boundaries[mid]]).len() <= options.budget_tokens {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            rendered.truncate(boundaries.get(lo).copied().unwrap_or(0));
         }
         rendered
     }
@@ -681,7 +689,7 @@ enum Information {
 }
 struct Bundle {
     c: Candidate,
-    lines: Vec<(u64, String)>,
+    lines: Vec<(u64, String, usize)>,
     info: BTreeSet<Information>,
     features: ResearchFeatures10,
 }

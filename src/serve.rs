@@ -448,7 +448,9 @@ impl<'a> JsonParser<'a> {
                 }
                 self.pos += 1;
                 let v = self.parse_val()?;
-                map.insert(k, v);
+                if map.insert(k, v).is_some() {
+                    break Err("duplicate JSON key".into());
+                }
                 match self.peek() {
                     Some(b',') => self.pos += 1,
                     Some(b'}') => {
@@ -474,7 +476,7 @@ pub fn parse_json(input: &str) -> Result<JsonVal, String> {
     Ok(val)
 }
 
-fn obj(pairs: Vec<(&str, JsonVal)>) -> JsonVal {
+pub(crate) fn obj(pairs: Vec<(&str, JsonVal)>) -> JsonVal {
     let mut m = BTreeMap::new();
     for (k, v) in pairs {
         m.insert(k.to_string(), v);
@@ -935,9 +937,12 @@ fn dispatch_tool<T: Tokenizer>(
             "unknown or disabled tool {tool_name}"
         )));
     }
-    engine
-        .sync_external_changes(tokenizer)
-        .map_err(|e| e.to_string())?;
+    // The shared research handler synchronizes both direct and stdio calls.
+    if sigma_rpc::research_method(tool_name).is_none() {
+        engine
+            .sync_external_changes(tokenizer)
+            .map_err(|e| e.to_string())?;
+    }
     match tool_name {
         "babelea_query" => {
             let query = args

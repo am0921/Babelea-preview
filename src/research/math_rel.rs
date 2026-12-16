@@ -239,6 +239,21 @@ fn lex(mut s: &str) -> Vec<Token> {
             continue;
         }
         let text = symbol(raw);
+        if adjacent
+            && text.starts_with(char::is_alphabetic)
+            && operator(&text).is_none()
+            && out.last().is_some_and(|t| {
+                t.text.starts_with(|c: char| c.is_ascii_digit())
+                    && number_len(&t.text) == t.text.len()
+            })
+        {
+            out.push(Token {
+                text: "*".into(),
+                adjacent: true,
+                negated: neg,
+                pair: None,
+            });
+        }
         let mut pair = None;
         if matches!(text.as_str(), "(" | "[" | "{") {
             stack.push((out.len(), neg));
@@ -320,6 +335,9 @@ fn operand(t: &[Token], op: usize, back: bool) -> String {
     } else {
         (i < t.len()).then_some(i)
     } {
+        if k.abs_diff(op) > 256 {
+            return String::new();
+        }
         let tok = &t[k];
         let s = tok.text.as_str();
         if arithmetic(s) {
@@ -362,6 +380,9 @@ fn operand(t: &[Token], op: usize, back: bool) -> String {
         }
         if group {
             let Some(j) = tok.pair else { break };
+            if j.abs_diff(op) > 256 {
+                return String::new();
+            }
             i = if back { j } else { j + 1 };
         } else if atom(s) {
             i = if back { k } else { k + 1 };
@@ -380,6 +401,9 @@ fn operand(t: &[Token], op: usize, back: bool) -> String {
     for (n, x) in part.iter().enumerate() {
         if n > 0 && atom(&part[n - 1].text) && atom(&x.text) {
             text.push(' ')
+        }
+        if text.len() + x.text.len() > 4096 {
+            return String::new();
         }
         text.push_str(&x.text);
     }

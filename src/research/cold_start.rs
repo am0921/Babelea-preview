@@ -2,8 +2,8 @@
 //! this index. Only representatives enter the bounded LSH buckets.
 use super::ir::{inline_condition, Occurrence, OccurrenceRole};
 use super::math_rel::{extract_relations, MathRelation};
-use crate::crypto::Hasher256;
 use crate::atomize::find_inline_math_end_on_line;
+use crate::crypto::Hasher256;
 use crate::fact::fnv1a;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -103,12 +103,14 @@ fn normalize_sources(body: &str) -> String {
     let words: Vec<_> = body.split_whitespace().collect();
     let mut out: Vec<&str> = Vec::with_capacity(words.len());
     let mut i = 0;
-    let mut math_end = 0;
+    let mut math_end = 0usize;
     while i < words.len() {
         let word = words[i];
         let offset = word.as_ptr() as usize - body.as_ptr() as usize;
-        for (j, _) in word.match_indices('$') {
-            let pos = offset + j;
+        // Skip already consumed interiors, including display math spanning words.
+        let skip = math_end.saturating_sub(offset).min(word.len());
+        for (j, _) in word[skip..].match_indices('$') {
+            let pos = offset + skip + j;
             if pos >= math_end {
                 math_end = find_inline_math_end_on_line(body.as_bytes(), pos).unwrap_or(pos);
             }
@@ -153,7 +155,7 @@ fn normalize_sources(body: &str) -> String {
 fn surface(text: &str) -> Vec<&str> {
     let mut out = vec![];
     let mut start = 0;
-    let mut math_end = 0;
+    let mut math_end = 0usize;
     for (i, c) in text.char_indices() {
         if c.is_alphanumeric() {
             continue;

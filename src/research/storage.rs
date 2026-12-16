@@ -6,24 +6,26 @@ use super::ir::{
 };
 use super::math_rel::{extract_relations, MathRelIndex, MathRelOp, MathRelation};
 use super::packer::terms;
-use crate::crypto::hash256;
 use crate::bpack::{compile_to_bytes_with_source, write_atomic_bytes, BsrcStore, BuildOptions};
+use crate::crypto::hash256;
 use crate::fact::{word_hashes, Fact, FactKind, SourceRef};
 use crate::index::Index;
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"BRES\x01\0\0\0";
 #[derive(Debug)]
 pub struct ResearchIndex {
+    pub(super) tombstone: Option<crate::bpack::Tombstone>,
     pub docs: Vec<ResearchDocIR>,
     pub math: MathRelIndex,
     pub cold: ColdStartIndex,
     pub shard_digest: [u8; 32],
-    pub(super) locations: BTreeMap<u64, (usize, usize, usize)>,
+    pub(super) dense: Vec<u64>,
+    pub(super) locations: HashMap<u64, (usize, usize, usize)>,
     pub(super) deps: HashMap<u64, Vec<DependencyEdge>>,
     pub(super) reverse: HashMap<u64, Vec<u64>>,
     pub(super) words: HashMap<String, Vec<u64>>,
@@ -34,6 +36,8 @@ impl ResearchIndex {
         docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
         let mut idx = Self::assemble(docs)?;
         let mut keys = Vec::new();
+        // A long shared guard can otherwise expand once per dependent.
+        let mut remaining_guards = 128 * 1024 * 1024usize;
         for d in &idx.docs {
             for o in &d.occurrences {
                 let id = o.occ_id;
@@ -50,8 +54,14 @@ impl ResearchIndex {
                             DependencyKind::ProofLocal | DependencyKind::RefersTo
                         )
                     })
-                    .map(|edge| format!("{}:{}", edge.kind as u8, idx.text(edge.to_occ)))
-                    .collect();
+                    .map(|edge| {
+                        let (doc, guard) = idx.lookup(edge.to_occ).unwrap();
+                        remaining_guards = remaining_guards
+                            .checked_sub(doc.raw(guard).len())
+                            .ok_or("expanded research guards exceed 128 MiB")?;
+                        Ok::<_, String>(format!("{}:{}", edge.kind as u8, doc.text(guard)))
+                    })
+                    .collect::<Result<_, _>>()?;
                 keys.push((id, copy_key(o, &text, guards)));
             }
         }
@@ -61,11 +71,13 @@ impl ResearchIndex {
 
     fn assemble(docs: Vec<ResearchDocIR>) -> Result<Self, String> {
         let mut idx = Self {
+            tombstone: None,
             docs,
             math: MathRelIndex::default(),
             cold: ColdStartIndex::default(),
             shard_digest: [0; 32],
-            locations: BTreeMap::new(),
+            dense: Vec::new(),
+            locations: HashMap::new(),
             deps: HashMap::new(),
             reverse: HashMap::new(),
             words: HashMap::new(),
@@ -111,8 +123,10 @@ impl ResearchIndex {
                     .push(edge.from_occ);
             }
         }
-        for (i, location) in idx.locations.values_mut().enumerate() {
-            location.2 = i;
+        idx.dense.extend(idx.locations.keys().copied());
+        idx.dense.sort_unstable();
+        for (i, n) in idx.dense.iter().enumerate() {
+            idx.locations.get_mut(n).unwrap().2 = i;
         }
         // Logical identity is identical before and after a save/open cycle.
         // The BRES trailer separately authenticates the exact file generation.
@@ -142,7 +156,7 @@ impl ResearchIndex {
         Ok(idx)
     }
     pub fn dense_ids(&self) -> Vec<u64> {
-        self.locations.keys().copied().collect()
+        self.dense.clone()
     }
     pub fn lookup(&self, id: u64) -> Option<(&ResearchDocIR, &Occurrence)> {
         let &(i, j, _) = self.locations.get(&id)?;
@@ -263,6 +277,30 @@ impl ResearchIndex {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
+        let _lock =
+            crate::overlay::StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
+        Self::open_locked(path)
+    }
+    pub(super) fn load_tomb(&mut self, path: &Path) -> Result<(), String> {
+        let side = path.with_extension("btomb");
+        self.tombstone = match side.symlink_metadata() {
+            Ok(m)
+                if m.is_file()
+                    && m.len() == 12 + (self.locations.len() as u64).div_ceil(64) * 8 =>
+            {
+                let t =
+                    crate::bpack::Tombstone::load_from_path(&side).map_err(|e| e.to_string())?;
+                if t.num_facts as usize != self.locations.len() {
+                    return Err("tombstone generation mismatch".into());
+                }
+                Some(t)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return Err("invalid research tombstone".into()),
+        };
+        Ok(())
+    }
+    pub(super) fn open_locked(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path.with_extension("bres")).map_err(|e| e.to_string())?;
         let (body, trailer) = bytes.split_at(bytes.len().checked_sub(32).ok_or("truncated .bres")?);
         let digest = hash256(body);
@@ -273,7 +311,8 @@ impl ResearchIndex {
         if r.array::<8>()? != *MAGIC {
             return Err("unsupported .bres version".into());
         }
-        if r.array::<32>()? != hash256(&fs::read(path).map_err(|e| e.to_string())?) {
+        let pack = crate::bpack::Bpack::open(path).map_err(|e| e.to_string())?;
+        if r.array::<32>()? != hash256(pack.as_bytes()) {
             return Err("research shard mismatch".into());
         }
         let source = BsrcStore::open(&path.with_extension("bsrc")).map_err(|e| e.to_string())?;
@@ -358,7 +397,12 @@ impl ResearchIndex {
                 edges,
             });
         }
-        let mut idx = Self::assemble(docs)?;
+        // Derive postings from source. A recomputed outer checksum cannot
+        // authorize a forged posting or a different copy-family assignment.
+        if docs.windows(2).any(|d| d[0].doc_id >= d[1].doc_id) {
+            return Err("unsorted research documents".into());
+        }
+        let mut idx = Self::build(docs)?;
         cold.saturated_bands = r.id()?;
         if cold
             .families
@@ -367,7 +411,10 @@ impl ResearchIndex {
         {
             return Err("invalid representative".into());
         }
-        idx.cold = cold;
+        if idx.cold != cold {
+            return Err("research family postings mismatch".into());
+        }
+        let mut math = MathRelIndex::default();
         for _ in 0..r.len()? {
             use MathRelOp::*;
             let relation = MathRelation {
@@ -384,8 +431,23 @@ impl ResearchIndex {
                 }
                 ids.push(id);
             }
-            idx.math.postings.insert(relation, ids);
+            if math.postings.insert(relation, ids).is_some() {
+                return Err("duplicate math posting".into());
+            }
         }
+        if math != idx.math {
+            return Err("research math postings mismatch".into());
+        }
+        if pack.num_facts() as usize != idx.dense.len()
+            || idx
+                .dense
+                .iter()
+                .enumerate()
+                .any(|(i, &id)| pack.fact_meta_v2(i as u32).map(|m| m.fact_id_hash) != Some(id))
+        {
+            return Err("research dense ID mismatch".into());
+        }
+        idx.load_tomb(path)?;
         if !r.0.is_empty() || offset != text.len() {
             return Err("unexpected trailing research data".into());
         }
@@ -449,6 +511,9 @@ fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
             })
         {
             out.insert(path);
+            if out.len() > 4096 {
+                return Err("too many research documents".into());
+            }
         }
     }
     Ok(())
@@ -468,25 +533,58 @@ pub fn ingest<T: Tokenizer>(
         input.parent().unwrap_or(Path::new(""))
     };
     let mut docs = vec![];
+    let outputs = [
+        path.to_owned(),
+        path.with_extension("bsrc"),
+        path.with_extension("bres"),
+    ];
+    let mut remaining = 64 * 1024 * 1024_u64;
+    let mut count = 0;
+    let mut edges = 0;
     for file in paths {
         let id = file
             .strip_prefix(root)
             .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("invalid document path")?;
-        if [
-            path.to_owned(),
-            path.with_extension("bsrc"),
-            path.with_extension("bres"),
-        ]
-        .contains(&file)
-        {
-            return Err("source and output overlap".into());
+        let src = file.canonicalize().map_err(|e| e.to_string())?;
+        let meta = src.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("expected regular research document".into());
         }
-        docs.push(ResearchDocIR::parse(
-            id,
-            &fs::read_to_string(&file).map_err(|e| format!("{id}: {e}"))?,
-        )?);
+        for output in &outputs {
+            if output.canonicalize().is_ok_and(|o| o == src) {
+                return Err("source and output overlap".into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if output
+                    .metadata()
+                    .is_ok_and(|o| (meta.dev(), meta.ino()) == (o.dev(), o.ino()))
+                {
+                    return Err("source and output overlap".into());
+                }
+            }
+        }
+        use std::io::Read;
+        if meta.len() > remaining {
+            return Err("research import exceeds 64 MiB".into());
+        }
+        let mut source = String::new();
+        fs::File::open(&file)
+            .and_then(|f| f.take(remaining + 1).read_to_string(&mut source))
+            .map_err(|e| format!("{id}: {e}"))?;
+        remaining = remaining
+            .checked_sub(source.len() as u64)
+            .ok_or("research import exceeds 64 MiB")?;
+        let doc = ResearchDocIR::parse(id, &source)?;
+        count += doc.occurrences.len();
+        edges += doc.edges.len();
+        if count > 250_000 || edges > 1_000_000 {
+            return Err("research graph exceeds import limits".into());
+        }
+        docs.push(doc);
     }
     if docs.is_empty() {
         return Err("no supported research files".into());

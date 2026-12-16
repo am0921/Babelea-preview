@@ -669,6 +669,8 @@ struct WalUpsertEntry {
 }
 
 pub struct OverlayEngine {
+    pub(crate) research: std::sync::Mutex<crate::research::Resident>,
+    pub(crate) research_actor: Option<crate::research::ledger::Actor>,
     shards: Vec<OverlayShard>,
     mem_shards: Vec<OverlayMemoryShard>,
     bpack_path: Option<PathBuf>,
@@ -1124,6 +1126,8 @@ impl OverlayEngine {
         let mpath = manifest_path_for(bpack_path);
         let default_bmem_sig = file_signature(&bmem_path_for(bpack_path));
         Ok(Self {
+            research: Default::default(),
+            research_actor: None,
             shards: loaded.shards,
             mem_shards: loaded.mem_shards,
             bpack_path: Some(bpack_path.to_path_buf()),
@@ -1341,6 +1345,8 @@ impl OverlayEngine {
             phonetic_index: std::sync::OnceLock::new(),
         };
         Self {
+            research: Default::default(),
+            research_actor: None,
             shards: vec![shard0],
             mem_shards: Vec::new(),
             bpack_path: None,
@@ -1381,6 +1387,11 @@ impl OverlayEngine {
     pub fn memory_mut(&mut self) -> &mut MemoryIndex {
         self.workspace_cache = None;
         &mut self.memory
+    }
+
+    /// Bind a host-supplied identity for research governance calls.
+    pub fn bind_research_actor(&mut self, actor: crate::research::ledger::Actor) {
+        self.research_actor = Some(actor);
     }
 
     pub fn base(&self) -> &Bpack {

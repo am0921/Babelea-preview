@@ -383,6 +383,26 @@ fn json_parser_and_mcp_hardening_checks() {
                         }
                         continue;
                     }
+                    if tool.get("name").and_then(|n| n.as_str()).is_some_and(|name| name.starts_with("babelea_research_")) {
+                        let items = schema.get("items").unwrap();
+                        match key.as_str() {
+                            "answers" | "roots" | "targets" => {
+                                assert_eq!(items.get("type").unwrap(), &parse_json(r#"["string","integer"]"#).unwrap());
+                                continue;
+                            }
+                            "aliases" => {
+                                assert_eq!(items.get("type").unwrap().as_str(), Some("array"));
+                                assert!(items.get("items").unwrap().get("properties").unwrap().get("binder_occ").is_some());
+                                continue;
+                            }
+                            "scopes" | "confirmed_atoms" | "requires" => {
+                                assert_eq!(items.get("type").unwrap().as_str(), Some("object"));
+                                assert!(items.get("required").unwrap().as_arr().unwrap().len() >= 2);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if key == "occ_ids" {
                         assert_eq!(schema.get("items").unwrap(), props.get("occ_id").unwrap());
                         continue;

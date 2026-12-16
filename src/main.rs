@@ -5,7 +5,7 @@
 //! - `babelea export <input.bfacts|input.txt> <out.bpack> [--pack NAME]`
 //! - `babelea inspect <file.bpack>`
 //! - `babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]`
-//! - `babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE]`
+//! - `babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE]`
 //! - `babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]`
 //! - `babelea sync <dir> <file.bpack> [--manifest FILE]`
 //! - `babelea tune <file.bpack> --queries <bench.jsonl> [--budget N] [--rounds R] [-o|--out tuning.json]`
@@ -575,7 +575,9 @@ fn eval_smoke_pack<T: Tokenizer>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_pack<T: Tokenizer>(
+    actor: Option<babelea::research::ledger::Actor>,
     tok: &T,
     pack_path: &str,
     tomb_path: Option<&str>,
@@ -594,6 +596,9 @@ fn serve_pack<T: Tokenizer>(
         eprintln!("cannot open or initialize {pack_path}: {e}");
         std::process::exit(1);
     });
+    if let Some(identity) = actor {
+        engine.bind_research_actor(identity);
+    }
     if let Some(threshold) = auto_compact {
         engine.set_auto_compact(threshold, Path::new(pack_path).to_path_buf());
     }
@@ -1731,10 +1736,16 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea export <input.bfacts|input.txt> <out.bpack> [--pack NAME]\n  \
      babelea inspect <file.bpack>\n  \
      babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]\n  \
-     babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
+     babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]\n  \
-     babelea research-query <file.bpack> <query> [--ledger FILE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
-     babelea research-witness <ledger_file> --occ <DECIMAL_OR_0x_ID[,ID...]> --outcome <formal|reproduced|counterexample|env_fail|inconclusive|revoke> [--scope TEXT] [--artifact HASH] [--verifier ID] [--note TEXT]\n  \
+     babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
+     babelea research-witness <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
+     Omit --action for an observational report. Only research-check can certify proof. Serve and witness also read BABELEA_RESEARCH_ACTOR.\n  \
+     babelea research-check <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
+     babelea research-inspect-claim <file.bpack> --occ ID [--ledger FILE] [--scope SCOPE]\n  \
+     babelea research-compose <file.bpack> [--ledger FILE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]\n  \
+     babelea research-frontier <file.bpack> [--ledger FILE] [--scope SCOPE] [--targets ID,ID] [--requires JSON] [--limit N] [--json JSON|-]\n  \
+     SCOPE accepts slot.dimension=value,... or JSON assignments. Plain text is one exact condition. Graph commands also accept JSON on stdin.\n  \
      babelea diff <old.bpack> <new.bpack>\n  \
      babelea merge <base.bpack> <ours.bpack> <theirs.bpack> <out.bpack>\n  \
      babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]\n  \
@@ -1853,25 +1864,74 @@ fn ignored_profile_flags(
 }
 
 fn research_cli(args: &[String]) -> Result<(), String> {
-    use babelea::research::{
-        ingest, ledger::Witness, parse_occ_id, ClaimRevision, EvidenceLedger, QueryOptions,
-        ResearchIndex,
+    use babelea::{
+        research::{
+            ingest,
+            ledger::{Action, Actor, Scope},
+            parse_occ_id, ClaimRevision, EvidenceLedger, QueryOptions, ResearchIndex,
+        },
+        serve::JsonVal as J,
     };
     let cmd = args[0].as_str();
     let (start, allowed): (_, &[_]) = match cmd {
         "research-ingest" => (3, &["--pack"]),
-        "research-query" => (3, &["--ledger", "--mode", "--budget", "--top-k"]),
-        _ => (
+        "research-query" => (3, &["--ledger", "--mode", "--budget", "--top-k", "--scope"]),
+        "research-inspect-claim" => (2, &["--ledger", "--occ", "--scope"]),
+        "research-compose" => (
+            2,
+            &[
+                "--ledger",
+                "--roots",
+                "--aliases",
+                "--confirmed-atoms",
+                "--scopes",
+                "--scope",
+                "--json",
+            ],
+        ),
+        "research-frontier" => (
+            2,
+            &[
+                "--ledger",
+                "--targets",
+                "--requires",
+                "--limit",
+                "--scope",
+                "--json",
+            ],
+        ),
+        "research-witness" => (
             2,
             &[
                 "--occ",
                 "--scope",
+                "--action",
+                "--actor",
+                "--proposal",
+                "--answers",
+                "--subject-sha256",
                 "--outcome",
+                "--artifact-sha256",
                 "--artifact",
-                "--verifier",
                 "--note",
+                "--objection",
             ],
         ),
+        "research-check" => (
+            2,
+            &[
+                "--occ",
+                "--scope",
+                "--actor",
+                "--proposal",
+                "--subject-sha256",
+                "--plan-sha256",
+                "--result-sha256",
+                "--artifact-file",
+                "--outcome",
+            ],
+        ),
+        _ => return Err("invalid research command".into()),
     };
     let literal = cmd == "research-query" && args.get(2).is_some_and(|q| q == "--");
     let mut cursor = start + usize::from(literal);
@@ -1900,6 +1960,24 @@ fn research_cli(args: &[String]) -> Result<(), String> {
     let first = expand_tilde_path(&args[1]);
     let path = Path::new(&first);
     let value = |key: &str| flags.get(key).copied().unwrap_or("");
+    let ledger_path = flags
+        .get("--ledger")
+        .map(|p| std::path::PathBuf::from(expand_tilde_path(p)))
+        .unwrap_or_else(|| path.with_extension("jsonl"));
+    let ids = |s: &str| {
+        s.split(',')
+            .map(|v| parse_occ_id(v.trim()).ok_or("invalid or missing occurrence ID"))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let list = |s: &str| -> Result<J, String> {
+        if s.starts_with('[') {
+            return parse_json(s);
+        }
+        Ok(J::Arr(
+            ids(s)?.into_iter().map(|n| J::Str(n.to_string())).collect(),
+        ))
+    };
+    let scope: Scope = value("--scope").parse()?;
     match cmd {
         "research-ingest" => {
             let idx = ingest(
@@ -1916,11 +1994,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
         }
         "research-query" => {
             let idx = ResearchIndex::open(path)?;
-            let ledger = flags
-                .get("--ledger")
-                .map(|p| EvidenceLedger::open(Path::new(&expand_tilde_path(p))))
-                .transpose()?
-                .unwrap_or_default();
+            let ledger = EvidenceLedger::open(&ledger_path)?;
             let mut options = QueryOptions::default();
             if let Some(v) = flags.get("--mode") {
                 options.mode = v.parse()?
@@ -1934,28 +2008,133 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             // No unmeasured newline after the packed string.
             print!(
                 "{}",
-                idx.query(
+                idx.view(&ledger, scope).query(
                     &args[2 + usize::from(literal)],
-                    &ledger,
                     options,
                     &O200kTokenizer::new()
                 )
             );
         }
-        _ => {
-            let ids = value("--occ")
-                .split(',')
-                .map(|s| parse_occ_id(s.trim()).ok_or("invalid or missing --occ"))
-                .collect::<Result<Vec<u64>, _>>()?;
-            let revision = ClaimRevision::new(ids, value("--scope"));
-            let witness = Witness {
-                artifact: value("--artifact").into(),
-                verifier: value("--verifier").into(),
-                note: value("--note").into(),
+        "research-witness" | "research-check" => {
+            let check = cmd == "research-check";
+            let revision = ClaimRevision::scoped(ids(value("--occ"))?, scope)?;
+            let actor: Actor = match flags.get("--actor") {
+                Some(raw) => raw.parse()?,
+                None if check => "host:runner:verifier".parse()?,
+                None => std::env::var("BABELEA_RESEARCH_ACTOR")
+                    .ok()
+                    .map(|s| s.parse())
+                    .transpose()?
+                    .unwrap_or_else(Actor::anonymous),
             };
-            let event =
-                EvidenceLedger::append(path, revision, value("--outcome").parse()?, witness)?;
-            println!("{}", event.json().to_json_string());
+            let mut event = BTreeMap::new();
+            let kind = if check {
+                "check"
+            } else {
+                flags.get("--action").copied().unwrap_or("report")
+            };
+            event.insert("kind".into(), J::Str(kind.into()));
+            for (&key, &raw) in &flags {
+                let (name, v) = match key {
+                    "--occ" | "--actor" | "--scope" | "--action" => continue,
+                    "--answers" => ("answers".to_owned(), list(raw)?),
+                    "--artifact" => ("artifact_sha256".into(), J::Str(raw.into())),
+                    "--artifact-file" => {
+                        use std::io::Read;
+                        let mut f = std::fs::File::open(expand_tilde_path(raw))
+                            .map_err(|e| e.to_string())?;
+                        let mut sha = babelea::crypto::Hasher256::new();
+                        let mut buf = [0; 65536];
+                        loop {
+                            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                            if n == 0 {
+                                break;
+                            }
+                            sha.update(&buf[..n]);
+                        }
+                        (
+                            "result_sha256".into(),
+                            J::Str(babelea::crypto::hex_encode_32(&sha.finalize())),
+                        )
+                    }
+                    _ => (key[2..].replace('-', "_"), J::Str(raw.into())),
+                };
+                if event.insert(name, v).is_some() {
+                    return Err("duplicate event field".into());
+                }
+            }
+            let action = Action::parse(&J::Obj(event), check)?;
+            let mut ledger = EvidenceLedger::default();
+            let event = ledger.append_action(path, revision.clone(), actor, action, None)?;
+            let J::Obj(mut saved) = event.json() else {
+                unreachable!()
+            };
+            saved.insert("state".into(), ledger.state(&revision).json());
+            println!("{}", J::Obj(saved).to_json_string());
+        }
+        _ => {
+            let idx = ResearchIndex::open(path)?;
+            let ledger = EvidenceLedger::open(&ledger_path)?;
+            if cmd == "research-inspect-claim" {
+                println!(
+                    "{}",
+                    idx.view(&ledger, scope)
+                        .inspect_revision(&ids(value("--occ"))?)?
+                        .to_json_string()
+                );
+                return Ok(());
+            }
+            let mut input = BTreeMap::new();
+            use std::io::IsTerminal;
+            let stdin = !std::io::stdin().is_terminal() && flags.keys().all(|k| matches!(*k, "--ledger" | "--scope"));
+            if flags.contains_key("--json") || stdin {
+                use std::io::Read;
+                let mut data = value("--json").to_owned();
+                if stdin || data == "-" {
+                    data.clear();
+                    std::io::stdin()
+                        .take(4_194_305)
+                        .read_to_string(&mut data)
+                        .map_err(|e| e.to_string())?;
+                    if data.len() > 4_194_304 {
+                        return Err("research request too large".into());
+                    }
+                }
+                if !data.trim().is_empty() {
+                    let J::Obj(fields) = parse_json(&data)? else {
+                        return Err("expected JSON request object".into());
+                    };
+                    input = fields;
+                }
+            }
+            for (&key, &raw) in &flags {
+                let v = match key {
+                    "--ledger" | "--json" | "--scope" => continue,
+                    "--targets" | "--roots" => list(raw)?,
+                    _ => parse_json(raw)?,
+                };
+                if input.insert(key[2..].replace('-', "_"), v).is_some() {
+                    return Err("duplicate request field".into());
+                }
+            }
+            let scope = match input.remove("scope") {
+                Some(_) if flags.contains_key("--scope") => return Err("duplicate scope".into()),
+                Some(v) => Scope::parse(Some(&v))?,
+                None => scope,
+            };
+            let view = idx.view(&ledger, scope);
+            if input
+                .remove("snapshot")
+                .is_some_and(|s| s != view.snapshot())
+            {
+                return Err("stale research snapshot".into());
+            }
+            let result = if cmd == "research-compose" {
+                view.compose(&J::Obj(input))?
+            } else {
+                view.frontier(&J::Obj(input))?
+            };
+            println!("{}", result.to_json_string());
         }
     }
     Ok(())
@@ -1984,7 +2163,13 @@ fn main() {
         return;
     }
     match args[0].as_str() {
-        "research-ingest" | "research-query" | "research-witness" => {
+        "research-ingest"
+        | "research-query"
+        | "research-witness"
+        | "research-check"
+        | "research-inspect-claim"
+        | "research-compose"
+        | "research-frontier" => {
             if let Err(e) = research_cli(&args) {
                 eprintln!("{}: {e}", args[0]);
                 std::process::exit(1);
@@ -2351,6 +2536,7 @@ fn main() {
                 usage();
             }
             let pack_path = expand_tilde_path(require_positional(&args, 1));
+            let mut actor = None;
             let mut tomb: Option<String> = None;
             let mut wal: Option<String> = None;
             let mut auto_compact: Option<usize> = None;
@@ -2359,6 +2545,10 @@ fn main() {
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--actor" if actor.is_none() => {
+                        actor = Some(require_flag_value(&args, i).to_owned());
+                        i += 2;
+                    }
                     "--tombstone" => {
                         tomb = Some(expand_tilde_path(require_flag_value(&args, i)));
                         i += 2;
@@ -2405,8 +2595,17 @@ fn main() {
                     _ => usage(),
                 }
             }
+            let actor = actor
+                .or_else(|| std::env::var("BABELEA_RESEARCH_ACTOR").ok())
+                .map(|raw| raw.parse())
+                .transpose()
+                .unwrap_or_else(|e| {
+                    eprintln!("invalid research actor: {e}");
+                    std::process::exit(1)
+                });
             match O200kTokenizer::try_new() {
                 Some(tok) => serve_pack(
+                    actor,
                     &tok,
                     &pack_path,
                     tomb.as_deref(),
@@ -2418,6 +2617,7 @@ fn main() {
                 None => {
                     eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
                     serve_pack(
+                        actor,
                         &NaiveTokenizer,
                         &pack_path,
                         tomb.as_deref(),

@@ -1,0 +1,1296 @@
+//! Differential properties against independent finite-order, history replay,
+//! and transitive-closure oracles. The generators shrink by failure class.
+#[path = "common/pbt.rs"]
+mod pbt;
+use babelea::{
+    overlay::OverlayEngine,
+    research::{
+        ir::DependencyKind,
+        ledger::{Action, Actor, CheckOutcome, ReportOutcome, Role, State, Witness},
+        math_rel::extract_relations,
+        ClaimRevision, EvidenceLedger, Outcome, QueryOptions, ResearchDocIR, ResearchIndex,
+        ResearchMode,
+    },
+    serve::{parse_json, sigma_rpc::handle_sigma_rpc_method, JsonVal as J},
+    tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer},
+};
+use std::{collections::BTreeSet, fs, path::PathBuf};
+use Action::*;
+
+mod compose_oracle {
+    use super::pbt;
+    use babelea::research::compose::{core, Op::*, Row, Term::*};
+    // For 3 variables and constants 0 and 4 there is room for all strict order
+    // types in -3..7. Independent oracle, no graph operations.
+    fn brute(rows: &[Row]) -> bool {
+        for a in -3..=7 {
+            for b in -3..=7 {
+                for c in -3..=7 {
+                    let val = |t| match t {
+                        N(v) => v,
+                        X(i) => [a, b, c][i],
+                    };
+                    if rows.iter().all(|&Row(_, x, op, y)| {
+                        let (x, y) = (val(x), val(y));
+                        match op {
+                            Lt => x < y,
+                            Le => x <= y,
+                            Eq => x == y,
+                            Ne => x != y,
+                        }
+                    }) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    fn prop(bytes: &[u8]) -> pbt::Check {
+        let terms = [X(0), X(1), X(2), N(0), N(4)];
+        let mut rows: Vec<_> = bytes
+            .chunks_exact(3)
+            .enumerate()
+            .map(|(i, b)| {
+                Row(
+                    (i / 2) as u64,
+                    terms[b[0] as usize % 5],
+                    [Lt, Le, Eq, Ne][b[1] as usize % 4],
+                    terms[b[2] as usize % 5],
+                )
+            })
+            .collect();
+        let sat = brute(&rows);
+        let ids = core(&rows);
+        if ids.is_empty() != sat {
+            return Err("SAT disagreement");
+        }
+        rows.reverse();
+        if core(&rows) != ids {
+            return Err("order instability");
+        }
+        if !sat {
+            rows.retain(|r| ids.contains(&r.0));
+            if brute(&rows) {
+                return Err("invalid core");
+            }
+            for id in ids {
+                let smaller: Vec<_> = rows.iter().copied().filter(|r| r.0 != id).collect();
+                if !brute(&smaller) {
+                    return Err("redundant occurrence");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn exact_reals_and_group_minimality() {
+        pbt::check("dense order and core", 8283, 15000, 36, prop);
+    }
+}
+mod frontier_oracle {
+    use super::pbt;
+    use babelea::research::frontier::{analyze, Info, State, State::*};
+    // Independent baseline: transitive closure and compare all rows before and after each possible action.
+    fn slow(s: &[State], d: &[Vec<usize>]) -> Vec<Info> {
+        let n = s.len();
+        let mut reach = vec![vec![false; n]; n];
+        for (i, row) in d.iter().enumerate() {
+            for &p in row {
+                reach[i][p] = true
+            }
+        }
+        for k in 0..n {
+            for i in 0..n {
+                for j in 0..n {
+                    reach[i][j] |= reach[i][k] && reach[k][j]
+                }
+            }
+        }
+        let ready = |i: usize, skip| (0..n).all(|j| j == skip || !reach[i][j] || s[j] == Checked);
+        (0..n)
+            .map(|i| {
+                let mut a = Info {
+                    action: ready(i, n) && !matches!(s[i], Checked | Refuted),
+                    blocked_by_refutation: (0..n).any(|j| reach[i][j] && s[j] == Refuted),
+                    under_challenge: (0..n).any(|j| reach[i][j] && s[j] == Challenge),
+                    ..Info::default()
+                };
+                if a.action {
+                    for (j, &state) in s.iter().enumerate() {
+                        if state != Refuted && !ready(j, n) && ready(j, i) {
+                            if state == Checked {
+                                a.restored += 1
+                            } else {
+                                a.newly_ready += 1
+                            }
+                        }
+                    }
+                }
+                a
+            })
+            .collect()
+    }
+    fn prop(b: &[u8]) -> pbt::Check {
+        let n = b.len() / 2;
+        let mut d = vec![vec![]; n];
+        let mut s = vec![];
+        for i in 0..n {
+            s.push([Checked, Checked, Checked, Open, Retry, Challenge, Refuted][b[i] as usize % 7]);
+            for j in 0..i {
+                if b[n + i].rotate_left((j % 8) as u32) & 3 == 0 {
+                    d[i].push(j)
+                }
+            }
+        }
+        let a = analyze(&s, &d).unwrap();
+        if a != slow(&s, &d) {
+            return Err("counterfactual disagreement");
+        }
+        for row in &mut d {
+            row.reverse();
+            row.extend_from_within(..);
+        }
+        if analyze(&s, &d).unwrap() != a {
+            return Err("duplicate edges");
+        }
+        s.reverse();
+        d.reverse();
+        for x in d.iter_mut().flatten() {
+            *x = n - 1 - *x
+        }
+        if analyze(&s, &d)
+            .unwrap()
+            .iter()
+            .rev()
+            .copied()
+            .collect::<Vec<_>>()
+            != a
+        {
+            return Err("id order");
+        }
+        Ok(())
+    }
+    #[test]
+    fn diamond_counts() {
+        pbt::check("frontier vs closure", 2082, 25000, 44, prop);
+        assert!(analyze(&[Open, Open], &[vec![1], vec![0]]).is_err());
+        assert!(analyze(&[Open], &[vec![1]]).is_err());
+    }
+}
+
+fn actor(s: &str) -> Actor {
+    s.parse().unwrap()
+}
+fn propose(pending: BTreeSet<u64>) -> Action {
+    Propose {
+        subject_sha256: [1; 32],
+        answers: pending,
+        note: "response".into(),
+    }
+}
+fn receipt(proposal: u64, outcome: CheckOutcome) -> Action {
+    Check {
+        proposal,
+        subject_sha256: [1; 32],
+        plan_sha256: [2; 32],
+        result_sha256: [3; 32],
+        outcome,
+    }
+}
+
+// Rebuild from the log including a candidate, rejecting the first invalid
+// transition. No reference to the production reducer or its cached state.
+fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
+    let mut current = None;
+    let mut blockers = BTreeSet::new();
+    let mut approval = None;
+    let mut checked = None;
+    let mut reproduced = None;
+    let mut retry = false;
+    let mut ever_blocked = false;
+    let mut refuted = false;
+    for (i, a, e) in log {
+        let active = |epoch: &u64| current.as_ref().is_some_and(|(j, _, _)| j == epoch);
+        match e {
+            Propose {
+                subject_sha256,
+                answers,
+                note,
+            } if a.role == Role::Proposer
+                && *subject_sha256 != [0; 32]
+                && answers == &blockers
+                && (answers.is_empty() || !note.trim().is_empty()) =>
+            {
+                current = Some((*i, a.clone(), *subject_sha256));
+                retry = false;
+            }
+            Challenge {
+                proposal,
+                objection,
+            } if active(proposal) && a.role == Role::Auditor && !objection.trim().is_empty() => {
+                ever_blocked = true;
+                blockers.insert(*i);
+                approval = None;
+                checked = None;
+                reproduced = None;
+            }
+            Accept { proposal } if active(proposal) && a.role == Role::Auditor => {
+                let (_, author, _) = current.as_ref()?;
+                if author.family == a.family
+                    || author.principal == a.principal
+                    || blockers.iter().any(|v| v >= proposal)
+                {
+                    return None;
+                }
+                approval = Some(*proposal);
+                blockers.clear()
+            }
+            Withdraw { proposal } if active(proposal) && a.role == Role::Proposer => {
+                if &current.as_ref()?.1 != a {
+                    return None;
+                }
+                current = None;
+                retry = false;
+            }
+            Check {
+                proposal,
+                subject_sha256,
+                plan_sha256,
+                result_sha256,
+                outcome,
+            } if active(proposal)
+                && a.role == Role::Verifier
+                && *plan_sha256 != [0; 32]
+                && *result_sha256 != [0; 32] =>
+            {
+                if &current.as_ref()?.2 != subject_sha256 {
+                    return None;
+                }
+                retry = *outcome == CheckOutcome::EnvFail;
+                match outcome {
+                    CheckOutcome::FormalPass => {
+                        if !blockers.is_empty() || ever_blocked && approval != Some(*proposal) {
+                            return None;
+                        }
+                        checked = Some(*proposal)
+                    }
+                    CheckOutcome::CheckFailed => {
+                        ever_blocked = true;
+                        blockers.insert(*i);
+                        approval = None;
+                        checked = None;
+                        reproduced = None;
+                    }
+                    CheckOutcome::Refuted => {
+                        refuted = true;
+                        checked = None;
+                        reproduced = None
+                    }
+                    CheckOutcome::Reproduced => reproduced = Some(*proposal),
+                    CheckOutcome::EnvFail => {}
+                }
+            }
+            Report { outcome, .. } => retry |= *outcome == ReportOutcome::EnvFail,
+            _ => return None,
+        }
+    }
+    let proposal = current.as_ref().map(|p| p.0);
+    Some(State {
+        proposal,
+        author: current.as_ref().map(|p| p.1.clone()),
+        subject_sha256: current.map(|p| p.2),
+        pending: blockers,
+        require_review: ever_blocked,
+        reviewed: proposal.is_some() && approval == proposal,
+        formal: proposal.is_some() && checked == proposal,
+        reproduced: proposal.is_some() && reproduced == proposal,
+        retryable: retry,
+        refuted,
+        last_epoch: log.last().map_or(0, |row| row.0),
+    })
+}
+fn history(bytes: &[u8]) -> pbt::Check {
+    let mut state = State::default();
+    let mut log = vec![];
+    for (k, &b) in bytes.iter().enumerate() {
+        let epoch = k as u64 + 1;
+        let proposal = state.proposal.unwrap_or(0);
+        let proposer = actor(if b & 32 == 0 {
+            "Astra:p:proposer"
+        } else {
+            "Carbon:q:proposer"
+        });
+        let auditor = actor(
+            [
+                "Astra:p:auditor",
+                "Carbon:q:auditor",
+                "Astra:q:auditor",
+                "Carbon:p:auditor",
+            ][(b >> 6) as usize],
+        );
+        let verifier = actor("host:check:verifier");
+        let (who, mut event) = match b % 16 {
+            0..=2 => (proposer, propose(state.pending.clone())),
+            3 => (proposer, propose(BTreeSet::new())),
+            4 => (
+                auditor,
+                Challenge {
+                    proposal,
+                    objection: "gap".into(),
+                },
+            ),
+            5 | 6 => (auditor, Accept { proposal }),
+            7 => (
+                auditor,
+                Accept {
+                    proposal: proposal.saturating_sub(1),
+                },
+            ),
+            8 => (proposer, Withdraw { proposal }),
+            9 => (verifier, receipt(proposal, CheckOutcome::Refuted)),
+            10 => (verifier, receipt(proposal, CheckOutcome::CheckFailed)),
+            11 => (verifier, receipt(proposal, CheckOutcome::Reproduced)),
+            12 => (verifier, receipt(proposal, CheckOutcome::EnvFail)),
+            13 => (
+                proposer,
+                Report {
+                    outcome: ReportOutcome::EnvFail,
+                    note: String::new(),
+                    artifact_sha256: None,
+                },
+            ),
+            _ => (verifier, receipt(proposal, CheckOutcome::FormalPass)),
+        };
+        if let Check {
+            subject_sha256,
+            plan_sha256,
+            ..
+        } = &mut event
+        {
+            if b & 96 == 96 {
+                *subject_sha256 = [9; 32]
+            } else if b & 224 == 32 {
+                *plan_sha256 = [0; 32]
+            }
+        }
+        let before = state.clone();
+        let accepted = state.apply(epoch, &who, &event).is_ok();
+        log.push((epoch, who, event));
+        match oracle(&log) {
+            Some(replayed) => {
+                if !accepted || replayed != state {
+                    return Err("history mismatch");
+                }
+                if state.proof_eligible() != (replayed.formal && !replayed.refuted) {
+                    return Err("eligibility mismatch");
+                }
+                let (_, a, e) = log.last().unwrap();
+                if state.apply(epoch, a, e).is_ok() {
+                    return Err("duplicate epoch");
+                }
+            }
+            None => {
+                if accepted || before != state {
+                    return Err("invalid transition");
+                }
+                log.pop();
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
+fn heterogeneous_history() {
+    pbt::check("heterogeneous governance", 31803, 25000, 80, history)
+}
+#[test]
+fn blocked_revision_requires_fresh_review_and_check() {
+    use CheckOutcome::*;
+    let mut s = State::default();
+    let writer = actor("Astra:p:proposer");
+    let reviewer = actor("Carbon:q:auditor");
+    let host = actor("host:runner:verifier");
+    s.apply(1, &writer, &propose(BTreeSet::new())).unwrap();
+    for who in [
+        "astra:q:auditor",
+        "Carbon:p:auditor",
+        "Astra:p:auditor",
+        "Carbon:q:reporter",
+    ] {
+        assert!(s.apply(2, &actor(who), &Accept { proposal: 1 }).is_err())
+    }
+    s.apply(2, &host, &receipt(1, FormalPass)).unwrap();
+    assert!(s.proof_eligible());
+    s.apply(
+        3,
+        &reviewer,
+        &Challenge {
+            proposal: 1,
+            objection: "gap".into(),
+        },
+    )
+    .unwrap();
+    assert!(!s.proof_eligible());
+    assert!(s.apply(4, &reviewer, &Accept { proposal: 1 }).is_err());
+    assert!(s.apply(4, &writer, &propose(BTreeSet::new())).is_err());
+    s.apply(4, &writer, &propose(BTreeSet::from([3]))).unwrap();
+    assert!(s.apply(5, &host, &receipt(4, FormalPass)).is_err());
+    s.apply(5, &reviewer, &Accept { proposal: 4 }).unwrap();
+    s.apply(6, &host, &receipt(4, CheckFailed)).unwrap();
+    assert!(s.apply(7, &host, &receipt(4, FormalPass)).is_err());
+    s.apply(7, &writer, &propose(BTreeSet::from([6]))).unwrap();
+    s.apply(8, &reviewer, &Accept { proposal: 7 }).unwrap();
+    assert!(!s.proof_eligible());
+    s.apply(9, &host, &receipt(7, FormalPass)).unwrap();
+    assert!(s.proof_eligible());
+    s.apply(10, &host, &receipt(7, Refuted)).unwrap();
+    s.apply(11, &writer, &Withdraw { proposal: 7 }).unwrap();
+    s.apply(12, &writer, &propose(BTreeSet::new())).unwrap();
+    assert!(s.apply(13, &host, &receipt(12, FormalPass)).is_err());
+    s.apply(13, &reviewer, &Accept { proposal: 12 }).unwrap();
+    s.apply(14, &host, &receipt(12, FormalPass)).unwrap();
+    assert!(s.refuted && !s.proof_eligible());
+}
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "research-v2-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn graph(texts: &[&str]) -> ResearchIndex {
+    ResearchIndex::build(
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ResearchDocIR::parse(&format!("{i}.tex"), t).unwrap())
+            .collect(),
+    )
+    .unwrap()
+}
+fn rpc(engine: &mut OverlayEngine, method: &str, params: &str) -> Result<J, String> {
+    handle_sigma_rpc_method(
+        engine,
+        &NaiveTokenizer,
+        &format!("babelea_research_{method}"),
+        &parse_json(params).unwrap(),
+    )
+}
+#[test]
+fn actor_confinement_and_incremental_replay() {
+    let tmp = Temp::new();
+    let pack = tmp.0.join("pack.bpack");
+    let path = pack.with_extension("jsonl");
+    let index = graph(&["The estimator converges."]);
+    index.save(&pack, "pack", &NaiveTokenizer).unwrap();
+    let id = index.dense_ids()[0];
+    let rev = ClaimRevision::new(vec![id], "fp32");
+    let mut engine = OverlayEngine::open(&pack, None).unwrap();
+    let call = |e: &mut OverlayEngine, a: Action| {
+        rpc(
+            e,
+            "record_witness",
+            &format!(
+                r#"{{"revision":{{"occ_ids":["{id}"],"scope":"fp32"}},"event":{}}}"#,
+                a.json().to_json_string()
+            ),
+        )
+    };
+    assert!(call(&mut engine, propose(BTreeSet::new())).is_err());
+    assert!(rpc(
+        &mut engine,
+        "record_witness",
+        &format!(r#"{{"occ_id":"{id}","outcome":"formal"}}"#)
+    )
+    .is_err());
+    assert!(!path.exists());
+    engine.bind_research_actor(actor("Astra:p:proposer"));
+    let proposed = call(&mut engine, propose(BTreeSet::new())).unwrap();
+    assert_eq!(proposed.get("epoch").unwrap().as_u64(), Some(1));
+    let forged = format!(
+        r#"{{"occ_id":"{id}","scope":"fp32","action":"accept","proposal":"1","actor":{{"family":"Carbon","principal":"q","role":"auditor"}}}}"#
+    );
+    assert!(rpc(&mut engine, "record_witness", &forged).is_err());
+    assert!(call(&mut engine, Accept { proposal: 1 }).is_err());
+    engine.bind_research_actor(actor("Carbon:q:auditor"));
+    call(&mut engine, Accept { proposal: 1 }).unwrap();
+    engine.bind_research_actor(actor("host:runner:verifier"));
+    let pass = receipt(1, CheckOutcome::FormalPass);
+    assert!(call(&mut engine, pass.clone()).is_err());
+    let mut writer = EvidenceLedger::open(&path).unwrap();
+    assert_eq!(writer.epoch(), 2);
+    writer
+        .append_action(
+            &path,
+            rev.clone(),
+            actor("host:runner:verifier"),
+            pass,
+            None,
+        )
+        .unwrap();
+    let scoped = rpc(
+        &mut engine,
+        "query",
+        r#"{"query":"estimator","scope":"fp32","mode":"proof"}"#,
+    )
+    .unwrap();
+    assert!(scoped
+        .get("rendered")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .contains("[Premise"));
+    let prose = rpc(
+        &mut engine,
+        "query",
+        r#"{"query":"estimator not fp32","mode":"proof"}"#,
+    )
+    .unwrap();
+    assert_eq!(prose.get("rendered").unwrap().as_str(), Some(""));
+    assert!(writer
+        .append_action(
+            &path,
+            rev.clone(),
+            actor("Astra:p:proposer"),
+            Withdraw { proposal: 1 },
+            Some([0; 32])
+        )
+        .is_err());
+    let mut reader = EvidenceLedger::open(&path).unwrap();
+    for _ in 0..12 {
+        writer
+            .append_action(
+                &path,
+                rev.clone(),
+                Actor::anonymous(),
+                Report {
+                    outcome: ReportOutcome::Inconclusive,
+                    note: "test".into(),
+                    artifact_sha256: None,
+                },
+                None,
+            )
+            .unwrap();
+        reader.reload(&path).unwrap();
+        assert_eq!(reader.events(), writer.events());
+    }
+    assert_eq!(
+        reader.events(),
+        EvidenceLedger::open(&path).unwrap().events()
+    );
+    let bytes = fs::read_to_string(&path).unwrap();
+    fs::write(&path, bytes.replacen("test", "nope", 1)).unwrap();
+    assert!(reader.reload(&path).is_err());
+    assert!(EvidenceLedger::open(&path).is_err());
+}
+#[test]
+fn ledger_replays_longer_in_place_replacements_and_rejects_corruption() {
+    let tmp = Temp::new();
+    let path = tmp.0.join("live.jsonl");
+    let other = tmp.0.join("replacement.jsonl");
+    let append = |path: &std::path::Path, id| {
+        EvidenceLedger::append(
+            path,
+            ClaimRevision::new(vec![id], ""),
+            Outcome::Inconclusive,
+            Witness::default(),
+        )
+        .unwrap()
+    };
+    append(&path, 1);
+    let mut reader = EvidenceLedger::open(&path).unwrap();
+    let expected = [append(&other, 2), append(&other, 3)];
+    fs::write(&path, fs::read(&other).unwrap()).unwrap();
+    reader.reload(&path).unwrap();
+    assert_eq!(reader.events(), expected);
+    assert_eq!(reader.head(), expected[1].sha256);
+
+    fs::remove_file(&other).unwrap();
+    for id in 4..=6 {
+        append(&other, id);
+    }
+    let corrupted = fs::read_to_string(&other)
+        .unwrap()
+        .replacen(r#""4""#, r#""7""#, 1);
+    fs::write(&path, corrupted).unwrap();
+    assert!(reader.reload(&path).is_err());
+    assert!(reader.events().is_empty());
+}
+
+#[test]
+fn observational_history_and_scope_canonicalization() {
+    let mut ledger = EvidenceLedger::default();
+    let rev = ClaimRevision::new(vec![10], "acc.precision=fp16,loss.scale=auto");
+    let scope=parse_json(r#"[{"slot":"loss","dimension":"scale","value":"auto"},{"slot":"acc","dimension":"precision","value":"fp16"}]"#).unwrap();
+    assert_eq!(
+        rev.scope,
+        babelea::research::ledger::Scope::parse(Some(&scope)).unwrap()
+    );
+    assert!("a.b=1,a.b=2"
+        .parse::<babelea::research::ledger::Scope>()
+        .is_err());
+    ledger
+        .record(rev.clone(), Outcome::FormallyChecked, Witness::default())
+        .unwrap();
+    assert!(!ledger.state(&rev).proof_eligible());
+    ledger
+        .record_action(
+            rev.clone(),
+            actor("Astra:p:proposer"),
+            propose(BTreeSet::new()),
+        )
+        .unwrap();
+    ledger
+        .record_action(
+            rev.clone(),
+            actor("host:runner:verifier"),
+            receipt(2, CheckOutcome::Refuted),
+        )
+        .unwrap();
+    ledger
+        .record(rev.clone(), Outcome::Revoked, Witness::default())
+        .unwrap();
+    assert!(ledger.state(&rev).refuted);
+    let before = ledger.epoch();
+    assert!(ledger
+        .record_action(
+            rev,
+            Actor::anonymous(),
+            Report {
+                outcome: ReportOutcome::EnvFail,
+                note: "a".repeat(4097),
+                artifact_sha256: None
+            }
+        )
+        .is_err());
+    assert_eq!(before, ledger.epoch());
+    assert!(babelea::research::ledger::ResearchFeatures10::default()
+        .try_set(10, 42)
+        .is_err());
+}
+#[test]
+fn binder_isolation_exact_intervals_and_scopes() {
+    let idx = graph(&[
+        "Assume q < p. Assume p = 1.6. Entropy falls.",
+        "Assume q in [1.6, 2). Variance falls.",
+    ]);
+    let ledger = EvidenceLedger::default();
+    let view = idx.view(&ledger, Default::default());
+    let occ = |i: usize, j: usize| idx.docs[i].occurrences[j].occ_id;
+    let (a, b, x, y) = (occ(0, 2), occ(1, 1), occ(0, 0), occ(1, 0));
+    let compose = |extra: &str| {
+        view.compose(&parse_json(&format!(r#"{{"roots":["{a}","{b}"]{extra}}}"#)).unwrap())
+            .unwrap()
+    };
+    let isolated = compose("");
+    assert_eq!(
+        isolated.get("status").unwrap().as_str(),
+        Some("sat_fragment"),
+        "{isolated:?}"
+    );
+    assert_eq!(
+        isolated
+            .get("active_atoms")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .len(),
+        4
+    );
+    let paired = compose(&format!(
+        r#","aliases":[[{{"binder_occ":"{x}","symbol":"q"}},{{"binder_occ":"{y}","symbol":"q"}}]]"#
+    ));
+    assert_eq!(paired.get("status").unwrap().as_str(), Some("unsat"));
+    assert_eq!(
+        paired.get("core_occ_ids").unwrap().as_arr().unwrap().len(),
+        3
+    );
+    let scope = |slot: &str| {
+        compose(&format!(
+            r#","scopes":[{{"occ_id":"{a}","binding":{{"slot":"acc","dimension":"precision","value":"fp16"}}}},{{"occ_id":"{b}","binding":{{"slot":"{slot}","dimension":"precision","value":"fp32"}}}}]"#
+        ))
+    };
+    assert_eq!(scope("acc").get("status").unwrap().as_str(), Some("unsat"));
+    assert_eq!(
+        scope("weights").get("status").unwrap().as_str(),
+        Some("sat_fragment")
+    );
+    use babelea::research::compose::decimal;
+    assert_eq!(decimal("-0.00"), decimal("0"));
+    assert!(decimal("1.0000000000001").is_none());
+    assert!(decimal("1234567890123456789").is_none());
+    let prose = graph(&[
+        "Assume q < p or q > 1. Convergence follows.",
+        "Variance falls.",
+    ]);
+    let roots = prose
+        .docs
+        .iter()
+        .map(|d| d.occurrences.last().unwrap().occ_id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let result = prose
+        .view(&ledger, Default::default())
+        .compose(&parse_json(&format!(r#"{{"roots":[{roots}]}}"#)).unwrap())
+        .unwrap();
+    assert_eq!(result.get("status").unwrap().as_str(), Some("unknown"));
+}
+#[test]
+fn interval_and_binary_guards_share_normalized_operands() {
+    use babelea::research::compose::decimal;
+    assert_eq!(decimal("−1.25"), decimal("-1.25"));
+    for guards in [
+        r"Assume α ∈ [1, 2]. Assume \alpha < 1.",
+        r"Assume \alpha \in [1, 2]. Assume α < 1.",
+        "Assume x₁ ∈ [1, 2]. Assume x_{1} < 1.",
+        r"Assume α₁ ∈ [1, 2]. Assume \alpha_{1} < 1.",
+        "Assume x in [−2, −1]. Assume x > −1.",
+        r"Assume x ∈ [α, 2]. Assume x < \alpha.",
+    ] {
+        let idx = graph(&[&format!("{guards} Entropy falls."), "Variance falls."]);
+        let a = idx.docs[0].occurrences.last().unwrap().occ_id;
+        let b = idx.docs[1].occurrences[0].occ_id;
+        let result = idx
+            .view(&EvidenceLedger::default(), Default::default())
+            .compose(&parse_json(&format!(r#"{{"roots":[{a},{b}]}}"#)).unwrap())
+            .unwrap();
+        assert_eq!(
+            result.get("status").unwrap().as_str(),
+            Some("unsat"),
+            "{guards}: {result:?}"
+        );
+        assert_eq!(
+            result.get("core_occ_ids").unwrap().as_arr().unwrap().len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn direct_research_rpc_refreshes_a_reingested_pack() {
+    let tmp = Temp::new();
+    let pack = tmp.0.join("live.bpack");
+    let old = graph(&["Initial estimate holds."]);
+    old.save(&pack, "live", &NaiveTokenizer).unwrap();
+    let mut engine = OverlayEngine::open(&pack, None).unwrap();
+    let inspect = |engine: &mut OverlayEngine, id| {
+        rpc(engine, "inspect_claim", &format!(r#"{{"occ_id":"{id}"}}"#))
+    };
+    let original = old.dense_ids()[0];
+    inspect(&mut engine, original).unwrap();
+    let replacement = graph(&["Updated estimate holds. Another estimate follows."]);
+    replacement.save(&pack, "live", &NaiveTokenizer).unwrap();
+    let current = replacement.docs[0].occurrences[0].occ_id;
+    let fresh = inspect(&mut engine, current).unwrap();
+    assert_eq!(
+        fresh.get("text").unwrap().as_str(),
+        Some("Updated estimate holds.")
+    );
+    assert!(inspect(&mut engine, original).is_err());
+}
+
+#[test]
+fn live_companion_and_overlay_block_all_research_paths() {
+    let tmp = Temp::new();
+    let pack = tmp.0.join("live.bpack");
+    let path = pack.with_extension("jsonl");
+    let idx = graph(&[
+        r"\begin{lemma}\label{a}Convexity holds.\end{lemma}
+\begin{theorem}Stability requires \ref{a}.\end{theorem}",
+        "Assume z < 4. The bound holds.",
+    ]);
+    idx.save(&pack, "live", &NaiveTokenizer).unwrap();
+    let p = idx.docs[0].occurrences[0].occ_id;
+    let c = idx.docs[0].occurrences[1].occ_id;
+    let z = idx.docs[1].occurrences[0].occ_id;
+    assert_eq!(idx.dependencies(c)[0].kind, DependencyKind::Requires);
+    let mut ledger = EvidenceLedger::default();
+    for n in [p, c] {
+        let rev = ClaimRevision::new(vec![n], "");
+        let k = ledger
+            .append_action(
+                &path,
+                rev.clone(),
+                actor("Astra:p:proposer"),
+                propose(BTreeSet::new()),
+                None,
+            )
+            .unwrap()
+            .epoch;
+        ledger
+            .append_action(
+                &path,
+                rev,
+                actor("host:runner:verifier"),
+                receipt(k, CheckOutcome::FormalPass),
+                None,
+            )
+            .unwrap();
+    }
+    let mut engine = OverlayEngine::open(&pack, None).unwrap();
+    let proof = r#"{"query":"Stability","mode":"proof"}"#;
+    assert!(rpc(&mut engine, "query", proof)
+        .unwrap()
+        .to_json_string()
+        .contains("[Premise"));
+    let mut tomb = babelea::bpack::Tombstone::new(idx.dense_ids().len() as u32);
+    tomb.mark_dead(idx.dense_ids().iter().position(|&id| id == p).unwrap() as u32);
+    tomb.save_to_path(&pack.with_extension("btomb")).unwrap();
+    for query in [proof, r#"{"query":"Convexity"}"#] {
+        assert_eq!(
+            rpc(&mut engine, "query", query)
+                .unwrap()
+                .get("rendered")
+                .unwrap()
+                .as_str(),
+            Some("")
+        );
+    }
+    let inspect = rpc(
+        &mut engine,
+        "inspect_claim",
+        &format!(r#"{{"occ_id":"{p}"}}"#),
+    )
+    .unwrap();
+    assert_eq!(inspect.get("tombstoned").unwrap().as_bool(), Some(true));
+    let composed = rpc(
+        &mut engine,
+        "compose",
+        &format!(r#"{{"roots":["{c}","{z}"]}}"#),
+    )
+    .unwrap();
+    assert!(composed
+        .get("unsupported")
+        .unwrap()
+        .to_json_string()
+        .contains("tombstoned"));
+    let front = rpc(
+        &mut engine,
+        "frontier",
+        &format!(r#"{{"targets":["{c}"]}}"#),
+    )
+    .unwrap();
+    assert!(front.get("actions").unwrap().as_arr().unwrap().is_empty());
+    let reopened = ResearchIndex::open(&pack).unwrap();
+    assert!(reopened
+        .query(
+            "Stability",
+            &ledger,
+            QueryOptions {
+                mode: ResearchMode::Proof,
+                ..Default::default()
+            },
+            &NaiveTokenizer
+        )
+        .is_empty());
+    assert!(engine.tombstone_fact(z).unwrap());
+    assert_eq!(
+        rpc(&mut engine, "query", r#"{"query":"bound"}"#)
+            .unwrap()
+            .get("rendered")
+            .unwrap()
+            .as_str(),
+        Some("")
+    );
+}
+#[test]
+fn theorem_prerequisites_follow_conclusions_only_in_the_same_block() {
+    for env in ["theorem", "lemma", "proposition", "corollary", "claim"] {
+        for prefix in ["Requires", "Assume Lemma"] {
+            let idx = graph(&[&format!(
+                r"\begin{{{env}}}\label{{thm:main}}
+{prefix} \ref{{lem:base}}. Heavy-tailed Zeta-Mirror converges at rate $T^{{-1/3}}$.
+Variance falls. \end{{{env}}}
+\begin{{{env}}}See \ref{{lem:base}}. Unrelated result.\end{{{env}}}
+\begin{{lemma}}\label{{lem:base}}Base estimate holds.\end{{lemma}}"
+            )]);
+            let occ = &idx.docs[0].occurrences;
+            let base = occ.last().unwrap().occ_id;
+            let requires_base = |i: usize| {
+                idx.dependencies(occ[i].occ_id)
+                    .iter()
+                    .any(|e| e.kind == DependencyKind::Requires && e.to_occ == base)
+            };
+            assert!(
+                requires_base(0) && requires_base(1) && requires_base(2),
+                "{env} {prefix}"
+            );
+            assert!(!requires_base(3) && !requires_base(4));
+            assert!(idx.closure(occ[1].occ_id).unwrap().contains(&base));
+            let roots = format!(r#"{{"roots":[{},{}]}}"#, occ[1].occ_id, occ[4].occ_id);
+            let result = idx
+                .view(&EvidenceLedger::default(), Default::default())
+                .compose(&parse_json(&roots).unwrap())
+                .unwrap();
+            assert!(result
+                .get("closure")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .contains(&J::Str(base.to_string())));
+        }
+    }
+}
+
+#[test]
+fn prose_percentages_survive_tex_commands_and_explicit_directives() {
+    let source = r"\begin{lemma}\label{base}Base estimate holds.\end{lemma}
+Accuracy reaches 98% on CIFAR. See \ref{base}.
+% babelea:requires base
+Another bound follows.
+Precision reaches 99% on CIFAR. % babelea:requires base";
+    for file in ["note.md", "note.MARKDOWN", "note.txt"] {
+        let doc = ResearchDocIR::parse(file, source).unwrap();
+        assert!(doc.extracted.contains("98% on CIFAR."));
+        assert!(doc.extracted.contains("99% on CIFAR."));
+        assert!(!doc.extracted.contains("babelea:requires"));
+        assert_eq!(
+            doc.edges
+                .iter()
+                .filter(|e| e.kind == DependencyKind::Requires)
+                .count(),
+            2
+        );
+    }
+    for file in ["note.tex", "note.LaTeX", "untitled"] {
+        let doc =
+            ResearchDocIR::parse(file, r"\begin{lemma}Visible.\end{lemma} % Hidden.").unwrap();
+        assert!(!doc.extracted.contains("Hidden"));
+    }
+    let html = r"<p>Base estimate holds.\label{base}</p>
+<p>% babelea:requires base</p><p>Accuracy reaches 98% on CIFAR.</p>";
+    for file in ["note.html", "note.HTM"] {
+        let doc = ResearchDocIR::parse(file, html).unwrap();
+        assert!(doc.extracted.contains("98% on CIFAR."));
+        assert_eq!(doc.edges[0].kind, DependencyKind::Requires);
+    }
+}
+
+#[test]
+fn parse_boundaries_and_strict_budget() {
+    let doc = ResearchDocIR::parse(
+        "x.tex",
+        r"\begin{lemma}\label{base}Accuracy is 98\%.\end{lemma} % Hidden \ref{missing} and x = 55.
+Requires \ref{base}.
+Assuming Lemma \ref{base}, entropy falls.
+See \ref{base}.
+By \ref{base}, uncertainty falls.
+% babelea:requires base
+Another bound follows.",
+    )
+    .unwrap();
+    assert!(!doc.extracted.contains("Hidden"));
+    assert!(doc.extracted.contains(r"98\%"));
+    assert_eq!(
+        doc.edges
+            .iter()
+            .filter(|e| e.kind == DependencyKind::Requires)
+            .count(),
+        3,
+        "{doc:?}"
+    );
+    assert_eq!(
+        doc.edges
+            .iter()
+            .filter(|e| e.kind == DependencyKind::RefersTo)
+            .count(),
+        2
+    );
+    let table = ResearchDocIR::parse("t.md", "| method | score |\n|---|---|\n| | val |").unwrap();
+    let edges = table
+        .edges
+        .iter()
+        .filter(|e| e.from_occ == table.occurrences[2].occ_id)
+        .collect::<Vec<_>>();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].to_occ, table.occurrences[1].occ_id);
+    assert_eq!(extract_relations("2x = 4"), extract_relations("2*x=4"));
+    assert_eq!(extract_relations("2x = 4")[0].lhs, "2*x");
+    let tok = O200kTokenizer::new();
+    let idx = graph(&[
+        "Assume q < p. Entropy falls. Entropy rises. Entropy may diverge.",
+        "Entropy converges.",
+    ]);
+    let ledger = EvidenceLedger::default();
+    pbt::check("strict BPE", 3032, 256, 4, |b| {
+        let budget_tokens = b.first().copied().unwrap_or(0) as usize;
+        let text = idx.query(
+            "entropy",
+            &ledger,
+            QueryOptions {
+                budget_tokens,
+                ..Default::default()
+            },
+            &tok,
+        );
+        if tok.encode_text(&text).len() > budget_tokens {
+            return Err("budget exceeded");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn frontier_accepts_live_hypotheses_but_propagates_challenges_and_refutations() {
+    for hypothesis in [
+        "Assume independence.",
+        "Define variance as V.",
+        "Case x > 0.",
+    ] {
+        let idx = graph(&[&format!("{hypothesis} Entropy falls.")]);
+        let premise = idx.docs[0].occurrences[0].occ_id;
+        let claim = idx.docs[0].occurrences[1].occ_id;
+        let mut ledger = EvidenceLedger::default();
+        let frontier = |ledger: &EvidenceLedger| {
+            idx.view(ledger, Default::default())
+                .frontier(&parse_json("{}").unwrap())
+                .unwrap()
+        };
+        let open = frontier(&ledger);
+        let actions = open.get("actions").unwrap().as_arr().unwrap();
+        assert_eq!(actions.len(), 1, "{hypothesis}");
+        assert_eq!(actions[0].get("occ_id").unwrap().as_u64(), Some(claim));
+        let record = |ledger: &mut EvidenceLedger, n, who, action| {
+            ledger
+                .record_action(ClaimRevision::new(vec![n], ""), actor(who), action)
+                .unwrap()
+                .epoch
+        };
+        let proposer = "Astra:p:proposer";
+        let verifier = "host:runner:verifier";
+        let auditor = "Carbon:q:auditor";
+        let proof = record(&mut ledger, claim, proposer, propose(BTreeSet::new()));
+        record(
+            &mut ledger,
+            claim,
+            verifier,
+            receipt(proof, CheckOutcome::FormalPass),
+        );
+        assert!(idx.view(&ledger, Default::default()).proof_eligible(claim));
+        assert!(!idx
+            .view(&ledger, Default::default())
+            .proof_eligible(premise));
+        assert!(frontier(&ledger)
+            .get("actions")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .is_empty());
+
+        let proposal = record(&mut ledger, premise, proposer, propose(BTreeSet::new()));
+        let objection = record(
+            &mut ledger,
+            premise,
+            auditor,
+            Challenge {
+                proposal,
+                objection: "unsupported".into(),
+            },
+        );
+        let challenged = frontier(&ledger);
+        let actions = challenged.get("actions").unwrap().as_arr().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].get("action").unwrap().as_str(), Some("resolve"));
+        assert_eq!(actions[0].get("restored").unwrap().as_u64(), Some(1));
+        assert!(!idx.view(&ledger, Default::default()).proof_eligible(claim));
+        let proposal = record(
+            &mut ledger,
+            premise,
+            proposer,
+            propose(BTreeSet::from([objection])),
+        );
+        record(&mut ledger, premise, auditor, Accept { proposal });
+        assert!(idx.view(&ledger, Default::default()).proof_eligible(claim));
+        assert!(frontier(&ledger)
+            .get("actions")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .is_empty());
+        record(
+            &mut ledger,
+            premise,
+            verifier,
+            receipt(proposal, CheckOutcome::Refuted),
+        );
+        let blocked = frontier(&ledger);
+        assert!(blocked.get("actions").unwrap().as_arr().unwrap().is_empty());
+        let threat = &blocked.get("threatened").unwrap().as_arr().unwrap()[0];
+        assert_eq!(threat.get("occ_id").unwrap().as_u64(), Some(claim));
+        assert_eq!(
+            threat.get("reason").unwrap().as_arr().unwrap(),
+            [J::Str("refuted_dependency".into())]
+        );
+    }
+}
+
+#[test]
+fn frontier_threats_targets_and_explicit_edges() {
+    let idx = graph(&[
+        r"Base estimate holds.\label{b} See \ref{b}.",
+        "Second result holds.",
+        "Last result holds.",
+    ]);
+    let base = idx.docs[0].occurrences[0].occ_id;
+    let citation = idx.docs[0].occurrences[1].occ_id;
+    let second = idx.docs[1].occurrences[0].occ_id;
+    let last = idx.docs[2].occurrences[0].occ_id;
+    let mut ledger = EvidenceLedger::default();
+    let r = |n| ClaimRevision::new(vec![n], "");
+    ledger
+        .record_action(r(base), actor("Astra:p:proposer"), propose(BTreeSet::new()))
+        .unwrap();
+    ledger
+        .record_action(
+            r(base),
+            actor("Carbon:q:auditor"),
+            Challenge {
+                proposal: 1,
+                objection: "gap".into(),
+            },
+        )
+        .unwrap();
+    ledger
+        .record_action(
+            r(second),
+            actor("Astra:p:proposer"),
+            propose(BTreeSet::new()),
+        )
+        .unwrap();
+    ledger
+        .record_action(
+            r(second),
+            actor("host:runner:verifier"),
+            receipt(3, CheckOutcome::Refuted),
+        )
+        .unwrap();
+    ledger
+        .record_action(
+            r(citation),
+            Actor::anonymous(),
+            Report {
+                outcome: ReportOutcome::EnvFail,
+                note: String::new(),
+                artifact_sha256: None,
+            },
+        )
+        .unwrap();
+    let view = idx.view(&ledger, Default::default());
+    let empty = view.frontier(&parse_json("{}").unwrap()).unwrap();
+    assert_eq!(
+        empty.get("unsupported").unwrap().as_arr().unwrap(),
+        [J::Str(citation.to_string())]
+    );
+    let actions = empty.get("actions").unwrap().as_arr().unwrap();
+    assert_eq!(actions[0].get("action").unwrap().as_str(), Some("resolve"));
+    assert_eq!(actions[1].get("action").unwrap().as_str(), Some("retry"));
+    let edge = |a, b| format!(r#"{{"claim":"{a}","premise":"{b}"}}"#);
+    let run = |edges: Vec<String>| {
+        view.frontier(
+            &parse_json(&format!(
+                r#"{{"targets":["{last}"],"requires":[{}]}}"#,
+                edges.join(",")
+            ))
+            .unwrap(),
+        )
+    };
+    let agenda = run(vec![
+        edge(citation, base),
+        edge(last, citation),
+        edge(last, second),
+    ])
+    .unwrap();
+    assert!(agenda
+        .get("unsupported")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .is_empty());
+    let actions = agenda.get("actions").unwrap().as_arr().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].get("newly_ready").unwrap().as_u64(), Some(1));
+    let threats = agenda.get("threatened").unwrap().as_arr().unwrap();
+    let threat = threats
+        .iter()
+        .find(|v| v.get("occ_id").unwrap().as_u64() == Some(last))
+        .unwrap();
+    assert_eq!(
+        threat.get("reason").unwrap().as_arr().unwrap(),
+        [
+            J::Str("refuted_dependency".into()),
+            J::Str("challenged_dependency".into())
+        ]
+    );
+    assert!(run(vec![edge(citation, base), edge(base, citation)]).is_err());
+    assert!(run(vec![edge(citation, 0)]).is_err());
+    assert!(view
+        .frontier(&parse_json(r#"{"limit":101}"#).unwrap())
+        .is_err());
+}
+
+#[test]
+fn confirmed_rows_require_exact_decimal_and_local_binders() {
+    let idx = graph(&["First result.", "Second result."]);
+    let ledger = EvidenceLedger::default();
+    let view = idx.view(&ledger, Default::default());
+    let [a, b]: [u64; 2] = idx.dense_ids().try_into().unwrap();
+    let run = |bound: &str, binder| {
+        view.compose(&parse_json(&format!(r#"{{
+        "roots":["{a}","{b}"],
+        "confirmed_atoms":[
+        {{"occ_id":"{a}","lhs":{{"decimal":"{bound}"}},"op":"le","rhs":{{"symbol":{{"binder_occ":"{binder}","symbol":"x"}}}}}},
+        {{"occ_id":"{b}","lhs":{{"symbol":{{"binder_occ":"{binder}","symbol":"x"}}}},"op":"lt","rhs":{{"decimal":"1.600000000001"}}}}
+        ]}}"#)).unwrap())
+    };
+    assert_eq!(
+        run("1.6", a).unwrap().get("status").unwrap().as_str(),
+        Some("sat_fragment")
+    );
+    assert_eq!(
+        run("1.600000000001", a)
+            .unwrap()
+            .get("status")
+            .unwrap()
+            .as_str(),
+        Some("unsat")
+    );
+    assert!(run("1.6e0", a).is_err());
+    assert!(run("1.6", 0).is_err());
+    assert_eq!(ledger.epoch(), 0);
+}
+#[test]
+fn bounded_challenges_and_source_overlap() {
+    let mut s = State::default();
+    s.apply(1, &actor("Astra:p:proposer"), &propose(BTreeSet::new()))
+        .unwrap();
+    let challenge = Challenge {
+        proposal: 1,
+        objection: "check".into(),
+    };
+    let who = actor("Carbon:q:auditor");
+    for epoch in 2..=129 {
+        s.apply(epoch, &who, &challenge).unwrap()
+    }
+    assert!(s.apply(130, &who, &challenge).is_err());
+    assert_eq!(s.pending.len(), 128);
+    let tmp = Temp::new();
+    let src = tmp.0.join("source.txt");
+    let out = tmp.0.join("same.bpack");
+    fs::write(&src, "Preserve this source.").unwrap();
+    fs::hard_link(&src, &out).unwrap();
+    assert!(babelea::research::ingest(&src, &out, "test", &NaiveTokenizer).is_err());
+    assert_eq!(fs::read_to_string(&out).unwrap(), "Preserve this source.");
+}

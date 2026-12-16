@@ -25,15 +25,13 @@ pub(crate) fn find_inline_math_end_on_line(bytes: &[u8], open_b: usize) -> Optio
     if open_b > 0 && bytes[open_b - 1] == b'\\' {
         return None;
     }
-    let line_end = bytes[open_b..]
-        .iter()
-        .position(|&x| x == b'\n')
-        .map_or(bytes.len(), |off| open_b + off);
-
+    // Search for a delimiter and the line break in one pass. Finding
+    // the end of the physical line first rescans every later math span.
+    let line_end = bytes.len();
     // Display-style `$$ ... $$` on a single line.
     if open_b + 2 < line_end && bytes[open_b + 1] == b'$' {
         let mut k = open_b + 2;
-        while k + 1 < line_end {
+        while k + 1 < line_end && bytes[k] != b'\n' {
             if bytes[k] == b'$' && bytes[k + 1] == b'$' && bytes[k - 1] != b'\\' {
                 return Some(k + 2);
             }
@@ -48,7 +46,7 @@ pub(crate) fn find_inline_math_end_on_line(bytes: &[u8], open_b: usize) -> Optio
     }
 
     let mut k = open_b + 1;
-    while k < line_end {
+    while k < line_end && bytes[k] != b'\n' {
         if bytes[k] == b'$' && bytes[k - 1] != b'\\' {
             // Stop at the first unescaped `$`: if it is preceded by whitespace or followed by
             // a digit/dollar (e.g. `"$5. Ticket B costs $10."`), `open_b` was currency, not TeX.

@@ -4,7 +4,9 @@ use super::short_hash;
 use crate::atomize::{find_inline_math_end_on_line, is_non_terminal_period};
 use crate::crypto::hash256;
 use crate::ingest::html_clean::extract_clean_body_from_html;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 pub const OCR_AMBIGUOUS: u16 = 1;
 pub const UNRESOLVED_REF: u16 = 2;
@@ -80,6 +82,10 @@ impl Occurrence {
     pub fn is_local(&self) -> bool {
         self.uncertainty_flags & PROOF_LOCAL != 0 || self.role == OccurrenceRole::ProofStep
     }
+    pub(super) fn is_hypothesis(&self) -> bool {
+        use OccurrenceRole::*;
+        matches!(self.role, StandingAssumption | Definition | CaseClause)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,15 +100,84 @@ pub struct ResearchDocIR {
     pub edges: Vec<DependencyEdge>,
 }
 
+// Preserve source_sha256 and index spans in the extracted buffer. A directive
+// on its own line binds forward, a trailing directive binds to that statement.
+fn tex_source(source: &str, strip_comments: bool) -> (String, Vec<(usize, bool, String)>) {
+    let mut text = String::with_capacity(source.len());
+    let mut directives = vec![];
+    for line in source.split_inclusive('\n') {
+        let mut escaped = false;
+        let cut = line.bytes().enumerate().find_map(|(i, b)| {
+            let percent = b == b'%' && !escaped;
+            escaped = b == b'\\' && !escaped;
+            if !percent {
+                return None;
+            }
+            let label = line[i + 1..].trim_start().strip_prefix("babelea:requires ");
+            (strip_comments || label.is_some()).then_some((i, label))
+        });
+        if let Some((i, label)) = cut {
+            let prefix = &line[..i];
+            text.push_str(prefix);
+            if let Some(label) = label {
+                directives.push((
+                    text.len(),
+                    prefix.trim().is_empty(),
+                    label.trim().to_owned(),
+                ));
+            }
+            if line.ends_with('\n') {
+                text.push('\n')
+            }
+        } else {
+            text.push_str(line)
+        }
+    }
+    (text, directives)
+}
+fn theorem_env(env: &str) -> bool {
+    matches!(
+        env,
+        "theorem" | "lemma" | "proposition" | "corollary" | "claim"
+    )
+}
+fn mandatory_ref(prefix: &str) -> bool {
+    let mut words = prefix
+        .trim_end_matches([' ', '\t', '~', '\n'])
+        .rsplit(|c: char| !c.is_alphabetic())
+        .filter(|s| !s.is_empty());
+    let mut verb = words.next().unwrap_or_default();
+    if theorem_env(&verb.to_ascii_lowercase()) || verb.eq_ignore_ascii_case("assumption") {
+        verb = words.next().unwrap_or_default()
+    }
+    matches!(
+        verb.to_ascii_lowercase().as_str(),
+        "requires" | "assuming" | "assume"
+    ) && !words
+        .next()
+        .is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "not" | "never" | "without"))
+}
 impl ResearchDocIR {
     pub fn parse(doc_id: &str, source: &str) -> Result<Self, String> {
-        let html = doc_id.rsplit_once('.').is_some_and(|(_, ext)| {
-            ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html")
-        });
-        let text = if html {
-            extract_clean_body_from_html(source)
+        let ext = doc_id
+            .rsplit_once('.')
+            .map_or("", |(_, ext)| ext)
+            .to_ascii_lowercase();
+        let html = matches!(ext.as_str(), "htm" | "html");
+        let tex = match ext.as_str() {
+            "tex" | "latex" => true,
+            "md" | "markdown" | "txt" | "htm" | "html" => false,
+            _ => source.contains(r"\begin{") || source.contains(r"\ref{"),
+        };
+        let input = if html {
+            Cow::Owned(extract_clean_body_from_html(source))
         } else {
-            source.to_owned()
+            Cow::Borrowed(source)
+        };
+        let (text, directives) = if tex || input.contains("babelea:requires") {
+            tex_source(&input, tex)
+        } else {
+            (input.into_owned(), vec![])
         };
         if text.len() > u32::MAX as usize || doc_id.is_empty() {
             return Err("invalid document ID or extracted length".into());
@@ -111,13 +186,20 @@ impl ResearchDocIR {
             doc_id: doc_id.into(),
             source_sha256: hash256(source.as_bytes()),
             extracted_sha256: hash256(text.as_bytes()),
-            extractor_id: if html { "html-body/1" } else { "utf8/1" }.into(),
+            extractor_id: if html {
+                "html-body/1"
+            } else if text != source {
+                "tex-comments/1"
+            } else {
+                "utf8/1"
+            }
+            .into(),
             structure_version: STRUCTURE_VERSION,
             extracted: text,
             occurrences: vec![],
             edges: vec![],
         };
-        Adapter::default().scan(&mut doc);
+        Adapter::default().scan(&mut doc, directives)?;
         Ok(doc)
     }
     pub fn raw(&self, o: &Occurrence) -> &str {
@@ -140,9 +222,10 @@ struct Scope {
     env: String,
     assumptions: Vec<u64>,
     definitions: Vec<u64>,
+    required_labels: Vec<Rc<str>>,
     case: Option<u64>,
     // Snapshot taken before entering the first branch at this depth.
-    case_base: Option<(usize, usize, Option<u64>)>,
+    case_base: Option<(usize, usize, usize, Option<u64>)>,
     owner: Option<u64>,
     start: usize,
 }
@@ -151,8 +234,8 @@ struct Adapter {
     scopes: Vec<Scope>,
     last_claim: Option<u64>,
     labels: HashMap<String, u64>,
-    refs: Vec<(usize, String)>,
-    table_header: Vec<u64>,
+    refs: Vec<(usize, Rc<str>, DependencyKind)>,
+    table_header: Vec<Option<u64>>,
     pending_labels: Vec<String>,
 }
 
@@ -409,7 +492,7 @@ impl Adapter {
             .rev()
             .find(|s| s.env == "proof")
             .map(|s| s.owner);
-        let frame = self.scopes.last().unwrap();
+        let frame = self.scopes.last_mut().unwrap();
         occ.role = if proof.is_some() {
             occ.uncertainty_flags |= PROOF_LOCAL;
             ProofStep
@@ -419,15 +502,26 @@ impl Adapter {
             classify(statement, &frame.env)
         };
         if occ.role == CaseClause {
-            let frame = self.scopes.last_mut().unwrap();
-            let (a, d, parent) = *frame.case_base.get_or_insert((
+            let (a, d, r, parent) = *frame.case_base.get_or_insert((
                 frame.assumptions.len(),
                 frame.definitions.len(),
+                frame.required_labels.len(),
                 self.last_claim,
             ));
             frame.assumptions.truncate(a);
             frame.definitions.truncate(d);
+            frame.required_labels.truncate(r);
             self.last_claim = parent;
+        }
+        // A prerequisite sentence can precede several conclusions. Retain
+        // labels until the usual resolution pass, including forward references.
+        if matches!(occ.role, Claim | ExperimentResult) {
+            self.refs.extend(
+                frame
+                    .required_labels
+                    .iter()
+                    .map(|label| (doc.occurrences.len(), label.clone(), Requires)),
+            );
         }
         if text.contains('\u{fffd}') {
             occ.uncertainty_flags |= OCR_AMBIGUOUS
@@ -441,7 +535,16 @@ impl Adapter {
             match word {
                 "ref" | "eqref" | "autoref" | "cref" | "cite" => {
                     if let Some((_, label, _)) = command(cmd) {
-                        self.refs.push((doc.occurrences.len(), label.into()))
+                        let kind = if word != "cite" && mandatory_ref(&text[..i]) {
+                            Requires
+                        } else {
+                            RefersTo
+                        };
+                        let label = Rc::<str>::from(label);
+                        if kind == Requires && theorem_env(&frame.env) {
+                            frame.required_labels.push(label.clone());
+                        }
+                        self.refs.push((doc.occurrences.len(), label, kind))
                     } else {
                         occ.uncertainty_flags |= UNRESOLVED_REF
                     }
@@ -475,6 +578,7 @@ impl Adapter {
                                 | "smallmatrix"
                         )
                     }) => {}
+                "" if cmd.starts_with(r"\%") => {}
                 w if super::math_rel::known_control(w) => {}
                 _ => occ.uncertainty_flags |= MACRO_UNEXPANDED,
             }
@@ -540,12 +644,14 @@ impl Adapter {
         let mut cells = vec![];
         let bars: Vec<_> = line.match_indices('|').map(|(k, _)| start + k).collect();
         for pair in bars.windows(2) {
-            if let Some(id) = self.emit(doc, pair[0] + 1, pair[1], true) {
+            let cell = self.emit(doc, pair[0] + 1, pair[1], true);
+            if let Some(id) = cell {
                 for &target in self
                     .table_header
                     .get(cells.len())
                     .into_iter()
                     .chain(cells.first())
+                    .flatten()
                 {
                     doc.edges.push(DependencyEdge {
                         from_occ: id,
@@ -553,14 +659,18 @@ impl Adapter {
                         kind: DependencyKind::TableCondition,
                     });
                 }
-                cells.push(id);
             }
+            cells.push(cell);
         }
         if self.table_header.is_empty() {
             self.table_header = cells
         }
     }
-    fn scan(mut self, doc: &mut ResearchDocIR) {
+    fn scan(
+        mut self,
+        doc: &mut ResearchDocIR,
+        directives: Vec<(usize, bool, String)>,
+    ) -> Result<(), String> {
         self.scopes.push(Scope::default());
         let mut i = 0;
         let mut start = 0;
@@ -569,6 +679,12 @@ impl Adapter {
         // following label. Structural boundaries reset this association.
         let mut postfix_target = None;
         while i < doc.extracted.len() {
+            if doc.occurrences.len() > 250_000
+                || doc.edges.len() + self.refs.len() > 1_000_000
+                || self.scopes.len() > 128
+            {
+                return Err("research document exceeds structural limits".into());
+            }
             let s = &doc.extracted[i..];
             let c = s.chars().next().unwrap();
             if line_start && !matches!(c, ' ' | '\t' | '\r') {
@@ -637,16 +753,8 @@ impl Adapter {
                     };
                     let env = arg.trim_end_matches('*');
                     let marker = matches!(word, "begin" | "end")
-                        && matches!(
-                            env,
-                            "proof"
-                                | "theorem"
-                                | "lemma"
-                                | "proposition"
-                                | "corollary"
-                                | "definition"
-                                | "assumption"
-                        );
+                        && (theorem_env(env)
+                            || matches!(env, "proof" | "definition" | "assumption"));
                     if level > 0
                         || marker
                         || word == "label" && doc.extracted[start..i].trim().is_empty()
@@ -726,17 +834,36 @@ impl Adapter {
         if let Some(f) = self.scopes.iter().find(|s| !s.env.is_empty()) {
             Self::flag_from(doc, f.start)
         }
-        for (i, label) in self.refs {
+        for (pos, forward, label) in directives {
+            let next = doc
+                .occurrences
+                .partition_point(|o| (o.byte_span.0 as usize) < pos);
+            let i = if forward {
+                next
+            } else {
+                next.checked_sub(1).ok_or("orphan requires directive")?
+            };
+            if i >= doc.occurrences.len() {
+                return Err("orphan requires directive".into());
+            }
+            self.refs.push((i, label.into(), DependencyKind::Requires));
+        }
+        for (i, label, kind) in self.refs {
             let o = &mut doc.occurrences[i];
-            if let Some(&target) = self.labels.get(&label).filter(|&&id| id != o.occ_id) {
+            if let Some(&target) = self
+                .labels
+                .get(label.as_ref())
+                .filter(|&&id| id != o.occ_id)
+            {
                 doc.edges.push(DependencyEdge {
                     from_occ: o.occ_id,
                     to_occ: target,
-                    kind: DependencyKind::RefersTo,
+                    kind,
                 });
             } else {
                 o.uncertainty_flags |= UNRESOLVED_REF
             }
         }
+        Ok(())
     }
 }
