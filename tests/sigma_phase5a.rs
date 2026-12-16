@@ -1,7 +1,7 @@
 //! Integration tests for Babelea Σ Phase 5A (Parent Epic #1: Sub-Issues #10..#13).
 
 use babelea::atomize::bfmi::{
-    BfmiError, BfmiIndex, BFMI_HEADER_LEN, BFMI_MAGIC, DEFAULT_ISA_SAMPLE_RATE,
+    crc64_ecma, BfmiError, BfmiIndex, BFMI_HEADER_LEN, BFMI_MAGIC, DEFAULT_ISA_SAMPLE_RATE,
     DEFAULT_SA_SAMPLE_RATE,
 };
 use babelea::atomize::SentenceAtomizer;
@@ -41,6 +41,9 @@ impl Drop for TempDir {
 #[test]
 fn issue_10_bfmi_mmap_roundtrip_cross_bpe_recall_and_isa_reconstruction() {
     let tok = O200kTokenizer::new();
+    // Standard non-reflected CRC-64/ECMA-182 known test vector check.
+    assert_eq!(crc64_ecma(b"123456789"), 0x6C40_DF5F_0B49_7347);
+
     // Includes BPE-boundary-straddling substrings (`ERR_0x7F3A_TIMEOUT`, CamelCase,
     // Japanese compound nouns, chemical formulas, and embedded version literals).
     let corpus = concat!(
@@ -81,6 +84,27 @@ fn issue_10_bfmi_mmap_roundtrip_cross_bpe_recall_and_isa_reconstruction() {
 
     let written = BfmiIndex::write_to_path(&bfmi_path, bsrc.as_str(), &spans).unwrap();
     assert!(written > BFMI_HEADER_LEN);
+
+    // Verify on-disk .bfmi header & payload CRCs against independent bitwise ECMA-182 calculation.
+    let raw_bfmi_bytes = std::fs::read(&bfmi_path).unwrap();
+    let bitwise_ecma182 = |data: &[u8]| -> u64 {
+        let mut crc = 0u64;
+        for &b in data {
+            crc ^= (b as u64) << 56;
+            for _ in 0..8 {
+                if (crc & (1u64 << 63)) != 0 {
+                    crc = (crc << 1) ^ 0x42F0_E1EB_A9EA_3693;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    };
+    let disk_pay_crc = u64::from_le_bytes(raw_bfmi_bytes[48..56].try_into().unwrap());
+    let disk_hdr_crc = u64::from_le_bytes(raw_bfmi_bytes[56..64].try_into().unwrap());
+    assert_eq!(disk_pay_crc, bitwise_ecma182(&raw_bfmi_bytes[64..]));
+    assert_eq!(disk_hdr_crc, bitwise_ecma182(&raw_bfmi_bytes[0..56]));
 
     let bfmi = BfmiIndex::open(&bfmi_path).unwrap();
     assert_eq!(bfmi.header().magic, BFMI_MAGIC);
@@ -126,6 +150,42 @@ fn issue_10_bfmi_mmap_roundtrip_cross_bpe_recall_and_isa_reconstruction() {
     // Verify sampled ISA reconstructs arbitrary UTF-8 ranges across 64-byte ISA sample boundaries.
     let reconstructed = bfmi.reconstruct_slice(0, corpus.len()).unwrap();
     assert_eq!(reconstructed, corpus.as_bytes());
+}
+
+#[test]
+fn issue_10_bfmi_intra_fact_repetition_never_starves_distinct_fact_hits() {
+    // Fact 0 repeats `"timeout at "` 24 times (`"timeout at ..."` sorts lexicographically BEFORE
+    // `"timeout while ..."` in Fact 1, occupying the first 24 rows of the `"timeout"` BWT interval).
+    let fact0 = format!("{}final.", "timeout at ".repeat(24));
+    let fact1 = "Secondary node hit timeout while draining connections.";
+    let corpus = format!("{fact0} {fact1}");
+    let spans = [(0, fact0.len()), (fact0.len() + 1, corpus.len())];
+
+    let tmp = TempDir::new("issue10_rep");
+    let bsrc_path = tmp.0.join("rep.bsrc");
+    BsrcStore::write(&bsrc_path, &corpus).unwrap();
+    let bsrc = BsrcStore::open(&bsrc_path).unwrap();
+
+    let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(&corpus, &spans)).unwrap();
+    assert_eq!(bfmi.count(b"timeout"), 25);
+
+    // Requesting `max_hits = 2` distinct facts must return BOTH Fact 0 and Fact 1!
+    let mut fast_hits = bfmi.locate_fact_dense_ids("timeout", 2);
+    let mut verified_hits = bfmi
+        .locate_fact_dense_ids_in_bsrc(&bsrc, "timeout", 2)
+        .unwrap();
+    assert_eq!(fast_hits, verified_hits);
+    fast_hits.sort_unstable();
+    verified_hits.sort_unstable();
+    assert_eq!(fast_hits, vec![0, 1]);
+
+    // Meanwhile `locate_interval_dense_ids` preserves its explicit `max_row_probes` cap.
+    let (sp, ep) = bfmi.search_interval(b"timeout");
+    assert_eq!(ep - sp, 25);
+    let capped_4_rows = bfmi.locate_interval_dense_ids(sp, ep, "timeout".len(), 4);
+    assert_eq!(capped_4_rows, vec![0]);
+    let full_25_rows = bfmi.locate_interval_dense_ids(sp, ep, "timeout".len(), 25);
+    assert_eq!(full_25_rows, vec![0, 1]);
 }
 
 #[test]

@@ -20,6 +20,7 @@
 
 use crate::bpack::BsrcStore;
 use crate::fact::fnv1a;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
@@ -128,18 +129,19 @@ impl fmt::Display for BfmiError {
 impl std::error::Error for BfmiError {}
 
 const fn build_crc64_table() -> [u64; 256] {
-    // Reflected CRC-64-ECMA-182 polynomial.
-    const POLY: u64 = 0xC96C_5795_D787_0F42;
+    // Standard non-reflected CRC-64/ECMA-182 polynomial (`poly = 0x42F0E1EBA9EA3693`,
+    // `init = 0x0000000000000000`, `refin = false`, `refout = false`, `xorout = 0x0000000000000000`).
+    const POLY: u64 = 0x42F0_E1EB_A9EA_3693;
     let mut table = [0u64; 256];
     let mut i = 0usize;
     while i < 256 {
-        let mut crc = i as u64;
+        let mut crc = (i as u64) << 56;
         let mut bit = 0;
         while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ POLY;
+            if (crc & (1u64 << 63)) != 0 {
+                crc = (crc << 1) ^ POLY;
             } else {
-                crc >>= 1;
+                crc <<= 1;
             }
             bit += 1;
         }
@@ -151,15 +153,16 @@ const fn build_crc64_table() -> [u64; 256] {
 
 const CRC64_TABLE: [u64; 256] = build_crc64_table();
 
-/// Compute CRC-64-ECMA-182 over `bytes`.
+/// Compute standard non-reflected CRC-64/ECMA-182 over `bytes`
+/// (`crc64_ecma(b"123456789") == 0x6C40_DF5F_0B49_7347`).
 #[inline]
 pub fn crc64_ecma(bytes: &[u8]) -> u64 {
-    let mut crc = !0u64;
+    let mut crc = 0u64;
     for &b in bytes {
-        let idx = ((crc ^ (b as u64)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC64_TABLE[idx];
+        let idx = (((crc >> 56) as u8) ^ b) as usize;
+        crc = (crc << 8) ^ CRC64_TABLE[idx];
     }
-    !crc
+    crc
 }
 
 #[inline]
@@ -352,30 +355,51 @@ impl RankBitVecView {
         let dir_entries = num_blocks
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bfmi rank dir overflow"))?;
-        let dir_bytes = dir_entries
-            .checked_mul(8)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bfmi rank dir size overflow"))?;
+        let dir_bytes = dir_entries.checked_mul(8).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "bfmi rank dir size overflow")
+        })?;
         let rank_dir_off = *cursor;
-        let after_dir = rank_dir_off
-            .checked_add(dir_bytes)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bfmi rank dir end overflow"))?;
-        let blocks_off = align_up_64(after_dir)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bfmi block align overflow"))?;
-        let blocks_bytes = num_blocks
-            .checked_mul(CACHE_LINE_BYTES)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bfmi block size overflow"))?;
-        let end_off = blocks_off
-            .checked_add(blocks_bytes)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bfmi block end overflow"))?;
+        let after_dir = rank_dir_off.checked_add(dir_bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "bfmi rank dir end overflow")
+        })?;
+        let blocks_off = align_up_64(after_dir).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "bfmi block align overflow")
+        })?;
+        let blocks_bytes = num_blocks.checked_mul(CACHE_LINE_BYTES).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "bfmi block size overflow")
+        })?;
+        let end_off = blocks_off.checked_add(blocks_bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "bfmi block end overflow")
+        })?;
         if end_off > buf.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "truncated .bfmi bitplane section",
             ));
         }
-        // Validate monotonicity and upper bound of final cumulative popcnt sentinel.
-        let total_ones = read_u64_le(buf, rank_dir_off + num_blocks * 8);
-        if total_ones > bit_len as u64 {
+        // Validate base = 0, block-by-block popcnt consistency, and final total_ones <= bit_len
+        // so malformed rank directories can never cause `cur - r1` underflow.
+        if read_u64_le(buf, rank_dir_off) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupted .bfmi rank directory initial entry must be 0",
+            ));
+        }
+        let mut expected_cum = 0u64;
+        for b in 0..num_blocks {
+            let block_base = blocks_off + b * CACHE_LINE_BYTES;
+            for w in 0..WORDS_PER_BLOCK {
+                expected_cum += read_u64_le(buf, block_base + w * 8).count_ones() as u64;
+            }
+            let next_dir = read_u64_le(buf, rank_dir_off + (b + 1) * 8);
+            if next_dir != expected_cum {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupted .bfmi rank directory inconsistent with bitplane blocks",
+                ));
+            }
+        }
+        if expected_cum > bit_len as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "corrupted .bfmi rank directory count exceeds bit_len",
@@ -942,8 +966,16 @@ impl BfmiIndex {
         cursor += wm_zeros_bytes;
 
         let mut wm_planes_vec = Vec::with_capacity(8);
-        for _ in 0..8 {
-            wm_planes_vec.push(RankBitVecView::parse(slice, &mut cursor, bwt_len)?);
+        for &wz in &wm_zeros {
+            let plane = RankBitVecView::parse(slice, &mut cursor, bwt_len)?;
+            let ones = plane.total_ones(slice);
+            if wz.checked_add(ones) != Some(bwt_len) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "inconsistent .bfmi wm_zeros vs bitplane total_ones",
+                ));
+            }
+            wm_planes_vec.push(plane);
         }
         let wm_planes: [RankBitVecView; 8] = wm_planes_vec.try_into().unwrap();
         let sa_sampled_bv = RankBitVecView::parse(slice, &mut cursor, bwt_len)?;
@@ -1065,7 +1097,7 @@ impl BfmiIndex {
     #[inline]
     fn wm_rank(&self, sym: u8, idx: usize) -> usize {
         let slice = self.backing.as_slice();
-        let mut cur = idx;
+        let mut cur = idx.min(self.header.bwt_len as usize);
         for level in 0..8 {
             let bit = (sym >> (7 - level)) & 1;
             let r1 = self.wm_planes[level].rank1(slice, cur);
@@ -1075,7 +1107,7 @@ impl BfmiIndex {
                 self.wm_zeros[level] + r1
             };
         }
-        cur - self.wm_start[sym as usize]
+        cur.saturating_sub(self.wm_start[sym as usize])
     }
 
     /// True FM-index occurrence count `Occ(byte, idx)` in `BWT[0..idx)`, discounting the
@@ -1084,7 +1116,7 @@ impl BfmiIndex {
     fn occ(&self, byte: u8, idx: usize) -> usize {
         let raw = self.wm_rank(byte, idx);
         if byte == 0 && idx > self.header.sentinel_row as usize {
-            raw - 1
+            raw.saturating_sub(1)
         } else {
             raw
         }
@@ -1093,6 +1125,7 @@ impl BfmiIndex {
     /// One $O(1)$ FM-index backward-search step on a half-open BWT interval `[sp, ep)`.
     #[inline]
     pub fn backward_step(&self, sp: usize, ep: usize, byte: u8) -> (usize, usize) {
+        let ep = ep.min(self.header.bwt_len as usize);
         if sp >= ep {
             return (0, 0);
         }
@@ -1143,9 +1176,9 @@ impl BfmiIndex {
                 self.wm_zeros[level] + r1
             };
         }
-        let raw_rank = cur - self.wm_start[sym as usize];
+        let raw_rank = cur.saturating_sub(self.wm_start[sym as usize]);
         let occ = if sym == 0 && row > self.header.sentinel_row as usize {
-            raw_rank - 1
+            raw_rank.saturating_sub(1)
         } else {
             raw_rank
         };
@@ -1155,22 +1188,22 @@ impl BfmiIndex {
     /// Resolve `SA[row]` in at most `sa_sample_rate - 1` LF steps.
     #[inline]
     pub fn sa_at_row(&self, row: usize) -> usize {
-        if row == 0 {
+        let bwt_len = self.header.bwt_len as usize;
+        if row == 0 || row >= bwt_len {
             return self.header.bsrc_text_len as usize;
         }
         let slice = self.backing.as_slice();
         let sentinel = self.header.sentinel_row as usize;
         let mut cur = row;
         let mut steps = 0usize;
-        let max_steps = self.header.bwt_len as usize;
 
-        while steps <= max_steps {
+        while steps <= bwt_len && cur < bwt_len {
             if self.sa_sampled_bv.get(slice, cur) {
                 let sample_idx = self.sa_sampled_bv.rank1(slice, cur);
                 if sample_idx < self.sa_samples_len {
                     let base_pos =
                         read_u64_le(slice, self.sa_samples_off + sample_idx * 8) as usize;
-                    return base_pos + steps;
+                    return base_pos.saturating_add(steps);
                 }
             }
             if cur == sentinel {
@@ -1187,6 +1220,7 @@ impl BfmiIndex {
     /// `isa_sample_rate` LF steps using the sampled ISA table.
     pub fn isa(&self, text_pos: usize) -> Option<usize> {
         let n = self.header.bsrc_text_len as usize;
+        let bwt_len = self.header.bwt_len as usize;
         if text_pos > n {
             return None;
         }
@@ -1200,11 +1234,17 @@ impl BfmiIndex {
             let anchor_pos = next_bucket * rate;
             let anchor_row =
                 read_u64_le(slice, self.isa_samples_off + next_bucket * 8) as usize;
+            if anchor_row >= bwt_len {
+                return None;
+            }
             (anchor_pos, anchor_row)
         } else {
             (n, 0usize)
         };
         while cur_pos > text_pos {
+            if cur_row >= bwt_len {
+                return None;
+            }
             if cur_row == self.header.sentinel_row as usize {
                 cur_row = 0;
             } else {
@@ -1219,6 +1259,7 @@ impl BfmiIndex {
     /// Reconstruct `&source_text.as_bytes()[start..end]` directly from `.bfmi` via sampled ISA + LF walk.
     pub fn reconstruct_slice(&self, start: usize, end: usize) -> Option<Vec<u8>> {
         let n = self.header.bsrc_text_len as usize;
+        let bwt_len = self.header.bwt_len as usize;
         if start > end || end > n {
             return None;
         }
@@ -1229,7 +1270,7 @@ impl BfmiIndex {
         let len = end - start;
         let mut out = vec![0u8; len];
         for i in (0..len).rev() {
-            if row == self.header.sentinel_row as usize {
+            if row >= bwt_len || row == self.header.sentinel_row as usize {
                 return None;
             }
             let (byte, prev_row) = self.bwt_byte_and_lf(row);
@@ -1271,7 +1312,13 @@ impl BfmiIndex {
 
     /// $O(\log N_{\text{facts}})$ binary search over monotone span boundaries mapping `[pos, pos + pat_len]`
     /// to every enclosing fact `dense_id`.
-    fn resolve_pos_to_dense_ids(&self, pos: usize, pat_len: usize, out: &mut Vec<u32>) {
+    fn resolve_pos_to_dense_ids(
+        &self,
+        pos: usize,
+        pat_len: usize,
+        out: &mut Vec<u32>,
+        mut seen: Option<&mut HashSet<u32>>,
+    ) {
         let num_spans = self.header.num_spans as usize;
         if num_spans == 0 {
             return;
@@ -1300,15 +1347,21 @@ impl BfmiIndex {
             if prefix_max_end < end_u64 || prefix_max_end <= pos_u64 {
                 break;
             }
-            if s <= pos_u64 && end_u64 <= e && !out.contains(&dense_id) {
-                out.push(dense_id);
+            if s <= pos_u64 && end_u64 <= e {
+                let is_new = match seen.as_deref_mut() {
+                    Some(set) => set.insert(dense_id),
+                    None => !out.contains(&dense_id),
+                };
+                if is_new {
+                    out.push(dense_id);
+                }
             }
         }
     }
 
     /// Map an already-located half-open BWT interval `[sp, ep)` of a valid UTF-8 pattern of
     /// length `pat_byte_len` directly to distinct `dense_id`s via $O(\log N_{\text{facts}})$
-    /// span lookup without re-running backward search.
+    /// span lookup without re-running backward search, probing at most `max_row_probes` rows.
     pub fn locate_interval_dense_ids(
         &self,
         sp: usize,
@@ -1316,20 +1369,26 @@ impl BfmiIndex {
         pat_byte_len: usize,
         max_row_probes: usize,
     ) -> Vec<u32> {
+        let ep = ep.min(self.header.bwt_len as usize);
         if sp >= ep || pat_byte_len == 0 || max_row_probes == 0 || self.header.num_spans == 0 {
             return Vec::new();
         }
         let probes = (ep - sp).min(max_row_probes);
         let mut out = Vec::new();
+        let mut seen = (probes > 32).then(HashSet::new);
         for row in sp..(sp + probes) {
             let pos = self.sa_at_row(row);
-            self.resolve_pos_to_dense_ids(pos, pat_byte_len, &mut out);
+            self.resolve_pos_to_dense_ids(pos, pat_byte_len, &mut out, seen.as_mut());
         }
         out
     }
 
     /// Locate up to `max_hits` distinct fact `dense_id`s containing UTF-8 `pattern` via
     /// $O(\log N_{\text{facts}})$ binary search over monotone span boundaries.
+    ///
+    /// Scans the full matching interval `[sp, ep)` until `max_hits` distinct facts are
+    /// collected or `[sp, ep)` is exhausted, so repeated occurrences inside one fact never
+    /// starve subsequent facts. For an explicit row-probe cap, use [`Self::locate_interval_dense_ids`].
     pub fn locate_fact_dense_ids(&self, pattern: &str, max_hits: usize) -> Vec<u32> {
         if pattern.is_empty() || max_hits == 0 || self.header.num_spans == 0 {
             return Vec::new();
@@ -1343,11 +1402,12 @@ impl BfmiIndex {
         if sp >= ep {
             return Vec::new();
         }
-        let probe_cap = (ep - sp).min(max_hits.saturating_mul(8).max(max_hits));
-        let mut dense_ids = Vec::with_capacity(max_hits.min(probe_cap));
-        for row in sp..(sp + probe_cap) {
+        let cap = max_hits.min(self.header.num_spans as usize);
+        let mut dense_ids = Vec::with_capacity(cap.min(ep - sp));
+        let mut seen = (cap > 32).then(|| HashSet::with_capacity(cap));
+        for row in sp..ep {
             let pos = self.sa_at_row(row);
-            self.resolve_pos_to_dense_ids(pos, pat_bytes.len(), &mut dense_ids);
+            self.resolve_pos_to_dense_ids(pos, pat_bytes.len(), &mut dense_ids, seen.as_mut());
             if dense_ids.len() >= max_hits {
                 dense_ids.truncate(max_hits);
                 break;
@@ -1357,8 +1417,9 @@ impl BfmiIndex {
     }
 
     /// Verify `.bsrc` generation (`bsrc_fnv1a` and byte length), enforce explicit
-    /// `is_char_boundary` checks on `bsrc`, and locate up to `max_hits` matching `dense_id`s.
+    /// `is_char_boundary` checks on `bsrc`, and locate up to `max_hits` distinct matching `dense_id`s.
     ///
+    /// Scans `[sp, ep)` until `max_hits` distinct facts are collected or the interval is exhausted.
     /// Returns [`BfmiError::BsrcGenerationMismatch`] when `.bsrc` differs from `.bfmi` so the
     /// caller can safely fall back to token-space Block-Max WAND.
     pub fn locate_fact_dense_ids_in_bsrc(
@@ -1377,15 +1438,16 @@ impl BfmiIndex {
         if sp >= ep {
             return Ok(Vec::new());
         }
-        let probe_cap = (ep - sp).min(max_hits.saturating_mul(8).max(max_hits));
-        let mut dense_ids = Vec::with_capacity(max_hits.min(probe_cap));
-        for row in sp..(sp + probe_cap) {
+        let cap = max_hits.min(self.header.num_spans as usize);
+        let mut dense_ids = Vec::with_capacity(cap.min(ep - sp));
+        let mut seen = (cap > 32).then(|| HashSet::with_capacity(cap));
+        for row in sp..ep {
             let pos = self.sa_at_row(row);
             let end = pos.saturating_add(pat_bytes.len());
             if end > src.len() || !src.is_char_boundary(pos) || !src.is_char_boundary(end) {
                 return Err(BfmiError::InvalidUtf8Boundary);
             }
-            self.resolve_pos_to_dense_ids(pos, pat_bytes.len(), &mut dense_ids);
+            self.resolve_pos_to_dense_ids(pos, pat_bytes.len(), &mut dense_ids, seen.as_mut());
             if dense_ids.len() >= max_hits {
                 dense_ids.truncate(max_hits);
                 break;
@@ -1398,6 +1460,12 @@ impl BfmiIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc64_ecma_matches_standard_ecma_182_check_vector() {
+        assert_eq!(crc64_ecma(b""), 0x0000_0000_0000_0000);
+        assert_eq!(crc64_ecma(b"123456789"), 0x6C40_DF5F_0B49_7347);
+    }
 
     #[test]
     fn suffix_array_matches_naive_on_repetitive_and_nul_inputs() {
@@ -1420,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn header_is_64_bytes_and_detects_crc_tampering() {
+    fn header_is_64_bytes_and_detects_crc_tampering_and_corrupted_wm_invariants() {
         let src = "Alpha fact. Beta fact.";
         let spans = [(0, 11), (12, 22)];
         let mut bytes = BfmiIndex::compile_to_bytes(src, &spans);
@@ -1433,6 +1501,11 @@ mod tests {
         assert_eq!(idx.header().sa_sample_rate, 32);
         assert_eq!(idx.header().isa_sample_rate, 64);
 
+        // Adversarial out-of-bounds calls on public APIs never panic.
+        assert_eq!(idx.sa_at_row(usize::MAX), src.len());
+        assert_eq!(idx.backward_step(0, usize::MAX, b'A'), idx.search_interval(b"A"));
+        assert_eq!(idx.locate_interval_dense_ids(usize::MAX, usize::MAX, 4, 8), Vec::<u32>::new());
+
         // Tamper with payload byte -> payload CRC64 must reject.
         let last = bytes.len() - 1;
         bytes[last] ^= 0x01;
@@ -1441,6 +1514,16 @@ mod tests {
         // Restore payload, tamper with header byte -> header CRC64 must reject.
         bytes[last] ^= 0x01;
         bytes[10] ^= 0x04;
+        assert!(BfmiIndex::from_bytes(bytes.clone()).is_err());
+
+        // Restore header, corrupt wm_zeros[0] AND recompute both CRCs -> structural validator must reject.
+        bytes[10] ^= 0x04;
+        let wm_zeros_off = BFMI_HEADER_LEN + 257 * 8;
+        bytes[wm_zeros_off] ^= 0x01;
+        let new_pay_crc = crc64_ecma(&bytes[BFMI_HEADER_LEN..]);
+        bytes[48..56].copy_from_slice(&new_pay_crc.to_le_bytes());
+        let new_hdr_crc = crc64_ecma(&bytes[0..56]);
+        bytes[56..64].copy_from_slice(&new_hdr_crc.to_le_bytes());
         assert!(BfmiIndex::from_bytes(bytes).is_err());
     }
 }
