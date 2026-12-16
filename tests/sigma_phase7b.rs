@@ -219,3 +219,51 @@ fn issue29_draft_tree_bpack_u24_arena_and_boundary_invariants() {
         );
     }
 }
+
+#[test]
+fn issue29_adversarial_collision_branch_starvation_and_max_nodes_support() {
+    // 1) >128 2-gram & 3-gram collisions must not starve an earlier 4-token or 3-token match.
+    let mut arena = DraftTreeArena::new();
+    arena.push_fact_tokens(&[5, 8, 10, 20, 42, 43]);
+    arena.push_fact_tokens(&[7, 10, 20, 30, 31]);
+    for x in 0..180u32 {
+        arena.push_fact_tokens(&[10, 20, 1000 + x]);
+        arena.push_fact_tokens(&[9, 10, 20, 2000 + x]);
+    }
+
+    let cfg3 = DraftTreeConfig::default().with_suffix_window(3, 8);
+    let tree3 = build_continuation_draft_tree(&arena, &[99, 7, 10, 20], &cfg3);
+    assert_eq!(tree3.matched_suffix_len(), 3);
+    assert_eq!(tree3.nodes()[0].token, 30);
+
+    let tree4 = build_continuation_draft_tree(&arena, &[5, 8, 10, 20], &cfg3);
+    assert_eq!(tree4.matched_suffix_len(), 4);
+    assert_eq!(tree4.nodes()[0].token, 42);
+
+    // 2) Arena clear() reuse + >32 repeated continuations must not starve distinct root branches,
+    //    and max_nodes cutoff must still accumulate exact support_count on existing prefix nodes.
+    arena.clear();
+    arena.push_fact_tokens(&[10, 20, 40, 41]);
+    for x in 0..40u32 {
+        arena.push_fact_tokens(&[10, 20, 30, 500 + (x % 12)]);
+    }
+    let tree_branch = build_continuation_draft_tree(
+        &arena,
+        &[10, 20],
+        &DraftTreeConfig::default().with_max_branch(4),
+    );
+    let roots: Vec<_> = tree_branch
+        .children_of(-1)
+        .map(|(_, n)| (n.token, n.support_count))
+        .collect();
+    assert_eq!(roots, vec![(30, 40), (40, 1)]);
+
+    let tree_capped = build_continuation_draft_tree(
+        &arena,
+        &[10, 20],
+        &DraftTreeConfig::default().with_max_nodes(1).with_max_branch(4),
+    );
+    assert_eq!(tree_capped.len(), 1);
+    assert_eq!(tree_capped.nodes()[0].token, 30);
+    assert_eq!(tree_capped.nodes()[0].support_count, 40);
+}

@@ -31,9 +31,11 @@ const NO_POS: u32 = u32::MAX;
 const HASH_BITS: u32 = 12;
 const HASH_BUCKETS: usize = 1 << HASH_BITS; // 4,096 buckets (16 KiB L1-resident table)
 const HASH_MASK: usize = HASH_BUCKETS - 1;
-const MAX_CHAIN_PROBES: usize = 128;
-const MAX_MATCH_CANDIDATES: usize = 32;
-const MAX_FALLBACK_CANDIDATES: usize = 8;
+const MAX_CHAIN_PROBES: usize = 4_096;
+
+const MAX_BRANCH_GROUPS: usize = 64;
+const MAX_SUBPATHS_PER_GROUP: usize = 8;
+const EXTRA_SUBPATH_CAP: usize = 128;
 
 /// Configuration for [`build_continuation_draft_tree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,14 +251,50 @@ fn hash_bigram(t0: TokenId, t1: TokenId) -> usize {
     ((mixed >> (64 - HASH_BITS)) as usize) & HASH_MASK
 }
 
+#[inline]
+fn hash_trigram(t0: TokenId, t1: TokenId, t2: TokenId) -> usize {
+    let mut h = ((t0 as u64) << 32) | (t1 as u64);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((t2 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((h >> (64 - HASH_BITS)) as usize) & HASH_MASK
+}
+
+#[inline]
+fn hash_quadgram(t0: TokenId, t1: TokenId, t2: TokenId, t3: TokenId) -> usize {
+    let lo = ((t0 as u64) << 32) | (t1 as u64);
+    let hi = ((t2 as u64) << 32) | (t3 as u64);
+    let mixed = lo
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ hi.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let fin = mixed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((fin >> (64 - HASH_BITS)) as usize) & HASH_MASK
+}
+
 /// Pre-indexed contiguous BPE token arena for `< 10µs` longest-suffix continuation lookup.
+///
+/// Maintains forward-ordered (FIFO) 2-gram, 3-gram, and 4-gram hash chains so higher-order
+/// context matches (`>= 3` tokens) are located in O(1) without ever being starved by high-frequency
+/// 2-gram collisions, and earlier higher-priority facts retain natural head priority.
 #[derive(Clone, Debug)]
 pub struct DraftTreeArena {
     tokens: Vec<TokenId>,
     fact_ord_by_pos: Vec<u16>,
-    prev_pos: Vec<u32>,
-    head: Vec<u32>,
-    dirty_buckets: Vec<u16>,
+
+    next_pos2: Vec<u32>,
+    head2: Vec<u32>,
+    tail2: Vec<u32>,
+    dirty_buckets2: Vec<u16>,
+
+    next_pos3: Vec<u32>,
+    head3: Vec<u32>,
+    tail3: Vec<u32>,
+    dirty_buckets3: Vec<u16>,
+
+    next_pos4: Vec<u32>,
+    head4: Vec<u32>,
+    tail4: Vec<u32>,
+    dirty_buckets4: Vec<u16>,
+
     fact_count: u16,
     scratch: Vec<TokenId>,
 }
@@ -277,9 +315,18 @@ impl DraftTreeArena {
         Self {
             tokens: Vec::with_capacity(cap),
             fact_ord_by_pos: Vec::with_capacity(cap),
-            prev_pos: Vec::with_capacity(cap),
-            head: vec![NO_POS; HASH_BUCKETS],
-            dirty_buckets: Vec::with_capacity(256),
+            next_pos2: Vec::with_capacity(cap),
+            head2: vec![NO_POS; HASH_BUCKETS],
+            tail2: vec![NO_POS; HASH_BUCKETS],
+            dirty_buckets2: Vec::with_capacity(256),
+            next_pos3: Vec::with_capacity(cap),
+            head3: vec![NO_POS; HASH_BUCKETS],
+            tail3: vec![NO_POS; HASH_BUCKETS],
+            dirty_buckets3: Vec::with_capacity(256),
+            next_pos4: Vec::with_capacity(cap),
+            head4: vec![NO_POS; HASH_BUCKETS],
+            tail4: vec![NO_POS; HASH_BUCKETS],
+            dirty_buckets4: Vec::with_capacity(256),
             fact_count: 0,
             scratch: Vec::with_capacity(128),
         }
@@ -287,13 +334,29 @@ impl DraftTreeArena {
 
     /// O(used_buckets) zero-deallocation reset for per-turn reuse.
     pub fn clear(&mut self) {
-        for &b in &self.dirty_buckets {
-            self.head[b as usize] = NO_POS;
+        for &b in &self.dirty_buckets2 {
+            self.head2[b as usize] = NO_POS;
+            self.tail2[b as usize] = NO_POS;
         }
-        self.dirty_buckets.clear();
+        self.dirty_buckets2.clear();
+
+        for &b in &self.dirty_buckets3 {
+            self.head3[b as usize] = NO_POS;
+            self.tail3[b as usize] = NO_POS;
+        }
+        self.dirty_buckets3.clear();
+
+        for &b in &self.dirty_buckets4 {
+            self.head4[b as usize] = NO_POS;
+            self.tail4[b as usize] = NO_POS;
+        }
+        self.dirty_buckets4.clear();
+
         self.tokens.clear();
         self.fact_ord_by_pos.clear();
-        self.prev_pos.clear();
+        self.next_pos2.clear();
+        self.next_pos3.clear();
+        self.next_pos4.clear();
         self.fact_count = 0;
     }
 
@@ -310,7 +373,7 @@ impl DraftTreeArena {
             .count()
     }
 
-    /// Append a pre-encoded BPE token block into the arena and index all internal 2-token bigrams.
+    /// Append a pre-encoded BPE token block into the arena and index all internal 2/3/4-token contexts.
     pub fn push_fact_tokens(&mut self, block: &[TokenId]) -> Option<u16> {
         if block.is_empty() || self.fact_count == u16::MAX {
             return None;
@@ -324,7 +387,9 @@ impl DraftTreeArena {
         if !self.tokens.is_empty() {
             self.tokens.push(ARENA_SENTINEL);
             self.fact_ord_by_pos.push(ord);
-            self.prev_pos.push(NO_POS);
+            self.next_pos2.push(NO_POS);
+            self.next_pos3.push(NO_POS);
+            self.next_pos4.push(NO_POS);
         }
 
         let start = self.tokens.len();
@@ -336,22 +401,58 @@ impl DraftTreeArena {
             };
             self.tokens.push(safe_tok);
             self.fact_ord_by_pos.push(ord);
-            self.prev_pos.push(NO_POS);
+            self.next_pos2.push(NO_POS);
+            self.next_pos3.push(NO_POS);
+            self.next_pos4.push(NO_POS);
         }
         let end = self.tokens.len();
+        let block_len = end.saturating_sub(start);
 
-        // Index every bigram `(tokens[i - 1], tokens[i])` that has at least 1 continuation token
-        // (`i + 1 < end`) within the same fact block. Iterate in reverse so earlier occurrences
-        // in higher-priority facts sit nearer the head of the hash chain.
-        if end.saturating_sub(start) >= 3 {
-            for i in ((start + 1)..(end - 1)).rev() {
-                let bucket = hash_bigram(self.tokens[i - 1], self.tokens[i]);
-                let prev = self.head[bucket];
-                if prev == NO_POS {
-                    self.dirty_buckets.push(bucket as u16);
+        // Append in FIFO forward order so higher-priority (earlier) facts sit at the head of each chain.
+        if block_len >= 3 {
+            for i in (start + 1)..(end - 1) {
+                let pos_u32 = i as u32;
+                let b2 = hash_bigram(self.tokens[i - 1], self.tokens[i]);
+                if self.head2[b2] == NO_POS {
+                    self.dirty_buckets2.push(b2 as u16);
+                    self.head2[b2] = pos_u32;
+                    self.tail2[b2] = pos_u32;
+                } else {
+                    let prev_tail = self.tail2[b2] as usize;
+                    self.next_pos2[prev_tail] = pos_u32;
+                    self.tail2[b2] = pos_u32;
                 }
-                self.prev_pos[i] = prev;
-                self.head[bucket] = i as u32;
+
+                if i >= start + 2 {
+                    let b3 = hash_trigram(self.tokens[i - 2], self.tokens[i - 1], self.tokens[i]);
+                    if self.head3[b3] == NO_POS {
+                        self.dirty_buckets3.push(b3 as u16);
+                        self.head3[b3] = pos_u32;
+                        self.tail3[b3] = pos_u32;
+                    } else {
+                        let prev_tail = self.tail3[b3] as usize;
+                        self.next_pos3[prev_tail] = pos_u32;
+                        self.tail3[b3] = pos_u32;
+                    }
+                }
+
+                if i >= start + 3 {
+                    let b4 = hash_quadgram(
+                        self.tokens[i - 3],
+                        self.tokens[i - 2],
+                        self.tokens[i - 1],
+                        self.tokens[i],
+                    );
+                    if self.head4[b4] == NO_POS {
+                        self.dirty_buckets4.push(b4 as u16);
+                        self.head4[b4] = pos_u32;
+                        self.tail4[b4] = pos_u32;
+                    } else {
+                        let prev_tail = self.tail4[b4] as usize;
+                        self.next_pos4[prev_tail] = pos_u32;
+                        self.tail4[b4] = pos_u32;
+                    }
+                }
             }
         }
         Some(ord)
@@ -406,18 +507,256 @@ impl DraftTreeArena {
 }
 
 #[derive(Clone, Copy, Default)]
-struct MatchHit {
+struct SubPath {
     cont_pos: u32,
     fact_ord: u16,
+    weight: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BranchGroup {
     first_tok: TokenId,
-    freq: u16,
+    total_freq: u16,
+    accounted_freq: u16,
+    min_fact_ord: u16,
+    sub_count: u8,
+    sub_indices: [u16; MAX_SUBPATHS_PER_GROUP],
+}
+
+#[derive(Clone, Copy)]
+struct CandidateCollector {
+    groups: [BranchGroup; MAX_BRANCH_GROUPS],
+    groups_len: usize,
+    primary_subpaths: [SubPath; MAX_BRANCH_GROUPS],
+    extra_subpaths: [SubPath; EXTRA_SUBPATH_CAP],
+    extra_len: usize,
+}
+
+impl CandidateCollector {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            groups: [BranchGroup::default(); MAX_BRANCH_GROUPS],
+            groups_len: 0,
+            primary_subpaths: [SubPath::default(); MAX_BRANCH_GROUPS],
+            extra_subpaths: [SubPath::default(); EXTRA_SUBPATH_CAP],
+            extra_len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.groups_len = 0;
+        self.extra_len = 0;
+    }
+
+    #[inline]
+    fn get_subpath(&self, pool_idx: u16) -> SubPath {
+        let idx = pool_idx as usize;
+        if idx < MAX_BRANCH_GROUPS {
+            self.primary_subpaths[idx]
+        } else {
+            self.extra_subpaths[idx - MAX_BRANCH_GROUPS]
+        }
+    }
+
+    #[inline]
+    fn get_subpath_mut(&mut self, pool_idx: u16) -> &mut SubPath {
+        let idx = pool_idx as usize;
+        if idx < MAX_BRANCH_GROUPS {
+            &mut self.primary_subpaths[idx]
+        } else {
+            &mut self.extra_subpaths[idx - MAX_BRANCH_GROUPS]
+        }
+    }
+
+    #[inline]
+    fn record(
+        &mut self,
+        arena_tokens: &[TokenId],
+        max_depth: usize,
+        cont_pos: u32,
+        fact_ord: u16,
+        first_tok: TokenId,
+    ) {
+        for g in 0..self.groups_len {
+            if self.groups[g].first_tok == first_tok {
+                self.groups[g].total_freq = self.groups[g].total_freq.saturating_add(1);
+                if fact_ord < self.groups[g].min_fact_ord {
+                    self.groups[g].min_fact_ord = fact_ord;
+                }
+                let sc = self.groups[g].sub_count as usize;
+                for s in 0..sc {
+                    let pidx = self.groups[g].sub_indices[s];
+                    let existing_pos = self.get_subpath(pidx).cont_pos as usize;
+                    if continuation_slices_equal(
+                        arena_tokens,
+                        existing_pos,
+                        cont_pos as usize,
+                        max_depth,
+                    ) {
+                        let sp = self.get_subpath_mut(pidx);
+                        sp.weight = sp.weight.saturating_add(1);
+                        if fact_ord < sp.fact_ord {
+                            sp.fact_ord = fact_ord;
+                        }
+                        self.groups[g].accounted_freq =
+                            self.groups[g].accounted_freq.saturating_add(1);
+                        return;
+                    }
+                }
+                if sc < MAX_SUBPATHS_PER_GROUP && self.extra_len < EXTRA_SUBPATH_CAP {
+                    let pidx = (MAX_BRANCH_GROUPS + self.extra_len) as u16;
+                    self.extra_subpaths[self.extra_len] = SubPath {
+                        cont_pos,
+                        fact_ord,
+                        weight: 1,
+                    };
+                    self.extra_len += 1;
+                    self.groups[g].sub_indices[sc] = pidx;
+                    self.groups[g].sub_count += 1;
+                    self.groups[g].accounted_freq = self.groups[g].accounted_freq.saturating_add(1);
+                }
+                return;
+            }
+        }
+
+        if self.groups_len < MAX_BRANCH_GROUPS {
+            let g = self.groups_len;
+            self.primary_subpaths[g] = SubPath {
+                cont_pos,
+                fact_ord,
+                weight: 1,
+            };
+            let mut sub_indices = [0u16; MAX_SUBPATHS_PER_GROUP];
+            sub_indices[0] = g as u16;
+            self.groups[g] = BranchGroup {
+                first_tok,
+                total_freq: 1,
+                accounted_freq: 1,
+                min_fact_ord: fact_ord,
+                sub_count: 1,
+                sub_indices,
+            };
+            self.groups_len += 1;
+        }
+    }
+
+    fn sort_and_emit(
+        &mut self,
+        arena_tokens: &[TokenId],
+        cfg: &DraftTreeConfig,
+        out: &mut ContinuationDraftTree,
+        first_child: &mut [i16; MAX_TREE_NODES + 1],
+        next_sibling: &mut [i16; MAX_TREE_NODES],
+        child_count: &mut [u8; MAX_TREE_NODES + 1],
+    ) {
+        if self.groups_len == 0 {
+            return;
+        }
+        // Sort root branch groups by `(total_freq DESC, min_fact_ord ASC)`.
+        for i in 1..self.groups_len {
+            let key = self.groups[i];
+            let mut j = i;
+            while j > 0
+                && (self.groups[j - 1].total_freq < key.total_freq
+                    || (self.groups[j - 1].total_freq == key.total_freq
+                        && self.groups[j - 1].min_fact_ord > key.min_fact_ord))
+            {
+                self.groups[j] = self.groups[j - 1];
+                j -= 1;
+            }
+            self.groups[j] = key;
+        }
+
+        let root_slot = MAX_TREE_NODES;
+        for g in 0..self.groups_len {
+            let mut grp = self.groups[g];
+            let sc = grp.sub_count as usize;
+            // Sort subpaths within this root branch by `(weight DESC, fact_ord ASC)`.
+            for i in 1..sc {
+                let key_idx = grp.sub_indices[i];
+                let key_sp = self.get_subpath(key_idx);
+                let mut j = i;
+                while j > 0 {
+                    let prev_sp = self.get_subpath(grp.sub_indices[j - 1]);
+                    if prev_sp.weight < key_sp.weight
+                        || (prev_sp.weight == key_sp.weight && prev_sp.fact_ord > key_sp.fact_ord)
+                    {
+                        grp.sub_indices[j] = grp.sub_indices[j - 1];
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                grp.sub_indices[j] = key_idx;
+            }
+
+            // Do NOT break early on `out.len >= cfg.max_nodes`: remaining paths must still
+            // traverse already-existing prefix nodes to accumulate exact `support_count`.
+            for &pidx in &grp.sub_indices[..sc] {
+                let sp = self.get_subpath(pidx);
+                insert_continuation_path(
+                    arena_tokens,
+                    cfg,
+                    sp,
+                    out,
+                    first_child,
+                    next_sibling,
+                    child_count,
+                );
+            }
+
+            // If this root branch had more than `MAX_SUBPATHS_PER_GROUP` distinct deeper tails,
+            // credit the remaining `total_freq - accounted_freq` occurrences to the root child node.
+            let extra_root_support = grp.total_freq.saturating_sub(grp.accounted_freq);
+            if extra_root_support > 0 {
+                let mut ci = first_child[root_slot];
+                while ci >= 0 {
+                    let idx = ci as usize;
+                    if out.nodes[idx].token == grp.first_tok {
+                        out.nodes[idx].support_count =
+                            out.nodes[idx].support_count.saturating_add(extra_root_support);
+                        break;
+                    }
+                    ci = next_sibling[idx];
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn continuation_slices_equal(
+    tokens: &[TokenId],
+    pos_a: usize,
+    pos_b: usize,
+    max_depth: usize,
+) -> bool {
+    if pos_a == pos_b {
+        return true;
+    }
+    let len = tokens.len();
+    for step in 0..max_depth {
+        let ia = pos_a + step;
+        let ib = pos_b + step;
+        let ta = if ia < len { tokens[ia] } else { ARENA_SENTINEL };
+        let tb = if ib < len { tokens[ib] } else { ARENA_SENTINEL };
+        if ta != tb {
+            return false;
+        }
+        if ta == ARENA_SENTINEL {
+            return true;
+        }
+    }
+    true
 }
 
 #[inline]
 fn insert_continuation_path(
     arena_tokens: &[TokenId],
     cfg: &DraftTreeConfig,
-    hit: MatchHit,
+    sp: SubPath,
     out: &mut ContinuationDraftTree,
     first_child: &mut [i16; MAX_TREE_NODES + 1],
     next_sibling: &mut [i16; MAX_TREE_NODES],
@@ -425,7 +764,7 @@ fn insert_continuation_path(
 ) {
     let root_slot = MAX_TREE_NODES;
     let mut cur_parent: i16 = -1;
-    let start = hit.cont_pos as usize;
+    let start = sp.cont_pos as usize;
     let limit = (start + cfg.max_depth).min(arena_tokens.len());
 
     for (step, &tok) in arena_tokens[start..limit].iter().enumerate() {
@@ -450,7 +789,7 @@ fn insert_continuation_path(
         }
 
         if let Some(ci) = matched_idx {
-            out.nodes[ci].support_count = out.nodes[ci].support_count.saturating_add(1);
+            out.nodes[ci].support_count = out.nodes[ci].support_count.saturating_add(sp.weight);
             cur_parent = ci as i16;
             continue;
         }
@@ -465,8 +804,8 @@ fn insert_continuation_path(
             token: tok,
             parent: cur_parent,
             depth,
-            support_count: 1,
-            source_fact_ord: hit.fact_ord,
+            support_count: sp.weight,
+            source_fact_ord: sp.fact_ord,
         };
         if first_child[p_slot] < 0 {
             first_child[p_slot] = new_idx as i16;
@@ -483,6 +822,41 @@ fn insert_continuation_path(
             out.max_depth_reached = depth;
         }
         cur_parent = new_idx as i16;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn record_hit_by_len(
+    arena_tokens: &[TokenId],
+    cfg: &DraftTreeConfig,
+    m: usize,
+    cont_pos: u32,
+    fact_ord: u16,
+    first_tok: TokenId,
+    best_len: &mut usize,
+    fallback_best_len: &mut usize,
+    primary: &mut CandidateCollector,
+    fallback: &mut CandidateCollector,
+) {
+    if m > *best_len {
+        if *best_len >= cfg.min_suffix_len && primary.groups_len > 0 {
+            *fallback = *primary;
+            *fallback_best_len = *best_len;
+        }
+        *best_len = m;
+        primary.clear();
+        primary.record(arena_tokens, cfg.max_depth, cont_pos, fact_ord, first_tok);
+    } else if m == *best_len {
+        primary.record(arena_tokens, cfg.max_depth, cont_pos, fact_ord, first_tok);
+    } else if m >= cfg.min_suffix_len {
+        if m > *fallback_best_len {
+            *fallback_best_len = m;
+            fallback.clear();
+            fallback.record(arena_tokens, cfg.max_depth, cont_pos, fact_ord, first_tok);
+        } else if m == *fallback_best_len {
+            fallback.record(arena_tokens, cfg.max_depth, cont_pos, fact_ord, first_tok);
+        }
     }
 }
 
@@ -519,142 +893,220 @@ pub fn build_continuation_draft_tree_into(
         return;
     }
 
-    let bucket = hash_bigram(t_prev, t_last);
-    let mut cur = arena.head[bucket];
-    if cur == NO_POS {
-        return;
-    }
-
     let max_window = cfg.max_suffix_len.min(plen);
     let mut best_len: usize = 0;
-    let mut primary = [MatchHit::default(); MAX_MATCH_CANDIDATES];
-    let mut primary_len: usize = 0;
-    let mut fallback = [MatchHit::default(); MAX_FALLBACK_CANDIDATES];
-    let mut fallback_len: usize = 0;
+    let mut fallback_best_len: usize = 0;
+    let mut primary = CandidateCollector::new();
+    let mut fallback = CandidateCollector::new();
 
-    let mut probes = 0usize;
-    while cur != NO_POS && probes < MAX_CHAIN_PROBES {
-        probes += 1;
-        let pos = cur as usize;
-        cur = arena.prev_pos[pos];
+    // 1) Order-4 probe (`m >= 4`): completely isolated from 2-gram and 3-gram hash collisions.
+    let mut probed_order4 = false;
+    if max_window >= 4 {
+        let t_m3 = prefix_tokens[plen - 3];
+        let t_m4 = prefix_tokens[plen - 4];
+        if t_m3 != ARENA_SENTINEL && t_m4 != ARENA_SENTINEL {
+            probed_order4 = true;
+            let b4 = hash_quadgram(t_m4, t_m3, t_prev, t_last);
+            let mut cur = arena.head4[b4];
+            let mut probes = 0usize;
+            while cur != NO_POS && probes < MAX_CHAIN_PROBES {
+                probes += 1;
+                let pos = cur as usize;
+                cur = arena.next_pos4[pos];
 
-        if arena.tokens[pos] != t_last || arena.tokens[pos - 1] != t_prev {
-            continue;
-        }
-        let cont_pos = pos + 1;
-        if cont_pos >= arena.tokens.len() {
-            continue;
-        }
-        let first_tok = arena.tokens[cont_pos];
-        if first_tok == ARENA_SENTINEL {
-            continue;
-        }
+                if pos < 3
+                    || arena.tokens[pos] != t_last
+                    || arena.tokens[pos - 1] != t_prev
+                    || arena.tokens[pos - 2] != t_m3
+                    || arena.tokens[pos - 3] != t_m4
+                {
+                    continue;
+                }
+                let cont_pos = pos + 1;
+                if cont_pos >= arena.tokens.len() {
+                    continue;
+                }
+                let first_tok = arena.tokens[cont_pos];
+                if first_tok == ARENA_SENTINEL {
+                    continue;
+                }
 
-        // Extend suffix backward up to `max_window`, stopping cleanly at block sentinels.
-        let mut m = 2usize;
-        while m < max_window && pos >= m {
-            let at = arena.tokens[pos - m];
-            if at == ARENA_SENTINEL || at != prefix_tokens[plen - 1 - m] {
-                break;
+                let mut m = 4usize;
+                while m < max_window && pos >= m {
+                    let at = arena.tokens[pos - m];
+                    if at == ARENA_SENTINEL || at != prefix_tokens[plen - 1 - m] {
+                        break;
+                    }
+                    m += 1;
+                }
+                if m < cfg.min_suffix_len {
+                    continue;
+                }
+                record_hit_by_len(
+                    &arena.tokens,
+                    &cfg,
+                    m,
+                    cont_pos as u32,
+                    arena.fact_ord_by_pos[pos],
+                    first_tok,
+                    &mut best_len,
+                    &mut fallback_best_len,
+                    &mut primary,
+                    &mut fallback,
+                );
             }
-            m += 1;
-        }
-
-        if m < cfg.min_suffix_len {
-            continue;
-        }
-
-        let hit = MatchHit {
-            cont_pos: cont_pos as u32,
-            fact_ord: arena.fact_ord_by_pos[pos],
-            first_tok,
-            freq: 1,
-        };
-
-        if m > best_len {
-            if best_len >= cfg.min_suffix_len {
-                let copy_n = primary_len.min(MAX_FALLBACK_CANDIDATES);
-                fallback[..copy_n].copy_from_slice(&primary[..copy_n]);
-                fallback_len = copy_n;
-            }
-            best_len = m;
-            primary[0] = hit;
-            primary_len = 1;
-        } else if m == best_len {
-            if primary_len < MAX_MATCH_CANDIDATES {
-                primary[primary_len] = hit;
-                primary_len += 1;
-            }
-        } else if fallback_len < MAX_FALLBACK_CANDIDATES {
-            fallback[fallback_len] = hit;
-            fallback_len += 1;
         }
     }
 
-    if primary_len == 0 {
+    // 2) Order-3 probe (`m == 3` when Order-4 ran, else `m >= 3`): completely isolated from 2-gram noise.
+    let mut probed_order3 = false;
+    let need_order3 = max_window >= 3
+        && (best_len == 0
+            || (cfg.min_suffix_len <= 3
+                && primary.groups_len + fallback.groups_len < cfg.max_branch));
+    if need_order3 {
+        let t_m3 = prefix_tokens[plen - 3];
+        if t_m3 != ARENA_SENTINEL {
+            probed_order3 = true;
+            let b3 = hash_trigram(t_m3, t_prev, t_last);
+            let mut cur = arena.head3[b3];
+            let mut probes = 0usize;
+            while cur != NO_POS && probes < MAX_CHAIN_PROBES {
+                probes += 1;
+                let pos = cur as usize;
+                cur = arena.next_pos3[pos];
+
+                if pos < 2
+                    || arena.tokens[pos] != t_last
+                    || arena.tokens[pos - 1] != t_prev
+                    || arena.tokens[pos - 2] != t_m3
+                {
+                    continue;
+                }
+                let cont_pos = pos + 1;
+                if cont_pos >= arena.tokens.len() {
+                    continue;
+                }
+                let first_tok = arena.tokens[cont_pos];
+                if first_tok == ARENA_SENTINEL {
+                    continue;
+                }
+
+                let mut m = 3usize;
+                while m < max_window && pos >= m {
+                    let at = arena.tokens[pos - m];
+                    if at == ARENA_SENTINEL || at != prefix_tokens[plen - 1 - m] {
+                        break;
+                    }
+                    m += 1;
+                }
+                if probed_order4 && m >= 4 {
+                    continue;
+                }
+                if m < cfg.min_suffix_len {
+                    continue;
+                }
+                record_hit_by_len(
+                    &arena.tokens,
+                    &cfg,
+                    m,
+                    cont_pos as u32,
+                    arena.fact_ord_by_pos[pos],
+                    first_tok,
+                    &mut best_len,
+                    &mut fallback_best_len,
+                    &mut primary,
+                    &mut fallback,
+                );
+            }
+        }
+    }
+
+    // 3) Order-2 probe (`m == 2` when Order-3 ran, else `m >= 2`).
+    let need_order2 = cfg.min_suffix_len <= 2
+        && (best_len == 0 || primary.groups_len + fallback.groups_len < cfg.max_branch);
+    if need_order2 {
+        let b2 = hash_bigram(t_prev, t_last);
+        let mut cur = arena.head2[b2];
+        let mut probes = 0usize;
+        while cur != NO_POS && probes < MAX_CHAIN_PROBES {
+            probes += 1;
+            let pos = cur as usize;
+            cur = arena.next_pos2[pos];
+
+            if arena.tokens[pos] != t_last || arena.tokens[pos - 1] != t_prev {
+                continue;
+            }
+            let cont_pos = pos + 1;
+            if cont_pos >= arena.tokens.len() {
+                continue;
+            }
+            let first_tok = arena.tokens[cont_pos];
+            if first_tok == ARENA_SENTINEL {
+                continue;
+            }
+
+            let mut m = 2usize;
+            while m < max_window && pos >= m {
+                let at = arena.tokens[pos - m];
+                if at == ARENA_SENTINEL || at != prefix_tokens[plen - 1 - m] {
+                    break;
+                }
+                m += 1;
+            }
+            if probed_order3 && m >= 3 {
+                continue;
+            }
+            if probed_order4 && m >= 4 {
+                continue;
+            }
+            if m < cfg.min_suffix_len {
+                continue;
+            }
+            record_hit_by_len(
+                &arena.tokens,
+                &cfg,
+                m,
+                cont_pos as u32,
+                arena.fact_ord_by_pos[pos],
+                first_tok,
+                &mut best_len,
+                &mut fallback_best_len,
+                &mut primary,
+                &mut fallback,
+            );
+        }
+    }
+
+    if primary.groups_len == 0 {
         return;
     }
 
     out.matched_suffix_len = best_len as u8;
-
-    for i in 0..primary_len {
-        let tok = primary[i].first_tok;
-        let mut count = 0u16;
-        for item in &primary[..primary_len] {
-            if item.first_tok == tok {
-                count = count.saturating_add(1);
-            }
-        }
-        primary[i].freq = count;
-    }
-    for i in 1..primary_len {
-        let key = primary[i];
-        let mut j = i;
-        while j > 0
-            && (primary[j - 1].freq < key.freq
-                || (primary[j - 1].freq == key.freq && primary[j - 1].fact_ord > key.fact_ord))
-        {
-            primary[j] = primary[j - 1];
-            j -= 1;
-        }
-        primary[j] = key;
-    }
 
     let mut first_child = [-1i16; MAX_TREE_NODES + 1];
     let mut next_sibling = [-1i16; MAX_TREE_NODES];
     let mut child_count = [0u8; MAX_TREE_NODES + 1];
     let root_slot = MAX_TREE_NODES;
 
-    for hit in &primary[..primary_len] {
-        insert_continuation_path(
+    primary.sort_and_emit(
+        &arena.tokens,
+        &cfg,
+        out,
+        &mut first_child,
+        &mut next_sibling,
+        &mut child_count,
+    );
+
+    if (child_count[root_slot] as usize) < cfg.max_branch && fallback.groups_len > 0 {
+        fallback.sort_and_emit(
             &arena.tokens,
             &cfg,
-            *hit,
             out,
             &mut first_child,
             &mut next_sibling,
             &mut child_count,
         );
-        if (out.len as usize) >= cfg.max_nodes {
-            break;
-        }
-    }
-
-    if (child_count[root_slot] as usize) < cfg.max_branch && (out.len as usize) < cfg.max_nodes {
-        for hit in &fallback[..fallback_len] {
-            insert_continuation_path(
-                &arena.tokens,
-                &cfg,
-                *hit,
-                out,
-                &mut first_child,
-                &mut next_sibling,
-                &mut child_count,
-            );
-            if (out.len as usize) >= cfg.max_nodes {
-                break;
-            }
-        }
     }
 }
 
@@ -689,5 +1141,57 @@ mod tests {
         let oracle_tail = &f1[prefix_in_f1.len()..];
         let accepted = tree.verify_greedy_continuation(oracle_tail);
         assert!(accepted >= 6, "expected >= 6 accepted tokens, got {accepted}");
+    }
+
+    #[test]
+    fn longer_suffix_not_starved_by_128_later_bigram_collisions() {
+        // Regression test for Devin #61-1: `[7, 10, 20, 30]` followed by >128 facts `[10, 20, X]`.
+        let mut arena = DraftTreeArena::new();
+        arena.push_fact_tokens(&[7, 10, 20, 30, 31]);
+        for x in 0..200u32 {
+            arena.push_fact_tokens(&[10, 20, 1000 + x]);
+        }
+
+        let cfg = DraftTreeConfig::default().with_suffix_window(3, 8);
+        let tree = build_continuation_draft_tree(&arena, &[7, 10, 20], &cfg);
+        assert!(!tree.is_empty(), "3-token match must not be starved by 200 bigram collisions");
+        assert_eq!(tree.matched_suffix_len(), 3);
+        assert_eq!(tree.nodes()[0].token, 30);
+    }
+
+    #[test]
+    fn repeated_branch_does_not_evict_distinct_root_branches() {
+        // Regression test for Devin #61-2: `[10, 20, 40]` followed by >32 occurrences of `[10, 20, 30, X]`.
+        let mut arena = DraftTreeArena::new();
+        arena.push_fact_tokens(&[10, 20, 40]);
+        for x in 0..48u32 {
+            arena.push_fact_tokens(&[10, 20, 30, 500 + x]);
+        }
+
+        let cfg = DraftTreeConfig::default().with_max_branch(4);
+        let tree = build_continuation_draft_tree(&arena, &[10, 20], &cfg);
+        let root_children: Vec<&DraftNode> = tree.children_of(-1).map(|(_, n)| n).collect();
+        assert_eq!(root_children.len(), 2, "both branches 30 and 40 must be retained");
+        assert_eq!(root_children[0].token, 30);
+        assert_eq!(root_children[0].support_count, 48);
+        assert_eq!(root_children[1].token, 40);
+        assert_eq!(root_children[1].support_count, 1);
+    }
+
+    #[test]
+    fn max_nodes_cap_still_accumulates_support_counts_on_existing_nodes() {
+        // Regression test for Devin #61-3: `[10, 20, 30, 40]` + `[10, 20, 30, 50]` with `max_nodes = 1`.
+        let arena = DraftTreeArena::from_token_slices(&[
+            &[10u32, 20, 30, 40][..],
+            &[10u32, 20, 30, 50][..],
+        ]);
+        let cfg = DraftTreeConfig::default().with_max_nodes(1).with_max_branch(4);
+        let tree = build_continuation_draft_tree(&arena, &[10, 20], &cfg);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree.nodes()[0].token, 30);
+        assert_eq!(
+            tree.nodes()[0].support_count, 2,
+            "existing node 30 must count both matching paths even when max_nodes=1"
+        );
     }
 }
