@@ -2,6 +2,7 @@
 //! - Sub-Issue #39: 4,096-byte `.bsrc` Page Merkle Tree, 64-byte `BproofCertificate`,
 //!   and sub-100µs zero-LLM offline verifier (`babelea::serve::bproof`).
 //! - Sub-Issue #40: Sigma JSON-RPC methods, `AssociativeCoprocessor`, and bound path confinement.
+//! - Sub-Issue #41: 7-Dimensional Babelea Sigma Benchmark Suite (`babelea::serve::sigma_bench`).
 
 use babelea::bpack::{compile_to_bytes, write_bpack, Bpack, BsrcStore, BuildOptions};
 use babelea::index::Index;
@@ -15,6 +16,7 @@ use babelea::serve::bproof::{
     BPROOF_PAGE_SIZE, BPROOF_SPAN_BYTES, TRUST_TIER_COLD_ARCHIVE, TRUST_TIER_L0_UNTRUSTED,
     TRUST_TIER_L1_CORROBORATED, TRUST_TIER_L2_VERIFIED, TRUST_TIER_L3_SOVEREIGN,
 };
+use babelea::serve::sigma_bench::run_sigma_benchmark_suite;
 use babelea::serve::sigma_rpc::{
     handle_sigma_rpc_method, handle_sigma_rpc_method_with, sigma_tool_schemas,
     AssociativeCoprocessor, L3AssociativeAdapter, NullCoprocessor, SigmaFeatureToggles,
@@ -977,7 +979,6 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
 
     let mut engine = OverlayEngine::open(&bpack_path, None).unwrap();
 
-    // (1) BUG_0001: Appended spanless fact must be rejected by babelea_issue_proof with a clear error.
     let appended = engine
         .upsert_fact(
             &tok,
@@ -1004,8 +1005,6 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
         "unexpected error for spanless fact: {err_spanless}"
     );
 
-    // (2) BUG_0002: Fact recorded on day 20800 must be rejected at issue_proof when as_of_day is 20799
-    // (both via explicit fact_ids and via query filtering).
     let err_past_id = handle_sigma_rpc_method(
         &mut engine,
         &tok,
@@ -1026,8 +1025,10 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
         &mut engine,
         &tok,
         "babelea_issue_proof",
-        &parse_json(r#"{"bsrc_path":"pack.bsrc","as_of_day":20799,"query":"HeliosVault frequency"}"#)
-            .unwrap(),
+        &parse_json(
+            r#"{"bsrc_path":"pack.bsrc","as_of_day":20799,"query":"HeliosVault frequency"}"#,
+        )
+        .unwrap(),
     )
     .unwrap_err();
     assert!(
@@ -1035,7 +1036,6 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
         "expected empty query window rejection, got: {err_past_query}"
     );
 
-    // (3) SEC_0002: Omitting all of fact_ids / query / spans (empty bundle) must fail closed.
     let err_empty_target = handle_sigma_rpc_method(
         &mut engine,
         &tok,
@@ -1045,7 +1045,6 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
     .unwrap_err();
     assert!(err_empty_target.contains("missing proof target"));
 
-    // Issue a valid certificate on day 20804 for subsequent cap & symlink tests.
     let valid_issue = handle_sigma_rpc_method(
         &mut engine,
         &tok,
@@ -1063,12 +1062,10 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
         .unwrap()
         .to_string();
 
-    // (4) SEC_0003: Passing > 4096 items in `revoked_fact_ids` (with target at index 4096) must NOT
-    // silently truncate via `.take(4096)` — it must return an explicit validation error!
     let mut big_list: Vec<String> = (1..=MAX_RPC_PROOF_BATCH)
         .map(|i| format!("\"{}\"", (i as u64) + 9_000_000))
         .collect();
-    big_list.push(format!("\"{}\"", ids[0])); // 4,097th item!
+    big_list.push(format!("\"{}\"", ids[0]));
     let over_cap_json = parse_json(&format!(
         r#"{{"certificate_hex":"{cert_hex}","bsrc_path":"pack.bsrc","revoked_fact_ids":[{}]}}"#,
         big_list.join(",")
@@ -1082,8 +1079,6 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
         "expected 4096 cap error, got: {err_over_cap}"
     );
 
-    // (5) SEC_0001: Replace default `<pack>.bsrc` with a symlink escaping to `outside_secret`
-    // and omit `bsrc_path` — default sidecar fallback MUST detect & reject the symlink escape!
     #[cfg(unix)]
     {
         std::fs::remove_file(&bsrc_path).unwrap();
@@ -1103,4 +1098,145 @@ fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guard
 
     let _ = std::fs::remove_dir_all(&base_dir);
     let _ = std::fs::remove_dir_all(&outside_dir);
+}
+
+// ===========================================================================
+// Sub-Issue #41: 7-Dimensional Babelea Sigma Benchmark Suite (sigma-bench)
+// ===========================================================================
+
+#[test]
+fn issue_41_seven_dimensional_sigma_benchmark_suite_passes_and_is_deterministic() {
+    let seed = 0x516A_2026_1216;
+    let rep1 = run_sigma_benchmark_suite(seed);
+    let rep2 = run_sigma_benchmark_suite(seed);
+    let rep_other = run_sigma_benchmark_suite(seed ^ 0xDEAD_BEEF);
+
+    assert_eq!(rep1.dimensions.len(), 7);
+    assert_eq!(rep1.corpus_digest_hex, rep2.corpus_digest_hex);
+    assert_ne!(rep1.corpus_digest_hex, rep_other.corpus_digest_hex);
+
+    for (d1, d2) in rep1.dimensions.iter().zip(rep2.dimensions.iter()) {
+        assert_eq!(d1.id, d2.id);
+        assert_eq!(d1.key, d2.key);
+        assert!(
+            (d1.score - d2.score).abs() < 1e-12,
+            "non-deterministic score on dim {}: {} vs {}",
+            d1.key,
+            d1.score,
+            d2.score
+        );
+        assert!(
+            d1.passed,
+            "dimension {} ({}) failed: score={} < threshold={}, details={:?}",
+            d1.id,
+            d1.title,
+            d1.score,
+            d1.target_threshold,
+            d1.details
+        );
+    }
+    assert!(rep1.all_passed);
+    assert!(
+        rep1.bproof_median_verify_us < 100.0,
+        "expected < 100us median bproof verify in dim 7, got {}us",
+        rep1.bproof_median_verify_us
+    );
+    assert_eq!(rep1.bproof_tamper_rejection_rate, 1.0);
+
+    // Verify adversarial hardening details in D1, D4, D5, D6:
+    assert_eq!(
+        rep1.dimensions[0]
+            .details
+            .get("no_sidecar_negative_control")
+            .and_then(JsonVal::as_f64),
+        Some(1.0),
+        "dim1 must prove .bsrc-exclusive marker is absent without sidecar"
+    );
+    assert_eq!(
+        rep1.dimensions[3]
+            .details
+            .get("rephrased_fact_delta_suppression")
+            .and_then(JsonVal::as_f64),
+        Some(1.0),
+        "dim4 must suppress re-emission on novel-word rephrased Turn 2 queries"
+    );
+    assert_eq!(
+        rep1.dimensions[4]
+            .details
+            .get("independent_numeric_conflict_survival")
+            .and_then(JsonVal::as_f64),
+        Some(1.0),
+        "dim5 must preserve lab_a and lab_b while deduplicating duplicate lab_a report"
+    );
+    assert_eq!(
+        rep1.dimensions[5]
+            .details
+            .get("diff_exact_sets")
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        rep1.dimensions[5]
+            .details
+            .get("merge_exact_sets_and_digest")
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    let as_json = rep1.to_json();
+    let reparsed = parse_json(&as_json.to_json_string()).expect("valid report JSON");
+    assert_eq!(
+        reparsed.get("num_dimensions").and_then(JsonVal::as_u64),
+        Some(7)
+    );
+    assert_eq!(
+        reparsed.get("all_passed").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    let md = rep1.to_markdown_table();
+    assert!(md.contains("| 1 | Budget 100/250/500 Tok Answer & Scope Survival |"));
+    assert!(md.contains("| 2 | Multilingual & Synthetic-DSL Exact Recall (EN/JA/ZH/Code) |"));
+    assert!(md.contains("| 3 | Temporal Update & Contradiction Detection Accuracy |"));
+    assert!(md.contains("| 4 | Prefix Stability & Multi-Turn Delta Efficiency |"));
+    assert!(md.contains("| 5 | Multi-Source Independence & Summary-Drift Immunity |"));
+    assert!(md.contains("| 6 | Snapshot Diff & Merge Determinism |"));
+    assert!(md.contains("| 7 | Sub-100us Bproof Offline Audit & Tamper Rejection |"));
+    assert!(md.contains("ALL 7 PASSED"));
+}
+
+#[test]
+fn issue_41_sigma_bench_jsonrpc_and_extreme_seeds_never_overflow_and_pass_all_7_dims() {
+    let tok = NaiveTokenizer;
+    let store = Store::new();
+    let index = Index::new();
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut engine = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).unwrap());
+
+    for seed in [0u64, 414_141, 20_261_216, u64::MAX] {
+        let resp = parse_json(
+            &handle_rpc_line(
+                &mut engine,
+                &tok,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":41,"method":"babelea/sigma_bench","params":{{"seed":{seed}}}}}"#
+                ),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let res = resp.get("result").expect("sigma_bench result");
+        assert_eq!(res.get("num_dimensions").and_then(JsonVal::as_u64), Some(7));
+        assert_eq!(
+            res.get("all_passed").and_then(JsonVal::as_bool),
+            Some(true),
+            "sigma_bench failed on seed {seed}: {}",
+            res.to_json_string()
+        );
+        assert_eq!(
+            res.get("bproof_tamper_rejection_rate")
+                .and_then(JsonVal::as_f64),
+            Some(1.0)
+        );
+    }
 }
