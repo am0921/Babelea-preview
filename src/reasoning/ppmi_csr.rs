@@ -170,9 +170,21 @@ pub const fn concept_assoc_id_u24(concept_id: ConceptId) -> u32 {
     ASSOC_CONCEPT_BIT_U24 | (concept_id.raw() & ASSOC_PAYLOAD_MASK_U23)
 }
 
-/// Extracts high-information 24-bit lexical, CJK compound, acronym, and optional [`ConceptId`]
+/// Extracts high-information 24-bit lexical, CJK compound, acronym (including 2-character
+/// lowercase query acronyms such as `"db"` matching indexed `"DB"`), and optional [`ConceptId`]
 /// association IDs from `text` in a single pass.
 pub fn extract_ppmi_term_ids(text: &str, fst: Option<&ConceptPivotFst>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    collect_lexical_term_ids(text, true, &mut ids);
+    if let Some(concept_fst) = fst {
+        for m in concept_fst.resolve_text_concepts(text) {
+            push_unique_u24(&mut ids, concept_assoc_id_u24(m.concept_id));
+        }
+    }
+    ids
+}
+
+fn extract_doc_span_term_ids(text: &str, fst: Option<&ConceptPivotFst>) -> Vec<u32> {
     let mut ids = Vec::new();
     collect_lexical_term_ids(text, false, &mut ids);
     if let Some(concept_fst) = fst {
@@ -181,6 +193,15 @@ pub fn extract_ppmi_term_ids(text: &str, fst: Option<&ConceptPivotFst>) -> Vec<u
         }
     }
     ids
+}
+
+#[inline]
+fn is_short_2char_stopword(low: &str) -> bool {
+    is_stopword(low)
+        || matches!(
+            low,
+            "am" | "de" | "la" | "le" | "du" | "au" | "et" | "ou" | "un" | "el" | "en"
+        )
 }
 
 fn collect_lexical_term_ids(text: &str, preserve_short_acronyms: bool, out: &mut Vec<u32>) {
@@ -194,14 +215,26 @@ fn collect_lexical_term_ids(text: &str, preserve_short_acronyms: bool, out: &mut
                 end += 1;
             }
             let raw = &text[start..end];
+            let all_digits = raw.bytes().all(|b| b.is_ascii_digit());
             let is_upper_acr = raw.len() >= 2
                 && raw.len() <= 8
                 && raw.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
                 && raw.bytes().any(|b| b.is_ascii_uppercase());
             let low = raw.to_ascii_lowercase();
-            if is_upper_acr || (preserve_short_acronyms && low.len() == 2 && !is_stopword(&low)) {
+            let is_vowelless_acr = (3..=5).contains(&low.len())
+                && !all_digits
+                && !low
+                    .bytes()
+                    .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'));
+            if is_upper_acr
+                || is_vowelless_acr
+                || (preserve_short_acronyms
+                    && low.len() == 2
+                    && !all_digits
+                    && !is_short_2char_stopword(&low))
+            {
                 push_unique_u24(out, term_assoc_id_u24(&low));
-            } else if low.len() >= 3 && !is_stopword(&low) && !low.bytes().all(|b| b.is_ascii_digit()) {
+            } else if low.len() >= 3 && !is_stopword(&low) && !all_digits {
                 let stem = light_stem(&low);
                 if stem.len() >= 2 {
                     push_unique_u24(out, term_assoc_id_u24(&stem));
@@ -526,7 +559,7 @@ impl BoundedPpmiSketch {
     /// Observes a single UTF-8 text span, accumulating intra-span lexical & [`ConceptId`]
     /// co-occurrences AND automatically boosting bilingual parenthetical / acronym appositions.
     pub fn observe_text_span(&mut self, text: &str, fst: Option<&ConceptPivotFst>) -> Vec<u32> {
-        let ids = extract_ppmi_term_ids(text, fst);
+        let ids = extract_doc_span_term_ids(text, fst);
         self.observe_id_span(&ids);
 
         for (heads, glosses) in extract_parenthetical_pairs(text) {
@@ -600,7 +633,7 @@ impl BoundedPpmiSketch {
             return;
         }
         if self.unigram_used * 4 >= self.unigrams.len() * 3 {
-            self.decay_unigrams_in_place();
+            self.decay_sketch_in_place();
         }
         let mask = self.unigrams.len() - 1;
         let mut idx = (mix_u32(id_u24) as usize) & mask;
@@ -645,7 +678,7 @@ impl BoundedPpmiSketch {
             return;
         }
         if self.cooc_used * 4 >= self.coocs.len() * 3 {
-            self.decay_coocs_in_place();
+            self.decay_sketch_in_place();
         }
         let (lo, hi) = if a_u24 < b_u24 {
             (a_u24 as u64, b_u24 as u64)
@@ -676,16 +709,18 @@ impl BoundedPpmiSketch {
         }
     }
 
-    /// Misra-Gries / decayed-heavy-hitter compaction in-place with zero new heap buffer:
-    /// decrements low-weight noise and re-clusters surviving open-addressed chains in $O(M)$ time.
-    fn decay_unigrams_in_place(&mut self) {
+    /// Synchronized Misra-Gries / decayed-heavy-hitter compaction in-place across BOTH
+    /// unigrams and co-occurrence pairs with zero new heap buffer, keeping pair counts
+    /// and unigram marginals on the exact same decay scale while preserving circular
+    /// wrap-around open-addressing probe chains.
+    fn decay_sketch_in_place(&mut self) {
         self.decay_generations = self.decay_generations.saturating_add(1);
-        let cap = self.unigrams.len();
-        let mask = cap - 1;
+
+        let uni_mask = self.unigrams.len() - 1;
+        let uni_pre_empty = self.unigrams.iter().position(|s| s.id_u24 == 0);
         let mut new_total = 0u64;
         for slot in &mut self.unigrams {
             if slot.id_u24 != 0 {
-                // Misra-Gries step: subtract minimum quantum (INTRA_SPAN_WEIGHT_Q4 / 2 = 8) and halve.
                 let next = slot.count_q4.saturating_sub(8) >> 1;
                 if next == 0 {
                     slot.id_u24 = 0;
@@ -696,14 +731,11 @@ impl BoundedPpmiSketch {
                 }
             }
         }
-        self.total_mass_q4 = new_total.max(16);
-        self.unigram_used = recluster_unigrams(&mut self.unigrams, mask);
-    }
+        self.total_mass_q4 = new_total;
+        self.unigram_used = recluster_unigrams(&mut self.unigrams, uni_mask, uni_pre_empty);
 
-    fn decay_coocs_in_place(&mut self) {
-        self.decay_generations = self.decay_generations.saturating_add(1);
-        let cap = self.coocs.len();
-        let mask = cap - 1;
+        let cooc_mask = self.coocs.len() - 1;
+        let cooc_pre_empty = self.coocs.iter().position(|s| s.pair_key == 0);
         for slot in &mut self.coocs {
             if slot.pair_key != 0 {
                 let next = slot.weight_q4.saturating_sub(8) >> 1;
@@ -715,7 +747,7 @@ impl BoundedPpmiSketch {
                 }
             }
         }
-        self.cooc_used = recluster_coocs(&mut self.coocs, mask);
+        self.cooc_used = recluster_coocs(&mut self.coocs, cooc_mask, cooc_pre_empty);
     }
 
     /// Finalizes the bounded sketch into a quantized Top-16 Positive PMI [`PpmiCsrIndex`]
@@ -739,8 +771,14 @@ impl BoundedPpmiSketch {
             if a == 0 || b == 0 || a == b {
                 continue;
             }
-            let ca = (self.lookup_unigram(a) as f64) + smooth_k;
-            let cb = (self.lookup_unigram(b) as f64) + smooth_k;
+            let raw_ca = self.lookup_unigram(a);
+            let raw_cb = self.lookup_unigram(b);
+            // Skip stale pairs whose endpoint unigram marginals decayed to zero.
+            if raw_ca == 0 || raw_cb == 0 {
+                continue;
+            }
+            let ca = (raw_ca as f64) + smooth_k;
+            let cb = (raw_cb as f64) + smooth_k;
             let cab = slot.weight_q4 as f64;
 
             let ratio = (cab * total_n) / (ca * cb);
@@ -792,7 +830,7 @@ pub fn merge_ppmi_sketches(
         for c in &sk.coocs {
             if c.pair_key != 0 && c.weight_q4 != 0 {
                 if merged.cooc_used * 4 >= merged.coocs.len() * 3 {
-                    merged.decay_coocs_in_place();
+                    merged.decay_sketch_in_place();
                 }
                 merged.insert_raw_pair_key(c.pair_key, c.weight_q4);
             }
@@ -801,7 +839,11 @@ pub fn merge_ppmi_sketches(
     merged
 }
 
-fn recluster_unigrams(slots: &mut [UnigramSlot], mask: usize) -> usize {
+fn recluster_unigrams(
+    slots: &mut [UnigramSlot],
+    mask: usize,
+    pre_decay_empty: Option<usize>,
+) -> usize {
     let cap = slots.len();
     let mut used = 0usize;
     for s in slots.iter() {
@@ -809,29 +851,46 @@ fn recluster_unigrams(slots: &mut [UnigramSlot], mask: usize) -> usize {
             used += 1;
         }
     }
-    for i in 0..cap {
-        if slots[i].id_u24 == 0 {
-            continue;
-        }
-        let ideal = (mix_u32(slots[i].id_u24) as usize) & mask;
-        if ideal == i {
-            continue;
-        }
-        let item = slots[i];
-        slots[i] = UnigramSlot::default();
-        let mut dst = ideal;
-        loop {
-            if slots[dst].id_u24 == 0 {
-                slots[dst] = item;
-                break;
+    if used == 0 || used == cap {
+        return used;
+    }
+    // Cutting the circular ring at a slot that was already empty BEFORE decay guarantees
+    // zero pre-decay probe chains crossed `anchor_empty`, unrolling the ring into a strictly
+    // forward-ordered linear sequence `(anchor_empty + 1) & mask .. (anchor_empty + cap - 1) & mask`.
+    let anchor_empty = pre_decay_empty
+        .unwrap_or_else(|| slots.iter().position(|s| s.id_u24 == 0).unwrap_or(0));
+    let passes = if pre_decay_empty.is_some() { 1 } else { 2 };
+    for _ in 0..passes {
+        for step in 1..cap {
+            let i = (anchor_empty + step) & mask;
+            if slots[i].id_u24 == 0 {
+                continue;
             }
-            dst = (dst + 1) & mask;
+            let ideal = (mix_u32(slots[i].id_u24) as usize) & mask;
+            if ideal == i {
+                continue;
+            }
+            let item = slots[i];
+            slots[i] = UnigramSlot::default();
+            let mut dst = ideal;
+            loop {
+                if slots[dst].id_u24 == 0 {
+                    slots[dst] = item;
+                    break;
+                }
+                dst = (dst + 1) & mask;
+            }
         }
     }
+    debug_assert!(verify_unigram_probe_chains(slots, mask));
     used
 }
 
-fn recluster_coocs(slots: &mut [CoocSlot], mask: usize) -> usize {
+fn recluster_coocs(
+    slots: &mut [CoocSlot],
+    mask: usize,
+    pre_decay_empty: Option<usize>,
+) -> usize {
     let cap = slots.len();
     let mut used = 0usize;
     for s in slots.iter() {
@@ -839,26 +898,84 @@ fn recluster_coocs(slots: &mut [CoocSlot], mask: usize) -> usize {
             used += 1;
         }
     }
-    for i in 0..cap {
-        if slots[i].pair_key == 0 {
-            continue;
-        }
-        let ideal = (mix_u64(slots[i].pair_key) as usize) & mask;
-        if ideal == i {
-            continue;
-        }
-        let item = slots[i];
-        slots[i] = CoocSlot::default();
-        let mut dst = ideal;
-        loop {
-            if slots[dst].pair_key == 0 {
-                slots[dst] = item;
-                break;
+    if used == 0 || used == cap {
+        return used;
+    }
+    let anchor_empty = pre_decay_empty
+        .unwrap_or_else(|| slots.iter().position(|s| s.pair_key == 0).unwrap_or(0));
+    let passes = if pre_decay_empty.is_some() { 1 } else { 2 };
+    for _ in 0..passes {
+        for step in 1..cap {
+            let i = (anchor_empty + step) & mask;
+            if slots[i].pair_key == 0 {
+                continue;
             }
-            dst = (dst + 1) & mask;
+            let ideal = (mix_u64(slots[i].pair_key) as usize) & mask;
+            if ideal == i {
+                continue;
+            }
+            let item = slots[i];
+            slots[i] = CoocSlot::default();
+            let mut dst = ideal;
+            loop {
+                if slots[dst].pair_key == 0 {
+                    slots[dst] = item;
+                    break;
+                }
+                dst = (dst + 1) & mask;
+            }
         }
     }
+    debug_assert!(verify_cooc_probe_chains(slots, mask));
     used
+}
+
+fn verify_unigram_probe_chains(slots: &[UnigramSlot], mask: usize) -> bool {
+    for (pos, s) in slots.iter().enumerate() {
+        if s.id_u24 == 0 {
+            continue;
+        }
+        let mut cur = (mix_u32(s.id_u24) as usize) & mask;
+        let mut found = false;
+        for _ in 0..slots.len() {
+            if slots[cur].id_u24 == 0 {
+                return false;
+            }
+            if cur == pos && slots[cur].id_u24 == s.id_u24 {
+                found = true;
+                break;
+            }
+            cur = (cur + 1) & mask;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_cooc_probe_chains(slots: &[CoocSlot], mask: usize) -> bool {
+    for (pos, s) in slots.iter().enumerate() {
+        if s.pair_key == 0 {
+            continue;
+        }
+        let mut cur = (mix_u64(s.pair_key) as usize) & mask;
+        let mut found = false;
+        for _ in 0..slots.len() {
+            if slots[cur].pair_key == 0 {
+                return false;
+            }
+            if cur == pos && slots[cur].pair_key == s.pair_key {
+                found = true;
+                break;
+            }
+            cur = (cur + 1) & mask;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -955,10 +1072,23 @@ impl PpmiCsrIndex {
         &[]
     }
 
-    /// $O(1)$ **zero-allocation** Pseudo-Relevance Feedback (PRF) query expansion:
-    /// expands `query_ids_u24` into `out_buf` without allocating any heap memory,
-    /// deduplicating targets, filtering out input query terms, and sorting `out_buf[..n]`
-    /// in descending `weight_q8` order. Returns the number of expansion entries written.
+    /// Extracts query association IDs from `text` and retains only IDs that appear as indexed
+    /// head terms in this CSR (allowing lowercase 2-character acronym queries like `"db"` to
+    /// match indexed `"DB"` while ignoring unindexed short tokens).
+    pub fn extract_query_term_ids(
+        &self,
+        text: &str,
+        fst: Option<&ConceptPivotFst>,
+    ) -> Vec<u32> {
+        let mut ids = extract_ppmi_term_ids(text, fst);
+        ids.retain(|&id| !self.associations_for(id).is_empty());
+        ids
+    }
+
+    /// $O(1)$ **zero-allocation**, **order-independent** Pseudo-Relevance Feedback (PRF) query
+    /// expansion: aggregates multi-anchor weights across all unique query terms before buffer
+    /// admission so small `out_buf` capacities never drop multi-term candidates regardless of
+    /// input query term order.
     pub fn expand_query_terms(
         &self,
         query_ids_u24: &[u32],
@@ -969,47 +1099,110 @@ impl PpmiCsrIndex {
         }
         let mut written = 0usize;
 
-        for &raw_q in query_ids_u24 {
+        for (qi, &raw_q) in query_ids_u24.iter().enumerate() {
             let qid = raw_q & CONCEPT_ID_MAX;
             if qid == 0 {
                 continue;
             }
+            // Ignore duplicate query IDs in `query_ids_u24`.
+            if query_ids_u24[..qi]
+                .iter()
+                .any(|&prev| (prev & CONCEPT_ID_MAX) == qid)
+            {
+                continue;
+            }
+
             let row = self.associations_for(qid);
             for &cand in row {
+                let cid = cand.assoc_id_u24;
+                if cid == 0 {
+                    continue;
+                }
                 // Do not echo terms already present in the input query.
                 if query_ids_u24
                     .iter()
-                    .any(|&inp| (inp & CONCEPT_ID_MAX) == cand.assoc_id_u24)
+                    .any(|&inp| (inp & CONCEPT_ID_MAX) == cid)
                 {
                     continue;
                 }
-                // Check if `cand.assoc_id_u24` is already present in `out_buf[..written]`.
-                let mut merged_existing = false;
-                for existing in &mut out_buf[..written] {
-                    if existing.assoc_id_u24 == cand.assoc_id_u24 {
-                        // Combine multi-anchor resonance using damped saturating boost.
-                        let boosted = (existing.weight_q8.max(cand.weight_q8))
-                            .saturating_add(existing.weight_q8.min(cand.weight_q8) / 4);
-                        existing.weight_q8 = boosted;
-                        merged_existing = true;
+                // If an earlier unique query term already proposed `cid`, its full multi-anchor
+                // score was already evaluated against `out_buf`.
+                let mut seen_earlier = false;
+                for (qj, &prev_raw) in query_ids_u24[..qi].iter().enumerate() {
+                    let prev_qid = prev_raw & CONCEPT_ID_MAX;
+                    if prev_qid == 0
+                        || query_ids_u24[..qj]
+                            .iter()
+                            .any(|&p| (p & CONCEPT_ID_MAX) == prev_qid)
+                    {
+                        continue;
+                    }
+                    if self
+                        .associations_for(prev_qid)
+                        .iter()
+                        .any(|e| e.assoc_id_u24 == cid)
+                    {
+                        seen_earlier = true;
                         break;
                     }
                 }
-                if !merged_existing {
-                    if written < out_buf.len() {
-                        out_buf[written] = cand;
-                        written += 1;
-                    } else {
-                        // Evict minimum-weight entry in `out_buf` if `cand` is strictly stronger.
-                        let mut min_idx = 0usize;
-                        for k in 1..written {
-                            if out_buf[k].weight_q8 < out_buf[min_idx].weight_q8 {
-                                min_idx = k;
-                            }
+                if seen_earlier {
+                    continue;
+                }
+
+                // Aggregate symmetric multi-anchor resonance across all unique query terms:
+                // `max_w + (sum_other_w / 4)` (exact match to `max + min / 4` for 2 anchors and
+                // strictly associative/permutation-invariant across 3+ anchors).
+                let mut max_w = cand.weight_q8;
+                let mut sum_w = cand.weight_q8 as u32;
+                for (qk, &next_raw) in query_ids_u24.iter().enumerate().skip(qi + 1) {
+                    let next_qid = next_raw & CONCEPT_ID_MAX;
+                    if next_qid == 0
+                        || query_ids_u24[..qk]
+                            .iter()
+                            .any(|&p| (p & CONCEPT_ID_MAX) == next_qid)
+                    {
+                        continue;
+                    }
+                    if let Some(hit) = self
+                        .associations_for(next_qid)
+                        .iter()
+                        .find(|e| e.assoc_id_u24 == cid)
+                    {
+                        if hit.weight_q8 > max_w {
+                            max_w = hit.weight_q8;
                         }
-                        if cand.weight_q8 > out_buf[min_idx].weight_q8 {
-                            out_buf[min_idx] = cand;
+                        sum_w += hit.weight_q8 as u32;
+                    }
+                }
+                let combined_w = ((max_w as u32) + (sum_w - (max_w as u32)) / 4).min(255) as u8;
+                let agg_entry = PpmiAssocEntry {
+                    assoc_id_u24: cid,
+                    weight_q8: combined_w,
+                };
+
+                if written < out_buf.len() {
+                    out_buf[written] = agg_entry;
+                    written += 1;
+                } else {
+                    // Find worst entry in `out_buf` (lowest `weight_q8`, highest `assoc_id_u24` on ties).
+                    let mut worst_idx = 0usize;
+                    for k in 1..written {
+                        let cur = out_buf[k];
+                        let worst = out_buf[worst_idx];
+                        if cur.weight_q8 < worst.weight_q8
+                            || (cur.weight_q8 == worst.weight_q8
+                                && cur.assoc_id_u24 > worst.assoc_id_u24)
+                        {
+                            worst_idx = k;
                         }
+                    }
+                    let worst = out_buf[worst_idx];
+                    if agg_entry.weight_q8 > worst.weight_q8
+                        || (agg_entry.weight_q8 == worst.weight_q8
+                            && agg_entry.assoc_id_u24 < worst.assoc_id_u24)
+                    {
+                        out_buf[worst_idx] = agg_entry;
                     }
                 }
             }
@@ -1272,5 +1465,158 @@ mod tests {
             prf_buf[..n_acr].iter().any(|e| e.assoc_id_u24 == target_ssm_ja),
             "acronym 'SSM' query must expand to '状態空間' via PPMI CSR"
         );
+    }
+
+    #[test]
+    fn circular_wraparound_probe_chains_survive_decay_without_duplication_or_severing() {
+        // Construct an explicit 256-slot unigram table with a probe chain wrapping across
+        // slots 253, 254, 255 -> 0 (plus a multi-gap deletion at 250 and 253).
+        let cap = 256usize;
+        let mask = cap - 1;
+        let keys_for_bucket = |target_bucket: usize, count: usize| -> Vec<u32> {
+            let mut found = Vec::new();
+            let mut k = 1u32;
+            while found.len() < count {
+                if ((mix_u32(k) as usize) & mask) == target_bucket {
+                    found.push(k);
+                }
+                k += 1;
+            }
+            found
+        };
+        let b250 = keys_for_bucket(250, 2);
+        let b252 = keys_for_bucket(252, 1);
+        let b253 = keys_for_bucket(253, 2);
+        let b254 = keys_for_bucket(254, 1);
+        let b255 = keys_for_bucket(255, 1);
+
+        let mut sketch = BoundedPpmiSketch::new(MIN_PPMI_SKETCH_BYTES);
+        assert_eq!(sketch.unigrams.len(), 256);
+
+        // Insert low-weight victims (count=16 -> decays to 4, then on 2nd decay to 0) and survivors (count=80).
+        sketch.add_unigram(b250[0], 8); // slot 250 -> decays to 0!
+        sketch.add_unigram(b250[1], 80); // slot 251 (ideal 250) -> survives!
+        sketch.add_unigram(b252[0], 80); // slot 252 (ideal 252) -> survives!
+        sketch.add_unigram(b253[0], 8); // slot 253 -> decays to 0!
+        sketch.add_unigram(b253[1], 80); // slot 254 (ideal 253) -> survives!
+        sketch.add_unigram(b255[0], 80); // slot 255 (ideal 255) -> survives!
+        sketch.add_unigram(b254[0], 80); // wraps around to slot 0 (ideal 254) -> survives!
+
+        sketch.decay_sketch_in_place();
+        assert!(verify_unigram_probe_chains(&sketch.unigrams, mask));
+
+        // Verify wrapped survivor `b254[0]` is still reachable and updates in place without duplicating!
+        let before = sketch.lookup_unigram(b254[0]);
+        assert_eq!(before, (80 - 8) >> 1);
+        let used_before = sketch.active_unigrams();
+        sketch.add_unigram(b254[0], 16);
+        assert_eq!(sketch.active_unigrams(), used_before, "updating wrapped key must not duplicate slot");
+        assert_eq!(sketch.lookup_unigram(b254[0]), before + 16);
+    }
+
+    #[test]
+    fn decay_never_inflates_stale_pairs_over_fresh_observations() {
+        // 16 KiB sketch: 256 unigram slots (75% = 192 -> decay fires on 97th disjoint 2-word span)
+        // and 512 pair slots.
+        let mut sketch = BoundedPpmiSketch::new(MIN_PPMI_SKETCH_BYTES);
+        for i in 1..=96u32 {
+            let a = i * 2;
+            let b = i * 2 + 1;
+            sketch.observe_id_span(&[a, b]);
+        }
+        assert_eq!(sketch.decay_generations(), 0);
+        // 97th span triggers decay; fresh pair (5000, 5001) observed twice must outrank or tie
+        // single-observation decayed pairs, and double-decayed zero-unigram pairs must vanish.
+        sketch.observe_id_span(&[5_000, 5_001]);
+        assert!(sketch.decay_generations() >= 1);
+
+        let csr = sketch.build_csr();
+        let w_old = csr
+            .associations_for(2)
+            .iter()
+            .find(|e| e.assoc_id_u24 == 3)
+            .map(|e| e.weight_q8)
+            .unwrap_or(0);
+        let w_new = csr
+            .associations_for(5_000)
+            .iter()
+            .find(|e| e.assoc_id_u24 == 5_001)
+            .map(|e| e.weight_q8)
+            .unwrap_or(0);
+        assert!(
+            w_new >= w_old,
+            "fresh pair weight ({w_new}) must not be undercut by decayed stale pair ({w_old})"
+        );
+
+        // Force a second decay so the initial single-observation spans decay to 0 and are evicted cleanly.
+        for i in 200..=300u32 {
+            sketch.observe_id_span(&[i * 2, i * 2 + 1]);
+        }
+        let csr2 = sketch.build_csr();
+        assert!(
+            csr2.associations_for(2).is_empty(),
+            "evicted zero-marginal pair must not remain in PPMI CSR"
+        );
+    }
+
+    #[test]
+    fn expand_query_terms_is_order_independent_under_tight_output_buffer() {
+        // Construct a CSR where query terms A(10) and B(20) both point to X(100) with weight 58
+        // (combined = 58 + 58/4 = 72), while query term C(30) points to Y(200) with weight 65.
+        let mut rows: BTreeMap<u32, Vec<PpmiAssocEntry>> = BTreeMap::new();
+        rows.insert(10, vec![PpmiAssocEntry::new(100, 58)]);
+        rows.insert(20, vec![PpmiAssocEntry::new(100, 58)]);
+        rows.insert(30, vec![PpmiAssocEntry::new(200, 65)]);
+        let csr = PpmiCsrIndex::from_sorted_rows(&rows);
+
+        let permutations = [
+            [10u32, 20, 30],
+            [10, 30, 20],
+            [20, 10, 30],
+            [20, 30, 10],
+            [30, 10, 20],
+            [30, 20, 10],
+        ];
+        for perm in &permutations {
+            let mut out = [PpmiAssocEntry::default(); 1];
+            let n = csr.expand_query_terms(perm, &mut out);
+            assert_eq!(n, 1);
+            assert_eq!(
+                out[0],
+                PpmiAssocEntry::new(100, 72),
+                "permutation {perm:?} failed to select multi-anchor winner X(100, 72)"
+            );
+        }
+    }
+
+    #[test]
+    fn lowercase_two_char_acronym_queries_resolve_indexed_uppercase_acronyms() {
+        let mut sketch = BoundedPpmiSketch::new(128 * 1024);
+        sketch.observe_document_spans(
+            &[
+                "データベース (DB) のレプリケーション設定を監査する。",
+                "This prose has in on at to of de la and other two letter stopwords.",
+            ],
+            None,
+        );
+        let csr = sketch.build_csr();
+
+        let q_upper = extract_ppmi_term_ids("DB", None);
+        let q_lower = extract_ppmi_term_ids("db", None);
+        assert_eq!(q_upper, q_lower);
+        assert!(!q_lower.is_empty());
+
+        let mut buf_u = [PpmiAssocEntry::default(); 8];
+        let mut buf_l = [PpmiAssocEntry::default(); 8];
+        let nu = csr.expand_query_terms(&q_upper, &mut buf_u);
+        let nl = csr.expand_query_terms(&q_lower, &mut buf_l);
+        assert_eq!(&buf_u[..nu], &buf_l[..nl]);
+        let ja_db = term_assoc_id_u24("データベース");
+        assert!(buf_l[..nl].iter().any(|e| e.assoc_id_u24 == ja_db));
+
+        // Common 2-char stopwords produce zero IDs and zero false expansions.
+        assert!(extract_ppmi_term_ids("to in on at of be or", None).is_empty());
+        assert!(csr.extract_query_term_ids("to in on uk", None).is_empty());
+        assert_eq!(csr.extract_query_term_ids("db", None), q_lower);
     }
 }

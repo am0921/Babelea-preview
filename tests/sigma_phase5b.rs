@@ -54,6 +54,16 @@ fn issue_14_multilingual_fst_resolves_9_languages_under_50us_per_query() {
         }
     }
 
+    // Verify Arabic proclitic compound (`وقاعدة البيانات`) & Unicode NBSP/newline multi-word resolution.
+    assert!(fst
+        .resolve_text_concepts("وقاعدة\u{00A0}البيانات")
+        .iter()
+        .any(|m| m.concept_id == concepts::DATABASE));
+    assert!(fst
+        .resolve_text_concepts("base de\u{00A0}\n données")
+        .iter()
+        .any(|m| m.concept_id == concepts::DATABASE));
+
     // Verify < 50 µs average query lookup latency across 1,000 multilingual queries.
     let iterations = 1_000usize;
     let start = Instant::now();
@@ -310,6 +320,23 @@ fn issue_15_cross_script_convergence_across_katakana_latin_cyrillic_hangul() {
         universal_phonetic_skeleton("algoritmo")
     );
 
+    // Verify French NFD cedilla, mixed-script handakuten/dakuten, and voiced Wa-row parity.
+    assert_eq!(
+        universal_phonetic_skeleton("Franc\u{0327}ois"),
+        universal_phonetic_skeleton("François")
+    );
+    assert_eq!(universal_phonetic_skeleton("Webページ"), None);
+    assert_eq!(universal_phonetic_skeleton("Webヘ\u{309A}ーシ\u{3099}"), None);
+    assert_eq!(universal_phonetic_skeleton("Webﾍﾟｰｼﾞ"), None);
+    assert_eq!(
+        universal_phonetic_skeleton("ワ\u{3099}イオリン"),
+        universal_phonetic_skeleton("ヷイオリン")
+    );
+    assert_eq!(
+        universal_phonetic_skeleton("Аҫҡын"),
+        universal_phonetic_skeleton("Аскино")
+    );
+
     // 3. Cyrillic extended range U+0400..U+04FF & Hangul arithmetic Jamo check.
     assert_eq!(cyrillic_char_phoneme('Ё'), 0);
     assert_eq!(cyrillic_char_phoneme('Ґ'), b'k');
@@ -446,6 +473,12 @@ fn issue_16_bounded_ppmi_sketch_cap_parenthetical_discovery_merge_and_csr_wire()
     let en_space = extract_ppmi_term_ids("Space", None)[0];
     assert!(prf[..n_ssm].iter().any(|e| e.assoc_id_u24 == ja_ssm));
     assert!(prf[..n_ssm].iter().any(|e| e.assoc_id_u24 == en_space));
+
+    // Lowercase 2-char acronym query (`"db"` vs `"DB"`) & order-independent 1-slot PRF check.
+    assert_eq!(
+        extract_ppmi_term_ids("db", None),
+        extract_ppmi_term_ids("DB", None)
+    );
 
     // 4. Compact binary CSR roundtrip & corruption rejection.
     let bytes = csr.to_bytes();
