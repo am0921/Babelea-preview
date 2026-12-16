@@ -319,3 +319,141 @@ fn issue89_wrong_service_config_rejected() {
 
     handle.join().expect("server thread finished");
 }
+
+#[test]
+fn issue89_interim_103_skipped_and_101_rejected() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    let (base_url, handle) = spawn_mock_server(2, move |_target| {
+        let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            let body = r#"{"query":"hints","results":[{"title":"After103","url":"https://example.org/h","content":"ok"}],"unresponsive_engines":[]}"#;
+            let combined = format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            MockReply::Raw(combined.into_bytes())
+        } else {
+            MockReply::Raw(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                    .to_vec(),
+            )
+        }
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let resp = client
+        .search(&RustXngSearchRequest::new("hints"))
+        .expect("103 Early Hints + 200 OK must succeed");
+    assert_eq!(resp.results.len(), 1);
+    assert_eq!(resp.results[0].title, "After103");
+
+    let err = client
+        .search(&RustXngSearchRequest::new("ws"))
+        .expect_err("101 Switching Protocols must be rejected");
+    assert!(
+        matches!(err, RustXngError::MalformedHttp(ref m) if m.contains("101")),
+        "expected MalformedHttp for 101, got {err:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_non_utf8_error_body_preserves_http_status() {
+    let (base_url, handle) = spawn_mock_server(2, |_target| {
+        // Shift_JIS-like invalid UTF-8 bytes in a 503 error page
+        let mut resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html; charset=Shift_JIS\r\nContent-Length: 6\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend_from_slice(&[0x82, 0xA0, 0xFF, 0xFE, 0x82, 0xA2]);
+        MockReply::Raw(resp)
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err_search = client
+        .search(&RustXngSearchRequest::new("sjis"))
+        .expect_err("503 search must return HttpStatus");
+    assert!(
+        matches!(err_search, RustXngError::HttpStatus { status: 503, .. }),
+        "expected HttpStatus 503, got {err_search:?}"
+    );
+
+    let err_cfg = client
+        .fetch_config()
+        .expect_err("503 fetch_config must return HttpStatus");
+    assert!(
+        matches!(err_cfg, RustXngError::HttpStatus { status: 503, .. }),
+        "expected HttpStatus 503, got {err_cfg:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_oversized_response_headers_straddling_64kib_rejected() {
+    let (base_url, handle) = spawn_mock_server(1, |_target| {
+        // Total header section = 65540 bytes (> 64 KiB), straddling the 64 KiB boundary
+        let pad = "x".repeat(65_500);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\n\r\nok"
+        );
+        MockReply::Raw(resp.into_bytes())
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err = client
+        .healthz()
+        .expect_err("headers > 64 KiB must be rejected");
+    assert!(
+        matches!(err, RustXngError::MalformedHttp(ref m) if m.contains("64 KiB")),
+        "expected 64 KiB header error, got {err:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_adversarial_chunked_and_crlf_injection_rejected() {
+    // CRLF injection in base_url
+    assert!(matches!(
+        RustXngClient::new("http://127.0.0.1:29483/foo\r\nX-Injected: 1"),
+        Err(RustXngError::InvalidBaseUrl(_))
+    ));
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    let (base_url, handle) = spawn_mock_server(2, move |_target| {
+        let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            // Signed hex chunk size (+2) must be rejected
+            MockReply::Raw(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n"
+                    .to_vec(),
+            )
+        } else {
+            // Excessive trailer lines (> 64) must be rejected
+            let mut resp = String::from(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n",
+            );
+            for i in 0..70 {
+                resp.push_str(&format!("X-Trailer-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            MockReply::Raw(resp.into_bytes())
+        }
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err1 = client
+        .search(&RustXngSearchRequest::new("plus"))
+        .expect_err("signed chunk size must be rejected");
+    assert!(matches!(err1, RustXngError::MalformedHttp(_)));
+
+    let err2 = client
+        .search(&RustXngSearchRequest::new("trailers"))
+        .expect_err("excessive chunk trailers must be rejected");
+    assert!(matches!(err2, RustXngError::MalformedHttp(_)));
+
+    handle.join().expect("server thread finished");
+}
