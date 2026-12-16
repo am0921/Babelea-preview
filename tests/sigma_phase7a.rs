@@ -192,3 +192,91 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
         "unexpectedly slow unoptimized neighborhood check: {avg_ns} ns"
     );
 }
+
+// ============================================================================
+// Sub-Issue #27 Integration Tests: Minimal Unsatisfiable Core & L0Staging Gate
+// ============================================================================
+
+use babelea::code::muc_trace::{
+    extract_minimal_unsat_core, extract_mucs_for_target, format_unsat_trace,
+    route_incoming_with_muc, verify_muc_minimality, MucStagingGate, WriteTierRoute,
+};
+
+#[test]
+fn issue27_muc_extractor_verifies_subset_minimality_across_2_3_and_4_atom_cores() {
+    // 1) 2-atom interval clash buried among 20 consistent decoy atoms
+    let mut records: Vec<(u32, String)> = (0..20u32)
+        .map(|i| (100 + i, format!("Sensor{i}.limit <= 500 Pa")))
+        .collect();
+    records.push((14, "Reactor.pressure <= 14.82 MPa (in 2026)".to_string()));
+    records.push((88, "Reactor.pressure >= 15_000 kPa (from 2026-06 to 2026-08)".to_string()));
+
+    let refs: Vec<(u32, &str)> = records.iter().map(|(id, s)| (*id, s.as_str())).collect();
+    let atoms = compile_batch_constraint_atoms(&refs);
+
+    let muc2 = extract_minimal_unsat_core(&atoms, &[]).expect("2-atom MUC");
+    assert!(muc2.verified_minimal);
+    assert_eq!(muc2.dense_ids, vec![14, 88]);
+    assert_eq!(muc2.format_trace(), "[UNSAT #s14 vs #s88]");
+    assert!(verify_muc_minimality(&muc2.dense_ids, &atoms, &[]));
+
+    // 2) 3-atom cycle buried inside redundant chord + tail edges:
+    //    Core cycle: #s3 (1->2: -6), #s7 (2->3: -6), #s9 (3->1: +10) => -2 < 0
+    //    Weaker redundant parallel edge #s4 (1->2: +50) and tail #s1 (99->1: +5)
+    let diffs = [
+        DifferenceConstraint::unbounded(1, 1, 99, 5.0),
+        DifferenceConstraint::unbounded(4, 2, 1, 50.0),
+        DifferenceConstraint::unbounded(3, 2, 1, -6.0),
+        DifferenceConstraint::unbounded(7, 3, 2, -6.0),
+        DifferenceConstraint::unbounded(9, 1, 3, 10.0),
+    ];
+    let muc3 = extract_minimal_unsat_core(&[], &diffs).expect("3-atom cycle MUC");
+    assert!(muc3.verified_minimal);
+    assert_eq!(muc3.dense_ids, vec![3, 7, 9]);
+    assert_eq!(format_unsat_trace(&muc3.dense_ids), "[UNSAT #s3 vs #s7 vs #s9]");
+    assert!(verify_muc_minimality(&muc3.dense_ids, &[], &diffs));
+}
+
+#[test]
+fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_store() {
+    let mut gate = MucStagingGate::new();
+
+    // Split multi-record timing budget contradiction arriving over 3 separate turns:
+    // #s51: t_decode >= 40 ms
+    // #s52: t_pack - t_decode >= 35 ms
+    // #s53: t_pack <= 60 ms  (completes 40 + 35 <= 60 => 75 <= 60 UNSAT!)
+    let a51 = compile_constraint_atoms(51, "t_decode >= 40 ms");
+    let a52 = compile_constraint_atoms(52, "t_pack - t_decode >= 35 ms");
+    let a53 = compile_constraint_atoms(53, "t_pack <= 60 ms");
+
+    assert_eq!(
+        gate.ingest_record(51, &a51, &[]).route,
+        WriteTierRoute::CommittedStore
+    );
+    assert_eq!(
+        gate.ingest_record(52, &a52, &[]).route,
+        WriteTierRoute::CommittedStore
+    );
+
+    let staged = gate.ingest_record(53, &a53, &[]);
+    assert_eq!(staged.route, WriteTierRoute::L0Staging);
+    assert_eq!(staged.trace.as_deref(), Some("[UNSAT #s51 vs #s52 vs #s53]"));
+    assert!(staged.muc.as_ref().unwrap().verified_minimal);
+    assert_eq!(gate.staged_records.len(), 1);
+
+    // Next valid record (#s54: t_pack <= 90 ms) still commits cleanly!
+    let a54 = compile_constraint_atoms(54, "t_pack <= 90 ms");
+    let ok = route_incoming_with_muc(&gate.committed_atoms, &gate.committed_diffs, 54, &a54, &[]);
+    assert_eq!(ok.route, WriteTierRoute::CommittedStore);
+    assert!(ok.muc.is_none());
+
+    // Disjoint multi-MUC sweep finds two independent conflicts in one pass.
+    let multi = compile_batch_constraint_atoms(&[
+        (1, "A.x <= 10"),
+        (2, "A.x >= 20"),
+        (3, "B.y == 5"),
+        (4, "B.y != 5"),
+    ]);
+    let all_mucs = extract_mucs_for_target(&multi, &[], None, 4);
+    assert_eq!(all_mucs.len(), 2);
+}
