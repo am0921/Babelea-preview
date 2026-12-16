@@ -12,6 +12,11 @@ use crate::bpack::{
 use crate::entities::extract_entities;
 use crate::fact::{fnv1a, Day, FactId, TokenId};
 use crate::index::Index;
+use crate::ingest::biba_manifest::{
+    evaluate_biba_write, search_trusted_shards_block_max_wand, shard_matches_trust_mask,
+    BibaResolution, BmanifestV3, BmanifestV3Entry, TrustTier, BMAN_V3_MAGIC,
+    TRUST_MASK_VERIFIED_DEFAULT,
+};
 use crate::ingest::{ingest_raw_facts, RawFact};
 use crate::memory::{
     content_stems, merge_bmem_shards, retrieve_and_pack_multi_shard, MappedMemoryPack,
@@ -256,6 +261,9 @@ impl Bmanifest {
     }
 
     pub fn decode(buf: &[u8]) -> io::Result<Self> {
+        if buf.len() >= 48 && buf[..8] == BMAN_V3_MAGIC {
+            return BmanifestV3::decode(buf).map(|v3| v3.to_legacy_bmanifest());
+        }
         let is_v1 = buf.len() >= 40 && buf[..8] == BMAN_V1_MAGIC;
         let is_v2 = buf.len() >= 48 && buf[..8] == BMAN_V2_MAGIC;
         if !is_v1 && !is_v2 {
@@ -400,6 +408,8 @@ impl Bmanifest {
 pub struct OverlayShard {
     pub shard_id: u64,
     pub level: u8,
+    pub trust_tier: TrustTier,
+    pub origin_domain_bloom: u64,
     pub bpack: std::sync::Arc<Bpack>,
     pub bpack_path: Option<PathBuf>,
     pub tombstone: Tombstone,
@@ -413,6 +423,25 @@ impl OverlayShard {
     pub fn live_facts(&self) -> usize {
         (self.bpack.num_facts() as usize).saturating_sub(self.tombstone.dead_count())
     }
+}
+
+fn merged_shard_trust_and_bloom(shards: &[OverlayShard], has_delta: bool) -> (TrustTier, u64) {
+    let bloom = shards
+        .iter()
+        .fold(0u64, |acc, sh| acc | sh.origin_domain_bloom);
+    if shards.is_empty() {
+        return (TrustTier::L2Verified, bloom);
+    }
+    let mut min_tier = shards[0].trust_tier;
+    for sh in &shards[1..] {
+        if sh.trust_tier < min_tier {
+            min_tier = sh.trust_tier;
+        }
+    }
+    if has_delta && TrustTier::L2Verified < min_tier {
+        min_tier = TrustTier::L2Verified;
+    }
+    (min_tier, bloom)
 }
 
 /// One immutable `mmap`-backed `.bmem` v3 conversational memory shard in [`OverlayEngine`].
@@ -808,6 +837,7 @@ pub struct OverlayEngine {
     manifest_generation: u64,
     next_shard_id: u64,
     next_mem_shard_id: u64,
+    allowed_trust_mask: u8,
     lsm_config: LsmConfig,
     wal_path: Option<PathBuf>,
     last_wal_ino: u64,
@@ -871,7 +901,9 @@ struct AsyncCompactionOutput {
     staged_anchor: (PathBuf, PathBuf),
     staged_extra_shards: Vec<(u64, PathBuf, PathBuf, PathBuf)>,
     staged_bmem: Option<(PathBuf, PathBuf)>,
-    manifest_to_write: Option<Bmanifest>,
+    manifest_to_write: Option<BmanifestV3>,
+    compacted_tier: TrustTier,
+    compacted_bloom: u64,
     manifest_generation: u64,
     next_shard_id: u64,
     next_mem_shard_id: u64,
@@ -1064,7 +1096,7 @@ fn load_shards_for_anchor(
         };
 
     if mpath.exists() {
-        let manifest = Bmanifest::load_from_path(&mpath)?;
+        let manifest = BmanifestV3::load_from_path(&mpath)?;
         let msig = file_signature(&mpath);
         let dir = anchor_parent_dir(bpack_path);
         let mut shards = Vec::with_capacity(manifest.entries.len());
@@ -1116,6 +1148,8 @@ fn load_shards_for_anchor(
             shards.push(OverlayShard {
                 shard_id: entry.shard_id,
                 level: entry.level,
+                trust_tier: entry.trust_tier,
+                origin_domain_bloom: entry.origin_domain_bloom,
                 bpack,
                 bpack_path: Some(sp),
                 tombstone: tomb,
@@ -1182,6 +1216,8 @@ fn load_shards_for_anchor(
         let shard0 = OverlayShard {
             shard_id: 0,
             level: 2,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
             bpack,
             bpack_path: Some(bpack_path.to_path_buf()),
             tombstone,
@@ -1240,6 +1276,7 @@ impl OverlayEngine {
             manifest_generation: loaded.manifest_generation,
             next_shard_id: loaded.next_shard_id,
             next_mem_shard_id: loaded.next_mem_shard_id,
+            allowed_trust_mask: TRUST_MASK_VERIFIED_DEFAULT,
             lsm_config: LsmConfig::default(),
             wal_path: None,
             last_wal_ino: 0,
@@ -1378,6 +1415,22 @@ impl OverlayEngine {
         self.shards.iter().map(|s| s.level).collect()
     }
 
+    pub fn shard_trust_tiers(&self) -> Vec<TrustTier> {
+        self.shards.iter().map(|s| s.trust_tier).collect()
+    }
+
+    pub fn shard_origin_domain_blooms(&self) -> Vec<u64> {
+        self.shards.iter().map(|s| s.origin_domain_bloom).collect()
+    }
+
+    pub fn allowed_trust_mask(&self) -> u8 {
+        self.allowed_trust_mask
+    }
+
+    pub fn set_allowed_trust_mask(&mut self, mask: u8) {
+        self.allowed_trust_mask = mask;
+    }
+
     pub fn manifest_path(&self) -> Option<&Path> {
         self.manifest_path.as_deref()
     }
@@ -1417,6 +1470,8 @@ impl OverlayEngine {
         let shard0 = OverlayShard {
             shard_id: 0,
             level: 2,
+            trust_tier: TrustTier::L2Verified,
+            origin_domain_bloom: 0,
             bpack: std::sync::Arc::new(base),
             bpack_path: None,
             tombstone: Tombstone::new(num_facts),
@@ -1436,6 +1491,7 @@ impl OverlayEngine {
             manifest_generation: 0,
             next_shard_id: 1,
             next_mem_shard_id: 1,
+            allowed_trust_mask: TRUST_MASK_VERIFIED_DEFAULT,
             lsm_config: LsmConfig::default(),
             wal_path: None,
             last_wal_ino: 0,
@@ -1978,7 +2034,11 @@ impl OverlayEngine {
                     continue;
                 }
                 let shared_pred = pred_stems.intersection(&base_stems).count();
-                if shared_pred >= 1 && (shared_pred * 2 >= pred_stems.len().min(4)) {
+                if shared_pred >= 1
+                    && (shared_pred * 2 >= pred_stems.len().min(4))
+                    && evaluate_biba_write(TrustTier::L2Verified, self.shards[s_idx].trust_tier)
+                        == BibaResolution::Supersede
+                {
                     self.tombstone_fact_locked(fact_id)?;
                     superseded.push(fact_id);
                 }
@@ -2632,9 +2692,9 @@ impl OverlayEngine {
         tokenizer.decode(&toks)
     }
 
-    /// Merged deterministic search across all `.bpack` shards (64-Kbit Shard Bloom pruning +
-    /// Unified Global IDF + Shared-Theta Multi-Shard Block-Max WAND) and `delta_index` (`L0`),
-    /// with optional anchor boost and `facet_filter` bitmask.
+    /// Merged deterministic search across permitted `.bpack` shards (filtered by
+    /// `self.allowed_trust_mask()` + 64-Kbit Shard Bloom pruning + Unified Global IDF +
+    /// Shared-Theta Multi-Shard Block-Max WAND) and `delta_index` (`L0`).
     pub fn search<T: Tokenizer>(
         &self,
         tokenizer: &T,
@@ -2643,8 +2703,29 @@ impl OverlayEngine {
         facet_filter: Option<u64>,
         top_k: usize,
     ) -> (Vec<OverlayHit>, OverlaySearchStats) {
+        self.search_with_trust_mask(
+            tokenizer,
+            query_text,
+            anchor_texts,
+            facet_filter,
+            self.allowed_trust_mask,
+            top_k,
+        )
+    }
+
+    /// Merged deterministic search across `.bpack` shards whose [`TrustTier`] satisfies
+    /// `allowed_trust_mask` (plus live `delta_index` when active tiers are enabled).
+    pub fn search_with_trust_mask<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        query_text: &str,
+        anchor_texts: &[String],
+        facet_filter: Option<u64>,
+        allowed_trust_mask: u8,
+        top_k: usize,
+    ) -> (Vec<OverlayHit>, OverlaySearchStats) {
         let t0 = Instant::now();
-        if top_k == 0 || query_text.trim().is_empty() {
+        if top_k == 0 || allowed_trust_mask == 0 || query_text.trim().is_empty() {
             return (Vec::new(), OverlaySearchStats::default());
         }
 
@@ -2660,13 +2741,14 @@ impl OverlayEngine {
         } else {
             (top_k * 2).max(32)
         };
-        let shard_refs: Vec<(&Bpack, Option<&Tombstone>)> = self
+        let trusted_shards: Vec<(TrustTier, &Bpack, Option<&Tombstone>)> = self
             .shards
             .iter()
-            .map(|s| (s.bpack.as_ref(), Some(&s.tombstone)))
+            .map(|s| (s.trust_tier, s.bpack.as_ref(), Some(&s.tombstone)))
             .collect();
-        let (shard_hits, mstats) = search_multi_shard_block_max_wand(
-            &shard_refs,
+        let (shard_hits, mstats) = search_trusted_shards_block_max_wand(
+            &trusted_shards,
+            allowed_trust_mask,
             &query_tokens,
             facet_filter,
             base_k,
@@ -2698,19 +2780,29 @@ impl OverlayEngine {
             );
         }
 
-        // 2) Live L0 Delta layer: unified Global-IDF scoring across all shards + delta.
+        // 2) Live L0 Delta layer: unified Global-IDF scoring across permitted shards + delta.
         let mut delta_candidates = 0usize;
-        let global_base_docs: u64 = self
+        let allowed_shard_indices: Vec<usize> = self
             .shards
             .iter()
-            .map(|s| {
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                shard_matches_trust_mask(s.trust_tier, allowed_trust_mask).then_some(idx)
+            })
+            .collect();
+        let global_base_docs: u64 = allowed_shard_indices
+            .iter()
+            .map(|&idx| {
+                let s = &self.shards[idx];
                 s.bpack
                     .doc_count()
                     .saturating_sub(s.tombstone.dead_count() as u64)
             })
             .sum();
+        let include_live_delta = shard_matches_trust_mask(TrustTier::L2Verified, allowed_trust_mask)
+            || shard_matches_trust_mask(TrustTier::L0Staging, allowed_trust_mask);
 
-        if !self.delta_store.is_empty() {
+        if include_live_delta && !self.delta_store.is_empty() {
             let mut uniq_q = query_tokens.clone();
             uniq_q.sort_unstable();
             uniq_q.dedup();
@@ -2719,15 +2811,16 @@ impl OverlayEngine {
             let mut delta_scores: HashMap<FactId, f64> = HashMap::new();
             for &tok in &uniq_q {
                 if let Some(fids) = self.delta_index.postings.get(&tok) {
-                    let base_s = if self.shards.len() == 1 {
-                        self.shards[0].bpack.token_surprisal(tok)
+                    let base_s = if allowed_shard_indices.len() == 1 {
+                        self.shards[allowed_shard_indices[0]]
+                            .bpack
+                            .token_surprisal(tok)
                     } else if global_base_docs == 0 {
                         0.0
                     } else {
-                        let g_df: u64 = self
-                            .shards
+                        let g_df: u64 = allowed_shard_indices
                             .iter()
-                            .map(|s| s.bpack.token_df(tok) as u64)
+                            .map(|&idx| self.shards[idx].bpack.token_df(tok) as u64)
                             .sum();
                         if g_df > 0 {
                             (global_base_docs.max(g_df) as f64 / g_df as f64).log2()
@@ -2832,19 +2925,31 @@ impl OverlayEngine {
             raw_q_phon
         };
         if !q_phon.is_empty() && !crate::reasoning::phonetic_bridge_disabled() {
-            if self.shards.iter().all(|s| s.bpack.has_phonetic_index()) {
+            let allowed_phon_refs: Vec<(&Bpack, Option<&Tombstone>)> = allowed_shard_indices
+                .iter()
+                .map(|&idx| {
+                    let s = &self.shards[idx];
+                    (s.bpack.as_ref(), Some(&s.tombstone))
+                })
+                .collect();
+            if !allowed_phon_refs.is_empty()
+                && allowed_shard_indices
+                    .iter()
+                    .all(|&idx| self.shards[idx].bpack.has_phonetic_index())
+            {
                 for ph in search_multi_shard_phonetic_cross_script(
-                    &shard_refs,
+                    &allowed_phon_refs,
                     &q_phon,
                     facet_filter,
                     base_k,
                 ) {
+                    let orig_idx = allowed_shard_indices[ph.shard_idx];
                     merged
                         .entry(ph.fact_id)
                         .and_modify(|e| e.score += ph.score)
                         .or_insert(OverlayHit {
                             fact_id: ph.fact_id,
-                            source: make_shard_source(ph.shard_idx, ph.dense_id),
+                            source: make_shard_source(orig_idx, ph.dense_id),
                             score: ph.score,
                             anchor_matched: false,
                         });
@@ -2852,7 +2957,7 @@ impl OverlayEngine {
             } else {
                 let q_has_kata = q_phon.iter().any(|p| p.is_katakana);
                 let mut seen_phon_fids: HashSet<FactId> = HashSet::new();
-                for s_idx in (0..self.shards.len()).rev() {
+                for &s_idx in allowed_shard_indices.iter().rev() {
                     let sh = &self.shards[s_idx];
                     if !sh.bpack.bloom_might_match_phonetics(&q_phon) {
                         continue;
@@ -2885,7 +2990,7 @@ impl OverlayEngine {
                 }
             }
 
-            if !self.delta_store.is_empty() {
+            if include_live_delta && !self.delta_store.is_empty() {
                 let total_docs = (global_base_docs + self.delta_store.len() as u64).max(2) as f64;
                 let base_idf = (total_docs / 1.5).log2().max(1.5);
                 let phon_mult = crate::reasoning::phonetic_weight_multiplier();
@@ -3469,7 +3574,15 @@ impl OverlayEngine {
                 || has_unbacked_dead
         });
 
-        if self.shards.len() <= 1 && single_default_bmem && !has_non_default_tomb {
+        let has_non_default_trust = self.shards.iter().any(|sh| {
+            sh.trust_tier != TrustTier::L2Verified || sh.origin_domain_bloom != 0
+        });
+
+        if self.shards.len() <= 1
+            && single_default_bmem
+            && !has_non_default_tomb
+            && !has_non_default_trust
+        {
             if mpath.exists() {
                 let _ = std::fs::remove_file(&mpath);
             }
@@ -3515,9 +3628,11 @@ impl OverlayEngine {
                 rel
             };
 
-            entries.push(BmanifestEntry {
+            entries.push(BmanifestV3Entry {
                 shard_id: sh.shard_id,
                 level: sh.level,
+                trust_tier: sh.trust_tier,
+                origin_domain_bloom: sh.origin_domain_bloom,
                 bpack_rel,
                 btomb_rel,
             });
@@ -3542,7 +3657,7 @@ impl OverlayEngine {
         }
 
         self.manifest_generation = self.manifest_generation.saturating_add(1);
-        let manifest = Bmanifest {
+        let manifest = BmanifestV3 {
             generation: self.manifest_generation,
             next_shard_id: self.next_shard_id,
             entries,
@@ -3807,10 +3922,14 @@ impl OverlayEngine {
             } else {
                 None
             };
+            let (migrated_tier, migrated_bloom) =
+                merged_shard_trust_and_bloom(&self.shards, false);
             self.tombstone_path = new_tomb_path.clone();
             self.shards = vec![OverlayShard {
                 shard_id: 0,
                 level: 2,
+                trust_tier: migrated_tier,
+                origin_domain_bloom: migrated_bloom,
                 bpack: reopened,
                 bpack_path: Some(anchor_path.to_path_buf()),
                 tombstone: clean_tomb,
@@ -3845,6 +3964,11 @@ impl OverlayEngine {
             for d in 0..new_bpack.num_facts() {
                 if let Some(meta) = new_bpack.fact_meta_v2(d) {
                     for (s_idx, sh) in self.shards.iter_mut().enumerate() {
+                        if evaluate_biba_write(TrustTier::L2Verified, sh.trust_tier)
+                            != BibaResolution::Supersede
+                        {
+                            continue;
+                        }
                         if let Some(old_d) = find_bpack_dense_id(&sh.bpack, meta.fact_id_hash) {
                             if !sh.tombstone.is_dead(old_d) {
                                 sh.tombstone.mark_dead(old_d);
@@ -3871,6 +3995,8 @@ impl OverlayEngine {
             self.shards.push(OverlayShard {
                 shard_id: sid,
                 level: 1,
+                trust_tier: TrustTier::L2Verified,
+                origin_domain_bloom: 0,
                 bpack: new_bpack,
                 bpack_path: Some(s_bp),
                 tombstone: Tombstone::new(n_new),
@@ -3928,9 +4054,14 @@ impl OverlayEngine {
                 break;
             }
             let prev_shard_count = self.shards.len();
-            let tail_level = self.shards.last().unwrap().level;
+            let tail_last = self.shards.last().unwrap();
+            let tail_level = tail_last.level;
+            let tail_tier = tail_last.trust_tier;
             let mut run_start = self.shards.len() - 1;
-            while run_start > 1 && self.shards[run_start - 1].level == tail_level {
+            while run_start > 1
+                && self.shards[run_start - 1].level == tail_level
+                && self.shards[run_start - 1].trust_tier == tail_tier
+            {
                 run_start -= 1;
             }
             let run_len = self.shards.len() - run_start;
@@ -3945,6 +4076,9 @@ impl OverlayEngine {
                 .sum();
 
             while merge_start > 0 {
+                if self.shards[merge_start - 1].trust_tier != tail_tier {
+                    break;
+                }
                 let prev_live = self.shards[merge_start - 1].live_facts();
                 if prev_live <= combined_live.saturating_mul(ratio) {
                     combined_live = combined_live.saturating_add(prev_live);
@@ -3954,6 +4088,9 @@ impl OverlayEngine {
                 }
             }
 
+            let merged_bloom = self.shards[merge_start..]
+                .iter()
+                .fold(0u64, |acc, s| acc | s.origin_domain_bloom);
             let promoted_level = tail_level.saturating_add(1).max(2);
             let partitions = {
                 let inputs: Vec<(&Bpack, Option<&Tombstone>)> = self.shards[merge_start..]
@@ -3983,6 +4120,8 @@ impl OverlayEngine {
                     new_shards.push(OverlayShard {
                         shard_id: 0,
                         level: promoted_level,
+                        trust_tier: tail_tier,
+                        origin_domain_bloom: merged_bloom,
                         bpack: bp,
                         bpack_path: Some(anchor_path.to_path_buf()),
                         tombstone: tomb,
@@ -4002,6 +4141,8 @@ impl OverlayEngine {
                     new_shards.push(OverlayShard {
                         shard_id: sid,
                         level: promoted_level,
+                        trust_tier: tail_tier,
+                        origin_domain_bloom: merged_bloom,
                         bpack: bp,
                         bpack_path: Some(s_bp),
                         tombstone: Tombstone::new(nf),
@@ -4255,9 +4396,11 @@ impl OverlayEngine {
                 }
             }
         }
+        let (compacted_tier, compacted_bloom) =
+            merged_shard_trust_and_bloom(&self.shards, delta_bpack.is_some());
         let target_mpath = manifest_path_for(out_path);
         if target_mpath.exists() {
-            if let Ok(old_m) = Bmanifest::load_from_path(&target_mpath) {
+            if let Ok(old_m) = BmanifestV3::load_from_path(&target_mpath) {
                 let tdir = anchor_parent_dir(out_path);
                 for e in old_m.entries.iter().skip(1) {
                     retired_files.push(tdir.join(&e.bpack_rel));
@@ -4291,6 +4434,8 @@ impl OverlayEngine {
                 new_shards.push(OverlayShard {
                     shard_id: 0,
                     level: 2,
+                    trust_tier: compacted_tier,
+                    origin_domain_bloom: compacted_bloom,
                     bpack: bp,
                     bpack_path: Some(out_path.to_path_buf()),
                     tombstone: tomb,
@@ -4312,6 +4457,8 @@ impl OverlayEngine {
                 new_shards.push(OverlayShard {
                     shard_id: sid,
                     level: 2,
+                    trust_tier: compacted_tier,
+                    origin_domain_bloom: compacted_bloom,
                     bpack: bp,
                     bpack_path: Some(s_bp),
                     tombstone: Tombstone::new(nf),
@@ -4704,6 +4851,8 @@ impl OverlayEngine {
             )?)
         };
 
+        let (compacted_tier, compacted_bloom) =
+            merged_shard_trust_and_bloom(&self.shards, delta_bpack.is_some());
         let max_shard_facts = self.lsm_config.max_shard_facts;
         let mut next_sid = self.next_shard_id;
         let next_msid = self.next_mem_shard_id.max(1);
@@ -4730,7 +4879,7 @@ impl OverlayEngine {
         }
         let target_mpath = manifest_path_for(&out_path);
         if target_mpath.exists() {
-            if let Ok(old_m) = Bmanifest::load_from_path(&target_mpath) {
+            if let Ok(old_m) = BmanifestV3::load_from_path(&target_mpath) {
                 let tdir = anchor_parent_dir(&out_path);
                 for e in old_m.entries.iter().skip(1) {
                     retired_shard_files.push(tdir.join(&e.bpack_rel));
@@ -4839,9 +4988,11 @@ impl OverlayEngine {
                             .and_then(|s| s.to_str())
                             .unwrap_or("")
                             .to_string();
-                        entries.push(BmanifestEntry {
+                        entries.push(BmanifestV3Entry {
                             shard_id: 0,
                             level: 2,
+                            trust_tier: compacted_tier,
+                            origin_domain_bloom: compacted_bloom,
                             bpack_rel: anchor_rel,
                             btomb_rel,
                         });
@@ -4861,9 +5012,11 @@ impl OverlayEngine {
                         ));
                         crate::bpack::write_atomic_bytes(&staged_s_bp, &part_bytes)?;
                         created_staged.push(staged_s_bp.clone());
-                        entries.push(BmanifestEntry {
+                        entries.push(BmanifestV3Entry {
                             shard_id: sid,
                             level: 2,
+                            trust_tier: compacted_tier,
+                            origin_domain_bloom: compacted_bloom,
                             bpack_rel,
                             btomb_rel,
                         });
@@ -4900,8 +5053,11 @@ impl OverlayEngine {
                     None
                 };
 
-                let manifest_to_write = if entries.len() > 1 {
-                    Some(Bmanifest {
+                let manifest_to_write = if entries.len() > 1
+                    || compacted_tier != TrustTier::L2Verified
+                    || compacted_bloom != 0
+                {
+                    Some(BmanifestV3 {
                         generation: next_gen,
                         next_shard_id: next_sid,
                         entries,
@@ -4918,6 +5074,8 @@ impl OverlayEngine {
                     staged_extra_shards,
                     staged_bmem,
                     manifest_to_write,
+                    compacted_tier,
+                    compacted_bloom,
                     manifest_generation: next_gen,
                     next_shard_id: next_sid,
                     next_mem_shard_id: next_msid,
@@ -5098,6 +5256,8 @@ impl OverlayEngine {
             new_shards.push(OverlayShard {
                 shard_id: 0,
                 level: 2,
+                trust_tier: out.compacted_tier,
+                origin_domain_bloom: out.compacted_bloom,
                 bpack: new_base,
                 bpack_path: Some(out.staged_anchor.1.clone()),
                 tombstone: Tombstone::new(n0),
@@ -5114,6 +5274,8 @@ impl OverlayEngine {
                 new_shards.push(OverlayShard {
                     shard_id: *sid,
                     level: 2,
+                    trust_tier: out.compacted_tier,
+                    origin_domain_bloom: out.compacted_bloom,
                     bpack: bp,
                     bpack_path: Some(s_bp.clone()),
                     tombstone: Tombstone::new(nf),

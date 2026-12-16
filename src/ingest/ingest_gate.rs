@@ -4,10 +4,10 @@
 
 use crate::bpack::{Bpack, Tombstone};
 use crate::entities::extract_entities_with_spans;
-use crate::fact::{fnv1a, Day, Entity};
+use crate::fact::{fnv1a, Day, Entity, EntityKind};
 use crate::reasoning::compute_fact_content_bloom40;
 use crate::resolve::find_dates;
-use crate::text_norm::{DedupSignature, DEFAULT_DEDUP_THRESHOLD};
+use crate::text_norm::{content_stems, DedupSignature, DEFAULT_DEDUP_THRESHOLD};
 use crate::tokenizer::{NaiveTokenizer, Tokenizer};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,14 +15,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// runtime strictly to $O(|\text{HTML}|)$ even on inputs packed with unterminated `&` bytes).
 const MAX_ENTITY_LOOKAHEAD: usize = 12;
 
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SuppressedContainer {
-    Nav,
-    Footer,
-    Aside,
-    Svg,
-    Noscript,
-    Template,
+    Nav = 0,
+    Footer = 1,
+    Aside = 2,
+    Svg = 3,
+    Noscript = 4,
+    Template = 5,
 }
 
 #[derive(Default)]
@@ -151,6 +152,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
 
     let mut saw_html_markup = false;
     let mut suppressed_stack: Vec<SuppressedContainer> = Vec::new();
+    let mut suppressed_counts = [0usize; 6];
     let mut anchor_depth: usize = 0;
     let mut pending_wrapper_tag_bytes: usize = 0;
     let mut block = BlockAccumulator::default();
@@ -178,10 +180,12 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                 while cur + 3 <= len && &bytes[cur..cur + 3] != b"]]>" {
                     cur += 1;
                 }
+                let found_close = cur + 3 <= len;
                 if suppressed_stack.is_empty() {
-                    block.push_text_slice(&raw[start..cur], anchor_depth > 0);
+                    let content_end = if found_close { cur } else { len };
+                    block.push_text_slice(&raw[start..content_end], anchor_depth > 0);
                 }
-                i = if cur + 3 <= len { cur + 3 } else { len };
+                i = if found_close { cur + 3 } else { len };
                 continue;
             }
 
@@ -237,13 +241,19 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
 
             if let Some(sup_kind) = classify_suppressed_container(tag_name) {
                 if is_closing {
-                    if let Some(pos) = suppressed_stack.iter().rposition(|&k| k == sup_kind) {
-                        suppressed_stack.truncate(pos);
+                    if suppressed_counts[sup_kind as usize] > 0 {
+                        while let Some(popped) = suppressed_stack.pop() {
+                            suppressed_counts[popped as usize] -= 1;
+                            if popped == sup_kind {
+                                break;
+                            }
+                        }
                     }
                 } else if !self_closing {
                     block.tag_bytes += pending_wrapper_tag_bytes;
                     pending_wrapper_tag_bytes = 0;
                     block.flush_into(&mut out_blocks, saw_html_markup);
+                    suppressed_counts[sup_kind as usize] += 1;
                     suppressed_stack.push(sup_kind);
                 }
                 i = tag_end;
@@ -561,11 +571,23 @@ pub struct SurpriseEvaluation {
     pub state_transition: bool,
 }
 
+/// Directional argument and value role profile for conflict-safe duplicate and transition checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatementRoleProfile {
+    pub subject: Option<String>,
+    pub predicate_slot: Option<String>,
+    pub predicate_stems: BTreeSet<String>,
+    pub ordered_entities: Vec<String>,
+    pub role_bindings: Vec<(String, String)>,
+    pub number_bindings: Vec<(Option<String>, String)>,
+}
+
 /// Stored state snapshot for one neighborhood fact inside [`SurpriseNeighborhood`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NeighborhoodFactRecord {
     pub subject: Option<String>,
     pub predicate_slot: Option<String>,
+    pub role_profile: StatementRoleProfile,
     pub sig: DedupSignature,
     pub dates: BTreeSet<Day>,
     pub bloom40: u64,
@@ -638,7 +660,9 @@ impl SurpriseNeighborhood {
         let sig = DedupSignature::from_text(trimmed);
         let bloom40 = compute_fact_content_bloom40(trimmed);
         let dates = extract_day_set(trimmed);
-        let (subject, predicate_slot, ent_keys) = extract_slot_and_entity_keys(trimmed);
+        let (role_profile, ent_keys) = extract_role_profile_and_entity_keys(trimmed);
+        let subject = role_profile.subject.clone();
+        let predicate_slot = role_profile.predicate_slot.clone();
 
         self.union_bloom40 |= bloom40;
         for st in &sig.stems {
@@ -659,6 +683,7 @@ impl SurpriseNeighborhood {
         self.records.push(NeighborhoodFactRecord {
             subject,
             predicate_slot,
+            role_profile,
             sig,
             dates,
             bloom40,
@@ -698,11 +723,14 @@ pub fn evaluate_surprise_gate_detailed(
 
     let cand_sig = DedupSignature::from_text(trimmed);
     let cand_dates = extract_day_set(trimmed);
+    let (cand_roles, cand_entities) = extract_role_profile_and_entity_keys(trimmed);
 
-    // 1. Conflict-aware near-duplicate suppression (guarding digits, negations, AND resolved dates).
+    // 1. Conflict- and direction-aware near-duplicate suppression (guarding digits, negations,
+    //    resolved dates, subject/object directionality, passive/prepositional roles, and value bindings).
     if is_near_duplicate_with_dates(
         &cand_sig,
         &cand_dates,
+        &cand_roles,
         &neighborhood.records,
         cfg.dedup_threshold,
     ) {
@@ -715,10 +743,9 @@ pub fn evaluate_surprise_gate_detailed(
         };
     }
 
-    // 2. State-transition detection on matching (subject, predicate) or shared-subject frame.
-    let (cand_subj, cand_pred, cand_entities) = extract_slot_and_entity_keys(trimmed);
+    // 2. State-transition detection on matching (subject, predicate) or shared-subject predicate frame.
     let state_transition =
-        detect_state_transition(&cand_subj, &cand_pred, &cand_sig, &cand_dates, neighborhood);
+        detect_state_transition(&cand_roles, &cand_sig, &cand_dates, neighborhood);
 
     // 3. Per-fact 40-bit Bloom novelty + lexical stem novelty + unseen entity surface novelty.
     let cand_bloom40 = compute_fact_content_bloom40(trimmed);
@@ -804,13 +831,62 @@ fn compute_bloom40_novelty(cand_bloom40: u64, neighborhood: &SurpriseNeighborhoo
     (1.0 - (max_overlap as f64 / denom)).clamp(0.0, 1.0)
 }
 
+fn roles_are_compatible(
+    cand: &StatementRoleProfile,
+    rec: &StatementRoleProfile,
+    multi_digits: bool,
+) -> bool {
+    // 1. Primary subject identity must agree when both statements have an extracted subject.
+    if let (Some(ref cs), Some(ref rs)) = (&cand.subject, &rec.subject) {
+        if cs != rs {
+            return false;
+        }
+    }
+
+    // 2. Shared non-date/non-number entities must preserve their relative argument order
+    //    (e.g. `from Tokyo to Osaka` vs `from Osaka to Tokyo`, or `Alice replaced Bob` vs `Bob replaced Alice`).
+    if cand.ordered_entities.len() >= 2 && rec.ordered_entities.len() >= 2 {
+        let shared_cand: Vec<&str> = cand
+            .ordered_entities
+            .iter()
+            .map(String::as_str)
+            .filter(|e| rec.ordered_entities.iter().any(|r| r == e))
+            .collect();
+        if shared_cand.len() >= 2 {
+            let shared_rec: Vec<&str> = rec
+                .ordered_entities
+                .iter()
+                .map(String::as_str)
+                .filter(|e| cand.ordered_entities.iter().any(|c| c == e))
+                .collect();
+            if shared_cand != shared_rec {
+                return false;
+            }
+        }
+    }
+
+    // 3. Directional prepositions / passive agent markers / JA case-particle roles must not conflict.
+    if cand.role_bindings != rec.role_bindings {
+        return false;
+    }
+
+    // 4. When 2+ numeric values appear, their entity/stem bindings must match (`A=10, B=20` != `A=20, B=10`).
+    if multi_digits && cand.number_bindings != rec.number_bindings {
+        return false;
+    }
+
+    true
+}
+
 fn is_near_duplicate_with_dates(
     cand_sig: &DedupSignature,
     cand_dates: &BTreeSet<Day>,
+    cand_roles: &StatementRoleProfile,
     records: &[NeighborhoodFactRecord],
     threshold: f64,
 ) -> bool {
     let thresh = threshold.clamp(0.5, 1.0);
+    let multi_digits = cand_sig.digits.len() >= 2;
     for rec in records {
         if (!cand_sig.digits.is_empty() || !rec.sig.digits.is_empty())
             && cand_sig.digits != rec.sig.digits
@@ -821,6 +897,9 @@ fn is_near_duplicate_with_dates(
             continue;
         }
         if cand_sig.negations != rec.sig.negations {
+            continue;
+        }
+        if !roles_are_compatible(cand_roles, &rec.role_profile, multi_digits) {
             continue;
         }
         if cand_sig.stems.is_empty() || rec.sig.stems.is_empty() {
@@ -839,43 +918,89 @@ fn is_near_duplicate_with_dates(
 }
 
 fn detect_state_transition(
-    cand_subj: &Option<String>,
-    cand_pred: &Option<String>,
+    cand_roles: &StatementRoleProfile,
     cand_sig: &DedupSignature,
     cand_dates: &BTreeSet<Day>,
     neighborhood: &SurpriseNeighborhood,
 ) -> bool {
-    if let (Some(ref s), Some(ref p)) = (cand_subj, cand_pred) {
+    if let (Some(ref s), Some(ref p)) = (&cand_roles.subject, &cand_roles.predicate_slot) {
         if let Some(indices) = neighborhood.state_slots.get(&(s.clone(), p.clone())) {
             for &idx in indices {
                 let rec = &neighborhood.records[idx];
                 let new_digit = !cand_sig.digits.is_subset(&rec.sig.digits);
                 let new_date = !cand_dates.is_subset(&rec.dates);
                 let new_stem = !cand_sig.stems.is_subset(&rec.sig.stems);
-                if new_digit || new_date || cand_sig.negations != rec.sig.negations || new_stem {
+                let new_role = cand_roles.ordered_entities != rec.role_profile.ordered_entities
+                    || cand_roles.role_bindings != rec.role_profile.role_bindings
+                    || cand_roles.number_bindings != rec.role_profile.number_bindings;
+                if new_digit
+                    || new_date
+                    || cand_sig.negations != rec.sig.negations
+                    || new_stem
+                    || new_role
+                {
                     return true;
                 }
             }
         }
     }
 
-    // Fallback: shared subject + overlapping predicate stems introducing a genuinely new numeric
-    // value, new date, or flipped negation polarity (never firing on lossy subset restatements).
-    if let Some(ref s) = cand_subj {
-        for rec in &neighborhood.records {
-            if rec.subject.as_ref() != Some(s) {
-                continue;
+    // Relational direction reversal on the exact same predicate frame & entity set
+    // (e.g. `Alice Smith replaced Bob Jones as managing director.` ->
+    //       `Bob Jones replaced Alice Smith as managing director.`).
+    if let Some(ref p) = cand_roles.predicate_slot {
+        if cand_roles.ordered_entities.len() >= 2 {
+            let cand_ent_set: BTreeSet<&str> =
+                cand_roles.ordered_entities.iter().map(String::as_str).collect();
+            for rec in &neighborhood.records {
+                if rec.predicate_slot.as_ref() != Some(p)
+                    || rec.role_profile.ordered_entities.len() < 2
+                {
+                    continue;
+                }
+                let rec_ent_set: BTreeSet<&str> = rec
+                    .role_profile
+                    .ordered_entities
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                if cand_ent_set == rec_ent_set
+                    && (cand_roles.ordered_entities != rec.role_profile.ordered_entities
+                        || cand_roles.role_bindings != rec.role_profile.role_bindings)
+                {
+                    return true;
+                }
             }
-            let has_new_value = !cand_sig.digits.is_subset(&rec.sig.digits)
-                || !cand_dates.is_subset(&rec.dates)
-                || cand_sig.negations != rec.sig.negations;
-            if !has_new_value || cand_sig.stems.is_empty() || rec.sig.stems.is_empty() {
-                continue;
-            }
-            let inter = cand_sig.stems.intersection(&rec.sig.stems).count();
-            let denom = cand_sig.stems.len().min(rec.sig.stems.len()).max(1);
-            if (inter as f64) / (denom as f64) >= 0.50 {
-                return true;
+        }
+    }
+
+    // Fallback: shared subject + overlapping PREDICATE-ONLY stems (excluding subject, entity,
+    // location, date, numeric, and negation tokens) introducing a genuinely new numeric value,
+    // new date, or flipped negation polarity.
+    if let Some(ref s) = cand_roles.subject {
+        if !cand_roles.predicate_stems.is_empty() {
+            for rec in &neighborhood.records {
+                if rec.subject.as_ref() != Some(s) || rec.role_profile.predicate_stems.is_empty() {
+                    continue;
+                }
+                let has_new_value = !cand_sig.digits.is_subset(&rec.sig.digits)
+                    || !cand_dates.is_subset(&rec.dates)
+                    || cand_sig.negations != rec.sig.negations;
+                if !has_new_value {
+                    continue;
+                }
+                let inter = cand_roles
+                    .predicate_stems
+                    .intersection(&rec.role_profile.predicate_stems)
+                    .count();
+                let denom = cand_roles
+                    .predicate_stems
+                    .len()
+                    .min(rec.role_profile.predicate_stems.len())
+                    .max(1);
+                if inter > 0 && (inter as f64) / (denom as f64) >= 0.60 {
+                    return true;
+                }
             }
         }
     }
@@ -887,39 +1012,254 @@ fn extract_day_set(statement: &str) -> BTreeSet<Day> {
     find_dates(statement, 0).into_iter().map(|d| d.day).collect()
 }
 
-fn extract_slot_and_entity_keys(
+fn is_negation_frame_token(tok: &str) -> bool {
+    let norm = tok.replace('’', "'");
+    matches!(
+        norm.as_str(),
+        "not"
+            | "no"
+            | "never"
+            | "none"
+            | "neither"
+            | "nor"
+            | "without"
+            | "cannot"
+            | "doesnt"
+            | "isnt"
+            | "arent"
+            | "wasnt"
+            | "werent"
+            | "didnt"
+            | "dont"
+            | "hasnt"
+            | "havent"
+            | "hadnt"
+            | "wont"
+            | "wouldnt"
+            | "cant"
+            | "couldnt"
+            | "shouldnt"
+    ) || norm.ends_with("n't")
+}
+
+fn extract_directional_role_bindings(
     statement: &str,
-) -> (Option<String>, Option<String>, BTreeSet<String>) {
+    non_date_entities: &[(String, (usize, usize))],
+) -> Vec<(String, String)> {
+    let mut bindings: Vec<(String, String)> = Vec::new();
+
+    // 1. English directional/passive prepositions preceding an entity span or content argument.
+    for &(ref ent_key, (estart, _)) in non_date_entities {
+        let prefix = statement[..estart].trim_end();
+        if let Some(raw_prev) = prefix.split_whitespace().last() {
+            let prev = raw_prev
+                .trim_matches(|c: char| !c.is_ascii_alphabetic())
+                .to_ascii_lowercase();
+            if matches!(
+                prev.as_str(),
+                "by" | "from" | "to" | "into" | "against" | "over" | "under" | "before" | "after" | "than"
+            ) {
+                bindings.push((prev, ent_key.clone()));
+            }
+        }
+    }
+
+    // 2. Japanese case-particle argument roles (`が`, `を`, `から`, `へ`, `より`) on CJK/Katakana runs.
+    let chars: Vec<(usize, char)> = statement.char_indices().collect();
+    let is_ja_noun_char = |c: char| {
+        matches!(
+            c,
+            '\u{30A0}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}' | '\u{FF66}'..='\u{FF9D}'
+        ) || c.is_ascii_alphanumeric()
+    };
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let (bpos, ch) = chars[idx];
+        let rest = &statement[bpos..];
+        let matched_particle = if rest.starts_with("から") {
+            Some(("から", 2usize))
+        } else if rest.starts_with("より") {
+            Some(("より", 2usize))
+        } else if matches!(ch, 'が' | 'を' | 'へ') {
+            Some((
+                match ch {
+                    'が' => "が",
+                    'を' => "を",
+                    _ => "へ",
+                },
+                1usize,
+            ))
+        } else {
+            None
+        };
+        if let Some((part, plen)) = matched_particle {
+            if idx > 0 {
+                let mut s_idx = idx;
+                while s_idx > 0 && is_ja_noun_char(chars[s_idx - 1].1) {
+                    s_idx -= 1;
+                }
+                if s_idx < idx {
+                    let arg = statement[chars[s_idx].0..bpos].to_lowercase();
+                    if !arg.is_empty() {
+                        bindings.push((part.to_string(), arg));
+                    }
+                }
+            }
+            idx += plen;
+            continue;
+        }
+        idx += 1;
+    }
+
+    bindings
+}
+
+fn extract_number_bindings(
+    statement: &str,
+    non_date_entities: &[(String, (usize, usize))],
+    date_spans: &[(usize, usize)],
+) -> Vec<(Option<String>, String)> {
+    let mut out = Vec::new();
+    let mut current_anchor: Option<String> = None;
+    let mut offset = 0usize;
+
+    for raw_tok in statement.split_whitespace() {
+        let rel = statement[offset..].find(raw_tok).unwrap_or(0);
+        let tok_start = offset + rel;
+        let tok_end = tok_start + raw_tok.len();
+        offset = tok_end;
+
+        if date_spans.iter().any(|&(ds, de)| tok_start < de && tok_end > ds) {
+            continue;
+        }
+        if let Some((ek, _)) = non_date_entities
+            .iter()
+            .find(|(_, (es, ee))| tok_start < *ee && tok_end > *es)
+        {
+            current_anchor = Some(ek.clone());
+            let trimmed_num = raw_tok
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+            if !trimmed_num
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == ',')
+            {
+                continue;
+            }
+        }
+
+        let clean = raw_tok.trim_matches(|c: char| {
+            !c.is_alphanumeric() && c != '.' && c != '-' && c != ','
+        });
+        if clean.is_empty() {
+            continue;
+        }
+        let has_digit = clean.chars().any(|c| c.is_ascii_digit());
+        let all_num = clean
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == ',');
+        if has_digit && all_num {
+            let norm_num = clean.replace(',', "");
+            if norm_num != "-" && norm_num != "." {
+                out.push((current_anchor.clone(), norm_num));
+            }
+        } else if current_anchor.is_none() {
+            if let Some(st) = content_stems(clean).into_iter().next() {
+                current_anchor = Some(st);
+            }
+        }
+    }
+    out
+}
+
+fn extract_role_profile_and_entity_keys(
+    statement: &str,
+) -> (StatementRoleProfile, BTreeSet<String>) {
     let ent_pairs = extract_entities_with_spans(statement, &NaiveTokenizer);
-    let entities: Vec<Entity> = ent_pairs.iter().map(|(e, _)| e.clone()).collect();
-    let entity_spans: Vec<(usize, usize)> = ent_pairs.into_iter().map(|(_, sp)| sp).collect();
+    let entity_spans: Vec<(usize, usize)> = ent_pairs.iter().map(|(_, sp)| *sp).collect();
     let dates = find_dates(statement, 0);
     let date_spans: Vec<(usize, usize)> = dates.iter().map(|d| (d.start, d.end)).collect();
 
+    let overlaps_date = |s: usize, e: usize| -> bool {
+        date_spans.iter().any(|&(ds, de)| s < de && e > ds)
+    };
+
     let mut ent_keys = BTreeSet::new();
-    for e in &entities {
+    let mut non_date_entities_with_pos: Vec<(usize, String, (usize, usize))> = Vec::new();
+
+    for (e, sp) in &ent_pairs {
         let k = e
             .surface
             .trim_matches(|c: char| !c.is_alphanumeric())
             .to_lowercase();
-        if !k.is_empty() && !k.chars().all(|c| c.is_ascii_digit()) {
-            ent_keys.insert(k);
+        if k.is_empty() || k.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        ent_keys.insert(k.clone());
+        if !matches!(e.kind, EntityKind::Date | EntityKind::Number) && !overlaps_date(sp.0, sp.1) {
+            non_date_entities_with_pos.push((sp.0, k, *sp));
         }
     }
+
     // Also capture compound alphanumeric identifiers (e.g. `Observatory1`, `KeplerSigma1`, `v0.3`)
+    let mut scan_off = 0usize;
     for raw_tok in statement.split_whitespace() {
+        let rel = statement[scan_off..].find(raw_tok).unwrap_or(0);
+        let t_start = scan_off + rel;
+        let t_end = t_start + raw_tok.len();
+        scan_off = t_end;
+
         let clean = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
         let has_alpha = clean.chars().any(|c| c.is_alphabetic());
         let has_digit_or_inner_upper = clean.chars().any(|c| c.is_ascii_digit())
             || clean.chars().skip(1).any(|c| c.is_uppercase());
         if has_alpha && has_digit_or_inner_upper {
-            ent_keys.insert(clean.to_lowercase());
+            let low = clean.to_lowercase();
+            ent_keys.insert(low.clone());
+            if !overlaps_date(t_start, t_end)
+                && !non_date_entities_with_pos
+                    .iter()
+                    .any(|(_, _, (es, ee))| t_start < *ee && t_end > *es)
+            {
+                non_date_entities_with_pos.push((t_start, low, (t_start, t_end)));
+            }
         }
     }
 
-    let subj = super::subject_key(statement, &entities)
-        .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
-        .filter(|s| !s.is_empty());
+    non_date_entities_with_pos.sort_by_key(|(pos, _, _)| *pos);
+    let mut ordered_entities = Vec::new();
+    let mut non_date_entities = Vec::new();
+    for (_, k, sp) in non_date_entities_with_pos {
+        non_date_entities.push((k.clone(), sp));
+        if !ordered_entities.contains(&k) {
+            ordered_entities.push(k);
+        }
+    }
+
+    let role_bindings = extract_directional_role_bindings(statement, &non_date_entities);
+    let number_bindings = extract_number_bindings(statement, &non_date_entities, &date_spans);
+
+    let subj = ordered_entities
+        .first()
+        .cloned()
+        .or_else(|| {
+            role_bindings
+                .iter()
+                .find(|(p, _)| p == "が")
+                .map(|(_, arg)| arg.clone())
+        })
+        .or_else(|| {
+            let non_date_ents: Vec<Entity> = ent_pairs
+                .iter()
+                .filter(|(e, sp)| {
+                    !matches!(e.kind, EntityKind::Date | EntityKind::Number)
+                        && !overlaps_date(sp.0, sp.1)
+                })
+                .map(|(e, _)| e.clone())
+                .collect();
+            super::subject_key(statement, &non_date_ents)
+                .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+                .filter(|s| !s.is_empty())
+        });
 
     let pred = super::predicate_signature(statement, &entity_spans, &date_spans)
         .map(|p| {
@@ -927,17 +1267,55 @@ fn extract_slot_and_entity_keys(
                 .filter(|&tok| {
                     !tok.chars()
                         .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == ',')
-                        && !matches!(
-                            tok,
-                            "not" | "no" | "never" | "none" | "neither" | "nor" | "without" | "cannot"
-                        )
+                        && !is_negation_frame_token(tok)
                 })
                 .collect::<Vec<_>>()
                 .join(" ")
         })
         .filter(|p| !p.is_empty());
 
-    (subj, pred, ent_keys)
+    let subj_stems: BTreeSet<String> = subj
+        .as_deref()
+        .map(content_stems)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let ent_stems: BTreeSet<String> = ent_keys
+        .iter()
+        .flat_map(|ek| content_stems(ek))
+        .collect();
+
+    let mut predicate_stems: BTreeSet<String> = pred
+        .as_deref()
+        .map(content_stems)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|st| {
+            !subj_stems.contains(st)
+                && !is_negation_frame_token(st)
+                && !st.chars().all(|c| c.is_ascii_digit())
+        })
+        .collect();
+    let without_ents: BTreeSet<String> = predicate_stems
+        .iter()
+        .filter(|st| !ent_stems.contains(*st))
+        .cloned()
+        .collect();
+    if !without_ents.is_empty() {
+        predicate_stems = without_ents;
+    }
+
+    (
+        StatementRoleProfile {
+            subject: subj,
+            predicate_slot: pred,
+            predicate_stems,
+            ordered_entities,
+            role_bindings,
+            number_bindings,
+        },
+        ent_keys,
+    )
 }
 
 #[cfg(test)]

@@ -324,6 +324,260 @@ fn issue18_allowed_trust_mask_filters_multi_shard_block_max_wand() {
     assert_eq!(all_hits.len(), 3);
 }
 
+#[test]
+fn issue18_overlay_engine_opens_saves_and_filters_bman_v3_alongside_v1_v2() {
+    use babelea::bpack::write_bpack;
+    use babelea::overlay::{manifest_path_for, OverlayEngine};
+    use babelea::tokenizer::O200kTokenizer;
+
+    let tok = O200kTokenizer::new();
+    let day = days_from_civil(2026, 12, 16);
+    let dir = std::env::temp_dir().join(format!(
+        "babelea_issue18_overlay_v3_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let write_shard = |path: &std::path::Path, stmt: &str, pack: &str| {
+        let mut store = Store::new();
+        let mut index = Index::new();
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            stmt,
+            pack,
+            day,
+        );
+        write_bpack(path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    };
+
+    let anchor_bp = dir.join("kb.bpack");
+    let s1_bp = dir.join("kb.s00000001.bpack");
+    let s2_bp = dir.join("kb.s00000002.bpack");
+    let s3_bp = dir.join("kb.s00000003.bpack");
+    let wal_path = dir.join("kb.bwal");
+    let mpath = manifest_path_for(&anchor_bp);
+
+    write_shard(
+        &anchor_bp,
+        "AtlasCore cluster primary region is TokyoAxiom.",
+        "axiom",
+    );
+    write_shard(
+        &s1_bp,
+        "AtlasCore cluster replica region is OsakaCorroborated.",
+        "l1",
+    );
+    write_shard(
+        &s2_bp,
+        "AtlasCore cluster staging region is NagoyaStaging.",
+        "l0",
+    );
+    write_shard(
+        &s3_bp,
+        "AtlasCore cluster archive region is SapporoCold.",
+        "cold",
+    );
+
+    let bloom_l1 = domain_bloom64_mask(0x1111_2222) | domain_bloom64_mask(0x3333_4444);
+    let bloom_l0 = domain_bloom64_mask(0x5555_6666);
+    let bloom_cold = domain_bloom64_mask(0x7777_8888);
+
+    // 1) Legacy BMAN v1 and BMAN v2 on-disk manifests open identically in OverlayEngine.
+    let v1_raw = build_raw_bman_v1(&[
+        (0, 2, "kb.bpack", ""),
+        (1, 1, "kb.s00000001.bpack", ""),
+    ]);
+    std::fs::write(&mpath, &v1_raw).unwrap();
+    let eng_v1 = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        eng_v1.shard_trust_tiers(),
+        vec![TrustTier::L2Verified, TrustTier::L2Verified]
+    );
+    assert_eq!(eng_v1.shard_origin_domain_blooms(), vec![0, 0]);
+    let (v1_hits, _) = eng_v1.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(v1_hits.len(), 2);
+    drop(eng_v1);
+
+    let v2_manifest = Bmanifest {
+        generation: 4,
+        next_shard_id: 2,
+        entries: vec![
+            BmanifestEntry {
+                shard_id: 0,
+                level: 2,
+                bpack_rel: "kb.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestEntry {
+                shard_id: 1,
+                level: 1,
+                bpack_rel: "kb.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    v2_manifest.save_atomic(&mpath).unwrap();
+    let eng_v2 = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        eng_v2.shard_trust_tiers(),
+        vec![TrustTier::L2Verified, TrustTier::L2Verified]
+    );
+    let (v2_hits, _) = eng_v2.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(v2_hits.len(), 2);
+    drop(eng_v2);
+
+    // 2) Write BMAN v3 manifest with all trust tiers & Bloom masks, then open via OverlayEngine.
+    let v3_manifest = BmanifestV3 {
+        generation: 9,
+        next_shard_id: 10,
+        entries: vec![
+            BmanifestV3Entry {
+                shard_id: 0,
+                level: 3,
+                trust_tier: TrustTier::L3Axiom,
+                origin_domain_bloom: 0,
+                bpack_rel: "kb.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 1,
+                level: 1,
+                trust_tier: TrustTier::L1Corroborated,
+                origin_domain_bloom: bloom_l1,
+                bpack_rel: "kb.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 2,
+                level: 1,
+                trust_tier: TrustTier::L0Staging,
+                origin_domain_bloom: bloom_l0,
+                bpack_rel: "kb.s00000002.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 3,
+                level: 0,
+                trust_tier: TrustTier::ColdArchive,
+                origin_domain_bloom: bloom_cold,
+                bpack_rel: "kb.s00000003.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    v3_manifest.save_atomic(&mpath).unwrap();
+
+    // Legacy Bmanifest::load_from_path also seamlessly decodes BMAN v3.
+    let compat_loaded = Bmanifest::load_from_path(&mpath).expect("Bmanifest::decode on BMAN v3");
+    assert_eq!(compat_loaded.entries.len(), 4);
+
+    let mut eng = OverlayEngine::open_with_wal(&anchor_bp, None, Some(&wal_path), &tok)
+        .expect("OverlayEngine::open_with_wal must load BMAN v3 seamlessly");
+    assert_eq!(
+        eng.shard_trust_tiers(),
+        vec![
+            TrustTier::L3Axiom,
+            TrustTier::L1Corroborated,
+            TrustTier::L0Staging,
+            TrustTier::ColdArchive,
+        ]
+    );
+    assert_eq!(
+        eng.shard_origin_domain_blooms(),
+        vec![0, bloom_l1, bloom_l0, bloom_cold]
+    );
+
+    // Default search (TRUST_MASK_VERIFIED_DEFAULT) includes ONLY L3Axiom + L1Corroborated.
+    let (def_hits, _) = eng.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    let def_texts: Vec<String> = def_hits.iter().map(|h| eng.hit_text(&tok, h)).collect();
+    assert_eq!(def_texts.len(), 2);
+    assert!(def_texts.iter().any(|t| t.contains("TokyoAxiom")));
+    assert!(def_texts.iter().any(|t| t.contains("OsakaCorroborated")));
+    assert!(!def_texts.iter().any(|t| t.contains("NagoyaStaging")));
+    assert!(!def_texts.iter().any(|t| t.contains("SapporoCold")));
+
+    // Active mask includes L0Staging while still excluding ColdArchive.
+    let (act_hits, _) = eng.search_with_trust_mask(
+        &tok,
+        "AtlasCore cluster region",
+        &[],
+        None,
+        TRUST_MASK_ACTIVE_ALL,
+        10,
+    );
+    assert_eq!(act_hits.len(), 3);
+
+    // Full diagnostic mask includes all 4 shards.
+    let (all_hits, _) = eng.search_with_trust_mask(
+        &tok,
+        "AtlasCore cluster region",
+        &[],
+        None,
+        TRUST_MASK_ALL,
+        10,
+    );
+    assert_eq!(all_hits.len(), 4);
+
+    // Flush a new L2Verified delta shard via auto-compact and verify BMAN v3 persists all tiers & Blooms.
+    eng.set_auto_compact(1, anchor_bp.clone());
+    eng.upsert_fact(
+        &tok,
+        "AtlasCore cluster edge region is FukuokaVerified.",
+        "l2",
+        None,
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    drop(eng);
+
+    let raw_saved = std::fs::read(&mpath).unwrap();
+    assert_eq!(&raw_saved[..8], &BMAN_V3_MAGIC);
+
+    let reopened = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        reopened.shard_trust_tiers(),
+        vec![
+            TrustTier::L3Axiom,
+            TrustTier::L1Corroborated,
+            TrustTier::L0Staging,
+            TrustTier::ColdArchive,
+            TrustTier::L2Verified,
+        ]
+    );
+    assert_eq!(
+        reopened.shard_origin_domain_blooms(),
+        vec![0, bloom_l1, bloom_l0, bloom_cold, 0]
+    );
+    let (re_hits, _) = reopened.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(re_hits.len(), 3); // L3Axiom + L1Corroborated + L2Verified
+
+    // Also verify ColdArchive duplicate statement never pollutes BibaConflictTracker.
+    let mut tracker = BibaConflictTracker::new();
+    assert_eq!(
+        tracker.apply_write(1, TrustTier::L2Verified, "NodeX runs in Tokyo."),
+        BibaResolution::Supersede
+    );
+    assert_eq!(
+        tracker.apply_write(2, TrustTier::ColdArchive, "NodeX runs in Tokyo."),
+        BibaResolution::Retain
+    );
+    assert_eq!(tracker.live_count_at_tier(TrustTier::ColdArchive), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ============================================================================
 // Sub-Issue #19: Linear-Time HTML Extractor & State-Transition Surprise Gate
 // ============================================================================
@@ -518,6 +772,137 @@ fn issue19_surprise_neighborhood_from_real_bpack_3hop_relation_csr() {
     );
 }
 
+#[test]
+fn issue19_unclosed_cdata_multibyte_utf8_and_unmatched_closing_tags_stay_linear_o_n() {
+    // 1) Unclosed CDATA ending in 2/3/4-byte UTF-8 characters (and partial `]` / `]]`) MUST NOT panic.
+    for sample in [
+        "<p><![CDATA[あ",
+        "<p><![CDATA[あ]",
+        "<p><![CDATA[あ]]",
+        "<article><p><![CDATA[東京メトロの運行状況は正常です。🚀",
+        "<article><p>Valid sentence before unclosed tag.</p><!-- 閉じていないコメント あ",
+        "<article><p>Valid sentence before script.</p><script>const s = 'あ",
+        "<article><p>Valid sentence before attr.</p><div title=\"あ",
+    ] {
+        let out = extract_clean_body_from_html(sample);
+        if sample.contains("東京メトロ") {
+            assert!(out.contains("東京メトロの運行状況は正常です。🚀"));
+        }
+    }
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ"), "あ");
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ]"), "あ]");
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ]]"), "あ]]");
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ]]>"), "あ");
+
+    // 2) 10,000 nested <nav> tags + 10,000 unmatched </footer>/</aside>/</svg> closing tags MUST run in O(N).
+    let mut adv_html = String::with_capacity(260_000);
+    adv_html.push_str("<article><p>Leading body paragraph stays intact.</p>");
+    for _ in 0..10_000 {
+        adv_html.push_str("<nav>");
+    }
+    for idx in 0..10_000 {
+        match idx % 3 {
+            0 => adv_html.push_str("</footer>"),
+            1 => adv_html.push_str("</aside>"),
+            _ => adv_html.push_str("</svg>"),
+        }
+    }
+    for _ in 0..10_000 {
+        adv_html.push_str("</nav>");
+    }
+    adv_html.push_str("<p>Trailing body paragraph after 30000 tags stays intact.</p></article>");
+
+    let t0 = std::time::Instant::now();
+    let extracted = extract_clean_body_from_html(&adv_html);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(extracted.contains("Leading body paragraph stays intact."));
+    assert!(extracted.contains("Trailing body paragraph after 30000 tags stays intact."));
+    assert!(
+        elapsed_ms < 250,
+        "10k nested + 10k unmatched closing tags must complete in linear O(N) time (< 250 ms), took {elapsed_ms} ms"
+    );
+}
+
+#[test]
+fn issue19_directional_role_swap_not_discarded_and_distinct_predicate_not_misclassified() {
+    let cfg = SurpriseGateConfig::default();
+
+    // 1) Subject/object role swap, passive voice swap, prepositional swap, JA particle swap, and number-binding swap.
+    let nb = SurpriseNeighborhood::from_statements(&[
+        "Alice Smith replaced Bob Jones as managing director.",
+        "HQ transferred funds from Tokyo to Osaka.",
+        "NodeA has 4 cores and NodeB has 16 cores.",
+        "佐藤が鈴木を後任に指名した。",
+    ]);
+
+    // Re-ingesting the original fact (or article/auxiliary restatement) IS suppressed as near-duplicate.
+    assert_eq!(
+        evaluate_surprise_gate(
+            "Alice Smith replaced Bob Jones as managing director.",
+            &nb,
+            0.85,
+            &cfg,
+        ),
+        GateDecision::SkipNearDuplicate
+    );
+    assert_eq!(
+        evaluate_surprise_gate(
+            "Alice Smith has replaced Bob Jones as the managing director.",
+            &nb,
+            0.85,
+            &cfg,
+        ),
+        GateDecision::SkipNearDuplicate
+    );
+
+    // Swapped subject/object or inverted directional roles MUST NOT be discarded as SkipNearDuplicate!
+    for swapped in [
+        "Bob Jones replaced Alice Smith as managing director.",
+        "Alice Smith was replaced by Bob Jones as managing director.",
+        "HQ transferred funds from Osaka to Tokyo.",
+        "NodeA has 16 cores and NodeB has 4 cores.",
+        "鈴木が佐藤を後任に指名した。",
+    ] {
+        let dec = evaluate_surprise_gate(swapped, &nb, 0.85, &cfg);
+        assert_ne!(
+            dec,
+            GateDecision::SkipNearDuplicate,
+            "role-inverted fact ({swapped}) must NEVER be discarded as SkipNearDuplicate"
+        );
+    }
+
+    // 2) Fallback state-transition predicate isolation:
+    // Known: "Alice Smith manages Kyoto operations."
+    // Low-reliability (0.20 < 0.35) distinct predicate "Alice Smith never visited Kyoto." shares
+    // proper nouns ("Alice Smith", "Kyoto") and flips negation, but has a DIFFERENT predicate ("visited")
+    // so it MUST NOT trigger state_transition and MUST route to ArchiveCold.
+    let pred_nb = SurpriseNeighborhood::from_statements(&[
+        "Alice Smith manages Kyoto operations.",
+    ]);
+    let diff_pred_eval = evaluate_surprise_gate_detailed(
+        "Alice Smith never visited Kyoto.",
+        &pred_nb,
+        0.20,
+        &cfg,
+    );
+    assert!(
+        !diff_pred_eval.state_transition,
+        "distinct predicate sharing only subject/location entities must not trigger state_transition"
+    );
+    assert_eq!(diff_pred_eval.decision, GateDecision::ArchiveCold);
+
+    // Conversely, negation flip on the SAME predicate ("manages operations" -> "does not manage operations")
+    // at reliability 0.20 (>= min_transition_reliability 0.15) MUST trigger state_transition -> AdmitActiveL0.
+    let same_pred_neg = evaluate_surprise_gate_detailed(
+        "Alice Smith does not manage Kyoto operations.",
+        &pred_nb,
+        0.20,
+        &cfg,
+    );
+    assert!(same_pred_neg.state_transition);
+    assert_eq!(same_pred_neg.decision, GateDecision::AdmitActiveL0);
+}
+
 // ============================================================================
 // Sub-Issue #20: SimHash64 + k>=2 Independent Domain Corroboration & DATA_ONLY_ATTR
 // ============================================================================
@@ -708,4 +1093,219 @@ fn issue20_data_only_directive_flagger_and_end_to_end_phase6a_pipeline() {
     let res = biba.apply_write(2, TrustTier::L0Staging, lines[0]);
     assert_eq!(res, BibaResolution::DisputedFork);
     assert!(!biba.get(1).unwrap().tombstoned);
+}
+
+#[test]
+fn issue20_opposite_directional_and_value_swapped_claims_never_corroborate_each_other() {
+    let doc_a = "Independent financial analysts in Frankfurt reported extensive due diligence, \
+        regulatory filings, antitrust clearance schedules, and board voting records this quarter.";
+    let doc_b = "Separately, technology correspondents in Osaka documented semiconductor supply chains, \
+        foundry wafer allocations, sovereign cloud deployments, and municipal power grid upgrades.";
+    assert!(
+        simhash64_hamming_distance(compute_doc_simhash64(doc_a), compute_doc_simhash64(doc_b)) >= 6
+    );
+
+    let conflicting_pairs = [
+        ("Acme acquired Beta.", "Beta acquired Acme."),
+        ("Acme acquired Beta.", "Acme was acquired by Beta."),
+        (
+            "Alpha revenue was 10 million and Beta revenue was 50 million.",
+            "Alpha revenue was 50 million and Beta revenue was 10 million.",
+        ),
+        (
+            "Alice approved the budget, not Bob.",
+            "Bob approved the budget, not Alice.",
+        ),
+        ("A社がB社を買収した。", "B社がA社を買収した。"),
+        ("A社はB社を買収した。", "A社はB社に買収された。"),
+    ];
+
+    for (claim_1, claim_2) in conflicting_pairs {
+        assert_ne!(
+            CorroborationTracker::canonical_claim_key(claim_1),
+            CorroborationTracker::canonical_claim_key(claim_2),
+            "conflicting claims must never share canonical_claim_key: ({claim_1}) vs ({claim_2})"
+        );
+        let mut tracker = CorroborationTracker::default();
+        let s1 = tracker.observe_claim_from_doc(claim_1, "https://news.alpha.com/a", doc_a);
+        let s2 = tracker.observe_claim_from_doc(claim_2, "https://press.beta.org/b", doc_b);
+        assert_eq!(s1.tier, TrustTier::L0Staging);
+        assert_eq!(
+            s2.tier,
+            TrustTier::L0Staging,
+            "opposite claim ({claim_2}) must NEVER be corroborated by ({claim_1})"
+        );
+        assert_eq!(
+            tracker.evaluate_claim(claim_1).unwrap().tier,
+            TrustTier::L0Staging
+        );
+    }
+
+    // Benign whitespace, article, thousand-separator, and verb-inflection differences DO corroborate.
+    let mut ok_tracker = CorroborationTracker::default();
+    let a = ok_tracker.observe_claim_from_doc(
+        "Acme acquired Beta for 1,000 million.",
+        "https://news.alpha.com/a",
+        doc_a,
+    );
+    let b = ok_tracker.observe_claim_from_doc(
+        "  Acme  acquires the Beta for 1000 million. ",
+        "https://press.beta.org/b",
+        doc_b,
+    );
+    assert_eq!(a.tier, TrustTier::L0Staging);
+    assert_eq!(b.tier, TrustTier::L1Corroborated);
+}
+
+#[test]
+fn issue20_psl_longest_match_wildcards_exceptions_prevent_false_split_and_false_merge() {
+    let doc_a = "Independent laboratory spectroscopy at Munich confirmed crystalline phase stability \
+        across extreme thermal cycling benchmarks in December 2026.";
+    let doc_b = "Autonomous oceanography buoys deployed across the Pacific Trench transmitted \
+        continuous barometric telemetry via low-earth satellite constellations.";
+    assert!(
+        simhash64_hamming_distance(compute_doc_simhash64(doc_a), compute_doc_simhash64(doc_b)) >= 6
+    );
+
+    // 1) `lab.co.de` and `news.co.de` share registrable domain `co.de` -> MUST NOT promote!
+    assert_eq!(
+        extract_registrable_domain("https://lab.co.de/a"),
+        Some("co.de".to_string())
+    );
+    assert_eq!(
+        extract_registrable_domain("https://news.co.de/b"),
+        Some("co.de".to_string())
+    );
+    let mut de_tracker = CorroborationTracker::default();
+    let claim = "PhotonChip7 reached 500 GHz clock frequency.";
+    de_tracker.observe_claim_from_doc(claim, "https://lab.co.de/a", doc_a);
+    let de_st = de_tracker.observe_claim_from_doc(claim, "https://news.co.de/b", doc_b);
+    assert_eq!(
+        de_st.tier,
+        TrustTier::L0Staging,
+        "subdomains of co.de must fold to one registrable domain and stay at L0Staging"
+    );
+    assert_eq!(de_st.distinct_domain_count, 1);
+
+    // 2) `alpha.k12.ca.us` and `beta.k12.ca.us` are DISTINCT registrable domains under 3-label PSL `k12.ca.us`!
+    assert_eq!(
+        extract_registrable_domain("https://www.alpha.k12.ca.us/report"),
+        Some("alpha.k12.ca.us".to_string())
+    );
+    assert_eq!(
+        extract_registrable_domain("https://portal.beta.k12.ca.us/report"),
+        Some("beta.k12.ca.us".to_string())
+    );
+    let mut us_tracker = CorroborationTracker::default();
+    // Two subdomains of `alpha.k12.ca.us` alone do NOT promote:
+    us_tracker.observe_claim_from_doc(claim, "https://www.alpha.k12.ca.us/1", doc_a);
+    let same_k12 =
+        us_tracker.observe_claim_from_doc(claim, "https://portal.alpha.k12.ca.us/2", doc_b);
+    assert_eq!(same_k12.tier, TrustTier::L0Staging);
+    assert_eq!(same_k12.distinct_domain_count, 1);
+    // Adding `beta.k12.ca.us` DOES promote to L1Corroborated!
+    let diff_k12 =
+        us_tracker.observe_claim_from_doc(claim, "https://news.beta.k12.ca.us/1", doc_b);
+    assert_eq!(diff_k12.tier, TrustTier::L1Corroborated);
+    assert_eq!(diff_k12.distinct_domain_count, 2);
+
+    // 3) Wildcard `*.sch.uk` and wildcard+exception `*.nagoya.jp` / `!city.nagoya.jp`, plus bare public suffix rejection.
+    assert_eq!(
+        extract_registrable_domain("https://portal.alpha.london.sch.uk/x"),
+        Some("alpha.london.sch.uk".to_string())
+    );
+    assert_eq!(
+        extract_registrable_domain("https://portal.beta.london.sch.uk/x"),
+        Some("beta.london.sch.uk".to_string())
+    );
+    assert_eq!(
+        extract_registrable_domain("https://www.city.nagoya.jp/index.html"),
+        Some("city.nagoya.jp".to_string())
+    );
+    assert_eq!(
+        extract_registrable_domain("https://portal.school.nakamura.nagoya.jp/index.html"),
+        Some("school.nakamura.nagoya.jp".to_string())
+    );
+    assert_eq!(extract_registrable_domain("https://co.jp/"), None);
+    assert_eq!(extract_registrable_domain("https://k12.ca.us/"), None);
+    assert_eq!(registrable_domain_hash32("https://co.jp/"), 0);
+}
+
+#[test]
+fn issue20_smart_quote_syndication_stays_below_hamming_threshold_and_clique_is_uncapped() {
+    // 1) Smart quotes / typographic dashes in syndicated wire copies must NOT inflate SimHash distance.
+    let ascii_doc = "\"High-speed\" rail. Tokyo approved the project.";
+    let curly_doc = "“High-speed” rail. Tokyo approved the project.";
+    let guillemet_endash_doc = "«High\u{2013}speed» rail. Tokyo approved the project.";
+
+    let h1 = compute_doc_simhash64(ascii_doc);
+    let h2 = compute_doc_simhash64(curly_doc);
+    let h3 = compute_doc_simhash64(guillemet_endash_doc);
+    assert_eq!(simhash64_hamming_distance(h1, h2), 0);
+    assert_eq!(simhash64_hamming_distance(h1, h3), 0);
+
+    let mut synd_tracker = CorroborationTracker::default();
+    let claim = "Tokyo approved the project.";
+    synd_tracker.observe_claim_from_doc(claim, "https://alpha-wire.com/1", ascii_doc);
+    let st = synd_tracker.observe_claim_from_doc(claim, "https://beta-wire.org/2", curly_doc);
+    assert_eq!(
+        st.tier,
+        TrustTier::L0Staging,
+        "smart-quote syndicated repost across distinct domains must remain at L0Staging"
+    );
+    assert_eq!(st.independent_witness_count, 1);
+
+    // 2) Uncapped exact `independent_witness_count` (> 8) + single-domain flood anti-starvation:
+    // Feed 80 diverse hashes from 1 noisy domain first, then 11 pairwise-independent domains
+    // (each 64-bit mask spaced by >= 16 bits so every pair has Hamming distance >= 16 >= 6).
+    let mut clique_tracker = CorroborationTracker::default();
+    let flood_domain = registrable_domain_hash32("https://noisy-aggregator.example.com/feed");
+    for k in 0..80u64 {
+        clique_tracker.observe_claim_prehashed(
+            claim,
+            flood_domain,
+            k.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        );
+    }
+    assert_eq!(
+        clique_tracker
+            .evaluate_claim(claim)
+            .unwrap()
+            .independent_witness_count,
+        1
+    );
+
+    // Construct 11 pairwise-distant 64-bit fingerprints (Hadamard-style Walsh masks: pairwise Hamming == 32).
+    let walsh_masks: [u64; 11] = [
+        0x5555_5555_5555_5555,
+        0x3333_3333_3333_3333,
+        0x0f0f_0f0f_0f0f_0f0f,
+        0x00ff_00ff_00ff_00ff,
+        0x0000_ffff_0000_ffff,
+        0x0000_0000_ffff_ffff,
+        0x6666_6666_6666_6666,
+        0x5a5a_5a5a_5a5a_5a5a,
+        0x3c3c_3c3c_3c3c_3c3c,
+        0x55aa_55aa_55aa_55aa,
+        0x33cc_33cc_33cc_33cc,
+    ];
+    for i in 0..walsh_masks.len() {
+        for j in (i + 1)..walsh_masks.len() {
+            assert_eq!(simhash64_hamming_distance(walsh_masks[i], walsh_masks[j]), 32);
+        }
+    }
+
+    for (idx, &simh) in walsh_masks.iter().enumerate() {
+        let dom = registrable_domain_hash32(&format!("https://indep-outlet-{idx}.org/story"));
+        clique_tracker.observe_claim_prehashed(claim, dom, simh);
+    }
+
+    let final_st = clique_tracker.evaluate_claim(claim).unwrap();
+    assert_eq!(final_st.tier, TrustTier::L1Corroborated);
+    assert_eq!(final_st.distinct_domain_count, 12);
+    assert!(
+        final_st.independent_witness_count >= 11,
+        "exact independent_witness_count must not be capped at 8, got {}",
+        final_st.independent_witness_count
+    );
 }
