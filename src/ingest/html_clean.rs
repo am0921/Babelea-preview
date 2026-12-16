@@ -949,6 +949,276 @@ fn decode_html_entity(slice: &[u8]) -> Option<(char, usize)> {
 
     Some((decoded, semi + 1))
 }
+fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 160
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_:./+".contains(&c))
+}
+
+fn claim_environment(classes: &str) -> Option<&str> {
+    classes
+        .split_ascii_whitespace()
+        .filter_map(|c| c.strip_prefix("ltx_theorem_"))
+        .find(|v| {
+            matches!(
+                *v,
+                "theorem"
+                    | "lemma"
+                    | "assumption"
+                    | "definition"
+                    | "property"
+                    | "proposition"
+                    | "conjecture"
+                    | "claim"
+                    | "hypothesis"
+                    | "example"
+                    | "remark"
+                    | "fact"
+                    | "corollary"
+            )
+        })
+        .or_else(|| {
+            classes
+                .split_ascii_whitespace()
+                .any(|c| c == "ltx_theorem")
+                .then_some("theorem")
+        })
+}
+
+fn research_attr<'a>(attrs: &'a [u8], name: &[u8]) -> &'a str {
+    find_html_attr_value(attrs, name)
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .unwrap_or("")
+}
+
+// Consume one tag at '<'. Ignore an incomplete trailing comment or tag.
+// The caller still rejects any open proof or theorem at EOF.
+fn research_tag(raw: &str, cursor: &mut usize) -> Option<(String, bool, usize)> {
+    let bytes = raw.as_bytes();
+    if let Some(comment) = raw[*cursor..].strip_prefix("<!--") {
+        *cursor = comment.find("-->").map_or(raw.len(), |n| *cursor + n + 7);
+        return None;
+    }
+    let start = *cursor + 1;
+    let end = scan_tag_end(bytes, start);
+    *cursor = end;
+    if bytes.get(end - 1) != Some(&b'>') {
+        return None;
+    }
+    let closing = bytes[start] == b'/';
+    let name = start + usize::from(closing);
+    let a = name
+        + bytes[name..end]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'-')
+            .count();
+    let tag = raw[name..a].to_ascii_lowercase();
+    if tag.is_empty() {
+        return None;
+    }
+    if !closing && matches!(tag.as_str(), "script" | "style") {
+        *cursor = skip_raw_text_element(bytes, end, tag.as_bytes());
+        return None;
+    }
+    Some((tag, closing, a))
+}
+
+// Research-only converter. Reuse the production tag/attribute, entity and MathML readers.
+pub(crate) fn research_html(raw: &str) -> Result<String, String> {
+    if raw.len() > 16 * 1024 * 1024 {
+        return Err("oversize HTML".into());
+    }
+    if !raw.contains("ltx_")
+        && !raw.contains("katex")
+        && !(1..=6).any(|i| raw.contains(&format!("<h{i}")))
+    {
+        return Ok(extract_clean_body_from_html(raw));
+    }
+    let bytes = raw.as_bytes();
+    // One pass over tags (including forward targets), skipping raw text and
+    // comments exactly as in the rendering pass. Borrow ids from the input.
+    let mut claim_env_ids = std::collections::HashSet::new();
+    let mut other_doc_ids = std::collections::HashSet::new();
+    let mut cursor = 0;
+    while let Some(off) = raw[cursor..].find('<') {
+        cursor += off;
+        if let Some((_, false, start)) = research_tag(raw, &mut cursor) {
+            let attrs = &bytes[start..cursor];
+            let id = research_attr(attrs, b"id");
+            if valid_id(id) {
+                if claim_environment(research_attr(attrs, b"class")).is_some() {
+                    claim_env_ids.insert(id);
+                } else {
+                    other_doc_ids.insert(id);
+                }
+            }
+        }
+    }
+    struct Frame {
+        tag: String,
+        end: String,
+        hidden: bool,
+        env: bool,
+        citation: bool,
+    }
+    // Stop at the enclosing list/table or research block. A child list
+    // must never close its parent's item, or pop a theorem/proof frame.
+    fn close_sibling(stack: &mut Vec<Frame>, tag: &str, out: &mut String) {
+        let (siblings, barriers): (&[&str], &[&str]) = match tag {
+            "p" => (&["p"], &["div", "li", "td", "th", "dt", "dd"]),
+            "li" => (&["li"], &["ul", "ol", "menu"]),
+            "dt" | "dd" => (&["dt", "dd"], &["dl"]),
+            "td" | "th" => (&["td", "th"], &["tr", "table"]),
+            "tr" => (&["tr"], &["table", "thead", "tbody", "tfoot"]),
+            _ => return,
+        };
+        for (i, f) in stack.iter().enumerate().rev() {
+            if f.env || barriers.contains(&f.tag.as_str()) {
+                break;
+            }
+            if siblings.contains(&f.tag.as_str()) {
+                out.push_str(&f.end);
+                stack.truncate(i);
+                break;
+            }
+        }
+    }
+    let mut stack: Vec<Frame> = vec![];
+    let mut out = String::new();
+    let mut p = 0;
+    while p < bytes.len() {
+        if stack.len() > 128 || out.len() > 16 * 1024 * 1024 {
+            return Err("HTML structural limit".into());
+        }
+        if bytes[p] != b'<' {
+            let q = p + raw[p..].find('<').unwrap_or(raw.len() - p);
+            if !stack.last().is_some_and(|s| s.hidden) {
+                let s = &raw[p..q];
+                if (s.starts_with(char::is_whitespace) || s.starts_with("&nbsp;"))
+                    && !out.ends_with([' ', '\n'])
+                {
+                    out.push(' ')
+                }
+                out.push_str(&decode_entities_and_collapse_ws(s));
+                if (s.ends_with(char::is_whitespace) || s.ends_with("&nbsp;"))
+                    && !out.ends_with([' ', '\n'])
+                {
+                    out.push(' ')
+                }
+            }
+            p = q;
+            continue;
+        }
+        let Some((tag, closing, a)) = research_tag(raw, &mut p) else {
+            continue;
+        };
+        let end = p;
+        if closing {
+            if let Some(j) = stack.iter().rposition(|s| s.tag == tag) {
+                if stack[j + 1..].iter().any(|s| s.env) {
+                    return Err("unclosed research environment".into());
+                }
+                out.push_str(&stack[j].end);
+                stack.truncate(j)
+            }
+            continue;
+        }
+        if tag == "tr" {
+            close_sibling(&mut stack, "td", &mut out);
+        }
+        close_sibling(&mut stack, &tag, &mut out);
+        let attr = |k: &[u8]| research_attr(&bytes[a..end], k);
+        let classes = attr(b"class");
+        let has = |s| classes.split_ascii_whitespace().any(|z| z == s);
+        let citation = tag == "cite" || has("ltx_cite") || stack.last().is_some_and(|s| s.citation);
+        let mut hidden = stack.last().is_some_and(|s| s.hidden)
+            || matches!(
+                tag.as_str(),
+                "head" | "nav" | "aside" | "footer" | "noscript" | "svg" | "template" | "button"
+            )
+            || has("katex-html")
+            || has("ltx_role_QED")
+            || attr(b"aria-hidden") == "true";
+        let mut finish = String::new();
+        let mut env = false;
+        if !hidden {
+            let e = if has("ltx_proof") {
+                Some("proof")
+            } else {
+                claim_environment(classes)
+            };
+            if tag == "math" {
+                let (m, q) = extract_math_element_text(raw, a, end);
+                if let Some(text) = m {
+                    out.push_str(&text)
+                } else {
+                    out.push('\u{fffd}')
+                }
+                p = q;
+                continue;
+            } else if let Some(e) = e {
+                env = true;
+                out.push_str(&format!("\n\\begin{{{e}}}"));
+                let id = attr(b"id");
+                if e != "proof" && valid_id(id) {
+                    out.push_str(&format!("\\label{{{id}}}"))
+                }
+                finish = format!("\\end{{{e}}}\n");
+            } else if is_heading_element(&tag) || (has("ltx_title") && has("ltx_runin")) {
+                if has("ltx_runin") || stack.iter().any(|s| s.env) || tag == "title" {
+                    hidden = true
+                } else {
+                    out.push('\n');
+                    out.push_str(&"#".repeat((tag.as_bytes()[1] - b'0') as usize));
+                    out.push(' ');
+                    finish = "\n".into()
+                }
+            } else if tag == "a" && has("ltx_ref") && !citation {
+                if let Some(id) = attr(b"href").strip_prefix('#').filter(|v| valid_id(v)) {
+                    // Keep ordinary internal links and citations as prose. A
+                    // dangling fragment must still reach the IR resolver.
+                    if !id.starts_with("bib.")
+                        && (claim_env_ids.contains(id) || !other_doc_ids.contains(id))
+                    {
+                        // ar5iv often places the type noun inside the anchor.
+                        let cmd = if claim_env_ids.contains(id) {
+                            "Cref"
+                        } else {
+                            "ref"
+                        };
+                        out.push_str(&format!("\\{cmd}{{{id}}}"));
+                        hidden = true;
+                    }
+                }
+            } else if matches!(
+                tag.as_str(),
+                "p" | "br" | "li" | "dt" | "dd" | "td" | "th" | "tr"
+            ) {
+                out.push('\n');
+                finish = "\n".into()
+            }
+        }
+        let closed = is_void_html_element(&tag) || ends_with_self_close(bytes, a, end);
+        if env && closed {
+            return Err("empty HTML research block".into());
+        }
+        if !closed {
+            stack.push(Frame {
+                tag,
+                end: finish,
+                hidden,
+                env,
+                citation,
+            })
+        }
+    }
+    if stack.iter().any(|f| f.env) {
+        return Err("open HTML research block".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

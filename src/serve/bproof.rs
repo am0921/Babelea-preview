@@ -1260,7 +1260,7 @@ pub fn lookup_engine_fact_span(engine: &OverlayEngine, fact_id: FactId) -> Optio
     }
     let (shard_idx, dense_id) = engine.find_shard_location(fact_id)?;
     let shard = engine.shards().get(shard_idx)?;
-    if shard.tombstone.is_dead(dense_id) {
+    if shard.visible_tombstone().is_dead(dense_id) {
         return None;
     }
     shard.bpack.fact_span(dense_id)

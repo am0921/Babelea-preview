@@ -96,7 +96,7 @@ fn find_dense_id_by_fact_id(pack: &Bpack, target: FactId) -> Option<u32> {
 
 #[test]
 fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal_bpe_decodes() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
 
     // Build 60 unchanged background facts + 1 fact to tombstone + 1 fact to shift (14.82 MPa -> 12.0 MPa)
     // + 1 fact that stays live and receives trust promotion (L0 -> L1).
@@ -122,7 +122,7 @@ fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal
         .iter()
         .map(|(s, t)| (s.as_str(), t.as_deref()))
         .collect();
-    let old_pack = compile_snapshot(&tok, "eng_v1", 20500, &old_refs);
+    let old_pack = compile_snapshot(tok, "eng_v1", 20500, &old_refs);
 
     // New snapshot: keeps all 60 unchanged facts + keeps `retract_stmt` physically present but tombstoned
     // + replaces `14.82 MPa` with `12.0 MPa` + keeps `promoted_stmt` + adds 1 clean fact + adds 2 MUC conflicting facts.
@@ -153,7 +153,7 @@ fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal
         .iter()
         .map(|(s, t)| (s.as_str(), t.as_deref()))
         .collect();
-    let new_pack = compile_snapshot(&tok, "eng_v1", 20501, &new_refs);
+    let new_pack = compile_snapshot(tok, "eng_v1", 20501, &new_refs);
 
     // Tombstone `retract_stmt` in `new_tomb`.
     let retract_id =
@@ -195,7 +195,7 @@ fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal
         },
     );
 
-    let counting = CountingTokenizer::new(&tok);
+    let counting = CountingTokenizer::new(tok);
     let engine = EpistemicDiffEngine::with_sidecars(Some(&old_sc), Some(&new_sc));
     let report = engine.diff_bpacks_with_tokenizer(
         &old_pack,
@@ -265,9 +265,9 @@ fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal
 
 #[test]
 fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_unchanged_facts() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let old_pack = compile_snapshot(
-        &tok,
+        tok,
         "bin",
         20000,
         &[
@@ -276,7 +276,7 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
         ],
     );
     let new_pack = compile_snapshot(
-        &tok,
+        tok,
         "bin",
         20001,
         &[
@@ -292,7 +292,7 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
     assert_eq!(bin_report.value_and_temporal_shifts.len(), 1);
 
     // 2. `diff_bpacks_with_tokenizer` convenience helper decodes only the 2 shifted items.
-    let counting_shift = CountingTokenizer::new(&tok);
+    let counting_shift = CountingTokenizer::new(tok);
     let tok_report = diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &counting_shift);
     assert_eq!(counting_shift.total_decodes(), 2);
     assert_eq!(
@@ -303,7 +303,7 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
     // 3. Surviving-peer contradiction probe: `14.82 MPa` stays live AND `12.0 MPa` is added alongside it
     // (using distinct titles so ingest doesn't auto-supersede one). Unchanged surviving facts still incur 0 BPE decodes!
     let base_coexist = compile_snapshot(
-        &tok,
+        tok,
         "coex",
         20000,
         &[(
@@ -312,7 +312,7 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
         )],
     );
     let next_coexist = compile_snapshot(
-        &tok,
+        tok,
         "coex",
         20001,
         &[
@@ -326,7 +326,7 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
             ),
         ],
     );
-    let counting_muc = CountingTokenizer::new(&tok);
+    let counting_muc = CountingTokenizer::new(tok);
     let muc_report =
         diff_bpacks_with_tokenizer(&base_coexist, None, &next_coexist, None, &counting_muc);
     assert_eq!(muc_report.stats.unchanged_live_facts, 1);
@@ -354,7 +354,7 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
         r_new.push(rec_n);
     }
 
-    let counting = CountingTokenizer::new(&tok);
+    let counting = CountingTokenizer::new(tok);
     let typed_rep = EpistemicDiffEngine::new().diff_typed_records(&r_old, &r_new, Some(&counting));
     assert_eq!(typed_rep.stats.unchanged_live_facts, 19_999);
     assert_eq!(typed_rep.value_and_temporal_shifts.len(), 1);
@@ -367,21 +367,21 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
 
 #[test]
 fn issue_33_adversarial_multilingual_utf8_comma_numbers_ja_negatives_and_unrelated_doc_titles() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
 
     // (1) UTF-8 multi-byte lowercasing safety (`İstanbul` -> `i\u{307}stanbul` changes byte length 2B -> 3B
     //     before Japanese `東京。` / `大阪。` — must never panic!).
-    let empty_pack = compile_snapshot(&tok, "multi", 20500, &[]);
-    let ist_pack_a = compile_snapshot(&tok, "multi", 20501, &[("İstanbul is 東京。", None)]);
-    let ist_add_rep = diff_bpacks_with_tokenizer(&empty_pack, None, &ist_pack_a, None, &tok);
+    let empty_pack = compile_snapshot(tok, "multi", 20500, &[]);
+    let ist_pack_a = compile_snapshot(tok, "multi", 20501, &[("İstanbul is 東京。", None)]);
+    let ist_add_rep = diff_bpacks_with_tokenizer(&empty_pack, None, &ist_pack_a, None, tok);
     assert_eq!(ist_add_rep.added_facts.len(), 1);
     assert_eq!(
         ist_add_rep.added_facts[0].decoded_text.as_deref(),
         Some("İstanbul is 東京。")
     );
 
-    let ist_pack_b = compile_snapshot(&tok, "multi", 20502, &[("İstanbul is 大阪。", None)]);
-    let ist_shift_rep = diff_bpacks_with_tokenizer(&ist_pack_a, None, &ist_pack_b, None, &tok);
+    let ist_pack_b = compile_snapshot(tok, "multi", 20502, &[("İstanbul is 大阪。", None)]);
+    let ist_shift_rep = diff_bpacks_with_tokenizer(&ist_pack_a, None, &ist_pack_b, None, tok);
     assert_eq!(ist_shift_rep.value_and_temporal_shifts.len(), 1);
     assert_eq!(
         ist_shift_rep.value_and_temporal_shifts[0].shift_kind,
@@ -390,18 +390,18 @@ fn issue_33_adversarial_multilingual_utf8_comma_numbers_ja_negatives_and_unrelat
 
     // (3) Same document title (`manual.txt`) on unrelated retracted & added facts MUST NOT fabricate a shift!
     let doc_old = compile_snapshot(
-        &tok,
+        tok,
         "manual",
         20500,
         &[("Pump A is offline.", Some("manual.txt"))],
     );
     let doc_new = compile_snapshot(
-        &tok,
+        tok,
         "manual",
         20501,
         &[("The warehouse closes on Sunday.", Some("manual.txt"))],
     );
-    let doc_rep = diff_bpacks_with_tokenizer(&doc_old, None, &doc_new, None, &tok);
+    let doc_rep = diff_bpacks_with_tokenizer(&doc_old, None, &doc_new, None, tok);
     assert_eq!(
         doc_rep.value_and_temporal_shifts.len(),
         0,
@@ -411,9 +411,9 @@ fn issue_33_adversarial_multilingual_utf8_comma_numbers_ja_negatives_and_unrelat
     assert_eq!(doc_rep.added_facts.len(), 1);
 
     // (6) 5-digit normalized thousands-grouped quantities (`12345 kg` -> `12,345 kg`) must compare as one value.
-    let cap_old = compile_snapshot(&tok, "cap", 20500, &[("Capacity is 12345 kg.", None)]);
-    let cap_new = compile_snapshot(&tok, "cap", 20501, &[("Capacity is 12678 kg.", None)]);
-    let cap_rep = diff_bpacks_with_tokenizer(&cap_old, None, &cap_new, None, &tok);
+    let cap_old = compile_snapshot(tok, "cap", 20500, &[("Capacity is 12345 kg.", None)]);
+    let cap_new = compile_snapshot(tok, "cap", 20501, &[("Capacity is 12678 kg.", None)]);
+    let cap_rep = diff_bpacks_with_tokenizer(&cap_old, None, &cap_new, None, tok);
     assert_eq!(cap_rep.value_and_temporal_shifts.len(), 1);
     assert_eq!(
         cap_rep.value_and_temporal_shifts[0].delta_summary(),
@@ -422,18 +422,18 @@ fn issue_33_adversarial_multilingual_utf8_comma_numbers_ja_negatives_and_unrelat
 
     // (7) Japanese particle + negative quantity (`冷却水の温度は-12 °C。` -> `-22 °C`) + hyphenated IDs (`pay-gw-02`).
     let ja_old = compile_snapshot(
-        &tok,
+        tok,
         "ja",
         20500,
         &[("pay-gw-02 の冷却水の温度は-12 °C。", None)],
     );
     let ja_new = compile_snapshot(
-        &tok,
+        tok,
         "ja",
         20501,
         &[("pay-gw-02 の冷却水の温度は-22 °C。", None)],
     );
-    let ja_rep = diff_bpacks_with_tokenizer(&ja_old, None, &ja_new, None, &tok);
+    let ja_rep = diff_bpacks_with_tokenizer(&ja_old, None, &ja_new, None, tok);
     assert_eq!(ja_rep.value_and_temporal_shifts.len(), 1);
     assert_eq!(
         ja_rep.value_and_temporal_shifts[0].shift_kind,
@@ -614,7 +614,7 @@ use babelea::federated::epistemic_merge::{
 
 #[test]
 fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_conflict_fork() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
 
     // 50 surviving unchanged base facts + 1 retracted by `ours` + 1 retracted by `theirs`
     // + 1 corroborated across domains (`L0 -> L1`) + 1 divergently updated (`14.82 MPa` -> `12.0 MPa` vs `16.5 MPa`).
@@ -690,9 +690,9 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         v.iter().map(|(s, t)| (s.as_str(), t.as_deref())).collect()
     }
 
-    let base_pack = compile_snapshot(&tok, "shared_spec", 20600, &to_refs(&base_stmts));
-    let ours_pack = compile_snapshot(&tok, "shared_spec", 20601, &to_refs(&ours_stmts));
-    let theirs_pack = compile_snapshot(&tok, "shared_spec", 20601, &to_refs(&theirs_stmts));
+    let base_pack = compile_snapshot(tok, "shared_spec", 20600, &to_refs(&base_stmts));
+    let ours_pack = compile_snapshot(tok, "shared_spec", 20601, &to_refs(&ours_stmts));
+    let theirs_pack = compile_snapshot(tok, "shared_spec", 20601, &to_refs(&theirs_stmts));
 
     // Tombstone `retract_by_theirs` in `theirs_tomb`.
     let retract_theirs_dense = (0..theirs_pack.num_facts())
@@ -760,7 +760,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         },
     );
 
-    let counting = CountingTokenizer::new(&tok);
+    let counting = CountingTokenizer::new(tok);
     let merged = three_way_merge_epistemic_with_tokenizer(
         EpistemicBranchInput::new(&base_pack).with_sidecars(Some(&base_sc)),
         EpistemicBranchInput::new(&ours_pack).with_sidecars(Some(&ours_sc)),
@@ -860,21 +860,21 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
 
 #[test]
 fn issue_34_pure_binary_three_way_merge_without_tokenizer_runs_with_zero_bpe_calls() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let base = compile_snapshot(
-        &tok,
+        tok,
         "p",
         20600,
         &[("Boiler feedwater valve threshold is 14.82 MPa.", None)],
     );
     let ours = compile_snapshot(
-        &tok,
+        tok,
         "p",
         20601,
         &[("Boiler feedwater valve threshold is 12.0 MPa.", None)],
     );
     let theirs = compile_snapshot(
-        &tok,
+        tok,
         "p",
         20601,
         &[("Boiler feedwater valve threshold is 16.5 MPa.", None)],

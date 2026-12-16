@@ -192,6 +192,8 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 ## 5. 保存形式と常駐処理
 
 - ディレクトリ内の UTF-8 ファイルをパス順に読み、シンボリックリンクはスキップします。対応拡張子は `.md`、`.markdown`、`.tex`、`.latex`、`.txt`、`.html`、`.htm` です。上限は 4096 文書、64 MiB、250000 出現、1000000 辺です。科学論文 HTML では KaTeX、MathJax、ar5iv の TeX 注釈を保持し、重複表示用の部分を取り除きます。元の HTML は別途保存してください。PDF のレイアウト復元や任意の TeX マクロ実行は行いません。
+- `tex-comments/2` と `research-html/2` は定理、仮定、証明の境界を保持します。環境の先頭にあるラベルは仮定または定理の結論のまとまりを指します。定理、仮定、定義を明示的に前提とする参照（例 `By \Cref{lem:1}` や ar5iv の「By Lemma 1」リンク）はグループ全体に依存します。種別のない `By \ref{...}` は通常の参照として扱います。文献の引用、ページ参照、注記、例は必須の前提にはなりません。HTML の参照先が存在しない場合は `UNRESOLVED_REF` が付きます。
+- TeX のプリアンブルでは、引数のない記号定義を限定的に認識します。`\input` と `\include` は読み込みません。未知の記号、安全性を確認できない定義、再定義にはフラグが付きます。再取り込みで出現 ID や前提が変わる場合があります。旧版を保存し、`research-diff` で再検証キューを確認してください。
 - `.bpack` v2、`.bsrc`、`.bres` v1 は一緒に再構築します。`FactId` と `occ_id` は同じです。`.bsrc` は抽出した UTF-8 文書を改行 2 個で連結します。`ResearchDocIR` のバイト範囲は文書内の半開区間で、パックのオフセットは全体基準です。`.bres` は `BRES 01 00 00 00` で始まり、パックとコーパスのダイジェスト、構造、依存辺、複製判定用のスケッチ、型付き索引を保持し、末尾に SHA-256 を付けて最後に公開します。
 - `MathRelIndex` は比較の向きの違いや、`ρ₂` と `\rho_{2}` のような Unicode と LaTeX の表記差を吸収します。`ColdStartIndex` は 24 バンドの MinHash LSH と保護対象の条件を使い、各出現を残したまま反復引用の順位を下げます。
 - `EvidenceLedger` v3 はストアのロック下で正規化した JSON Lines を追記します。各行に `version`、`epoch`、`previous`、`revision`（`occ_ids` と `scope`）、`actor`、`event`、`sha256` を格納します。v1 の履歴は観察記録として読み取れますが、検証レシートには使えません。台帳と信頼できる最新ハッシュを別々に保護してください。

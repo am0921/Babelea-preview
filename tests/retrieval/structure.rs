@@ -83,14 +83,15 @@ fn pack_never_exceeds_exact_budget() {
         prose_floor_ratio: 0.0,
         serialize_fact_titles: false,
     };
-    let p = pack(&store, &index, &tok, &q, &scored, &cfg);
-    assert!(
-        p.total_tokens <= 12,
-        "pack exceeded budget: {}",
-        p.total_tokens
-    );
-    let tokens = serialize(&store, &p, tok.delimiter());
-    assert_eq!(tokens.len(), p.total_tokens);
+    for budget_tokens in 0..=64 {
+        let cfg = PackConfig {
+            budget_tokens,
+            ..cfg
+        };
+        let p = pack(&store, &index, &tok, &q, &scored, &cfg);
+        assert!(p.total_tokens <= budget_tokens);
+        assert_eq!(serialize(&store, &p, tok.delimiter()).len(), p.total_tokens);
+    }
 }
 
 #[test]

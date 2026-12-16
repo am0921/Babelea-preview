@@ -154,7 +154,7 @@ fn predicate_signature(
 /// this fact's relation. An object starting with a digit is a date
 /// ("was born in 1879"), not a place. Anything else is untyped and
 /// never participates in derivation.
-fn parse_relation(
+pub(crate) fn parse_relation(
     statement: &str,
     clause: Option<&ValidityClause>,
     predicate_ids: &[String],

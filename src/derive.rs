@@ -131,6 +131,14 @@ fn covers(valid_from: Option<Day>, valid_to: Option<Day>, day: Day) -> bool {
     valid_from.map(|f| f <= day).unwrap_or(true) && valid_to.map(|t| day <= t).unwrap_or(true)
 }
 
+// A missing upper bound is positive infinity.
+fn intersect_end(a: Option<Day>, b: Option<Day>) -> Option<Day> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
+}
+
 /// The alias token sequences registered for the entity of `fact`
 /// whose surface is `surface` (exact, else longest word-boundary
 /// prefix — the same fallback alias registration uses, since
@@ -442,14 +450,8 @@ fn materialize<T: Tokenizer>(
         block,
         entities,
         kind: FactKind::Assertion,
-        valid_from: match (first.valid_from, second.valid_from) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        },
-        valid_to: match (first.valid_to, second.valid_to) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        },
+        valid_from: first.valid_from.max(second.valid_from),
+        valid_to: intersect_end(first.valid_to, second.valid_to),
         validity_explicit: first.validity_explicit || second.validity_explicit,
         recorded_at,
         supersedes: None,
@@ -482,6 +484,37 @@ pub fn composition_enabled() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| !std::env::var("BABELEA_COMPOSE").is_ok_and(|v| v == "0"))
+}
+
+fn compose_statement<'a>(
+    first: RelationKind,
+    second: RelationKind,
+    x: &'a str,
+    y: &'a str,
+    z: &str,
+) -> Option<(String, &'static str, &'a str)> {
+    Some(match (first, second) {
+        (RelationKind::CitizenOf, RelationKind::Capital) => (
+            format!("{x} is a citizen of {y}, whose capital is {z}."),
+            "is a citizen of whose capital is",
+            x,
+        ),
+        (RelationKind::CountryOfOrigin, RelationKind::Capital) => (
+            format!("The country of origin of {x} is {y}, whose capital is {z}."),
+            "the country of origin of is whose capital is",
+            x,
+        ),
+        (RelationKind::CreatedBy, RelationKind::BornIn) => (
+            format!("{y}, a creator of {x}, was born in {z}."),
+            "a creator of was born in",
+            y,
+        ),
+        _ => return None,
+    })
+}
+
+fn unavailable_statement(subject: &str, requirement: &str) -> String {
+    format!("{subject} cannot be satisfied because {requirement} is unavailable.")
 }
 
 /// Try to materialize the conclusion of one composition pair
@@ -539,24 +572,7 @@ fn compose_pair<T: Tokenizer>(
     if x == y {
         return None;
     }
-    let (statement, label, subject_fallback) = match (a.kind, b.kind) {
-        (RelationKind::CitizenOf, RelationKind::Capital) => (
-            format!("{x} is a citizen of {y}, whose capital is {z}."),
-            "is a citizen of whose capital is",
-            x.as_str(),
-        ),
-        (RelationKind::CountryOfOrigin, RelationKind::Capital) => (
-            format!("The country of origin of {x} is {y}, whose capital is {z}."),
-            "the country of origin of is whose capital is",
-            x.as_str(),
-        ),
-        (RelationKind::CreatedBy, RelationKind::BornIn) => (
-            format!("{y}, a creator of {x}, was born in {z}."),
-            "a creator of was born in",
-            y.as_str(),
-        ),
-        _ => return None,
-    };
+    let (statement, label, subject_fallback) = compose_statement(a.kind, b.kind, &x, &y, &z)?;
     if !covers(first.valid_from, first.valid_to, recorded_at)
         || !covers(second.valid_from, second.valid_to, recorded_at)
     {
@@ -600,19 +616,12 @@ fn compose_pair<T: Tokenizer>(
 /// Render an algebra conclusion edge as its statement — the
 /// same closed frames ingest types by, so a derived fact reads
 /// exactly like a directly stated one and can itself compose.
-fn render_edge(edge: &RelationEdge) -> String {
-    match edge.kind {
-        RelationKind::Comparative => format!(
-            "{} is {} than {}.",
-            edge.subject,
-            edge.label.as_deref().unwrap_or(""),
-            edge.object
-        ),
-        RelationKind::UniversalIsA => {
-            format!("Every {} is a {}.", edge.subject, edge.object)
-        }
-        RelationKind::NoIsA => format!("No {} is a {}.", edge.subject, edge.object),
-        kind => format!("{}{}{}.", edge.subject, kind.frame(), edge.object),
+fn render_edge(kind: RelationKind, subject: &str, object: &str, label: Option<&str>) -> String {
+    match kind {
+        RelationKind::Comparative => format!("{subject} is {} than {object}.", label.unwrap_or("")),
+        RelationKind::UniversalIsA => format!("Every {subject} is a {object}."),
+        RelationKind::NoIsA => format!("No {subject} is a {object}."),
+        kind => format!("{subject}{}{object}.", kind.frame()),
     }
 }
 
@@ -627,6 +636,162 @@ fn edge_label(edge: &RelationEdge) -> String {
         RelationKind::NoIsA => "no is a".to_string(),
         kind => kind.frame().trim().to_string(),
     }
+}
+
+/// Binary predicates with a composable edge as their conclusion. Terminal
+/// prose conclusions (e.g. citizen/capital) never enter the relation CSR.
+fn compose_predicates(a: RelationKind, b: RelationKind) -> Option<RelationKind> {
+    use RelationKind::*;
+    if (a.is_place_valued() && b == LocatedIn) || (a == b && a.is_transitive()) {
+        Some(a)
+    } else if matches!(
+        (a, b),
+        (SubclassOf, Requires | DependsOn) | (UniversalIsA, NoIsA)
+    ) {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+/// A mapped arc uses exact surfaces when the binding is reversible. Otherwise
+/// the compact CSR keys are the only available entity identity.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum RelationEntity {
+    Surface(String),
+    Hash(u64),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct SupportArc {
+    pub src: RelationEntity,
+    pub kind: RelationKind,
+    pub dst: RelationEntity,
+    pub label: Option<String>,
+}
+
+impl From<&RelationEdge> for SupportArc {
+    fn from(r: &RelationEdge) -> Self {
+        Self {
+            src: RelationEntity::Surface(r.subject.clone()),
+            kind: r.kind,
+            dst: RelationEntity::Surface(r.object.clone()),
+            label: r.label.clone(),
+        }
+    }
+}
+
+// Different live paths can establish the same statement over different
+// intervals. Keep those paths distinct until composition is complete.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct SupportEdge {
+    pub arc: SupportArc,
+    pub valid_from: Option<Day>,
+    pub valid_to: Option<Day>,
+    pub recorded_at: Day,
+}
+
+/// Each round reads only the preceding round, so a chain cannot traverse
+/// more than the materializer's depth cap. Never seed from a derived cycle.
+pub(crate) fn close_support(
+    base_edges: HashSet<SupportEdge>,
+    direct: &HashSet<String>,
+) -> (HashSet<SupportArc>, HashSet<String>) {
+    use RelationEntity::Surface;
+    // Opaque bindings cannot recover a canonical sentence. Only undated
+    // direct arcs can block the corresponding undated conclusion.
+    let opaque_direct: HashSet<_> = base_edges
+        .iter()
+        .filter(|e| {
+            matches!(e.arc.src, RelationEntity::Hash(_))
+                && e.valid_from.is_none()
+                && e.valid_to.is_none()
+        })
+        .map(|e| e.arc.clone())
+        .collect();
+    let mut edges = base_edges;
+    let mut derived_edges = HashSet::new();
+    let mut terminal = HashSet::new();
+    for depth in 0..MAX_DERIVATION_DEPTH {
+        let mut outgoing = HashMap::<_, Vec<_>>::new();
+        for edge in edges.iter() {
+            outgoing.entry(&edge.arc.src).or_default().push(edge);
+        }
+        let mut next = HashSet::new();
+        for first in edges.iter().filter(|e| e.arc.src != e.arc.dst) {
+            let a = &first.arc;
+            for second in outgoing.get(&a.dst).into_iter().flatten() {
+                let recorded_at = first.recorded_at.max(second.recorded_at);
+                if !covers(first.valid_from, first.valid_to, recorded_at)
+                    || !covers(second.valid_from, second.valid_to, recorded_at)
+                {
+                    continue;
+                }
+                let b = &second.arc;
+                let Some(kind) = compose_predicates(a.kind, b.kind) else {
+                    // Terminal conclusions carry FLAG_DERIVED but have no
+                    // CSR arc. Compare their full statement, never a prefix.
+                    if let (Surface(x), Surface(y), Surface(z)) = (&a.src, &a.dst, &b.dst) {
+                        if matches!(a.kind, RelationKind::Requires | RelationKind::DependsOn)
+                            && b.kind == RelationKind::Unavailable
+                        {
+                            terminal.insert(unavailable_statement(x, y));
+                        } else if depth == 0 {
+                            if let Some((text, _, _)) = compose_statement(a.kind, b.kind, x, y, z) {
+                                terminal.insert(text);
+                            }
+                        }
+                    }
+                    continue;
+                };
+                if a.src == b.dst || a.dst == b.dst || a.label != b.label {
+                    continue;
+                }
+                if kind.is_place_valued() && kind != RelationKind::LocatedIn {
+                    if let (RelationEntity::Surface(place), RelationEntity::Surface(parent)) =
+                        (&a.dst, &b.dst)
+                    {
+                        if parent.contains(place) {
+                            continue;
+                        }
+                    }
+                }
+                let arc = SupportArc {
+                    src: a.src.clone(),
+                    kind,
+                    dst: b.dst.clone(),
+                    label: a.label.clone(),
+                };
+                if !derived_edges.contains(&arc) {
+                    let blocked = match (&arc.src, &arc.dst) {
+                        (Surface(x), Surface(z)) => {
+                            direct.contains(&render_edge(kind, x, z, arc.label.as_deref()))
+                        }
+                        _ => opaque_direct.contains(&arc),
+                    };
+                    if blocked {
+                        continue;
+                    }
+                    derived_edges.insert(arc.clone());
+                }
+                let edge = SupportEdge {
+                    arc,
+                    valid_from: first.valid_from.max(second.valid_from),
+                    valid_to: intersect_end(first.valid_to, second.valid_to),
+                    recorded_at,
+                };
+                if !edges.contains(&edge) {
+                    next.insert(edge);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        edges.extend(next);
+    }
+    terminal.retain(|text| !direct.contains(text));
+    (derived_edges, terminal)
 }
 
 /// Try to materialize the conclusion of one emergence-algebra
@@ -689,10 +854,7 @@ fn algebra_pair<T: Tokenizer>(
     if matches!(a.kind, RelationKind::Requires | RelationKind::DependsOn)
         && b.kind == RelationKind::Unavailable
     {
-        let statement = format!(
-            "{x} cannot be satisfied because {} is unavailable.",
-            a.object
-        );
+        let statement = unavailable_statement(&x, &a.object);
         return materialize(
             store,
             index,
@@ -714,45 +876,18 @@ fn algebra_pair<T: Tokenizer>(
     if x == z {
         return None;
     }
-    let (conclusion, predicate_source) = if a.kind == b.kind && a.kind.is_transitive() {
-        if a.kind == RelationKind::Comparative && a.label != b.label {
-            return None;
-        }
-        (
-            RelationEdge {
-                kind: a.kind,
-                subject: x.clone(),
-                object: z.clone(),
-                label: a.label.clone(),
-            },
-            &first,
-        )
-    } else if a.kind == RelationKind::SubclassOf
-        && matches!(b.kind, RelationKind::Requires | RelationKind::DependsOn)
-    {
-        (
-            RelationEdge {
-                kind: b.kind,
-                subject: x.clone(),
-                object: z.clone(),
-                label: None,
-            },
-            &second,
-        )
-    } else if a.kind == RelationKind::UniversalIsA && b.kind == RelationKind::NoIsA {
-        (
-            RelationEdge {
-                kind: RelationKind::NoIsA,
-                subject: x.clone(),
-                object: z.clone(),
-                label: None,
-            },
-            &second,
-        )
-    } else {
+    let kind = compose_predicates(a.kind, b.kind)?;
+    if kind == RelationKind::Comparative && a.label != b.label {
         return None;
+    }
+    let predicate_source = if kind == a.kind { &first } else { &second };
+    let conclusion = RelationEdge {
+        kind,
+        subject: x.clone(),
+        object: z.clone(),
+        label: a.label.clone(),
     };
-    let statement = render_edge(&conclusion);
+    let statement = render_edge(kind, &x, &z, conclusion.label.as_deref());
     let label = edge_label(&conclusion);
     materialize(
         store,
@@ -969,6 +1104,17 @@ pub fn derive_all<T: Tokenizer>(
 /// callers — correctness does not depend on it. Returns the
 /// number of facts retracted.
 pub fn retract_derived(store: &mut Store, index: &mut Index, dead: &HashSet<FactId>) -> usize {
+    retract_derived_with_external(store, index, dead, |_| None)
+}
+
+/// A frozen premise may have moved out of L0 during async compaction.
+/// Local facts, including superseded ones, shadow any external copy.
+pub(crate) fn retract_derived_with_external(
+    store: &mut Store,
+    index: &mut Index,
+    dead: &HashSet<FactId>,
+    external_depth: impl Fn(FactId) -> Option<u8>,
+) -> usize {
     if !derivation_enabled() || dead.is_empty() {
         return 0;
     }
@@ -987,11 +1133,16 @@ pub fn retract_derived(store: &mut Store, index: &mut Index, dead: &HashSet<Fact
     let mut grounded_depth: HashMap<FactId, u8> = HashMap::new();
     for (_, paths) in &derived_snapshot {
         for &premise in paths.iter().flatten() {
-            if store
-                .get(premise)
-                .is_some_and(|p| p.superseded_by.is_none() && p.derived_from.is_empty())
-            {
-                grounded_depth.insert(premise, 0);
+            if grounded_depth.contains_key(&premise) {
+                continue;
+            }
+            let depth = match store.get(premise) {
+                Some(p) if p.superseded_by.is_none() && p.derived_from.is_empty() => Some(0),
+                None if !dead.contains(&premise) => external_depth(premise),
+                _ => None,
+            };
+            if let Some(depth) = depth {
+                grounded_depth.insert(premise, depth);
             }
         }
     }

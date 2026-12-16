@@ -2309,6 +2309,26 @@ mod tests {
         );
     }
 
+    fn gate_fixture() -> (&'static crate::tokenizer::O200kTokenizer, Store, Index) {
+        use crate::tokenizer::O200kTokenizer;
+        static TOK: std::sync::OnceLock<O200kTokenizer> = std::sync::OnceLock::new();
+        let tok = TOK.get_or_init(O200kTokenizer::new);
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for i in 0..40 {
+            ingest(
+                &mut store,
+                &mut index,
+                &SentenceAtomizer,
+                tok,
+                &format!("the topic{i} and the summary{i} cover the agenda{i} and the minutes{i}"),
+                "filler",
+                0,
+            );
+        }
+        (tok, store, index)
+    }
+
     #[test]
     fn gate_blocks_single_rare_function_token_match_o200k() {
         // Regression (production batch 1, SPEC §11.4): with o200k,
@@ -2317,26 +2337,12 @@ mod tests {
         // through the single rare token " I" (plus " a") and passed
         // the score-only gate. Neither token is a content token, so
         // the content-score gate must empty the pack.
-        use crate::tokenizer::O200kTokenizer;
-        let tok = O200kTokenizer::new();
-        let mut store = Store::new();
-        let mut index = Index::new();
-        for i in 0..40 {
-            ingest(
-                &mut store,
-                &mut index,
-                &SentenceAtomizer,
-                &tok,
-                &format!("the topic{i} and the summary{i} cover the agenda{i} and the minutes{i}"),
-                "filler",
-                0,
-            );
-        }
+        let (tok, mut store, mut index) = gate_fixture();
         ingest(
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             "World War I is a historical period.",
             "wikidata",
             0,
@@ -2347,12 +2353,12 @@ mod tests {
             !scored.is_empty(),
             "the weak hit exists; the gate, not retrieval, must empty the pack"
         );
-        let p = pack(&store, &index, &tok, &q, &scored, &PackConfig::default());
+        let p = pack(&store, &index, tok, &q, &scored, &PackConfig::default());
         assert!(p.facts.is_empty());
         // A genuinely related query still passes the gate.
         let q2 = tok.encode_text("World War I historical period");
         let scored2 = retrieve(&index, &store, &q2, 64);
-        let p2 = pack(&store, &index, &tok, &q2, &scored2, &PackConfig::default());
+        let p2 = pack(&store, &index, tok, &q2, &scored2, &PackConfig::default());
         assert_eq!(p2.facts.len(), 1);
     }
 
@@ -2363,26 +2369,12 @@ mod tests {
         // against "Wikipedia is a digital public good." through the
         // single shared content token "good" (df 1 in the store).
         // One generic word is not evidence: the pack must be empty.
-        use crate::tokenizer::O200kTokenizer;
-        let tok = O200kTokenizer::new();
-        let mut store = Store::new();
-        let mut index = Index::new();
-        for i in 0..40 {
-            ingest(
-                &mut store,
-                &mut index,
-                &SentenceAtomizer,
-                &tok,
-                &format!("the topic{i} and the summary{i} cover the agenda{i} and the minutes{i}"),
-                "filler",
-                0,
-            );
-        }
+        let (tok, mut store, mut index) = gate_fixture();
         ingest(
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             "Wikipedia is a digital public good.",
             "wikidata",
             0,
@@ -2390,12 +2382,12 @@ mod tests {
         let q = tok.encode_text("What is a good recipe for pancakes?");
         let scored = retrieve(&index, &store, &q, 64);
         assert!(!scored.is_empty());
-        let p = pack(&store, &index, &tok, &q, &scored, &PackConfig::default());
+        let p = pack(&store, &index, tok, &q, &scored, &PackConfig::default());
         assert!(p.facts.is_empty());
         // Two or more shared content tokens pass as before.
         let q2 = tok.encode_text("Wikipedia digital public good");
         let scored2 = retrieve(&index, &store, &q2, 64);
-        let p2 = pack(&store, &index, &tok, &q2, &scored2, &PackConfig::default());
+        let p2 = pack(&store, &index, tok, &q2, &scored2, &PackConfig::default());
         assert_eq!(p2.facts.len(), 1);
     }
     #[test]
@@ -2407,21 +2399,7 @@ mod tests {
         // a relevant query sharing the predicate word 首都 packs.
         use crate::ingest::ingest_with_aliases;
         use crate::retrieve::candidates_for_query;
-        use crate::tokenizer::O200kTokenizer;
-        let tok = O200kTokenizer::new();
-        let mut store = Store::new();
-        let mut index = Index::new();
-        for i in 0..40 {
-            ingest(
-                &mut store,
-                &mut index,
-                &SentenceAtomizer,
-                &tok,
-                &format!("the topic{i} and the summary{i} cover the agenda{i} and the minutes{i}"),
-                "filler",
-                0,
-            );
-        }
+        let (tok, mut store, mut index) = gate_fixture();
         let capital_aliases = vec![
             ("France".to_string(), "フランス".to_string()),
             ("Paris".to_string(), "パリ".to_string()),
@@ -2431,7 +2409,7 @@ mod tests {
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             "The capital of France is Paris.",
             &capital_aliases,
             "wikidata",
@@ -2448,7 +2426,7 @@ mod tests {
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             "Chocolate cake is a dessert.",
             &cake_aliases,
             "wikidata",
@@ -2457,8 +2435,8 @@ mod tests {
 
         let run = |q: &str| {
             let qt = tok.encode_text(q);
-            let (scored, _) = candidates_for_query(&store, &index, &tok, q, &[], 64);
-            pack(&store, &index, &tok, &qt, &scored, &PackConfig::default())
+            let (scored, _) = candidates_for_query(&store, &index, tok, q, &[], 64);
+            pack(&store, &index, tok, &qt, &scored, &PackConfig::default())
         };
         assert!(
             run("チョコレートケーキの作り方は？").facts.is_empty(),

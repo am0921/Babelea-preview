@@ -1834,3 +1834,412 @@ fn ordered_real_guards_match_pinned_truth_table() {
         );
     }
 }
+
+mod scientific_adapters {
+    use super::*;
+    use babelea::research::ir::{MACRO_UNEXPANDED, PROOF_LOCAL, UNRESOLVED_REF};
+
+    fn required(doc: &ResearchDocIR, index: usize) -> Vec<usize> {
+        let mut ids: Vec<_> = doc
+            .edges
+            .iter()
+            .filter(|e| {
+                e.kind == DependencyKind::Requires && e.from_occ == doc.occurrences[index].occ_id
+            })
+            .map(|e| {
+                doc.occurrences
+                    .iter()
+                    .position(|o| o.occ_id == e.to_occ)
+                    .unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn paired_theorem_groups_and_proof_boundaries() {
+        use OccurrenceRole::*;
+        let mut rng = pbt::Gen(732);
+        for env in [
+            "theorem",
+            "lemma",
+            "proposition",
+            "corollary",
+            "claim",
+            "fact",
+            "hypothesis",
+            "property",
+            "conjecture",
+        ] {
+            for _ in 0..8 {
+                let n = rng.next() % 1000;
+                let tex = format!(
+                    r"\section{{Inputs}}
+\begin{{assumption}}[Noise]\label{{a{n}}}Variance satisfies $x < {n}$. Samples are independent.\end{{assumption}}
+\section{{Bounds}}
+\begin{{{env}}}[Title]\label{{l{n}}}Let the space be finite. The first bound holds. The second bound holds.\end{{{env}}}
+\begin{{proof}}Under \ref{{a{n}}}, the result follows.\end{{proof}}
+Under \Cref{{a{n}, l{n}}}, the error vanishes."
+                );
+                let mathml = format!(r#"<math alttext="x &lt; {n}"><mi>x</mi></math>"#);
+                let katex = format!(
+                    r#"<span class="katex"><math><semantics><annotation encoding="application/x-tex">x &lt; {n}</annotation></semantics></math><span class="katex-html">Duplicate.</span></span>"#
+                );
+                let html = |math: &str| {
+                    format!(
+                        r##"<h2>Inputs</h2>
+<div class="ltx_theorem_assumption" id="a{n}"><h6>Noise</h6><p>Variance satisfies {math}. Samples are independent.</p></div>
+<h2>Bounds</h2><div class="ltx_theorem_{env}" id="l{n}"><h6>Title</h6><p>Let the space be finite. The first bound holds. The second bound holds.</p></div>
+<div class="ltx_proof"><p>Under <a class="ltx_ref" href="#a{n}">A</a>, the result follows.</p></div>
+<p>Under <a class="ltx_ref" href="#a{n}">A</a> and <a class="ltx_ref" href="#l{n}">L</a>, the error vanishes.</p>"##
+                    )
+                };
+                for (file, text) in [
+                    ("x.tex", tex),
+                    ("x.html", html(&mathml)),
+                    ("k.html", html(&katex)),
+                ] {
+                    let doc = ResearchDocIR::parse(file, &text).unwrap();
+                    assert_eq!(doc.occurrences.len(), 7, "{}", doc.extracted);
+                    assert!(doc.extracted.contains(&format!("x < {n}")));
+                    let roles = [
+                        StandingAssumption,
+                        StandingAssumption,
+                        Claim,
+                        Claim,
+                        Claim,
+                        ProofStep,
+                        Claim,
+                    ];
+                    let edges: [&[usize]; 7] = [&[], &[0], &[], &[2], &[2], &[], &[0, 1, 3, 4]];
+                    for (i, o) in doc.occurrences.iter().enumerate() {
+                        assert_eq!(o.role, roles[i], "{file} {env} {i}");
+                        assert_eq!(o.uncertainty_flags, if i == 5 { PROOF_LOCAL } else { 0 });
+                        assert_eq!(o.scope_path[0], if i < 2 { "Inputs" } else { "Bounds" });
+                        assert_eq!(required(&doc, i), edges[i], "{file} {env} {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fragment_targets_citations_and_truncated_markup() {
+        let mut rng = pbt::Gen(5834);
+        for tag in ["section", "figure", "table", "tr", "aside", "li", "div"] {
+            for tail in ["", "<!-- unfinished", "<span title='unfinished"] {
+                let n = rng.next();
+                let html = format!(
+                    r##"<h2>Results</h2>
+<p>Under <a class="ltx_ref" href="#S.{n}">Section {n}</a>, this holds.</p>
+<p>Under <a class="ltx_ref" href="#missing{n}">Broken</a>, this fails.</p>
+<p>See <cite><a class="ltx_ref" href="#missing">One</a></cite>, <span class="ltx_cite"><a class="ltx_ref" href="#other">Two</a></span> and <a class="ltx_ref" href="#bib.bib{n}">Three</a>.</p>
+<!-- <div id="missing{n}"></div> --><script>'<div id="missing{n}">'</script>
+<{tag} id="S.{n}"></{tag}>{tail}"##
+                );
+                let d = ResearchDocIR::parse("paper.html", &html).unwrap();
+                assert_eq!(d.extractor_id, "research-html/2");
+                assert!(d.extracted.contains(&format!("Section {n}")));
+                assert_eq!(
+                    d.occurrences
+                        .iter()
+                        .map(|o| o.uncertainty_flags)
+                        .collect::<Vec<_>>(),
+                    [0, UNRESOLVED_REF, 0]
+                );
+                assert!(d.edges.is_empty());
+            }
+        }
+        for class in ["ltx_proof", "ltx_theorem_lemma"] {
+            let source = format!(r#"<div class="{class}"><p>Claim.</p><!--"#);
+            assert!(ResearchDocIR::parse("x.html", &source).is_err());
+        }
+    }
+
+    #[test]
+    fn zero_argument_notation_fails_closed() {
+        let mut rng = pbt::Gen(120);
+        for _ in 0..32 {
+            let name: String = (0..7)
+                .map(|_| (b'A' + (rng.next() % 26) as u8) as char)
+                .collect();
+            let check = |declaration: &str, body: &str, rejected: bool| {
+                let src = format!(
+                    r"\documentclass[11pt]{{article}}\title{{A title}}\author{{Ada}}\usepackage[round]{{natbib}}
+{declaration}
+\begin{{document}}The notation is $\{name}$. {body}\end{{document}}"
+                );
+                let d = ResearchDocIR::parse("paper.tex", &src).unwrap();
+                assert_eq!(d.extractor_id, "tex-comments/2");
+                assert_eq!(
+                    d.occurrences[0].uncertainty_flags & MACRO_UNEXPANDED != 0,
+                    rejected,
+                    "{src}"
+                );
+            };
+            for cmd in [
+                "newcommand",
+                "newcommand*",
+                "DeclareMathOperator",
+                "DeclareMathOperator*",
+            ] {
+                let head = format!("\\{cmd}{{\\{name}}}");
+                for safe in [
+                    r"\mathfrak{X}",
+                    r"\widehat{\boldsymbol{\theta}}",
+                    r"arg\,sup",
+                    r"\operatorname{Cov}\!",
+                ] {
+                    check(&format!("{head}{{{safe}}}"), "", false);
+                }
+                for bad in [
+                    r"\not",
+                    r"\le",
+                    r"\in",
+                    r"\geq",
+                    r"\neg",
+                    r"\approx",
+                    r"\text{No}",
+                    "never",
+                    "not",
+                    "!",
+                    "≠",
+                    "¬",
+                    "∈",
+                    "⊂",
+                    "#1",
+                    r"\def\x{y}",
+                    r"\other",
+                ] {
+                    check(&format!("{head}{{{bad}}}"), "", true);
+                }
+                check(&format!("{head}[1]{{X}}"), "", true);
+                let safe = format!("{head}{{Y}}");
+                for changed in [
+                    safe.clone(),
+                    format!(r"\renewcommand{{\{name}}}{{Z}}"),
+                    format!(r"\def\{name}{{Z}}"),
+                    format!(r"\let\{name}\foo"),
+                ] {
+                    check(&format!("{safe}{changed}"), "", true);
+                    check(&safe, &changed, true);
+                }
+                check(&format!("{head}{{{}}}", "x".repeat(129)), "", true);
+                check(&safe, r"\csname something\endcsname", true);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_references_require_formal_targets_in_both_adapters() {
+        let tex = r"\begin{theorem}By \Cref{lem:1} and under \Cref{ass:noise}, the bound holds.\end{theorem}
+\begin{lemma}\label{lem:1}The map is continuous.\end{lemma}
+\begin{assumption}\label{ass:noise}Noise is bounded.\end{assumption}";
+        let html = r#"<div class="ltx_theorem_theorem"><p>By <a href='#Thmlem1' class='ltx_ref'><span>Lemma 1</span></a> and under Assumption <a href='#Thmass1' class='ltx_ref'>1</a>, the bound holds.</p></div>
+<div class="ltx_theorem_lemma" id="Thmlem1"><p>The map is continuous.</p></div>
+<div class="ltx_theorem_assumption" id="Thmass1"><p>Noise is bounded.</p></div>"#;
+        for (file, source) in [("p.tex", tex), ("p.html", html)] {
+            let doc = ResearchDocIR::parse(file, source).unwrap();
+            assert_eq!(required(&doc, 0), [1, 2], "{}", doc.extracted);
+            let root = doc.occurrences[0].occ_id;
+            let lemma = doc.occurrences[1].occ_id;
+            let assumption = doc.occurrences[2].occ_id;
+            let idx = ResearchIndex::build(vec![doc]).unwrap();
+            assert!(idx.closure(root).unwrap().contains(&lemma));
+            let ledger = EvidenceLedger::default();
+            let view = idx.view(&ledger, Default::default());
+            let request = parse_json(&format!(r#"{{"targets":[{root}]}}"#)).unwrap();
+            let frontier = view.frontier(&request).unwrap();
+            let id = J::Str(lemma.to_string());
+            assert!(frontier
+                .get("actions")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .any(|action| action.get("occ_id") == Some(&id)));
+            let request = parse_json(&format!(r#"{{"roots":[{root},{assumption}]}}"#)).unwrap();
+            let composed = view.compose(&request).unwrap();
+            assert!(composed
+                .get("closure")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .contains(&id));
+        }
+        let source = r"\section{Preliminaries}\label{sec}Setup follows.
+\begin{equation}\label{eq}x=1\end{equation}.
+\begin{remark}\label{rem}A comment.\end{remark}
+\begin{example}\label{ex}An example.\end{example}
+\begin{lemma}\label{lem}A result.\end{lemma}
+\begin{theorem}By \Cref{sec,eq,rem,ex}, the bound holds.\end{theorem}
+\begin{proof}By \Cref{lem}, the proof follows.\end{proof}
+\begin{remark}From \autoref{lem}, the result follows.\end{remark}";
+        let d = ResearchDocIR::parse("p.tex", source).unwrap();
+        assert_eq!(
+            d.edges
+                .iter()
+                .filter(|e| e.kind == DependencyKind::RefersTo)
+                .count(),
+            6
+        );
+        assert!(!d.edges.iter().any(|e| e.kind == DependencyKind::Requires));
+    }
+
+    #[test]
+    fn run_in_notes_stop_before_theorem_bodies() {
+        for title in [
+            r"Step on $z \in [0, 1)$",
+            r"Step on $z \in (0, 1]$",
+            r"Step \citep[see][p. 2]{Ref}",
+            r"Cost \$5 {with ]} [draft",
+        ] {
+            let source = format!(
+                r"\begin{{lemma}}[{title}]\label{{lem:1}}
+Then $g(z) \in (0, 1]$ holds.
+\end{{lemma}} By \Cref{{lem:1}}, the result follows."
+            );
+            let d = ResearchDocIR::parse("p.tex", &source).unwrap();
+            assert_eq!(d.text(&d.occurrences[0]), r"Then $g(z) \in (0, 1]$ holds.");
+            assert_eq!(required(&d, 1), [0]);
+        }
+        let broken = r"\begin{lemma}[Open $x]\label{lost}Then $z \in (0,1]$ holds.\end{lemma}";
+        assert!(ResearchDocIR::parse("p.tex", broken).is_err());
+        for title in ["$x", "line\n\nbreak", r"X\begin{lemma}", r"X\end{lemma}"] {
+            assert!(ResearchDocIR::parse(
+                "p.tex",
+                &format!(r"\begin{{lemma}}[{title}]Body.\end{{lemma}}")
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn implicit_html_siblings_respect_environment_boundaries() {
+        for (parent, row) in [
+            ("div", "<p>One."),
+            ("ul", "<li>One."),
+            ("dl", "<dt>Term<dd>One."),
+            ("table", "<tr><th>Term<td>One."),
+        ] {
+            let html = format!(
+                "<div class='ltx_theorem_lemma'><{parent}>{}</{parent}></div>",
+                row.repeat(150)
+            );
+            let d = ResearchDocIR::parse("p.html", &html).unwrap();
+            assert_eq!(d.extracted.matches("One.").count(), 150);
+            assert!(d.extracted.contains(r"\end{lemma}"));
+        }
+        let d = ResearchDocIR::parse("p.html", "<h2>Test</h2><p>A<span> </span>  <i> </i>B.</p>")
+            .unwrap();
+        assert!(d.extracted.contains("A B."));
+        let malformed = "<div><p class='ltx_theorem_lemma'>First.<p>Second.</div>";
+        assert!(ResearchDocIR::parse("p.html", malformed).is_err());
+    }
+
+    #[test]
+    fn redefinitions_and_nonaffirmative_contexts_fail_closed() {
+        for cmd in [
+            "DeclareRobustCommand",
+            "NewDocumentCommand",
+            "RenewDocumentCommand",
+            "ProvideDocumentCommand",
+            "DeclareDocumentCommand",
+            "NewExpandableDocumentCommand",
+            "RenewExpandableDocumentCommand",
+            "ProvideExpandableDocumentCommand",
+            "DeclareExpandableDocumentCommand",
+        ] {
+            let args = if cmd == "DeclareRobustCommand" {
+                ""
+            } else {
+                "{}"
+            };
+            let source = format!(
+                r"\newcommand{{\R}}{{R}}\{cmd}{{\R}}{args}{{\not}}\begin{{document}}Here $\R$ holds.\end{{document}}"
+            );
+            let d = ResearchDocIR::parse("p.tex", &source).unwrap();
+            assert_ne!(
+                d.occurrences[0].uncertainty_flags & MACRO_UNEXPANDED,
+                0,
+                "{cmd}"
+            );
+        }
+        for lead in [
+            "Unlike", "Instead", "Contrary", "Whether", "If", "Avoid", "Avoiding", "Drop",
+            "Dropping", "Relax", "Relaxing",
+        ] {
+            let source = format!(
+                r"\begin{{lemma}}\label{{a}}A bound.\end{{lemma}} {lead} prior work assuming Assumption~\ref{{a}}, we proceed."
+            );
+            let d = ResearchDocIR::parse("p.tex", &source).unwrap();
+            assert_eq!(d.edges[0].kind, DependencyKind::RefersTo, "{lead}");
+        }
+    }
+
+    #[test]
+    fn affirmative_references_and_bounded_citations() {
+        let pre = r"\section{Inputs}\begin{definition}[Terms]\label{a}Define a map. Define its domain.\end{definition}
+\begin{lemma}\label{b}It is continuous.\end{lemma}
+\begin{remark}\label{r}An analogy holds.\end{remark}
+\begin{example}\label{e}One instance exists.\end{example}
+\section{Uses}";
+        for (phrase, targets) in [
+            (
+                r"Under Assumptions~\ref{a} and~\ref{b}, it holds.",
+                vec![0, 1, 2],
+            ),
+            (r"Given \Cref*{a, b}, it holds.", vec![0, 1, 2]),
+            (r"Suppose \Autoref{a} holds.", vec![0, 1]),
+            (r"By Lemma~\ref{b}, it holds.", vec![2]),
+            (r"By \Cref{b}, it holds.", vec![2]),
+            (r"From \cref{b}, it holds.", vec![2]),
+            (r"From \autoref{b}, it holds.", vec![2]),
+            (r"By \Autoref{b}, it holds.", vec![2]),
+            (
+                r"By Lemma~\ref{b} and Proposition~\ref{a}, it holds.",
+                vec![0, 1, 2],
+            ),
+            (r"By \Cref{b} and \cref{a}, it holds.", vec![0, 1, 2]),
+            (
+                r"Under \Cref{a} and from \Cref{b}, it holds.",
+                vec![0, 1, 2],
+            ),
+            (r"From Proposition~\ref{b}, it holds.", vec![2]),
+            (r"Under \ref{r} and \ref{e}, it holds.", vec![]),
+            (r"Under \pageref{b}, it holds.", vec![]),
+            (r"Assume \ref{b} is not true.", vec![]),
+            (r"Suppose \ref{b} does not hold.", vec![]),
+            (r"Without assuming \ref{b}, it fails.", vec![]),
+            (r"Under \ref{a} or \ref{b}, it holds.", vec![]),
+        ] {
+            let d = ResearchDocIR::parse("x.tex", &format!("{pre}{phrase}")).unwrap();
+            assert_eq!(required(&d, 5), targets, "{phrase}");
+            assert_eq!(d.occurrences[5].uncertainty_flags, 0);
+        }
+        for cmd in [
+            "cite",
+            "citep",
+            "citet",
+            "citealp",
+            "citealt",
+            "citeauthor",
+            "citeyear",
+            "parencite",
+            "textcite",
+            "autocite",
+        ] {
+            for note in ["", "*", "[pp. 1-2]", "*[e.g.,][p.~5]"] {
+                let d = ResearchDocIR::parse(
+                    "x.tex",
+                    &format!("Prior work \\{cmd}{note}{{A:1, B-2}}."),
+                )
+                .unwrap();
+                assert_eq!(d.occurrences.len(), 1);
+                assert_eq!(d.occurrences[0].uncertainty_flags, 0);
+                assert!(d.edges.is_empty());
+            }
+        }
+    }
+}

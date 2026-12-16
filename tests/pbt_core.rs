@@ -34,8 +34,11 @@ use std::{
 };
 
 fn tok() -> &'static O200kTokenizer {
-    static TOKENIZER: OnceLock<O200kTokenizer> = OnceLock::new();
-    TOKENIZER.get_or_init(O200kTokenizer::new)
+    shared_tokenizer().as_ref()
+}
+fn shared_tokenizer() -> &'static Arc<O200kTokenizer> {
+    static TOKENIZER: OnceLock<Arc<O200kTokenizer>> = OnceLock::new();
+    TOKENIZER.get_or_init(|| Arc::new(O200kTokenizer::new()))
 }
 
 struct Temp(PathBuf);
@@ -656,7 +659,7 @@ fn dropping_compaction_cleans_staged_files_and_corrupt_tombs_fail_closed() {
     )
     .unwrap();
     assert!(eng
-        .start_async_compaction(Arc::new(O200kTokenizer::new()), dir.0.join("other.bpack"))
+        .start_async_compaction(shared_tokenizer().clone(), dir.0.join("other.bpack"))
         .unwrap());
     drop(eng);
     for f in std::fs::read_dir(&dir.0).unwrap() {
@@ -1196,4 +1199,778 @@ fn rare_bridge_reaches_a_shard_without_the_query() {
         )
         .0
     ));
+}
+
+#[test]
+fn empty_merkle_tree_has_one_verifiable_leaf() {
+    let tree = BsrcMerkleTree::build(b"");
+    assert_eq!(tree.num_pages(), 1);
+    assert_eq!(
+        tree.root(),
+        babelea::serve::bproof::compute_bsrc_merkle_root(b"")
+    );
+    let proof = tree.prove_span(0, 0).unwrap();
+    assert!(proof.verify_against_source(b"", &tree.root()));
+    assert!(!proof.verify_against_source(b"x", &tree.root()));
+    assert!(tree.prove_span(0, 1).is_err());
+}
+
+mod overlay_model {
+    use babelea::{
+        fact::{fact_id_for, fact_id_for_source},
+        federated::PackDomain,
+        memory::MemoryConfig,
+        overlay::OverlayEngine as Engine,
+        tokenizer::{O200kTokenizer, Tokenizer},
+    };
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write,
+        path::PathBuf,
+        sync::Arc,
+    };
+    // A chronological, in-memory model only. No WAL, shards, ranking, tokenization or scheduling.
+    const FACTS: [&str; 6] = [
+        "Orchid basalt lighthouse.",
+        "Orchid midnight copper.",
+        "Orchid crimson meadow.",
+        "Orchid silver compass.",
+        "Albert Einstein was born in Ulm.",
+        "Ulm is located in Germany.",
+    ];
+    const CONCLUSION: &str = "Albert Einstein was born in Germany.";
+    const PEER: &str = "Sapphire kestrel observatory.";
+    type Row = (i64, String, String, String);
+    #[derive(Default, Debug)]
+    struct Model {
+        live: [bool; 6],
+        turns: Vec<Row>,
+        peer: bool,
+    }
+    impl Model {
+        fn put(&mut self, k: usize) {
+            self.live[k] = true
+        }
+        fn remove(&mut self, k: usize) -> bool {
+            std::mem::take(&mut self.live[k])
+        }
+        fn append(&mut self, row: Row) {
+            if !row.2.is_empty() {
+                self.turns
+                    .retain(|r| (r.1.as_str(), r.2.as_str()) != (row.1.as_str(), row.2.as_str()));
+            }
+            self.turns.push(row)
+        }
+        fn conclusion(&self) -> bool {
+            self.live[4] && self.live[5]
+        }
+        fn orchid(&self) -> Vec<usize> {
+            (0..4).filter(|&k| self.live[k]).collect()
+        }
+    }
+    fn row(c: char) -> Row {
+        let (sid, tid, text) = match c {
+            '1' => ("s", "k", "marigold ruby"),
+            '2' => ("s", "k", "marigold sapphire"),
+            '3' => ("s", "", "marigold lavender"),
+            '4' => ("t", "k", "marigold amber"),
+            '5' => ("s", "", "marigold lilac"),
+            '6' => ("s", "k", "marigold topaz"),
+            _ => unreachable!(),
+        };
+        (21000, sid.into(), tid.into(), text.into())
+    }
+
+    type Check = Result<(), String>;
+    struct Fixture {
+        t: Arc<O200kTokenizer>,
+        root: PathBuf,
+        ids: Vec<u64>,
+        derived: u64,
+        peer: u64,
+    }
+    fn open(l: &Fixture) -> Engine {
+        Engine::open_with_wal(
+            &l.root.join("a.bpack"),
+            Some(&l.root.join("a.btomb")),
+            Some(&l.root.join("a.blog")),
+            l.t.as_ref(),
+        )
+        .unwrap()
+    }
+    fn mount(l: &Fixture, e: &mut Engine) {
+        e.add_peer_mount(
+            "peer",
+            PackDomain::Knowledge,
+            Engine::open(&l.root.join("p.bpack"), None).unwrap(),
+        );
+    }
+    fn observe(l: &Fixture, e: &Engine, m: &Model, complete: bool, check_peer: bool) -> Check {
+        let t = l.t.as_ref();
+        for (i, &id) in l.ids.iter().enumerate() {
+            if e.is_fact_alive(id) != m.live[i] {
+                return Err(format!(
+                    "direct-{}",
+                    if m.live[i] { "lost" } else { "resurrected" }
+                ));
+            }
+        }
+        let hits = e.search(t, "Orchid", &[], None, 64).0;
+        let mut found = hits
+            .iter()
+            .filter_map(|h| {
+                l.ids
+                    .iter()
+                    .position(|id| *id == h.fact_id)
+                    .filter(|&k| k < 4)
+            })
+            .collect::<Vec<_>>();
+        found.sort();
+        if found != m.orchid() {
+            return Err("search-live-set".into());
+        }
+        let mut actual = Model::default();
+        // Reduce physical rows newest-wins independently of the engine's ranking.
+        for sh in e.memory_shards() {
+            for i in 0..sh.num_turns() {
+                let (day, sid, tid, txt) = sh.bmem.turn_view(i).unwrap();
+                actual.append((day, sid.into(), tid.into(), txt.into()));
+            }
+        }
+        for i in 0..e.memory().len() {
+            if let Some((day, sid, tid, txt)) = e.memory().turn_view(i) {
+                actual.append((day, sid.into(), tid.into(), txt.into()));
+            }
+        }
+        if actual.turns != m.turns {
+            return Err(if actual.turns.len() > m.turns.len() {
+                "turn-duplicated"
+            } else if actual.turns.len() < m.turns.len() {
+                "turn-lost"
+            } else if actual.turns.iter().all(|r| m.turns.contains(r)) {
+                "turn-order"
+            } else {
+                "turn-stale"
+            }
+            .into());
+        }
+        let mem = e.memory_pack(
+            t,
+            "marigold",
+            None,
+            &MemoryConfig {
+                budget_tokens: 8192,
+                max_excerpt_tokens: 64,
+                ..Default::default()
+            },
+        );
+        let mut seen = mem
+            .hits
+            .iter()
+            .map(|h| {
+                (
+                    h.session_id.clone(),
+                    h.turn_id.clone(),
+                    t.decode(&h.excerpt_tokens),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut want = m
+            .turns
+            .iter()
+            .map(|(_, s, k, txt)| (s.clone(), k.clone(), txt.clone()))
+            .collect::<Vec<_>>();
+        seen.sort();
+        want.sort();
+        if seen != want {
+            return Err("memory-pack".into());
+        }
+        if m.peer {
+            if e.peer_mounts().len() != 1
+                || e.is_fact_alive(l.peer)
+                || !e.peer_mounts()[0].2.is_fact_alive(l.peer)
+            {
+                return Err("peer-isolation".into());
+            }
+            if check_peer || complete {
+                let p = e.stigmergic_pack(t, "Sapphire kestrel observatory", &[], 256, 8, 2);
+                if !p.activated_shards.iter().any(|(s, _, _)| s == "peer") {
+                    return Err("peer-recall".into());
+                }
+            }
+        }
+        let d = e.is_fact_alive(l.derived);
+        if !m.conclusion()
+            && e.search(t, CONCLUSION, &[], None, 64)
+                .0
+                .iter()
+                .any(|h| h.fact_id == l.derived)
+        {
+            return Err("unsupported search hit".into());
+        }
+        if d && !m.conclusion() {
+            return Err(if complete {
+                "derived-stale-compacted"
+            } else {
+                "derived-stale"
+            }
+            .into());
+        }
+        if complete && !d && m.conclusion() {
+            return Err("derived-missing-compacted".into());
+        }
+        Ok(())
+    }
+    fn run(l: &Fixture, seq: &str) -> Result<usize, (usize, String)> {
+        let t = l.t.as_ref();
+        if l.root.exists() {
+            fs::remove_dir_all(&l.root).unwrap()
+        }
+        fs::create_dir_all(&l.root).unwrap();
+        let base = l.root.join("a.bpack");
+        let wal = l.root.join("a.blog");
+        Engine::ensure_bpack_exists(&base, t).unwrap();
+        let mut e = open(l);
+        let mut m = Model::default();
+        let mut external = false;
+        for (i, c) in seq.chars().enumerate() {
+            let mut complete = false;
+            match c {
+                'I' | 'X' => {
+                    let mut other = open(l);
+                    if c == 'I' {
+                        other
+                            .upsert_fact(t, FACTS[0], "main", None, vec![], None)
+                            .unwrap();
+                        m.put(0);
+                    } else {
+                        assert_eq!(
+                            other.tombstone_fact_synced(t, l.ids[0]).unwrap(),
+                            m.remove(0)
+                        );
+                    }
+                    external = true;
+                }
+                'a'..='f' => {
+                    let k = c as usize - 'a' as usize;
+                    let ids = e
+                        .upsert_fact(t, FACTS[k], "main", None, vec![], None)
+                        .unwrap();
+                    assert_eq!(ids[0], l.ids[k]);
+                    m.put(k);
+                }
+                'A'..='F' => {
+                    let k = c as usize - 'A' as usize;
+                    let removed = if i % 2 == 0 {
+                        e.tombstone_fact_synced(t, l.ids[k])
+                    } else {
+                        e.tombstone_fact(l.ids[k])
+                    }
+                    .unwrap();
+                    if m.remove(k) != removed {
+                        return Err((i + 1, "delete-ack".into()));
+                    }
+                }
+                '1'..='5' | 'u' | 'v' => {
+                    let r = row(if c == 'u' {
+                        '6'
+                    } else if c == 'v' {
+                        '5'
+                    } else {
+                        c
+                    });
+                    if matches!(c, 'u' | 'v') {
+                        let mut sibling = open(l);
+                        sibling
+                            .append_memory_turn(t, &r.1, &r.2, r.0, &r.3)
+                            .unwrap();
+                        external = true;
+                    } else {
+                        e.append_memory_turn(t, &r.1, &r.2, r.0, &r.3).unwrap();
+                    }
+                    m.append(r);
+                }
+                's' => {
+                    e.start_async_compaction(l.t.clone(), base.clone()).unwrap();
+                }
+                'w' => {
+                    e.wait_compaction().unwrap();
+                }
+                'm' => {
+                    e.flush_memory_shard(t).unwrap();
+                }
+                'g' => {
+                    e.flush_delta_shard(t).unwrap();
+                }
+                'k' => {
+                    e.wait_compaction().unwrap();
+                    e.sync_external_changes(t).unwrap();
+                    e.compact_to_path(t, &base).unwrap();
+                    complete = true;
+                }
+                'r' | 'x' | 'y' => {
+                    drop(e);
+                    let old = fs::metadata(&wal).map_or(0, |s| s.len());
+                    if c != 'r' {
+                        let mut f = OpenOptions::new()
+                            .append(true)
+                            .create(true)
+                            .open(&wal)
+                            .unwrap();
+                        f.write_all(if c == 'x' {
+                            &[63, 0, 0]
+                        } else {
+                            &[99, 0, 0, 0, 1, 2, 3]
+                        })
+                        .unwrap();
+                    }
+                    e = open(l);
+                    if c != 'r' && fs::metadata(&wal).unwrap().len() != old {
+                        return Err((i + 1, "torn-length".into()));
+                    }
+                    if m.peer {
+                        mount(l, &mut e)
+                    }
+                }
+                'p' => {
+                    if !m.peer {
+                        let path = l.root.join("p.bpack");
+                        Engine::ensure_bpack_exists(&path, t).unwrap();
+                        let mut p = Engine::open(&path, None).unwrap();
+                        p.upsert_fact(t, PEER, "peer", None, vec![], None).unwrap();
+                        p.compact_to_path(t, &path).unwrap();
+                        mount(l, &mut e);
+                        m.peer = true;
+                    }
+                }
+                _ => panic!("unknown operation {c}"),
+            }
+            if external && e.is_compacting() {
+                continue;
+            }
+            if external {
+                if matches!(c, 'w' | 'm' | 'g' | 'k') {
+                    // Immutable reads must already agree before an explicit sync.
+                    observe(l, &e, &m, complete, c == 'p').map_err(|why| (i + 1, why))?;
+                    assert!(fs::read_dir(&l.root).unwrap().all(|entry| !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".async.")));
+                }
+                e.sync_external_changes(t).unwrap();
+                external = false
+            }
+            let result = observe(l, &e, &m, complete, c == 'p');
+            if let Err(err) = result {
+                return Err((i + 1, err));
+            }
+        }
+        Ok(seq.len())
+    }
+    fn check_sequences(sequences: &[String]) {
+        let t = super::shared_tokenizer().clone();
+        let dir = super::Temp::new();
+        let id = |s: &str, p: &str| fact_id_for_source(&t.encode_fact(s), p, None);
+        let l = Fixture {
+            root: dir.0.join("store"),
+            ids: FACTS.iter().map(|s| id(s, "main")).collect(),
+            derived: fact_id_for(&t.encode_fact(CONCLUSION)),
+            peer: id(PEER, "peer"),
+            t,
+        };
+        for seq in sequences {
+            if let Err((step, error)) = run(&l, seq) {
+                panic!("{error} after {} (sequence {seq})", &seq[..step]);
+            }
+        }
+    }
+
+    // s/w start and wait, I/X and u/v write through a sibling, g/m flush,
+    // k compacts, r reopens, x/y tear the tail and p mounts an isolated peer.
+    #[test]
+    fn regression_traces() {
+        check_sequences(
+            &[
+                "sIaAwr", "sIAwr", "asXawr", "su1wr", "su5gr", "efErk", "efkErk", "esfwErk",
+            ]
+            .map(String::from),
+        );
+    }
+
+    #[test]
+    fn differential_lifecycle() {
+        let mut cases = Vec::new();
+        const CASES_PER_ALPHABET: usize = if cfg!(debug_assertions) { 16 } else { 32 };
+        let mut seed = 0xe130cafe_u64;
+        for (_, alphabet) in [
+            ("local", "abcdabcdABCD12345123mgskwrxypsw"),
+            ("sibling", "abAB1234512345uvuvmgskwrxypsw"),
+            ("relation", "efefEFefgkswrrx12mp"),
+        ] {
+            for _ in 0..CASES_PER_ALPHABET {
+                let mut seq = String::new();
+                for _ in 0..24 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seq.push(alphabet.as_bytes()[seed as usize % alphabet.len()] as char);
+                }
+                seq.push_str("wkr");
+                cases.push(seq);
+            }
+        }
+        // Each worker has a separate directory and shares only the immutable BPE.
+        std::thread::scope(|scope| {
+            for chunk in cases.chunks(CASES_PER_ALPHABET / 2) {
+                scope.spawn(move || check_sequences(chunk));
+            }
+        });
+    }
+}
+
+#[test]
+fn mapped_alternate_paths_revive_without_persisting_virtual_deletes() {
+    use babelea::fact::fact_id_for;
+    let dir = Temp::new();
+    let base = dir.0.join("support.bpack");
+    let tomb = dir.0.join("support.btomb");
+    let wal = dir.0.join("support.bwal");
+    let open =
+        || OverlayEngine::open_or_create_with_wal(&base, Some(&tomb), Some(&wal), tok()).unwrap();
+    let put = |e: &mut OverlayEngine, text: &str| {
+        e.upsert_fact(tok(), text, "atlas", None, vec![], None)
+            .unwrap()[0]
+    };
+    let mut e = open();
+    let mut cfg = e.lsm_config();
+    cfg.max_shard_facts = 2;
+    e.set_lsm_config(cfg);
+    put(&mut e, "Ada was born in Avon.");
+    let direct = put(&mut e, "Avon is located in Albion.");
+    put(&mut e, "Avon is located in Kent.");
+    let second = put(&mut e, "Kent is located in Albion.");
+    e.compact_to_path(tok(), &base).unwrap();
+    assert!(e.num_shards() > 1);
+    let id = fact_id_for(&tok().encode_fact("Ada was born in Albion."));
+    assert!(e.is_fact_alive(id));
+    assert!(e.tombstone_fact(direct).unwrap());
+    assert!(e.is_fact_alive(id));
+    let mut peer = open();
+    let (hits, stats) = peer.search(tok(), "Ada Albion", &[], None, 16);
+    assert!(hits.iter().any(|h| h.fact_id == id));
+    let (sh, d) = peer.find_shard_location(id).unwrap();
+    assert!(e.tombstone_fact_synced(tok(), second).unwrap());
+    assert!(peer.sync_external_changes(tok()).unwrap());
+    assert!(!peer.is_fact_alive(id));
+    assert!(!peer.shards()[sh].tombstone.is_dead(d));
+    assert!(!peer
+        .pack_hits(tok(), &hits, 512, 0.0, stats)
+        .hits
+        .iter()
+        .any(|h| h.fact_id == id));
+    assert_eq!(peer.stats().base_live, 3);
+    drop(peer);
+    drop(e);
+    let mut e = open();
+    assert!(!e.is_fact_alive(id));
+    put(&mut e, "Kent is located in Albion.");
+    assert!(e.is_fact_alive(id));
+    e.flush_delta_shard(tok()).unwrap();
+    assert!(open().is_fact_alive(id));
+    e.start_async_compaction(shared_tokenizer().clone(), base.clone())
+        .unwrap();
+    assert!(e.tombstone_fact(second).unwrap());
+    e.wait_compaction().unwrap();
+    assert!(!e.is_fact_alive(id));
+    assert!(!open().is_fact_alive(id));
+}
+
+#[test]
+fn external_sidecar_alone_retracts_terminal_and_transitive_conclusions() {
+    use babelea::fact::fact_id_for;
+    let dir = Temp::new();
+    let base = dir.0.join("side.bpack");
+    let tomb = dir.0.join("side.btomb");
+    let mut e = OverlayEngine::open_or_create_with_wal(&base, Some(&tomb), None, tok()).unwrap();
+    let mut ids = Vec::new();
+    for text in [
+        "Aria is a citizen of France.",
+        "The capital of France is Paris.",
+        "Core depends on Parser.",
+        "Parser depends on Lexer.",
+        "Lexer is unavailable.",
+    ] {
+        ids.push(
+            e.upsert_fact(tok(), text, "main", None, vec![], None)
+                .unwrap()[0],
+        );
+    }
+    e.compact_to_path(tok(), &base).unwrap();
+    let derived = [
+        "Aria is a citizen of France, whose capital is Paris.",
+        "Core depends on Lexer.",
+        "Core cannot be satisfied because Lexer is unavailable.",
+    ]
+    .map(|s| fact_id_for(&tok().encode_fact(s)));
+    for id in derived {
+        assert!(e.is_fact_alive(id));
+    }
+    let mut mask = Tombstone::new(e.base().num_facts());
+    mask.mark_dead(e.find_base_dense_id(ids[1]).unwrap());
+    mask.mark_dead(e.find_base_dense_id(ids[3]).unwrap());
+    mask.save_to_path(&tomb).unwrap();
+    assert!(e.sync_external_changes(tok()).unwrap());
+    let reopened = OverlayEngine::open(&base, Some(&tomb)).unwrap();
+    for id in derived {
+        assert!(!e.is_fact_alive(id));
+        assert!(!reopened.is_fact_alive(id));
+    }
+    assert_eq!(Tombstone::load_from_path(&tomb).unwrap().dead_count(), 2);
+}
+
+mod overlay_support {
+    use super::*;
+    use babelea::fact::fact_id_for;
+
+    const BIRTH: &str = "Ada was born in Lutetia.";
+    const LOCATION: &str = "Lutetia is located in RomanRealm.";
+    const CONCLUSION: &str = "Ada was born in RomanRealm.";
+
+    fn put(e: &mut OverlayEngine, text: &str) -> u64 {
+        e.upsert_fact(tok(), text, "test", None, vec![], None)
+            .unwrap()[0]
+    }
+    fn derived(text: &str) -> u64 {
+        fact_id_for(&tok().encode_fact(text))
+    }
+    fn open(base: &std::path::Path) -> OverlayEngine {
+        OverlayEngine::open_or_create_with_wal(
+            base,
+            Some(&base.with_extension("btomb")),
+            None,
+            tok(),
+        )
+        .unwrap()
+    }
+    fn flush_pair(e: &mut OverlayEngine) {
+        let mut cfg = e.lsm_config();
+        cfg.tier_merge_fanout = 2;
+        cfg.size_tier_ratio = 1;
+        e.set_lsm_config(cfg);
+        for text in ["First unrelated entry.", "Second unrelated entry."] {
+            put(e, text);
+            e.flush_delta_shard(tok()).unwrap();
+        }
+    }
+
+    #[test]
+    fn partial_tier_merge_preserves_cross_shard_retraction() {
+        // Split an already materialized chain so only its second premise
+        // lives in the small partition eligible for a partial merge.
+        let (full, ids) = build(&[BIRTH, LOCATION, "Red.", "Green.", "Blue."]);
+        let mut exclude = Tombstone::new(full.num_facts());
+        exclude.mark_dead(
+            (0..full.num_facts())
+                .find(|&d| full.fact_meta_v2(d).unwrap().fact_id_hash == ids[1])
+                .unwrap(),
+        );
+        let large = babelea::bpack::merge_bpacks_to_bytes(
+            &[(&full, Some(&exclude))],
+            &BuildOptions::default(),
+        )
+        .unwrap();
+        let (small, _) = build(&[LOCATION]);
+        for tier in [TrustTier::L2Verified, TrustTier::L1Corroborated] {
+            let dir = Temp::new();
+            let base = dir.0.join("0.bpack");
+            std::fs::write(&base, &large).unwrap();
+            std::fs::write(dir.0.join("1.bpack"), small.as_bytes()).unwrap();
+            let mut manifest = BmanifestV3::from(&Bmanifest {
+                entries: (0..2)
+                    .map(|shard_id| BmanifestEntry {
+                        shard_id,
+                        level: 2,
+                        bpack_rel: format!("{shard_id}.bpack"),
+                        btomb_rel: format!("{shard_id}.btomb"),
+                    })
+                    .collect(),
+                next_shard_id: 2,
+                ..Default::default()
+            });
+            manifest.entries[0].trust_tier = tier;
+            std::fs::write(base.with_extension("bmanifest"), manifest.encode().unwrap()).unwrap();
+            let mut e = open(&base);
+            let id = derived(CONCLUSION);
+            assert_eq!(e.find_shard_location(id).unwrap().0, 0);
+            assert_eq!(e.find_shard_location(ids[1]).unwrap().0, 1);
+            assert!(e.tombstone_fact(ids[1]).unwrap());
+            assert!(!e.is_fact_alive(id));
+            flush_pair(&mut e);
+            assert!(!e.is_fact_alive(id));
+            assert!(!open(&base).is_fact_alive(id));
+            if tier == TrustTier::L2Verified {
+                assert_eq!(e.num_shards(), 1);
+            } else {
+                assert_eq!(
+                    e.shard_trust_tiers(),
+                    [tier, TrustTier::L2Verified, TrustTier::L2Verified]
+                );
+                assert!(dir.0.join("1.btomb").exists());
+            }
+            e.compact_to_path(tok(), &base).unwrap();
+            assert!(!open(&base).is_fact_alive(id));
+        }
+    }
+
+    #[test]
+    fn tier_merge_regenerates_unblocked_conclusion() {
+        let dir = Temp::new();
+        let base = dir.0.join("a.bpack");
+        let mut e = open(&base);
+        let direct = put(&mut e, CONCLUSION);
+        put(&mut e, BIRTH);
+        put(&mut e, LOCATION);
+        e.compact_to_path(tok(), &base).unwrap();
+        assert!(!e.is_fact_alive(derived(CONCLUSION)));
+        assert!(e.tombstone_fact(direct).unwrap());
+        flush_pair(&mut e);
+        let reopened = open(&base);
+        assert!(!reopened.is_fact_alive(direct));
+        assert!(reopened.is_fact_alive(derived(CONCLUSION)));
+    }
+
+    #[test]
+    fn direct_assertion_cannot_revive_a_retracted_duplicate() {
+        let dir = Temp::new();
+        let base = dir.0.join("a.bpack");
+        let mut e = open(&base);
+        put(&mut e, BIRTH);
+        let premise = put(&mut e, LOCATION);
+        e.compact_to_path(tok(), &base).unwrap();
+        assert!(e.is_fact_alive(derived(CONCLUSION)));
+        assert!(e.tombstone_fact(premise).unwrap());
+        let direct = put(&mut e, CONCLUSION);
+        let check = |e: &OverlayEngine, count| {
+            assert!(e.is_fact_alive(direct));
+            assert!(!e.is_fact_alive(derived(CONCLUSION)));
+            assert_eq!(e.stats().total_live, count);
+        };
+        check(&e, 2);
+        put(&mut e, LOCATION);
+        check(&e, 3);
+        e.compact_to_path(tok(), &base).unwrap();
+        check(&open(&base), 3);
+    }
+
+    #[test]
+    fn direct_terminal_statement_blocks_a_surviving_path() {
+        let dir = Temp::new();
+        let base = dir.0.join("a.bpack");
+        let mut e = open(&base);
+        let text = "Aria is a citizen of France, whose capital is Paris.";
+        put(&mut e, "Aria is a citizen of France.");
+        put(&mut e, "The capital of France is Paris.");
+        let unrelated = put(&mut e, LOCATION);
+        e.compact_to_path(tok(), &base).unwrap();
+        assert!(e.tombstone_fact(unrelated).unwrap());
+        assert!(e.is_fact_alive(derived(text)));
+        let direct = put(&mut e, text);
+        assert!(e.is_fact_alive(direct));
+        assert!(!e.is_fact_alive(derived(text)));
+        e.compact_to_path(tok(), &base).unwrap();
+        assert!(!open(&base).is_fact_alive(derived(text)));
+    }
+
+    #[test]
+    fn expired_relation_cannot_support_a_modern_conclusion() {
+        for mapped in [false, true] {
+            let dir = Temp::new();
+            let base = dir.0.join("a.bpack");
+            let mut e = open(&base);
+            let historical = "Lutetia is located in RomanRealm (until 476).";
+            put(&mut e, BIRTH);
+            let modern = put(&mut e, LOCATION);
+            if mapped {
+                put(&mut e, historical);
+            }
+            e.compact_to_path(tok(), &base).unwrap();
+            if !mapped {
+                put(&mut e, historical);
+            }
+            assert!(e.is_fact_alive(derived(CONCLUSION)));
+            assert!(e.tombstone_fact(modern).unwrap());
+            assert!(!e.is_fact_alive(derived(CONCLUSION)));
+            e.compact_to_path(tok(), &base).unwrap();
+            assert!(!open(&base).is_fact_alive(derived(CONCLUSION)));
+        }
+    }
+
+    #[test]
+    fn replay_uses_recorded_day_before_pack_name() {
+        // Alphabetical order would ingest the newer birthplace first, then
+        // derive against the old location on a day it was still valid.
+        let dir = Temp::new();
+        let base = dir.0.join("a.bpack");
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for (pack, day, text) in [
+            (
+                "z",
+                10_000,
+                "Lutetia is located in RomanRealm (until 2000).",
+            ),
+            ("a", 20_000, BIRTH),
+            ("a", 20_000, LOCATION),
+        ] {
+            ingest_raw_facts(
+                &mut store,
+                &mut index,
+                tok(),
+                &[RawFact {
+                    statement: text.into(),
+                    source_span: (0, 0),
+                    aliases: vec![],
+                    title: None,
+                }],
+                pack,
+                day,
+            );
+        }
+        let modern = babelea::fact::fact_id_for_source(&tok().encode_fact(LOCATION), "a", None);
+        std::fs::write(
+            &base,
+            compile_to_bytes(&store, &index, tok(), &BuildOptions::default()),
+        )
+        .unwrap();
+        let mut e = open(&base);
+        assert!(e.is_fact_alive(derived(CONCLUSION)));
+        assert!(e.tombstone_fact(modern).unwrap());
+        assert!(!e.is_fact_alive(derived(CONCLUSION)));
+        e.compact_to_path(tok(), &base).unwrap();
+        assert!(!open(&base).is_fact_alive(derived(CONCLUSION)));
+    }
+
+    #[test]
+    fn unrelated_delta_delete_preserves_mapped_premise() {
+        let dir = Temp::new();
+        let base = dir.0.join("a.bpack");
+        let mut e = open(&base);
+        put(&mut e, BIRTH);
+        let mapped = put(&mut e, LOCATION);
+        assert!(e
+            .start_async_compaction(shared_tokenizer().clone(), base.clone())
+            .unwrap());
+        put(&mut e, "RomanRealm is located in Europe.");
+        let unrelated = put(&mut e, "A separate note.");
+        e.wait_compaction().unwrap();
+        let conclusion = derived("Lutetia is located in Europe.");
+        assert!(e.find_shard_location(mapped).is_some());
+        assert!(e.delta_store().get(conclusion).is_some());
+        assert!(e.tombstone_fact(unrelated).unwrap());
+        assert!(e.is_fact_alive(conclusion));
+        assert!(e.is_fact_alive(derived("Ada was born in Europe.")));
+        assert!(e.tombstone_fact(mapped).unwrap());
+        assert!(!e.is_fact_alive(conclusion));
+    }
 }

@@ -833,26 +833,29 @@ fn fact_kind_code(k: FactKind) -> u16 {
     }
 }
 
+// Stable wire codes in TAG_RELATION_CSR. Keep encoding and decoding paired.
+const RELATION_KINDS: [RelationKind; 17] = [
+    RelationKind::LocatedIn,
+    RelationKind::BornIn,
+    RelationKind::DiedIn,
+    RelationKind::HeadquarteredIn,
+    RelationKind::CitizenOf,
+    RelationKind::Capital,
+    RelationKind::CreatedBy,
+    RelationKind::CountryOfOrigin,
+    RelationKind::SubclassOf,
+    RelationKind::PartOf,
+    RelationKind::DependsOn,
+    RelationKind::Requires,
+    RelationKind::Before,
+    RelationKind::Comparative,
+    RelationKind::Unavailable,
+    RelationKind::UniversalIsA,
+    RelationKind::NoIsA,
+];
+
 fn rel_kind_code(k: RelationKind) -> u8 {
-    match k {
-        RelationKind::LocatedIn => 0,
-        RelationKind::BornIn => 1,
-        RelationKind::DiedIn => 2,
-        RelationKind::HeadquarteredIn => 3,
-        RelationKind::CitizenOf => 4,
-        RelationKind::Capital => 5,
-        RelationKind::CreatedBy => 6,
-        RelationKind::CountryOfOrigin => 7,
-        RelationKind::SubclassOf => 8,
-        RelationKind::PartOf => 9,
-        RelationKind::DependsOn => 10,
-        RelationKind::Requires => 11,
-        RelationKind::Before => 12,
-        RelationKind::Comparative => 13,
-        RelationKind::Unavailable => 14,
-        RelationKind::UniversalIsA => 15,
-        RelationKind::NoIsA => 16,
-    }
+    RELATION_KINDS.iter().position(|&kind| kind == k).unwrap() as u8
 }
 
 fn encode_day(d: Option<Day>) -> i32 {
@@ -2882,6 +2885,27 @@ impl Bpack {
             idx += 1;
         }
         out
+    }
+
+    /// One forward arc per active relation, excluding the reverse lookup entries.
+    pub(crate) fn live_relations<'a>(
+        &'a self,
+        tombstone: &'a Tombstone,
+    ) -> impl Iterator<Item = (u32, u64, RelationKind, u64)> + 'a {
+        self.section_slice(TAG_RELATION_CSR)
+            .chunks_exact(24)
+            .filter_map(move |e| {
+                let d = read_u32_le(e, 16);
+                if e[21] != 0 || tombstone.is_dead(d) || self.fact_meta_v2(d)?.is_superseded() {
+                    return None;
+                }
+                Some((
+                    d,
+                    read_u64_le(e, 0),
+                    *RELATION_KINDS.get(e[20] as usize)?,
+                    read_u64_le(e, 8),
+                ))
+            })
     }
 
     /// Returns `true` iff at least one relation edge in `TAG_RELATION_CSR` belongs to a tombstoned fact.

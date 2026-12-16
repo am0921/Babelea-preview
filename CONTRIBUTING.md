@@ -33,6 +33,8 @@ python3 -m py_compile integrations/hermes/__init__.py integrations/hermes/cli.py
 BABELEA_BIN="$PWD/target/release/babelea" python3 -m unittest discover -s tests -p "test_*.py" -v
 ```
 
+The integration targets are `storage`, `systems`, `retrieval`, `research`, `pbt_core` and `pbt_research`. To run one module, use a filter such as `cargo test --locked --test storage -- bpack::`.
+
 CI also runs `cargo check --locked --all-targets` on Rust 1.85. Only `ci-gate` needs to be required for branch protection or the merge queue. A documentation-only change still runs the dependency guard and reports this check.
 
 ### Releases

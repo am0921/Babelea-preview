@@ -269,7 +269,7 @@ fn v1_backward_compat_and_v2_u24_arena_and_separated_skip_wand_parity() {
     use babelea::bpack::{write_bpack_v1, BPACK_VERSION, BPACK_VERSION_V1};
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
 
@@ -294,7 +294,7 @@ fn v1_backward_compat_and_v2_u24_arena_and_separated_skip_wand_parity() {
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         &corpus,
         "raft-cluster",
         20_100,
@@ -302,8 +302,8 @@ fn v1_backward_compat_and_v2_u24_arena_and_separated_skip_wand_parity() {
 
     let p_v1 = temp_path("parity_v1.bpack");
     let p_v2 = temp_path("parity_v2.bpack");
-    let bytes_v1 = write_bpack_v1(&p_v1, &store, &index, &tok, &BuildOptions::default()).unwrap();
-    let bytes_v2 = write_bpack(&p_v2, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    let bytes_v1 = write_bpack_v1(&p_v1, &store, &index, tok, &BuildOptions::default()).unwrap();
+    let bytes_v2 = write_bpack(&p_v2, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     let pack_v1 = Bpack::open(&p_v1).unwrap();
     let pack_v2 = Bpack::open(&p_v2).unwrap();
@@ -364,21 +364,21 @@ fn v1_backward_compat_and_v2_u24_arena_and_separated_skip_wand_parity() {
 fn v2_o1_header_validation_on_mmap_open_and_explicit_verify_integrity() {
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
     ingest(
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "AegisDB replicates WAL segments synchronously across three availability zones.",
         "aegis",
         20_100,
     );
 
     let path = temp_path("o1_crc_v2.bpack");
-    write_bpack(&path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&path, &store, &index, tok, &BuildOptions::default()).unwrap();
     let orig = std::fs::read(&path).unwrap();
 
     // 1) Corrupting header or section directory fails Bpack::open in O(1).
@@ -512,7 +512,7 @@ fn v2_write_time_phonetic_section_zero_decode_parity_and_overlay_search() {
     use babelea::reasoning::{extract_phonetic_tokens, PhoneticBpackIndex};
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
 
@@ -533,7 +533,7 @@ fn v2_write_time_phonetic_section_zero_decode_parity_and_overlay_search() {
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             stmt,
             pack_name,
             20_100,
@@ -541,18 +541,18 @@ fn v2_write_time_phonetic_section_zero_decode_parity_and_overlay_search() {
     }
 
     let path = temp_path("phonetic_v2.bpack");
-    write_bpack(&path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&path, &store, &index, tok, &BuildOptions::default()).unwrap();
     let pack = Bpack::open(&path).unwrap();
 
     assert!(pack.has_phonetic_index());
     assert!(pack.phonetic_has_katakana());
 
-    let zero_copy_idx = PhoneticBpackIndex::build(&pack, &tok);
+    let zero_copy_idx = PhoneticBpackIndex::build(&pack, tok);
     assert!(
         zero_copy_idx.is_zero_copy_section(),
         "v2 Bpack must attach TAG_PHONETIC_INDEX without runtime BPE decoding"
     );
-    let in_mem_idx = PhoneticBpackIndex::build_in_memory(&pack, &tok);
+    let in_mem_idx = PhoneticBpackIndex::build_in_memory(&pack, tok);
 
     for query in [
         "キャッシュのポリシーは？",
@@ -582,12 +582,12 @@ fn v2_write_time_phonetic_section_zero_decode_parity_and_overlay_search() {
 
     // Verify OverlayEngine::search uses both precompiled phonetic section and 40-bit content Bloom cleanly.
     let engine = OverlayEngine::open(&path, None).unwrap();
-    let (ov_hits, _) = engine.search(&tok, "レートリミットは何件ですか？", &[], None, 5);
+    let (ov_hits, _) = engine.search(tok, "レートリミットは何件ですか？", &[], None, 5);
     assert!(!ov_hits.is_empty());
-    assert!(engine.hit_text(&tok, &ov_hits[0]).contains("1200"));
+    assert!(engine.hit_text(tok, &ov_hits[0]).contains("1200"));
 
     // Unrelated particle-only / stopword query returns zero noise hits.
-    let (noise_hits, _) = engine.search(&tok, "それは何ですか？", &[], None, 5);
+    let (noise_hits, _) = engine.search(tok, "それは何ですか？", &[], None, 5);
     assert!(noise_hits.is_empty());
 
     let _ = std::fs::remove_file(&path);
@@ -600,7 +600,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
     use babelea::reasoning::{extract_phonetic_tokens, PhoneticBpackIndex};
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
 
     // Shard A (oldest): 2 facts (one will be tombstoned, one will collide with Shard C)
     let mut st_a = Store::new();
@@ -608,7 +608,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
     ingest_raw_facts(
         &mut st_a,
         &mut ix_a,
-        &tok,
+        tok,
         &[
             RawFact {
                 statement: "Deprecated proxy listens on port 8080.".to_string(),
@@ -627,7 +627,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
         19_500,
     );
     let p_a = temp_path("p2_shard_a.bpack");
-    write_bpack(&p_a, &st_a, &ix_a, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&p_a, &st_a, &ix_a, tok, &BuildOptions::default()).unwrap();
     let pack_a = Bpack::open(&p_a).unwrap();
 
     // Tombstone the "Deprecated proxy" fact in Shard A.
@@ -646,7 +646,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
         ingest_raw_facts(
             &mut st_b,
             &mut ix_b,
-            &tok,
+            tok,
             &[RawFact {
                 statement: format!("WorkerShard{idx} handles partition stream {idx}."),
                 source_span: (idx * 100, idx * 100 + 40),
@@ -660,7 +660,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
     ingest_raw_facts(
         &mut st_b,
         &mut ix_b,
-        &tok,
+        tok,
         &[RawFact {
             statement: "メトリクスサーバーはポート9090で監視を提供します。".to_string(),
             source_span: (9000, 9060),
@@ -671,7 +671,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
         19_700,
     );
     let p_b = temp_path("p2_shard_b.bpack");
-    write_bpack(&p_b, &st_b, &ix_b, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&p_b, &st_b, &ix_b, tok, &BuildOptions::default()).unwrap();
     let pack_b = Bpack::open(&p_b).unwrap();
 
     // Shard C (newest): collides on "Shared cache cluster uses allkeys-lru eviction." (same pack & title -> same FactId) with updated span & recorded_at
@@ -680,7 +680,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
     ingest_raw_facts(
         &mut st_c,
         &mut ix_c,
-        &tok,
+        tok,
         &[RawFact {
             statement: "Shared cache cluster uses allkeys-lru eviction.".to_string(),
             source_span: (500, 547),
@@ -691,7 +691,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
         20_200,
     );
     let p_c = temp_path("p2_shard_c.bpack");
-    write_bpack(&p_c, &st_c, &ix_c, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&p_c, &st_c, &ix_c, tok, &BuildOptions::default()).unwrap();
     let pack_c = Bpack::open(&p_c).unwrap();
 
     // Pure binary token-space merge without passing ANY Tokenizer!
@@ -727,7 +727,7 @@ fn phase2_zero_tokenizer_k_way_merge_bpacks_across_shards_tombstones_and_collisi
     assert_eq!(merged.fact_span(top_d), Some((500, 547)));
 
     // Cross-script TAG_PHONETIC_INDEX works in both directions after binary merge without re-decoding.
-    let pidx = PhoneticBpackIndex::build(&merged, &tok);
+    let pidx = PhoneticBpackIndex::build(&merged, tok);
     assert!(pidx.is_zero_copy_section());
     let ph_hits = pidx.search_cross_script(
         &merged,
@@ -918,14 +918,14 @@ fn phase2_localized_cross_layer_relational_derivation_and_retraction_across_comp
     use babelea::overlay::OverlayEngine;
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
     ingest(
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "Albert Einstein was born in Ulm.",
         "bio",
         20_000,
@@ -935,7 +935,7 @@ fn phase2_localized_cross_layer_relational_derivation_and_retraction_across_comp
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             &format!("Unrelated background service{i} reports healthy status."),
             "ops",
             20_000,
@@ -945,14 +945,14 @@ fn phase2_localized_cross_layer_relational_derivation_and_retraction_across_comp
     let p_base = temp_path("p2_rel_base.bpack");
     let p_c1 = temp_path("p2_rel_c1.bpack");
     let p_c2 = temp_path("p2_rel_c2.bpack");
-    write_bpack(&p_base, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&p_base, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     // 1) Add second-hop relation in delta and compact -> localized 3-hop derivation must mint
     //    "Albert Einstein was born in Germany." without full-base re-ingestion.
     let mut engine = OverlayEngine::open(&p_base, None).unwrap();
     let ulm_ids = engine
         .upsert_fact(
-            &tok,
+            tok,
             "Ulm is located in Germany.",
             "geo",
             None,
@@ -961,7 +961,7 @@ fn phase2_localized_cross_layer_relational_derivation_and_retraction_across_comp
         )
         .unwrap();
     assert_eq!(ulm_ids.len(), 1);
-    engine.compact_to_path(&tok, &p_c1).unwrap();
+    engine.compact_to_path(tok, &p_c1).unwrap();
 
     let mut derived_found = false;
     for d in 0..engine.base().num_facts() {
@@ -978,7 +978,7 @@ fn phase2_localized_cross_layer_relational_derivation_and_retraction_across_comp
 
     // 2) Tombstone "Ulm is located in Germany." and compact again -> derived conclusion must be retracted!
     assert!(engine.tombstone_fact(ulm_ids[0]).unwrap());
-    engine.compact_to_path(&tok, &p_c2).unwrap();
+    engine.compact_to_path(tok, &p_c2).unwrap();
 
     for d in 0..engine.base().num_facts() {
         let txt = tok.decode(&engine.base().fact_tokens(d));
@@ -1089,7 +1089,7 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     use babelea::overlay::{manifest_path_for, OverlayEngine, OverlaySource};
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let dir = std::env::temp_dir().join(format!(
         "babelea_p3_lsm_{}_{}",
         std::process::id(),
@@ -1111,7 +1111,7 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             &format!(
                 "Baseline ShardZero ServiceNode{i:03} listens on port {}.",
                 10_000 + i
@@ -1120,7 +1120,7 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
             20_000,
         );
     }
-    write_bpack(&base_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&base_path, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     let meta_before = std::fs::metadata(&base_path).unwrap();
     #[cfg(unix)]
@@ -1132,9 +1132,9 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     let mtime_before = meta_before.modified().unwrap();
 
     let mut agent_a =
-        OverlayEngine::open_with_wal(&base_path, Some(&tomb_path), Some(&wal_path), &tok).unwrap();
+        OverlayEngine::open_with_wal(&base_path, Some(&tomb_path), Some(&wal_path), tok).unwrap();
     let mut agent_b =
-        OverlayEngine::open_with_wal(&base_path, Some(&tomb_path), Some(&wal_path), &tok).unwrap();
+        OverlayEngine::open_with_wal(&base_path, Some(&tomb_path), Some(&wal_path), tok).unwrap();
 
     // Auto-flush every 1 delta fact into L1 without rewriting the 100-fact Shard 0.
     agent_a.set_auto_compact(1, base_path.clone());
@@ -1142,7 +1142,7 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     for idx in 1..=3usize {
         agent_a
             .upsert_fact(
-                &tok,
+                tok,
                 &format!("Ephemeral L1 WorkerShard{idx} processes stream {idx}."),
                 "live",
                 None,
@@ -1169,10 +1169,10 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     assert_eq!(meta_mid.modified().unwrap(), mtime_before);
 
     // Sibling process Agent B syncs live `.bmanifest` changes without restarting.
-    assert!(agent_b.sync_external_changes(&tok).unwrap());
+    assert!(agent_b.sync_external_changes(tok).unwrap());
     assert_eq!(agent_b.num_shards(), 4);
     assert_eq!(agent_b.stats().base_live, 103);
-    let (hits_b, _) = agent_b.search(&tok, "WorkerShard3 stream", &[], None, 4);
+    let (hits_b, _) = agent_b.search(tok, "WorkerShard3 stream", &[], None, 4);
     assert!(!hits_b.is_empty());
     assert!(matches!(
         hits_b[0].source,
@@ -1183,7 +1183,7 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     // into 1 L2 shard while STILL keeping the 100-fact Shard 0 (`100 > 4 * 4`) completely untouched!
     let fourth_ids = agent_a
         .upsert_fact(
-            &tok,
+            tok,
             "Ephemeral L1 WorkerShard4 processes stream 4.",
             "live",
             None,
@@ -1216,7 +1216,7 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     }
 
     // Sibling Agent B syncs the L1 -> L2 Size-Tiered Merge cleanly.
-    assert!(agent_b.sync_external_changes(&tok).unwrap());
+    assert!(agent_b.sync_external_changes(tok).unwrap());
     assert_eq!(agent_b.num_shards(), 2);
     assert_eq!(agent_b.shard_levels(), vec![2, 2]);
     assert_eq!(agent_b.stats().base_live, 104);
@@ -1229,11 +1229,11 @@ fn phase3_l0_to_l1_fast_flush_and_size_tiered_merge_keep_large_l2_base_untouched
     drop(agent_b);
 
     let reopened =
-        OverlayEngine::open_with_wal(&base_path, Some(&tomb_path), Some(&wal_path), &tok).unwrap();
+        OverlayEngine::open_with_wal(&base_path, Some(&tomb_path), Some(&wal_path), tok).unwrap();
     assert_eq!(reopened.num_shards(), 2);
     assert_eq!(reopened.stats().base_live, 103);
     assert!(!reopened.is_fact_alive(fourth_ids[0]));
-    let (h1, _) = reopened.search(&tok, "WorkerShard2 stream", &[], None, 4);
+    let (h1, _) = reopened.search(tok, "WorkerShard2 stream", &[], None, 4);
     assert!(!h1.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1244,7 +1244,7 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
     use babelea::overlay::OverlayEngine;
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let dir = std::env::temp_dir().join(format!(
         "babelea_p3_wand_{}_{}",
         std::process::id(),
@@ -1266,7 +1266,7 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             &format!(
                 "Cluster telemetry node {i:03} reports nominal latency {} ms.",
                 10 + (i % 50)
@@ -1275,7 +1275,7 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
             20_000,
         );
     }
-    write_bpack(&base_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&base_path, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     let mut eng = OverlayEngine::open(&base_path, None).unwrap();
     let mut cfg = eng.lsm_config();
@@ -1292,15 +1292,15 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
     ];
     for shard_facts in l1_payloads {
         for text in shard_facts {
-            eng.upsert_fact(&tok, text.trim(), "live", None, Vec::new(), None)
+            eng.upsert_fact(tok, text.trim(), "live", None, Vec::new(), None)
                 .unwrap();
         }
-        eng.flush_delta_shard(&tok).unwrap();
+        eng.flush_delta_shard(tok).unwrap();
     }
     assert_eq!(eng.num_shards(), 6);
 
     // 1) Shard Bloom Pruning: querying "ZephyrVault ChaCha20Poly1305" must prune cold shards via 64-Kbit TAG_SHARD_BLOOM.
-    let (z_hits, z_stats) = eng.search(&tok, "ZephyrVault ChaCha20Poly1305", &[], None, 4);
+    let (z_hits, z_stats) = eng.search(tok, "ZephyrVault ChaCha20Poly1305", &[], None, 4);
     assert_eq!(z_hits.len(), 1);
     assert!(
         z_stats.shards_bloom_pruned >= 4,
@@ -1309,7 +1309,7 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
     );
 
     // Absent token query prunes all 6 shards in O(|Q|) with zero docs scored.
-    let (empty_hits, empty_stats) = eng.search(&tok, "NonexistentXyzzyPlughToken999", &[], None, 4);
+    let (empty_hits, empty_stats) = eng.search(tok, "NonexistentXyzzyPlughToken999", &[], None, 4);
     assert!(empty_hits.is_empty());
     assert_eq!(empty_stats.shards_bloom_pruned, 6);
     assert_eq!(empty_stats.shards_evaluated, 0);
@@ -1318,14 +1318,14 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
     // 2) Shared-Theta WAND + Block Skipping: newest Shard 5 matches all rare terms
     //    ("QuantumBeacon atomic clock cluster telemetry"), raising `theta` before Shard 0's 300 common docs!
     let (q_hits, q_stats) = eng.search(
-        &tok,
+        tok,
         "QuantumBeacon atomic clock cluster telemetry",
         &[],
         None,
         1,
     );
     assert_eq!(q_hits.len(), 1);
-    assert!(eng.hit_text(&tok, &q_hits[0]).contains("QuantumBeacon"));
+    assert!(eng.hit_text(tok, &q_hits[0]).contains("QuantumBeacon"));
     assert!(
         q_stats.base_stats.blocks_skipped > 0 || q_stats.shards_theta_pruned > 0,
         "Shared-Theta WAND must skip low-bound blocks or shards in Shard 0, got {:?}",
@@ -1333,13 +1333,13 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
     );
 
     // 3) Cross-script Katakana <-> ASCII phonetic recall on a 1-doc L1 shard ("レートリミット" <-> "rate limit").
-    let (ph_hits, _) = eng.search(&tok, "レートリミットの上限", &[], None, 4);
+    let (ph_hits, _) = eng.search(tok, "レートリミットの上限", &[], None, 4);
     assert!(!ph_hits.is_empty());
-    assert!(eng.hit_text(&tok, &ph_hits[0]).contains("rate limit 2500"));
+    assert!(eng.hit_text(tok, &ph_hits[0]).contains("rate limit 2500"));
 
     // 4) Exact Global-IDF Parity: compare multi-shard Top-K against consolidated single `.bpack` v2.
     let mut consolidated = OverlayEngine::open(&base_path, None).unwrap();
-    consolidated.compact_to_path(&tok, &single_path).unwrap();
+    consolidated.compact_to_path(tok, &single_path).unwrap();
     assert_eq!(consolidated.num_shards(), 1);
     assert_eq!(consolidated.stats().base_live, 305);
 
@@ -1348,8 +1348,8 @@ fn phase3_shard_bloom_pruning_and_shared_theta_multi_shard_wand_global_idf_parit
         "QuantumBeacon atomic clock cluster telemetry",
         "HyperionLedger consensus blocks",
     ] {
-        let (mh, _) = eng.search(&tok, query, &[], None, 5);
-        let (sh, _) = consolidated.search(&tok, query, &[], None, 5);
+        let (mh, _) = eng.search(tok, query, &[], None, 5);
+        let (sh, _) = consolidated.search(tok, query, &[], None, 5);
         assert_eq!(mh.len(), sh.len(), "hit count mismatch on query '{query}'");
         for (a, b) in mh.iter().zip(sh.iter()) {
             assert_eq!(
@@ -1376,7 +1376,7 @@ fn phase3_partitioned_l2_compaction_and_manifest_path_confinement_security() {
     };
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let dir = std::env::temp_dir().join(format!(
         "babelea_p3_part_{}_{}",
         std::process::id(),
@@ -1395,13 +1395,13 @@ fn phase3_partitioned_l2_compaction_and_manifest_path_confinement_security() {
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             &format!("PartitionRecord{i:03} stores deterministic vector shard {i}."),
             "part",
             20_100,
         );
     }
-    write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&bp, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     // 1) Major compaction with `max_shard_facts = 25` partitions 70 facts into 3 L2 shards (25 + 25 + 20).
     let mut eng = OverlayEngine::open(&bp, None).unwrap();
@@ -1410,7 +1410,7 @@ fn phase3_partitioned_l2_compaction_and_manifest_path_confinement_security() {
         size_tier_ratio: 4,
         max_shard_facts: 25,
     });
-    eng.compact_to_path(&tok, &bp).unwrap();
+    eng.compact_to_path(tok, &bp).unwrap();
     assert_eq!(eng.num_shards(), 3);
     assert_eq!(eng.shard_levels(), vec![2, 2, 2]);
     assert_eq!(eng.stats().base_live, 70);
@@ -1426,7 +1426,7 @@ fn phase3_partitioned_l2_compaction_and_manifest_path_confinement_security() {
     assert_eq!(reopened.num_shards(), 3);
     assert_eq!(reopened.stats().base_live, 70);
     for probe in [0usize, 33, 69] {
-        let (hits, _) = reopened.search(&tok, &format!("PartitionRecord{probe:03}"), &[], None, 4);
+        let (hits, _) = reopened.search(tok, &format!("PartitionRecord{probe:03}"), &[], None, 4);
         assert!(
             !hits.is_empty(),
             "missing PartitionRecord{probe:03} after partitioned reopen"
@@ -1435,7 +1435,7 @@ fn phase3_partitioned_l2_compaction_and_manifest_path_confinement_security() {
 
     // Consolidate back to 1 shard under default 64M cap -> removes `.bmanifest` and extra shard files.
     reopened.set_lsm_config(LsmConfig::default());
-    reopened.compact_to_path(&tok, &bp).unwrap();
+    reopened.compact_to_path(tok, &bp).unwrap();
     assert_eq!(reopened.num_shards(), 1);
     assert_eq!(reopened.stats().base_live, 70);
     assert!(!mpath.exists());
@@ -1493,7 +1493,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
     use babelea::overlay::{bmem_path_for, OverlayEngine};
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let dir = std::env::temp_dir().join(format!(
         "babelea_p4_lsm_{}_{}",
         std::process::id(),
@@ -1510,11 +1510,11 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
     let mp = bmem_path_for(&bp);
 
     let mut agent_a =
-        OverlayEngine::open_or_create_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
+        OverlayEngine::open_or_create_with_wal(&bp, Some(&tp), Some(&wp), tok).unwrap();
     for i in 0..100usize {
         agent_a
             .append_memory_turn(
-                &tok,
+                tok,
                 format!("sess_{}", i / 4),
                 format!("base_t{i:03}"),
                 20_000 + (i as i64 % 10),
@@ -1523,7 +1523,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
             .unwrap();
     }
     // Major compaction writes `chat.bmem` v3 (`L2`, 100 turns) and shrinks `chat.bwal` to 8 bytes!
-    agent_a.compact_to_path(&tok, &bp).unwrap();
+    agent_a.compact_to_path(tok, &bp).unwrap();
     assert!(mp.exists(), "chat.bmem must be materialized on compaction");
     assert_eq!(agent_a.num_memory_shards(), 1);
     assert_eq!(agent_a.memory_shard_levels(), vec![2]);
@@ -1543,7 +1543,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
     let bmem_len_before = bmem_meta_before.len();
     let bmem_mtime_before = bmem_meta_before.modified().unwrap();
 
-    let mut agent_b = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
+    let mut agent_b = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), tok).unwrap();
     assert_eq!(agent_b.stats().memory_turns, 100);
 
     // Auto-flush live L0 memory every 2 turns into immutable L1 `.bmem` v3 shards.
@@ -1553,7 +1553,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
             let k = batch * 2 + sub + 1;
             agent_a
                 .append_memory_turn(
-                    &tok,
+                    tok,
                     "live_sess",
                     format!("l1_t{k}"),
                     20_050,
@@ -1583,10 +1583,10 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
     assert_eq!(bmem_meta_mid.modified().unwrap(), bmem_mtime_before);
 
     // Sibling Agent B syncs live `.bmanifest` `.bmem` shards without restarting.
-    assert!(agent_b.sync_external_changes(&tok).unwrap());
+    assert!(agent_b.sync_external_changes(tok).unwrap());
     assert_eq!(agent_b.num_memory_shards(), 4);
     assert_eq!(agent_b.stats().memory_turns, 106);
-    let hit_b = agent_b.memory_pack(&tok, "telescopeprism6", None, &MemoryConfig::default());
+    let hit_b = agent_b.memory_pack(tok, "telescopeprism6", None, &MemoryConfig::default());
     assert!(!hit_b.hits.is_empty());
     assert_eq!(hit_b.hits[0].turn_id, "l1_t6");
 
@@ -1594,7 +1594,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
     // merges the 4 L1 `.bmem` shards into 1 L2 `.bmem` shard while STILL keeping `chat.bmem` untouched!
     agent_a
         .append_memory_turn(
-            &tok,
+            tok,
             "live_sess",
             "l1_t7",
             20_051,
@@ -1603,7 +1603,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
         .unwrap();
     agent_a
         .append_memory_turn(
-            &tok,
+            tok,
             "live_sess",
             "l1_t8",
             20_051,
@@ -1638,10 +1638,10 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
     drop(agent_b);
 
     // Cold reopen maps both L2 `.bmem` shards in O(1) with an 8-byte `.bwal`.
-    let reopened = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), &tok).unwrap();
+    let reopened = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), tok).unwrap();
     assert_eq!(reopened.num_memory_shards(), 2);
     assert_eq!(reopened.stats().memory_turns, 108);
-    let hp = reopened.hybrid_pack(&tok, "telescopeprism8", None, &[], None, 64, 0.5);
+    let hp = reopened.hybrid_pack(tok, "telescopeprism8", None, &[], None, 64, 0.5);
     assert!(!hp.memory_pack.hits.is_empty());
     assert_eq!(hp.memory_pack.hits[0].turn_id, "l1_t8");
 
@@ -2011,7 +2011,7 @@ fn issue_33_exact_lexical_match_outranks_cross_script_phonetic_match_and_no_doub
     use babelea::reasoning::extract_phonetic_tokens;
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
 
@@ -2020,7 +2020,7 @@ fn issue_33_exact_lexical_match_outranks_cross_script_phonetic_match_and_no_doub
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             &format!(
                 "Background entry {i} covering routine deployment checklists and status logs."
             ),
@@ -2038,7 +2038,7 @@ fn issue_33_exact_lexical_match_outranks_cross_script_phonetic_match_and_no_doub
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             stmt,
             "docs",
             20_100,
@@ -2046,12 +2046,12 @@ fn issue_33_exact_lexical_match_outranks_cross_script_phonetic_match_and_no_doub
     }
 
     let bp = temp_path("issue33_phonetic_dedup.bpack");
-    write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&bp, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     let eng = OverlayEngine::open(&bp, None).unwrap();
 
     // 1) Multi-word query: exact lexical match must rank #1 over Katakana phonetic match.
-    let (hits_multi, _) = eng.search(&tok, "Stripe billing webhook", &[], None, 10);
+    let (hits_multi, _) = eng.search(tok, "Stripe billing webhook", &[], None, 10);
     assert!(!hits_multi.is_empty());
     let top_multi = tok.decode(&eng.hit_tokens(&hits_multi[0]));
     assert!(
@@ -2061,7 +2061,7 @@ fn issue_33_exact_lexical_match_outranks_cross_script_phonetic_match_and_no_doub
     );
 
     // 2) Single-word query (symmetric df=1): exact lexical match must rank #1 over phonetic match.
-    let (hits_single, _) = eng.search(&tok, "Stripe", &[], None, 10);
+    let (hits_single, _) = eng.search(tok, "Stripe", &[], None, 10);
     assert!(!hits_single.is_empty());
     let top_single = tok.decode(&eng.hit_tokens(&hits_single[0]));
     assert!(
@@ -2496,7 +2496,7 @@ fn issue65_phonetic_index_excludes_superseded_facts() {
     use babelea::reasoning::extract_phonetic_tokens;
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
 
@@ -2505,7 +2505,7 @@ fn issue65_phonetic_index_excludes_superseded_facts() {
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "AlphaCluster runs Kubernetes.",
         "infra",
         19_500,
@@ -2515,7 +2515,7 @@ fn issue65_phonetic_index_excludes_superseded_facts() {
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "AlphaCluster runs Nomad.",
         "infra",
         20_100,
@@ -2527,7 +2527,7 @@ fn issue65_phonetic_index_excludes_superseded_facts() {
     );
 
     let bp = temp_path("issue65_phon_superseded.bpack");
-    write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&bp, &store, &index, tok, &BuildOptions::default()).unwrap();
     let pack = Bpack::open(&bp).unwrap();
 
     // Superseded fact must still be findable via contains_fact_id (for LSM shadowing),
@@ -2557,7 +2557,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
     use babelea::reasoning::extract_phonetic_tokens;
     use babelea::tokenizer::O200kTokenizer;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let stmt = "Kubernetes cluster runs in Tokyo.";
 
     // Older shard (L2 base): contains `stmt` live under pack "ops" (facet bit 0).
@@ -2567,7 +2567,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
         &mut s_old,
         &mut i_old,
         &SentenceAtomizer,
-        &tok,
+        tok,
         stmt,
         "ops",
         19_500,
@@ -2577,7 +2577,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
     let mut old_opts = BuildOptions::default();
     old_opts.pack_facets.insert("ops".to_string(), 0);
     let p_old = temp_path("issue65_lsm_old.bpack");
-    write_bpack(&p_old, &s_old, &i_old, &tok, &old_opts).unwrap();
+    write_bpack(&p_old, &s_old, &i_old, tok, &old_opts).unwrap();
     let shard_old = Bpack::open(&p_old).unwrap();
 
     let q_toks = tok.encode_text("Kubernetes cluster Tokyo");
@@ -2621,7 +2621,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
         &mut s_sup,
         &mut i_sup,
         &SentenceAtomizer,
-        &tok,
+        tok,
         stmt,
         "ops",
         19_500,
@@ -2631,7 +2631,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
         &mut s_sup,
         &mut i_sup,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "Kubernetes cluster runs in Osaka.",
         "ops",
         20_100,
@@ -2639,7 +2639,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
     s_sup.apply_supersession(sup_new_ids[0], fid);
     assert!(s_sup.get(fid).unwrap().superseded_by.is_some());
     let p_sup = temp_path("issue65_lsm_sup.bpack");
-    write_bpack(&p_sup, &s_sup, &i_sup, &tok, &old_opts).unwrap();
+    write_bpack(&p_sup, &s_sup, &i_sup, tok, &old_opts).unwrap();
     let shard_sup = Bpack::open(&p_sup).unwrap();
     assert!(shard_sup.contains_fact_id(fid));
 
@@ -2672,7 +2672,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
         &mut s_facet,
         &mut i_facet,
         &SentenceAtomizer,
-        &tok,
+        tok,
         stmt,
         "ops",
         20_200,
@@ -2681,7 +2681,7 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
     let mut facet_opts = BuildOptions::default();
     facet_opts.pack_facets.insert("ops".to_string(), 1);
     let p_facet = temp_path("issue65_lsm_facet.bpack");
-    write_bpack(&p_facet, &s_facet, &i_facet, &tok, &facet_opts).unwrap();
+    write_bpack(&p_facet, &s_facet, &i_facet, tok, &facet_opts).unwrap();
     let shard_facet = Bpack::open(&p_facet).unwrap();
 
     let ops_mask = Some(1u64 << 0);

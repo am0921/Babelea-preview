@@ -31,7 +31,7 @@ fn fixture(tok: &O200kTokenizer, base: bool) -> (OverlayEngine, u64) {
 
 #[test]
 fn a_denial_or_tentative_report_does_not_erase_another_region() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     for base in [false, true] {
         for ending in [
             "ではない。",
@@ -52,10 +52,10 @@ fn a_denial_or_tentative_report_does_not_erase_another_region() {
             "だそうです。",
             "だそうだ！　",
         ] {
-            let (mut engine, old) = fixture(&tok, base);
+            let (mut engine, old) = fixture(tok, base);
             let text = format!("本番環境は大阪リージョン{ending}");
             let (new, superseded) = engine
-                .upsert_fact_auto_supersede(&tok, &text, "ops", None, vec![])
+                .upsert_fact_auto_supersede(tok, &text, "ops", None, vec![])
                 .unwrap();
             assert!(superseded.is_empty(), "{text}");
             assert!(engine.is_fact_alive(old), "{text}");
@@ -74,7 +74,7 @@ fn a_denial_or_tentative_report_does_not_erase_another_region() {
 
 #[test]
 fn affirmative_updates_still_replace_the_old_region() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     for base in [false, true] {
         for text in [
             "本番環境は大阪リージョンである。",
@@ -84,9 +84,9 @@ fn affirmative_updates_still_replace_the_old_region() {
             "本番環境は大阪リージョンに移転し、応答も素晴らしいです！",
             "本番環境は東京リージョンではない。現在は大阪リージョンである。",
         ] {
-            let (mut engine, old) = fixture(&tok, base);
+            let (mut engine, old) = fixture(tok, base);
             let (new, superseded) = engine
-                .upsert_fact_auto_supersede(&tok, text, "ops", None, vec![])
+                .upsert_fact_auto_supersede(tok, text, "ops", None, vec![])
                 .unwrap();
             assert_eq!(superseded, vec![old], "{text}");
             assert!(!engine.is_fact_alive(old));
@@ -97,11 +97,11 @@ fn affirmative_updates_still_replace_the_old_region() {
 
 #[test]
 fn an_explicit_replacement_takes_precedence() {
-    let tok = O200kTokenizer::new();
-    let (mut engine, old) = fixture(&tok, true);
+    let tok: &O200kTokenizer = super::token_fixture();
+    let (mut engine, old) = fixture(tok, true);
     let new = engine
         .upsert_fact(
-            &tok,
+            tok,
             "本番環境は東京リージョンではない。",
             "ops",
             None,

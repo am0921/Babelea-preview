@@ -107,14 +107,14 @@ fn bsrc_store_invalid_utf8_returns_empty_safely() {
 
 #[test]
 fn bmem_rejects_crafted_headers_and_oversized_counts() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut bad_idx = Vec::new();
     bad_idx.extend_from_slice(b"BMEM");
     bad_idx.extend_from_slice(&1u32.to_le_bytes());
     bad_idx.extend_from_slice(&0u32.to_le_bytes()); // num_turns
     bad_idx.extend_from_slice(&0u32.to_le_bytes()); // str_pool_len
     bad_idx.extend_from_slice(&u32::MAX.to_le_bytes()); // n_exp huge
-    assert!(MemoryIndex::from_bytes(&bad_idx, &tok).is_err());
+    assert!(MemoryIndex::from_bytes(&bad_idx, tok).is_err());
 
     let mut bad_mapped = Vec::new();
     bad_mapped.extend_from_slice(b"BMEM");
@@ -130,7 +130,7 @@ fn bmem_rejects_crafted_headers_and_oversized_counts() {
 #[test]
 fn bpack_merge_isolates_facets_and_lsm_shadows_tombstones() {
     let tmp = TempDirGuard::new("merge_lsm");
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let p1 = tmp.path().join("s1.bpack");
     let p2 = tmp.path().join("s2.bpack");
     let out = tmp.path().join("merged.bpack");
@@ -142,12 +142,12 @@ fn bpack_merge_isolates_facets_and_lsm_shadows_tombstones() {
         &mut s1,
         &mut i1,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "Alpha service runs on port 8081. Alpha fallback runs on port 8082.",
         "alpha",
         20_000,
     );
-    write_bpack(&p1, &s1, &i1, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&p1, &s1, &i1, tok, &BuildOptions::default()).unwrap();
 
     // Shard 2: pack "beta" has one new fact + a superseded copy of shard 1's first fact (same pack "alpha" -> same FactId).
     let mut s2 = Store::new();
@@ -156,7 +156,7 @@ fn bpack_merge_isolates_facets_and_lsm_shadows_tombstones() {
         &mut s2,
         &mut i2,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "Alpha service runs on port 8081.",
         "alpha",
         20_001,
@@ -165,7 +165,7 @@ fn bpack_merge_isolates_facets_and_lsm_shadows_tombstones() {
         &mut s2,
         &mut i2,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "Beta service runs on port 9090.",
         "beta",
         20_001,
@@ -177,7 +177,7 @@ fn bpack_merge_isolates_facets_and_lsm_shadows_tombstones() {
         .map(|f| f.id)
         .unwrap();
     s2.apply_supersession(beta_id, ids1[0]);
-    write_bpack(&p2, &s2, &i2, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&p2, &s2, &i2, tok, &BuildOptions::default()).unwrap();
 
     let bp1 = Bpack::open(&p1).unwrap();
     let bp2 = Bpack::open(&p2).unwrap();
@@ -209,16 +209,16 @@ fn bpack_merge_isolates_facets_and_lsm_shadows_tombstones() {
 #[test]
 fn wal_torn_tail_truncates_and_subsequent_appends_survive_reopen() {
     let tmp = TempDirGuard::new("wal_torn");
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let bp = tmp.path().join("mem.bpack");
     let tomb = tmp.path().join("mem.btomb");
     let wal = tmp.path().join("mem.bwal");
 
     {
         let mut eng =
-            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
+            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), tok).unwrap();
         eng.upsert_fact(
-            &tok,
+            tok,
             "First durable fact alpha.",
             "notes",
             None,
@@ -237,10 +237,10 @@ fn wal_torn_tail_truncates_and_subsequent_appends_survive_reopen() {
     // Reopen (truncates torn tail) and append a second fact.
     {
         let mut eng =
-            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
+            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), tok).unwrap();
         assert_eq!(eng.stats().delta_facts, 1);
         eng.upsert_fact(
-            &tok,
+            tok,
             "Second durable fact beta.",
             "notes",
             None,
@@ -252,7 +252,7 @@ fn wal_torn_tail_truncates_and_subsequent_appends_survive_reopen() {
     // Reopen again: both facts must survive!
     {
         let eng =
-            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), &tok).unwrap();
+            OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), tok).unwrap();
         assert_eq!(eng.stats().delta_facts, 2);
     }
 }
@@ -260,15 +260,15 @@ fn wal_torn_tail_truncates_and_subsequent_appends_survive_reopen() {
 #[test]
 fn async_compaction_preserves_concurrent_refresh_and_wal_only_tombstones() {
     let tmp = TempDirGuard::new("async_compact");
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let bp = tmp.path().join("code.bpack");
     let wal = tmp.path().join("code.bwal");
 
     // WAL-only engine (no .btomb sidecar file).
-    let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wal), &tok).unwrap();
+    let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wal), tok).unwrap();
     let base_ids = eng
         .upsert_fact(
-            &tok,
+            tok,
             "Legacy module uses MD5 hashing.",
             "legacy.rs",
             Some("legacy.rs"),
@@ -277,7 +277,7 @@ fn async_compaction_preserves_concurrent_refresh_and_wal_only_tombstones() {
         )
         .unwrap();
     eng.upsert_fact(
-        &tok,
+        tok,
         "Auth handler checks JWT.",
         "auth.rs",
         Some("auth.rs"),
@@ -285,12 +285,12 @@ fn async_compaction_preserves_concurrent_refresh_and_wal_only_tombstones() {
         None,
     )
     .unwrap();
-    eng.compact_to_path(&tok, &bp).unwrap();
+    eng.compact_to_path(tok, &bp).unwrap();
 
     // Add a delta fact, start async compaction, concurrently tombstone base_ids[0] AND refresh auth.rs
     // with the exact same statement (tombstone + re-upsert race).
     eng.upsert_fact(
-        &tok,
+        tok,
         "Cache layer uses Valkey.",
         "cache.rs",
         Some("cache.rs"),
@@ -302,7 +302,7 @@ fn async_compaction_preserves_concurrent_refresh_and_wal_only_tombstones() {
         .unwrap();
     eng.tombstone_fact(base_ids[0]).unwrap();
     eng.refresh_file_facts(
-        &tok,
+        tok,
         "auth.rs",
         "auth.rs",
         &["Auth handler checks JWT.".to_string()],
@@ -311,36 +311,36 @@ fn async_compaction_preserves_concurrent_refresh_and_wal_only_tombstones() {
     eng.wait_compaction().unwrap();
 
     // Verify in-memory AND after reopen from disk.
-    let (legacy_hits, _) = eng.search(&tok, "Legacy module MD5", &[], None, 8);
+    let (legacy_hits, _) = eng.search(tok, "Legacy module MD5", &[], None, 8);
     assert!(
         legacy_hits.iter().all(|h| h.fact_id != base_ids[0]),
         "WAL-only tombstone during async compaction must stay dead"
     );
-    let (auth_hits, _) = eng.search(&tok, "Auth handler checks JWT", &[], None, 8);
+    let (auth_hits, _) = eng.search(tok, "Auth handler checks JWT", &[], None, 8);
     assert!(
         !auth_hits.is_empty(),
         "concurrent refresh_file_facts re-insert must not be tombstoned"
     );
 
-    let reopened = OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wal), &tok).unwrap();
-    let (re_legacy, _) = reopened.search(&tok, "Legacy module MD5", &[], None, 8);
+    let reopened = OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wal), tok).unwrap();
+    let (re_legacy, _) = reopened.search(tok, "Legacy module MD5", &[], None, 8);
     assert!(
         re_legacy.iter().all(|h| h.fact_id != base_ids[0]),
         "WAL-only tombstone must persist across reopen"
     );
-    let (re_auth, _) = reopened.search(&tok, "Auth handler checks JWT", &[], None, 8);
+    let (re_auth, _) = reopened.search(tok, "Auth handler checks JWT", &[], None, 8);
     assert!(!re_auth.is_empty());
 }
 
 #[test]
 fn session_turn_respects_exact_budget_for_resident_plus_tail() {
     let tmp = TempDirGuard::new("session_budget");
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let bp = tmp.path().join("sess.bpack");
-    let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, None, &tok).unwrap();
+    let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, None, tok).unwrap();
     for i in 0..12 {
         eng.upsert_fact(
-            &tok,
+            tok,
             &format!(
                 "Service worker {i} processes payment batch queue with timeout {} ms.",
                 100 + i
@@ -354,7 +354,7 @@ fn session_turn_respects_exact_budget_for_resident_plus_tail() {
     }
     let budget = 24;
     let res = eng.session_turn(
-        &tok,
+        tok,
         "s1",
         "Service worker payment batch queue",
         budget,
@@ -391,12 +391,12 @@ fn json_parser_and_mcp_hardening_checks() {
 
     // 4. MCP protocol, schema array items, string fact_id, and unbound confinement.
     let tmp = TempDirGuard::new("mcp_hardening");
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let bp = tmp.path().join("mcp.bpack");
-    let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, None, &tok).unwrap();
+    let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, None, tok).unwrap();
 
     // Non-object JSON -> -32600.
-    let arr_resp = parse_json(&handle_rpc_line(&mut eng, &tok, "[1,2,3]").unwrap()).unwrap();
+    let arr_resp = parse_json(&handle_rpc_line(&mut eng, tok, "[1,2,3]").unwrap()).unwrap();
     assert_eq!(
         arr_resp
             .get("error")
@@ -409,7 +409,7 @@ fn json_parser_and_mcp_hardening_checks() {
     let unk_resp = parse_json(
         &handle_rpc_line(
             &mut eng,
-            &tok,
+            tok,
             r#"{"jsonrpc":"2.0","id":1,"method":"babelea/nope"}"#,
         )
         .unwrap(),
@@ -427,7 +427,7 @@ fn json_parser_and_mcp_hardening_checks() {
     let list_resp = parse_json(
         &handle_rpc_line(
             &mut eng,
-            &tok,
+            tok,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         )
         .unwrap(),
@@ -521,7 +521,7 @@ fn json_parser_and_mcp_hardening_checks() {
         outside_json
     );
     let mut out = Vec::new();
-    serve_stdio(&mut eng, &tok, Cursor::new(req.as_bytes()), &mut out).unwrap();
+    serve_stdio(&mut eng, tok, Cursor::new(req.as_bytes()), &mut out).unwrap();
     let resp = parse_json(std::str::from_utf8(&out).unwrap().trim()).unwrap();
     assert_eq!(
         resp.get("result")
@@ -534,7 +534,7 @@ fn json_parser_and_mcp_hardening_checks() {
     let up = parse_json(
         &handle_rpc_line(
             &mut eng,
-            &tok,
+            tok,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"babelea_upsert","arguments":{"text":"Billing API runs on port 8443."}}}"#,
         )
         .unwrap(),
@@ -556,7 +556,7 @@ fn json_parser_and_mcp_hardening_checks() {
 fn neveremem_control_chars_zero_budget_english_periods_and_archive_collision() {
     let tmp = TempDirGuard::new("neveremem_hardening");
     let repo = tmp.path().join("repo");
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
 
     // Control characters and newlines in subject override must not corrupt index.json or lock out rebuilds.
     let opts = IngestOptions {
@@ -581,14 +581,13 @@ fn neveremem_control_chars_zero_budget_english_periods_and_archive_collision() {
 
     // budget == 0 returns empty pack.
     let entries = load_memory_repo(&repo).unwrap();
-    let empty_inj =
-        inject_within_budget_with_tokenizer(&tok, &entries, "PostgreSQL", 0, None, None);
+    let empty_inj = inject_within_budget_with_tokenizer(tok, &entries, "PostgreSQL", 0, None, None);
     assert_eq!(empty_inj.used_tokens, 0);
     assert!(empty_inj.items.is_empty());
 
     // English period splitting separates sentences while preserving version `v16.2`.
     let inj =
-        inject_within_budget_with_tokenizer(&tok, &entries, "PostgreSQL v16.2", 100, None, None);
+        inject_within_budget_with_tokenizer(tok, &entries, "PostgreSQL v16.2", 100, None, None);
     assert!(
         inj.items.iter().any(|s| s.contains("v16.2")),
         "version number must not be split: {:?}",
@@ -617,7 +616,7 @@ fn neveremem_control_chars_zero_budget_english_periods_and_archive_collision() {
 
 #[test]
 fn tokenizer_lossy_decode_preserves_kanji_and_emoji_around_truncated_utf8() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut seq = tok.encode_text("東京🚀");
     // Grab a single-byte non-ASCII token from an emoji split by taking only the first token of "😀".
     let emoji_toks = tok.encode_text("😀");
@@ -741,11 +740,11 @@ fn dates_and_text_norm_and_memory_hardening() {
     assert!(!sig_no_num.is_near_duplicate_of(&[sig_with_num], 0.5));
 
     // Re-appending a named Unicode turn keeps only the newest occurrence visible.
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut mem = MemoryIndex::new();
     let text = "太郎：大阪オフィスへ移動しました。";
-    let idx1 = mem.add_turn(&tok, "s1", "t1", 20_000, text);
-    let idx2 = mem.add_turn(&tok, "s1", "t1", 20_000, text);
+    let idx1 = mem.add_turn(tok, "s1", "t1", 20_000, text);
+    let idx2 = mem.add_turn(tok, "s1", "t1", 20_000, text);
     assert_eq!((idx1, idx2, mem.len()), (0, 1, 2));
     assert!(mem.turn_view(idx1).is_none());
     assert_eq!(mem.turn_view(idx2), Some((20_000, "s1", "t1", text)));
@@ -753,7 +752,7 @@ fn dates_and_text_norm_and_memory_hardening() {
 
 #[test]
 fn derive_retracts_cyclic_provenance_without_base_support() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
 
@@ -815,7 +814,7 @@ fn derive_retracts_cyclic_provenance_without_base_support() {
 
 #[test]
 fn transition_chains_within_budget_never_exceeds_budget() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
     let raws = vec![
@@ -832,7 +831,7 @@ fn transition_chains_within_budget_never_exceeds_budget() {
             title: None,
         },
     ];
-    let ids = ingest_raw_facts(&mut store, &mut index, &tok, &raws, "ops", 20_000);
+    let ids = ingest_raw_facts(&mut store, &mut index, tok, &raws, "ops", 20_000);
     store.apply_supersession(ids[1], ids[0]);
     let pack = Pack {
         facts: vec![ids[1]],
@@ -840,7 +839,7 @@ fn transition_chains_within_budget_never_exceeds_budget() {
     };
     let budget = 10;
     let out =
-        serialize_transition_chains_within_budget(&store, &pack, tok.delimiter(), &tok, budget);
+        serialize_transition_chains_within_budget(&store, &pack, tok.delimiter(), tok, budget);
     assert!(
         out.len() <= budget,
         "exceeded budget: {} > {budget}",
@@ -1045,7 +1044,7 @@ fn json_parser_rejects_signed_unicode_hex_escape() {
 
 #[test]
 fn mcp_rejects_float_or_malformed_fact_ids() {
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
     let raw = [RawFact {
@@ -1054,14 +1053,14 @@ fn mcp_rejects_float_or_malformed_fact_ids() {
         title: None,
         aliases: vec![],
     }];
-    ingest_raw_facts(&mut store, &mut index, &tok, &raw, "ops", 20_000);
-    let bytes = babelea::bpack::compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    ingest_raw_facts(&mut store, &mut index, tok, &raw, "ops", 20_000);
+    let bytes = babelea::bpack::compile_to_bytes(&store, &index, tok, &BuildOptions::default());
     let mut eng = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).unwrap());
 
     // Float literal on babelea_tombstone must fail instead of truncating.
     let resp = babelea::serve::handle_rpc_line(
         &mut eng,
-        &tok,
+        tok,
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_tombstone","arguments":{"fact_id":1.5}}}"#,
     )
     .unwrap();
@@ -1073,7 +1072,7 @@ fn mcp_rejects_float_or_malformed_fact_ids() {
     // Malformed optional supersede_fact_id must fail instead of being silently ignored.
     let resp = babelea::serve::handle_rpc_line(
         &mut eng,
-        &tok,
+        tok,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"babelea_upsert","arguments":{"text":"Staging runs in Osaka.","supersede_fact_id":"not-a-number"}}}"#,
     )
     .unwrap();
@@ -1085,7 +1084,7 @@ fn mcp_rejects_float_or_malformed_fact_ids() {
     // Float optional pin_fact_id must fail instead of being silently ignored.
     let resp = babelea::serve::handle_rpc_line(
         &mut eng,
-        &tok,
+        tok,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_session_turn","arguments":{"session_id":"s1","query":"Staging","pin_fact_id":1e20}}}"#,
     )
     .unwrap();
@@ -1100,20 +1099,20 @@ fn issue_43_runtime_kill_switches_disable_phonetic_and_cap_stigmergy_waves() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
     ingest(
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "カメラのストラップを新しいものに交換しました。",
         "docs",
         20_100,
     );
     let bp = std::env::temp_dir().join(format!("babelea_issue43_ks_{}.bpack", std::process::id()));
-    write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&bp, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_babelea");
     let query_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"babelea_query\",\"arguments\":{\"query\":\"Stripe\",\"top_k\":5}}}\n";
@@ -1215,7 +1214,7 @@ fn issue_43_runtime_kill_switches_disable_phonetic_and_cap_stigmergy_waves() {
 fn issue_45_eval_smoke_passes_and_blocks_regressions() {
     use std::process::Command;
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
     for stmt in [
@@ -1227,14 +1226,14 @@ fn issue_45_eval_smoke_passes_and_blocks_regressions() {
             &mut store,
             &mut index,
             &SentenceAtomizer,
-            &tok,
+            tok,
             stmt,
             "docs",
             20_100,
         );
     }
     let bp = std::env::temp_dir().join(format!("babelea_issue45_{}.bpack", std::process::id()));
-    write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&bp, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     let cases_ok =
         std::env::temp_dir().join(format!("babelea_issue45_ok_{}.jsonl", std::process::id()));
@@ -1305,14 +1304,14 @@ fn issue_75_pipe_and_mcp_unknown_facet_fail_closed() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let tok = O200kTokenizer::new();
+    let tok: &O200kTokenizer = super::token_fixture();
     let mut store = Store::new();
     let mut index = Index::new();
     ingest(
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "Tenant alpha secret token is ALPHA-SECRET-75.",
         "alpha",
         20_100,
@@ -1321,14 +1320,14 @@ fn issue_75_pipe_and_mcp_unknown_facet_fail_closed() {
         &mut store,
         &mut index,
         &SentenceAtomizer,
-        &tok,
+        tok,
         "Tenant beta secret token is BETA-SECRET-75.",
         "beta",
         20_100,
     );
 
     let bp = std::env::temp_dir().join(format!("babelea_issue75_{}.bpack", std::process::id()));
-    write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    write_bpack(&bp, &store, &index, tok, &BuildOptions::default()).unwrap();
 
     // 1) CLI `babelea pipe`: unknown facet and non-string facet must return 0 hits (fail-closed),
     //    while known facet returns only its own data and empty facet returns unfiltered hits.
@@ -1425,7 +1424,7 @@ fn issue_75_pipe_and_mcp_unknown_facet_fail_closed() {
         let req = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{args_json}}}}}"#
         );
-        let resp = babelea::serve::handle_rpc_line(&mut eng, &tok, &req).unwrap();
+        let resp = babelea::serve::handle_rpc_line(&mut eng, tok, &req).unwrap();
         assert!(
             !resp.contains("ALPHA-SECRET-75"),
             "{tool} leaked alpha: {resp}"

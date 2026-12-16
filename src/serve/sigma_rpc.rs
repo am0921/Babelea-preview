@@ -1377,7 +1377,7 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
             let Some(meta) = sh.bpack.fact_meta_v2(d) else {
                 continue;
             };
-            if sh.tombstone.is_dead(d) || meta.is_superseded() {
+            if sh.visible_tombstone().is_dead(d) || meta.is_superseded() {
                 continue;
             }
             let toks = sh.bpack.fact_tokens(d);

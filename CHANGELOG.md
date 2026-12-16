@@ -32,6 +32,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added extraction of affirmative conjunctions of inline inequalities and intervals. Conditional claims and negated assumptions no longer produce unconditional constraints.
 - Fixed CI across three runner targets, detected hard-linked output conflicts on Windows and revalidated mapped `BsrcStore` text after external writes on Linux.
 
+### Wave E
+
+- Preserved WAL order when sibling writes overlap asynchronous compaction. Discarding an uncommitted snapshot now replays the log under the store lock, including unnamed memory turns exactly once.
+- Retracted unsupported derived facts after premise deletion in the live delta and mapped shards. Alternate live derivations keep a conclusion visible.
+- Added grouped theorem and assumption labels, bounded citation syntax, and conservative recognition of zero-argument TeX notation. Research HTML now preserves headings and proof boundaries and distinguishes document links, citations and claim references.
+- Grouped integration tests into six Cargo targets and added stateful overlay and cross-format research properties.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
