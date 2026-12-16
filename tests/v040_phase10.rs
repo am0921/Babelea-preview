@@ -323,3 +323,222 @@ fn bvocab_file_exact_parity_with_tiktoken_o200k_and_cl100k() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_query_and_sync_fail_closed_on_tokenizer_mismatch_preserving_sidecars() {
+    let dir = temp_test_dir("cli_tok_mismatch");
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let docs_dir = dir.join("docs");
+    std::fs::create_dir_all(&docs_dir).expect("create docs dir");
+    let note_path = docs_dir.join("ops.txt");
+    std::fs::write(&note_path, "Primary cache uses Valkey on port 6379.\n").expect("write note");
+
+    let pack_path = dir.join("project.bpack");
+    let manifest_path = dir.join("project.manifest.tsv");
+    let tomb_path = pack_path.with_extension("btomb");
+
+    // 1. Initial sync with default tokenizer.
+    let sync1 = Command::new(bin)
+        .env_remove(BVOCAB_ENV_VAR)
+        .args([
+            "sync",
+            docs_dir.to_str().unwrap(),
+            pack_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("initial sync");
+    assert!(
+        sync1.status.success(),
+        "initial sync failed: {}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+    let pack_before = std::fs::read(&pack_path).expect("read pack before");
+    let manifest_before = std::fs::read(&manifest_path).expect("read manifest before");
+    let tomb_before = std::fs::read(&tomb_path).ok();
+
+    // 2. Write a custom .bvocab with a distinct tokenizer id.
+    let custom_vocab = dir.join("alt.bvocab");
+    std::fs::write(
+        &custom_vocab,
+        build_mini_bvocab_codec("cli-mismatch-alt:1").to_bvocab_bytes(),
+    )
+    .expect("write alt .bvocab");
+
+    // 3. query-pack with mismatched tokenizer must fail closed.
+    let bad_q = Command::new(bin)
+        .env(BVOCAB_ENV_VAR, &custom_vocab)
+        .args(["query-pack", pack_path.to_str().unwrap(), "Valkey port"])
+        .output()
+        .expect("query-pack mismatch");
+    assert!(
+        !bad_q.status.success(),
+        "query-pack must fail closed on tokenizer mismatch"
+    );
+    let bad_q_err = String::from_utf8_lossy(&bad_q.stderr);
+    assert!(
+        bad_q_err.contains("cli-mismatch-alt:1") && bad_q_err.contains(BVOCAB_ENV_VAR),
+        "expected actionable mismatch error, got: {bad_q_err}"
+    );
+
+    // 4. Modify the source file and run incremental sync with mismatched tokenizer:
+    //    must fail closed BEFORE mutating .bpack, .btomb, or manifest!
+    std::fs::write(&note_path, "Primary cache uses Redis on port 6380.\n").expect("update note");
+    let bad_sync = Command::new(bin)
+        .env(BVOCAB_ENV_VAR, &custom_vocab)
+        .args([
+            "sync",
+            docs_dir.to_str().unwrap(),
+            pack_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("sync mismatch");
+    assert!(
+        !bad_sync.status.success(),
+        "sync must fail closed on tokenizer mismatch"
+    );
+    assert_eq!(
+        std::fs::read(&pack_path).expect("read pack after"),
+        pack_before,
+        ".bpack must not be modified on mismatch"
+    );
+    assert_eq!(
+        std::fs::read(&manifest_path).expect("read manifest after"),
+        manifest_before,
+        "manifest must not be modified on mismatch"
+    );
+    assert_eq!(
+        std::fs::read(&tomb_path).ok(),
+        tomb_before,
+        ".btomb must not be created or modified on mismatch"
+    );
+
+    // 5. Querying with the original tokenizer still returns the original fact intact.
+    let ok_q = Command::new(bin)
+        .env_remove(BVOCAB_ENV_VAR)
+        .args([
+            "query-pack",
+            pack_path.to_str().unwrap(),
+            "Valkey port",
+            "--show-pack",
+        ])
+        .output()
+        .expect("query-pack original");
+    assert!(
+        ok_q.status.success(),
+        "original query-pack failed: {}",
+        String::from_utf8_lossy(&ok_q.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok_q.stdout).contains("6379"),
+        "original fact must remain searchable after rejected mismatch sync"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_ignores_untrusted_cwd_bvocab_file() {
+    let dir = temp_test_dir("cli_cwd_hijack");
+    let bin = env!("CARGO_BIN_EXE_babelea");
+
+    // Place a decoy o200k_base.bvocab in the working directory and ./.babelea/.
+    let decoy_id = "untrusted-cwd-decoy:1";
+    let decoy_bytes = build_mini_bvocab_codec(decoy_id).to_bvocab_bytes();
+    std::fs::write(dir.join(DEFAULT_O200K_BVOCAB_FILENAME), &decoy_bytes).unwrap();
+    let dot_dir = dir.join(".babelea");
+    std::fs::create_dir_all(&dot_dir).unwrap();
+    std::fs::write(dot_dir.join(DEFAULT_O200K_BVOCAB_FILENAME), &decoy_bytes).unwrap();
+
+    let input_path = dir.join("note.txt");
+    std::fs::write(&input_path, "Global memory stays isolated from CWD files.\n").unwrap();
+    let pack_path = dir.join("out.bpack");
+
+    let out = Command::new(bin)
+        .current_dir(&dir)
+        .env_remove(BVOCAB_ENV_VAR)
+        .args([
+            "export",
+            input_path.to_str().unwrap(),
+            pack_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run export in untrusted CWD");
+    assert!(
+        out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let pack = Bpack::open(&pack_path).expect("open exported pack");
+    assert_ne!(
+        pack.header().tokenizer_hash,
+        babelea::fact::fnv1a(decoy_id.as_bytes()),
+        "CLI must not auto-load untrusted .bvocab from current working directory"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_run_matches_hangul_and_cyrillic_without_bvocab() {
+    let dir = temp_test_dir("cli_multilingual_fallback");
+    let bin = env!("CARGO_BIN_EXE_babelea");
+    let notes_path = dir.join("notes.txt");
+    let mut corpus = String::new();
+    for i in 0..20 {
+        corpus.push_str(&format!(
+            "Background entry {i} records generic archival metadata {i}.\n"
+        ));
+    }
+    corpus.push_str("서울은 대한민국의 수도입니다.\n");
+    corpus.push_str("Москва является столицей России.\n");
+    std::fs::write(&notes_path, &corpus).expect("write multilingual notes");
+
+    let ko_out = Command::new(bin)
+        .env_remove(BVOCAB_ENV_VAR)
+        .args([
+            "run",
+            notes_path.to_str().unwrap(),
+            "대한민국의 수도",
+            "--show-pack",
+        ])
+        .output()
+        .expect("run Hangul query");
+    assert!(
+        ko_out.status.success(),
+        "Hangul run failed: {}",
+        String::from_utf8_lossy(&ko_out.stderr)
+    );
+    let ko_stdout = String::from_utf8_lossy(&ko_out.stdout);
+    assert!(
+        ko_stdout.contains("서울은 대한민국의 수도입니다"),
+        "expected Hangul fact in pack, got: {ko_stdout}"
+    );
+
+    let ru_out = Command::new(bin)
+        .env_remove(BVOCAB_ENV_VAR)
+        .args([
+            "run",
+            notes_path.to_str().unwrap(),
+            "столицей России",
+            "--show-pack",
+        ])
+        .output()
+        .expect("run Cyrillic query");
+    assert!(
+        ru_out.status.success(),
+        "Cyrillic run failed: {}",
+        String::from_utf8_lossy(&ru_out.stderr)
+    );
+    let ru_stdout = String::from_utf8_lossy(&ru_out.stdout);
+    assert!(
+        ru_stdout.contains("Москва является столицей России"),
+        "expected Cyrillic fact in pack, got: {ru_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

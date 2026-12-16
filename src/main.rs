@@ -113,6 +113,7 @@ fn resolve_cli_tokenizer() -> CliTokenizer {
             std::process::exit(1);
         }
     }
+    #[cfg(not(feature = "tiktoken"))]
     if let Some(tok) = BvocabTokenizer::discover_o200k() {
         return CliTokenizer::Bvocab(Box::new(tok));
     }
@@ -121,6 +122,17 @@ fn resolve_cli_tokenizer() -> CliTokenizer {
     }
     eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
     CliTokenizer::Naive(NaiveTokenizer)
+}
+
+fn ensure_pack_tokenizer_matches<T: Tokenizer>(pack: &Bpack, tok: &T, pack_path: &str) {
+    if pack.num_facts() > 0 && !pack.verify_tokenizer(tok) {
+        eprintln!(
+            "error: tokenizer '{}' does not match pack '{pack_path}' header hash; set {} to the matching .bvocab file, build with `--features tiktoken`, or rebuild the pack",
+            tok.id(),
+            babelea::tokenizer::BVOCAB_ENV_VAR
+        );
+        std::process::exit(1);
+    }
 }
 use babelea::tune::{
     build_synthetic_bpack, load_qa_tune_jsonl, pack_bpack_with_profile, run_bpack_benchmark,
@@ -383,12 +395,7 @@ fn query_pack<T: Tokenizer>(
     });
     let open_us = t_open.elapsed().as_micros();
 
-    if !pack.verify_tokenizer(tok) {
-        eprintln!(
-            "warning: tokenizer '{}' does not match pack header hash",
-            tok.id()
-        );
-    }
+    ensure_pack_tokenizer_matches(&pack, tok, pack_path);
 
     let facet_filter = facet.map(|name| {
         pack.facet_mask_for_pack(name).unwrap_or_else(|| {
@@ -784,6 +791,7 @@ fn pipe_pack<T: Tokenizer>(
         eprintln!("cannot open {pack_path}: {e}");
         std::process::exit(1);
     });
+    ensure_pack_tokenizer_matches(&pack, tok, pack_path);
     let bsrc = bsrc_path.map(|p| {
         BsrcStore::open(Path::new(p)).unwrap_or_else(|e| {
             eprintln!("cannot open .bsrc {p}: {e}");
@@ -1187,6 +1195,7 @@ fn run_tune_cmd<T: Tokenizer>(
         eprintln!("cannot open {pack_path}: {e}");
         std::process::exit(1);
     });
+    ensure_pack_tokenizer_matches(&pack, tok, pack_path);
     let cases = load_qa_tune_jsonl(Path::new(queries_path)).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
