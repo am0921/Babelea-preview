@@ -982,6 +982,7 @@ fn sync_dir_inner<T: Tokenizer>(
     dir_path: &str,
     pack_path: &str,
     manifest_path: &str,
+    trust_tier: babelea::ingest::biba_manifest::TrustTier,
 ) -> Result<(usize, usize, usize, usize), String> {
     let root = Path::new(dir_path);
     let manifest_p = Path::new(manifest_path);
@@ -1021,6 +1022,17 @@ fn sync_dir_inner<T: Tokenizer>(
             if raws.is_empty() {
                 raws = SentenceAtomizer.atomize(&content);
             }
+            if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging {
+                raws.retain_mut(|raw| {
+                    match babelea::ingest::ingest_gate::quarantine_untrusted_statement(&raw.statement) {
+                        babelea::ingest::ingest_gate::QuarantineVerdict::CleanData(clean) => {
+                            raw.statement = clean;
+                            true
+                        }
+                        babelea::ingest::ingest_gate::QuarantineVerdict::QuarantinedDirective { .. } => false,
+                    }
+                });
+            }
             for raw in &mut raws {
                 if raw.title.is_none() {
                     raw.title = Some(rel.clone());
@@ -1059,6 +1071,17 @@ fn sync_dir_inner<T: Tokenizer>(
             if raws.is_empty() {
                 raws = SentenceAtomizer.atomize(&content);
             }
+            if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging {
+                raws.retain_mut(|raw| {
+                    match babelea::ingest::ingest_gate::quarantine_untrusted_statement(&raw.statement) {
+                        babelea::ingest::ingest_gate::QuarantineVerdict::CleanData(clean) => {
+                            raw.statement = clean;
+                            true
+                        }
+                        babelea::ingest::ingest_gate::QuarantineVerdict::QuarantinedDirective { .. } => false,
+                    }
+                });
+            }
             for raw in &mut raws {
                 if raw.title.is_none() {
                     raw.title = Some(rel.clone());
@@ -1082,15 +1105,22 @@ fn sync_dir_inner<T: Tokenizer>(
     ))
 }
 
-fn sync_dir<T: Tokenizer>(tok: &T, dir_path: &str, pack_path: &str, manifest_path: &str) {
+fn sync_dir<T: Tokenizer>(
+    tok: &T,
+    dir_path: &str,
+    pack_path: &str,
+    manifest_path: &str,
+    trust_tier: babelea::ingest::biba_manifest::TrustTier,
+) {
     let t0 = Instant::now();
     let (added, modified, deleted, total_files) =
-        sync_dir_inner(tok, dir_path, pack_path, manifest_path).unwrap_or_else(|e| {
+        sync_dir_inner(tok, dir_path, pack_path, manifest_path, trust_tier).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         });
     println!(
-        "sync complete: added={added} modified={modified} deleted={deleted} total_files={total_files} elapsed_ms={:.2}",
+        "sync complete: added={added} modified={modified} deleted={deleted} total_files={total_files} trust_tier={} elapsed_ms={:.2}",
+        trust_tier.as_str(),
         t0.elapsed().as_secs_f64() * 1000.0
     );
 }
@@ -1584,6 +1614,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     session_id_opt: Option<&str>,
     pack_name: &str,
     auto_compact: Option<usize>,
+    trust_tier: babelea::ingest::biba_manifest::TrustTier,
 ) -> Result<(), String> {
     use std::io::Read;
     let (raw_text, stdin_sid) = if let Some(t) = explicit_text {
@@ -1626,13 +1657,41 @@ fn run_hook_ingest_inner<T: Tokenizer>(
         .append_memory_turn(tok, session_id, &turn_id, rec_day, &raw_text)
         .map_err(|e| format!("cannot append memory turn to {pack_path}: {e}"))?;
 
-    for raw in SentenceAtomizer.atomize(&raw_text) {
+    let sanitized_input = if trust_tier <= babelea::ingest::biba_manifest::TrustTier::L0Staging
+        && raw_text.contains('<')
+        && raw_text.contains('>')
+    {
+        babelea::ingest::ingest_gate::extract_clean_body_from_html(&raw_text)
+    } else {
+        raw_text.clone()
+    };
+
+    let mut quarantined_directives = 0usize;
+    let mut protected_conflicts = 0usize;
+    let mut admitted_facts = 0usize;
+    for raw in SentenceAtomizer.atomize(&sanitized_input) {
         let st = raw.statement.trim();
         if st.chars().count() >= 6 && !st.ends_with('?') && !st.ends_with('？') {
-            engine
-                .upsert_fact_auto_supersede(tok, st, pack_name, None, Vec::new())
+            let rep = engine
+                .upsert_fact_with_biba_policy(tok, st, pack_name, None, Vec::new(), trust_tier)
                 .map_err(|e| format!("cannot upsert fact into {pack_path}: {e}"))?;
+            if rep.quarantined_directive {
+                quarantined_directives += 1;
+            }
+            if rep.disputed_fork {
+                protected_conflicts += rep.protected_ids.len().max(1);
+            }
+            admitted_facts += rep.fact_ids.len();
         }
+    }
+    if quarantined_directives > 0 || protected_conflicts > 0 {
+        eprintln!(
+            "[babelea-biba] trust_tier={} admitted={} quarantined_directives={} protected_conflicts={}",
+            trust_tier.as_str(),
+            admitted_facts,
+            quarantined_directives,
+            protected_conflicts,
+        );
     }
 
     if wal_path.is_none() {
@@ -1667,6 +1726,7 @@ fn run_hook_ingest<T: Tokenizer>(
     session_id_opt: Option<&str>,
     pack_name: &str,
     auto_compact: Option<usize>,
+    trust_tier: babelea::ingest::biba_manifest::TrustTier,
 ) {
     if let Err(e) = run_hook_ingest_inner(
         tok,
@@ -1678,6 +1738,7 @@ fn run_hook_ingest<T: Tokenizer>(
         session_id_opt,
         pack_name,
         auto_compact,
+        trust_tier,
     ) {
         eprintln!("{e}");
         std::process::exit(1);
@@ -1695,9 +1756,9 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]\n  \
      babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N] [--delta-budget N] [--no-kv-delta] [--json]\n  \
-     babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]\n  \
+     babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N] [--trust-tier TIER]\n  \
      babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]\n  \
-     babelea sync <dir> <file.bpack> [--manifest FILE]\n  \
+     babelea sync <dir> <file.bpack> [--manifest FILE] [--trust-tier TIER]\n  \
      babelea tune <file.bpack> --queries <bench.jsonl> [--budget N] [--rounds R] [-o|--out tuning.json]\n  \
      babelea bench [<file.bpack>...] [--synthetic N] [--queries FILE] [--iters N] [--budget N] [--top-k N] [--profile FILE]\n  \
      babelea mem-ingest <repo_dir> [<input_file_or_text>] [--today YYYY-MM-DD] [--subject S] [--core] [--pin]\n  \
@@ -1866,6 +1927,7 @@ fn main() {
             let mut no_kv_delta = false;
             let mut json_out = false;
             let mut auto_compact: Option<usize> = None;
+            let mut trust_tier = babelea::ingest::biba_manifest::TrustTier::L0Staging;
             let mut used_budget = false;
             let mut used_pack = false;
             let mut i = 3;
@@ -1925,6 +1987,17 @@ fn main() {
                                 .parse()
                                 .unwrap_or_else(|_| usage()),
                         );
+                        i += 2;
+                    }
+                    "--trust-tier" => {
+                        let raw = require_flag_value(&args, i);
+                        trust_tier = babelea::ingest::biba_manifest::TrustTier::parse_str(raw)
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "error: invalid --trust-tier '{raw}' (expected L0Untrusted | L1Corroborated | L2Verified | L3Sovereign)"
+                                );
+                                usage();
+                            });
                         i += 2;
                     }
                     s if !s.starts_with('-') && positional.is_none() => {
@@ -1989,6 +2062,7 @@ fn main() {
                         session.as_deref(),
                         &pack_name,
                         auto_compact,
+                        trust_tier,
                     ),
                     None => run_hook_ingest(
                         &NaiveTokenizer,
@@ -2000,6 +2074,7 @@ fn main() {
                         session.as_deref(),
                         &pack_name,
                         auto_compact,
+                        trust_tier,
                     ),
                 },
                 _ => usage(),
@@ -2386,18 +2461,31 @@ fn main() {
             let dir_path = expand_tilde_path(require_positional(&args, 1));
             let pack_path = expand_tilde_path(require_positional(&args, 2));
             let mut manifest = format!("{pack_path}.bsync");
+            let mut trust_tier = babelea::ingest::biba_manifest::TrustTier::L2Verified;
             let mut i = 3;
             while i < args.len() {
-                if args[i] == "--manifest" {
-                    manifest = expand_tilde_path(require_flag_value(&args, i));
-                    i += 2;
-                } else {
-                    usage();
+                match args[i].as_str() {
+                    "--manifest" => {
+                        manifest = expand_tilde_path(require_flag_value(&args, i));
+                        i += 2;
+                    }
+                    "--trust-tier" => {
+                        let raw = require_flag_value(&args, i);
+                        trust_tier = babelea::ingest::biba_manifest::TrustTier::parse_str(raw)
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "error: invalid --trust-tier '{raw}' (expected L0Untrusted | L1Corroborated | L2Verified | L3Sovereign)"
+                                );
+                                usage();
+                            });
+                        i += 2;
+                    }
+                    _ => usage(),
                 }
             }
             match O200kTokenizer::try_new() {
-                Some(tok) => sync_dir(&tok, &dir_path, &pack_path, &manifest),
-                None => sync_dir(&NaiveTokenizer, &dir_path, &pack_path, &manifest),
+                Some(tok) => sync_dir(&tok, &dir_path, &pack_path, &manifest, trust_tier),
+                None => sync_dir(&NaiveTokenizer, &dir_path, &pack_path, &manifest, trust_tier),
             }
         }
         "tune" => {
@@ -2810,6 +2898,7 @@ mod tests {
             Some("sess-1"),
             "agent",
             Some(100), // not reached; must still persist when --wal is omitted
+            babelea::ingest::biba_manifest::TrustTier::L0Staging,
         )
         .expect("hook ingest without --wal should succeed");
 
@@ -2848,6 +2937,7 @@ mod tests {
             Some("sess-err"),
             "agent",
             None,
+            babelea::ingest::biba_manifest::TrustTier::L0Staging,
         );
         assert!(
             res.is_err(),
@@ -2867,6 +2957,7 @@ mod tests {
             Some("sess-err2"),
             "agent",
             None,
+            babelea::ingest::biba_manifest::TrustTier::L0Staging,
         );
         assert!(
             res_repo.is_err(),
@@ -2893,12 +2984,7 @@ mod tests {
         let pack_p = dir.join("repo.bpack");
         let manifest_p = dir.join("repo.bsync");
 
-        sync_dir_inner(
-            &tok,
-            src_dir.to_str().unwrap(),
-            pack_p.to_str().unwrap(),
-            manifest_p.to_str().unwrap(),
-        )
+        sync_dir_inner(&tok, src_dir.to_str().unwrap(), pack_p.to_str().unwrap(), manifest_p.to_str().unwrap(), babelea::ingest::biba_manifest::TrustTier::L2Verified)
         .expect("initial sync should succeed");
 
         // Modify src/alpha.rs to trigger incremental refresh_file_raw_facts path.
@@ -2910,12 +2996,7 @@ mod tests {
         )
         .unwrap();
 
-        sync_dir_inner(
-            &tok,
-            src_dir.to_str().unwrap(),
-            pack_p.to_str().unwrap(),
-            manifest_p.to_str().unwrap(),
-        )
+        sync_dir_inner(&tok, src_dir.to_str().unwrap(), pack_p.to_str().unwrap(), manifest_p.to_str().unwrap(), babelea::ingest::biba_manifest::TrustTier::L2Verified)
         .expect("incremental sync should succeed");
 
         let bp = Bpack::open(&pack_p).unwrap();
@@ -2957,12 +3038,7 @@ mod tests {
         let pack_p = dir.join("repo.bpack");
         let manifest_p = dir.join("repo.bsync");
 
-        sync_dir_inner(
-            &tok,
-            src_dir.to_str().unwrap(),
-            pack_p.to_str().unwrap(),
-            manifest_p.to_str().unwrap(),
-        )
+        sync_dir_inner(&tok, src_dir.to_str().unwrap(), pack_p.to_str().unwrap(), manifest_p.to_str().unwrap(), babelea::ingest::biba_manifest::TrustTier::L2Verified)
         .expect("initial sync should succeed");
         let manifest_before = std::fs::read_to_string(&manifest_p).unwrap();
 
@@ -2970,12 +3046,7 @@ mod tests {
         // but fs::read_to_string in sync_dir_inner fails.
         std::fs::write(src_dir.join("bad.txt"), [0xffu8, 0xfe, 0xfd]).unwrap();
 
-        let res = sync_dir_inner(
-            &tok,
-            src_dir.to_str().unwrap(),
-            pack_p.to_str().unwrap(),
-            manifest_p.to_str().unwrap(),
-        );
+        let res = sync_dir_inner(&tok, src_dir.to_str().unwrap(), pack_p.to_str().unwrap(), manifest_p.to_str().unwrap(), babelea::ingest::biba_manifest::TrustTier::L2Verified);
         assert!(
             res.is_err(),
             "sync must return an error when a file cannot be read as UTF-8"
