@@ -7,16 +7,27 @@
 //! 2. 4-term monotone submodular objective:
 //!    $$F(S) = F_{\text{rel}}(S) + F_{\text{cov}}(S) + F_{\text{fac}}(S) + F_{\text{div}}(S)$$
 //!    evaluated via 1-cycle 40-bit Content Bloom bitwise coverage
-//!    `((!covered_bloom40) & cand.bloom40 & mask40).count_ones()`.
-//! 3. Upper-bound pruned Lin–Bilmes cost-normalized greedy optimization with singleton fallback.
-//! 4. `Diff` mode `[prev, curr]` transition-pair bundling plus an 80–85% verbatim /
-//!    15–20% compact 6–8 token [`TypedVerbatimSkeleton`] (`@s42[L2,2026-12]: Subj->Val`)
-//!    two-tier budget partition (`< 100µs` for 128 candidates, $B \in [100, 500]$).
+//!    `((!covered_bloom40) & cand.bloom40 & mask40).count_ones()` aligned with
+//!    `.bpack` v2 `FactMetaV2` (`crate::reasoning::compute_fact_content_bloom40`).
+//! 3. Upper-bound pruned Lin–Bilmes cost-normalized greedy optimization with singleton/pair fallback.
+//! 4. `Diff` mode `[prev, curr]` (and chained `A -> B -> C`) transition-pair bundling across
+//!    both verbatim and skeleton tiers, plus strict real-tokenizer (`Tokenizer` / `O200kTokenizer`)
+//!    token-budget compliance so rendered frames never exceed `budget_tokens`.
 
-use crate::fact::{fnv1a, FactId};
+use std::sync::OnceLock;
+
+use crate::fact::FactId;
+use crate::tokenizer::{O200kTokenizer, Tokenizer};
 
 /// Mask selecting the low 40 content-Bloom bits stored in `FactMetaV2::content_bloom40()`.
 pub const BLOOM40_MASK: u64 = (1u64 << 40) - 1;
+
+/// Returns a process-wide cached [`O200kTokenizer`] instance so repeated packing calls
+/// incur zero BPE rank-table reload overhead.
+pub fn default_o200k_tokenizer() -> &'static O200kTokenizer {
+    static INSTANCE: OnceLock<O200kTokenizer> = OnceLock::new();
+    INSTANCE.get_or_init(O200kTokenizer::new)
+}
 
 /// Precomputed concave diversity increments $\sqrt{k + 1} - \sqrt{k}$ for $k \in 0..16$.
 const SQRT_DIFF_LUT: [f64; 16] = [
@@ -70,8 +81,9 @@ pub fn classify_query_modality(query: &str) -> QueryModality {
         " vs.",
         "versus",
         "changed",
-        "change from",
-        "changes between",
+        "change ",
+        "change?",
+        "changes ",
         "before and after",
         "transition",
         "evolution",
@@ -159,6 +171,13 @@ pub fn classify_query_modality(query: &str) -> QueryModality {
     }
 
     if let Some(&year) = years.first() {
+        if q.contains("before ")
+            || q.contains("prior to ")
+            || q.contains("より前")
+            || q.contains("之前")
+        {
+            return QueryModality::AsOf(year - 1);
+        }
         const AS_OF_CUES: &[&str] = &[
             "as of",
             "in ",
@@ -190,16 +209,56 @@ pub fn classify_query_modality(query: &str) -> QueryModality {
     QueryModality::Current
 }
 
-/// Hashes normalized content stems of `text` into a 40-bit Bloom mask (`BLOOM40_MASK`).
+/// Computes a 40-bit Content Bloom mask (`BLOOM40_MASK`) aligned directly with `.bpack` v2
+/// `FactMetaV2` (`crate::reasoning::compute_fact_content_bloom40`), augmented with cross-script
+/// phonetic opposite-tag bits (`Tag 5 <-> Tag 6`) so both same-script features (ASCII stems,
+/// numbers like `"250"`, Katakana edges, Kanji compounds/heads) and cross-script queries
+/// (`"オーロラ"` <-> `"Aurora"`) match stored `FactMetaV2` Bloom masks.
 pub fn compute_content_bloom40_mask(text: &str) -> u64 {
-    let mut mask = 0u64;
-    for stem in crate::text_norm::content_stems(text) {
-        let h = fnv1a(stem.as_bytes());
-        let bit_a = (h % 40) as u32;
-        let bit_b = ((h >> 16) % 40) as u32;
-        mask |= (1u64 << bit_a) | (1u64 << bit_b);
+    let same_script = crate::reasoning::compute_fact_content_bloom40(text);
+    let cross_script = compute_cross_script_phonetic_bloom40(text);
+    (same_script | cross_script) & BLOOM40_MASK
+}
+
+/// Computes the exact single-fact 40-bit `FactMetaV2` content Bloom mask without cross-script
+/// query expansion (`crate::reasoning::compute_fact_content_bloom40(fact_text) & BLOOM40_MASK`).
+#[inline]
+pub fn compute_fact_bloom40_mask(fact_text: &str) -> u64 {
+    crate::reasoning::compute_fact_content_bloom40(fact_text) & BLOOM40_MASK
+}
+
+fn compute_cross_script_phonetic_bloom40(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
     }
-    mask & BLOOM40_MASK
+    let mut plain = String::with_capacity(text.len() + 8);
+    let mut prev_ascii_lower = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            if ch.is_ascii_uppercase() && prev_ascii_lower {
+                plain.push(' ');
+            }
+            plain.push(ch.to_ascii_lowercase());
+            prev_ascii_lower = ch.is_ascii_lowercase();
+        } else if ('\u{30A0}'..='\u{30FF}').contains(&ch) {
+            if prev_ascii_lower {
+                plain.push(' ');
+            }
+            plain.push(ch);
+            prev_ascii_lower = false;
+        } else {
+            if !plain.ends_with(' ') && !plain.is_empty() {
+                plain.push(' ');
+            }
+            prev_ascii_lower = false;
+        }
+    }
+    if plain.trim().is_empty() {
+        return 0;
+    }
+    crate::reasoning::QueryContentMatcher::new(&plain)
+        .disjunctive_bloom40()
+        .unwrap_or(0)
 }
 
 /// Candidate fact record supplied to the Phase 6B modal submodular packer.
@@ -212,7 +271,7 @@ pub struct ModalCandidate {
     pub bloom40: u64,
     /// Token cost of the full verbatim span (`>= 1`).
     pub verbatim_tokens: usize,
-    /// Optional explicit token cost for the compact skeleton (`6..=8` if `None`).
+    /// Optional explicit token floor for the compact skeleton (`None` = measured via `Tokenizer`).
     pub skeleton_tokens: Option<usize>,
     /// Biba trust tier (`0..=3`, rendered as `L0`..`L3` in skeletons).
     pub tier: u8,
@@ -238,8 +297,8 @@ pub struct ModalCandidate {
     pub supersedes_fact_id: Option<FactId>,
 }
 
-/// Compact 6–8 token typed skeleton entry (`@s42[L2,2026-12]: Subj->Val`) eliminating
-/// multi-turn round-trip dereference passes under tight 100–500 token budgets.
+/// Compact typed skeleton entry (`@s42[L2,2026-12]: Subj->Val`) eliminating multi-turn
+/// round-trip dereference passes under tight 100–500 token budgets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedVerbatimSkeleton {
     pub fact_id: FactId,
@@ -250,35 +309,23 @@ pub struct TypedVerbatimSkeleton {
 }
 
 impl TypedVerbatimSkeleton {
-    /// Formats a candidate as `@s{id}[L{tier},{ym}]: {Subj}->{Val}` with deterministic
-    /// UTF-8 character truncation keeping the token footprint strictly within `6..=8` tokens.
+    /// Formats a candidate as `@s{id}[L{tier},{ym}]: {Subj}->{Val}` and measures its exact
+    /// token footprint under the default [`O200kTokenizer`].
     pub fn from_candidate(cand: &ModalCandidate) -> Self {
-        let tier = cand.tier.min(3);
-        let ym_raw = cand.year_month.trim();
-        let ym = if ym_raw.is_empty() {
-            "2026-12".to_string()
-        } else if ym_raw.is_ascii() && ym_raw.len() <= 7 && !ym_raw.contains(' ') {
-            ym_raw.to_string()
-        } else {
-            let mut s = String::with_capacity(7);
-            push_compact_clean(&mut s, ym_raw, 7);
-            s
-        };
+        Self::from_candidate_with_tokenizer(cand, default_o200k_tokenizer())
+    }
 
-        let mut rendered = String::with_capacity(40);
-        rendered.push_str("@s");
-        push_u64_decimal(&mut rendered, cand.fact_id);
-        rendered.push_str("[L");
-        rendered.push((b'0' + tier) as char);
-        rendered.push(',');
-        rendered.push_str(&ym);
-        rendered.push_str("]: ");
-        push_compact_clean(&mut rendered, &cand.subject, 12);
-        rendered.push_str("->");
-        push_compact_clean(&mut rendered, &cand.value, 12);
-
-        let default_cost = estimate_skeleton_tokens_fast(&cand.subject, &cand.value);
-        let token_cost = cand.skeleton_tokens.unwrap_or(default_cost).clamp(6, 8);
+    /// Formats a candidate as `@s{id}[L{tier},{ym}]: {Subj}->{Val}` and measures its exact
+    /// token count using `tokenizer` (never undercounting multi-digit IDs, dates, or CJK text).
+    pub fn from_candidate_with_tokenizer<T: Tokenizer + ?Sized>(
+        cand: &ModalCandidate,
+        tokenizer: &T,
+    ) -> Self {
+        let (tier, ym, rendered) = render_skeleton_parts(cand);
+        let measured = tokenizer.encode_text(&rendered).len().max(1);
+        let token_cost = cand
+            .skeleton_tokens
+            .map_or(measured, |explicit| explicit.max(measured));
         Self {
             fact_id: cand.fact_id,
             tier,
@@ -287,6 +334,45 @@ impl TypedVerbatimSkeleton {
             token_cost,
         }
     }
+
+    #[inline]
+    fn from_candidate_o200k_upper_bound(cand: &ModalCandidate, precomputed_cost: usize) -> Self {
+        let (tier, ym, rendered) = render_skeleton_parts(cand);
+        Self {
+            fact_id: cand.fact_id,
+            tier,
+            year_month: ym,
+            rendered,
+            token_cost: precomputed_cost,
+        }
+    }
+}
+
+fn render_skeleton_parts(cand: &ModalCandidate) -> (u8, String, String) {
+    let tier = cand.tier.min(3);
+    let ym_raw = cand.year_month.trim();
+    let ym = if ym_raw.is_empty() {
+        "2026-12".to_string()
+    } else if ym_raw.is_ascii() && ym_raw.len() <= 7 && !ym_raw.contains(' ') {
+        ym_raw.to_string()
+    } else {
+        let mut s = String::with_capacity(7);
+        push_compact_clean(&mut s, ym_raw, 7);
+        s
+    };
+
+    let mut rendered = String::with_capacity(48);
+    rendered.push_str("@s");
+    push_u64_decimal(&mut rendered, cand.fact_id);
+    rendered.push_str("[L");
+    rendered.push((b'0' + tier) as char);
+    rendered.push(',');
+    rendered.push_str(&ym);
+    rendered.push_str("]: ");
+    push_compact_clean(&mut rendered, &cand.subject, 12);
+    rendered.push_str("->");
+    push_compact_clean(&mut rendered, &cand.value, 12);
+    (tier, ym, rendered)
 }
 
 /// Objective weights and budget ratios for [`pack_modal_submodular`].
@@ -295,7 +381,7 @@ pub struct ModalPackerConfig {
     /// Hard total token budget $B$ (e.g. $B \in [100, 500]$).
     pub budget_tokens: usize,
     /// Fraction of `budget_tokens` reserved for full verbatim spans (`0.80..=0.85`, default `0.82`);
-    /// the remaining `15..=20%` is allocated to compact 6–8 token [`TypedVerbatimSkeleton`] items.
+    /// the remaining `15..=20%+` unused slack is allocated to compact [`TypedVerbatimSkeleton`] items.
     pub verbatim_budget_ratio: f64,
     /// Weight on modality-adjusted relevance ($F_{\text{rel}}$).
     pub weight_relevance: f64,
@@ -342,7 +428,7 @@ pub struct ModalPackResult {
     pub modality: QueryModality,
     /// Fact IDs packed as full verbatim spans (80–85% primary budget tier).
     pub verbatim_fact_ids: Vec<FactId>,
-    /// Compact 6–8 token typed skeletons packed in the 15–20% secondary tier.
+    /// Compact typed skeletons packed in the secondary tier.
     pub skeletons: Vec<TypedVerbatimSkeleton>,
     /// Matched `(prev_fact_id, curr_fact_id)` transition pairs surviving in `Diff` mode.
     pub diff_pairs_covered: Vec<(FactId, FactId)>,
@@ -386,8 +472,11 @@ impl ModalPackResult {
 #[derive(Clone, Copy, Default)]
 struct FastCand {
     modal_rel: f64,
-    inv_v_cost: f64,
-    inv_s_cost: f64,
+    /// Reciprocal of incremental verbatim step cost `1.0 / (verbatim_cost + nl_step)` so
+    /// CELF lazy-greedy upper bounds share the exact same denominator across iterations!
+    inv_v_step: f64,
+    /// Reciprocal of incremental skeleton step cost `1.0 / (skeleton_cost + nl_step)`.
+    inv_s_step: f64,
     bloom40: u64,
     verbatim_cost: u16,
     skeleton_cost: u16,
@@ -456,24 +545,71 @@ impl FastWeights {
     }
 }
 
-/// Runs query modality classification + 4-term monotone submodular packing with Lin–Bilmes
-/// singleton fallback and 80–85% verbatim / 15–20% `TypedVerbatimSkeleton` budget allocation.
+/// Runs query modality classification + 4-term monotone submodular packing verified against
+/// the default [`O200kTokenizer`].
 pub fn pack_for_query(
     query: &str,
     candidates: &[ModalCandidate],
     cfg: &ModalPackerConfig,
 ) -> ModalPackResult {
-    let modality = classify_query_modality(query);
-    let query_mask40 = compute_content_bloom40_mask(query);
-    pack_modal_submodular(modality, query_mask40, candidates, cfg)
+    pack_for_query_with_tokenizer(query, candidates, cfg, default_o200k_tokenizer())
 }
 
-/// Core 4-term monotone submodular packer (`< 100µs` for 128 candidates).
+/// Same as [`pack_for_query`], verifying exact rendered verbatim, skeleton, and delimiter
+/// token counts against an explicit `tokenizer`.
+pub fn pack_for_query_with_tokenizer<T: Tokenizer + ?Sized>(
+    query: &str,
+    candidates: &[ModalCandidate],
+    cfg: &ModalPackerConfig,
+    tokenizer: &T,
+) -> ModalPackResult {
+    let modality = classify_query_modality(query);
+    let query_mask40 = compute_content_bloom40_mask(query);
+    pack_modal_submodular_with_tokenizer(modality, query_mask40, candidates, cfg, tokenizer)
+}
+
+/// Core 4-term monotone submodular packer (`< 100µs` for 128 candidates) enforcing provable
+/// `O200kTokenizer` token-budget non-exceedance without invoking regex BPE when the strict
+/// byte-level BPE upper bound already certifies `<= cfg.budget_tokens`.
 pub fn pack_modal_submodular(
     modality: QueryModality,
     query_bloom40_mask: u64,
     candidates: &[ModalCandidate],
     cfg: &ModalPackerConfig,
+) -> ModalPackResult {
+    pack_modal_submodular_internal::<O200kTokenizer>(
+        modality,
+        query_bloom40_mask,
+        candidates,
+        cfg,
+        None,
+    )
+}
+
+/// Core 4-term monotone submodular packer enforcing strict `<= cfg.budget_tokens` compliance
+/// measured directly via `tokenizer`.
+pub fn pack_modal_submodular_with_tokenizer<T: Tokenizer + ?Sized>(
+    modality: QueryModality,
+    query_bloom40_mask: u64,
+    candidates: &[ModalCandidate],
+    cfg: &ModalPackerConfig,
+    tokenizer: &T,
+) -> ModalPackResult {
+    pack_modal_submodular_internal(
+        modality,
+        query_bloom40_mask,
+        candidates,
+        cfg,
+        Some(tokenizer),
+    )
+}
+
+fn pack_modal_submodular_internal<T: Tokenizer + ?Sized>(
+    modality: QueryModality,
+    query_bloom40_mask: u64,
+    candidates: &[ModalCandidate],
+    cfg: &ModalPackerConfig,
+    explicit_tokenizer: Option<&T>,
 ) -> ModalPackResult {
     let budget = cfg.budget_tokens;
     if budget == 0 || candidates.is_empty() {
@@ -497,26 +633,29 @@ pub fn pack_modal_submodular(
     };
 
     if candidates.len() <= 128 {
-        return pack_fast_128(modality, mask40, candidates, cfg);
+        return pack_fast_128(modality, mask40, candidates, cfg, explicit_tokenizer);
     }
 
-    pack_general_large(modality, mask40, candidates, cfg)
+    pack_general_large(modality, mask40, candidates, cfg, explicit_tokenizer)
 }
 
-fn pack_fast_128(
+fn pack_fast_128<T: Tokenizer + ?Sized>(
     modality: QueryModality,
     mask40: u64,
     candidates: &[ModalCandidate],
     cfg: &ModalPackerConfig,
+    explicit_tokenizer: Option<&T>,
 ) -> ModalPackResult {
     let n = candidates.len();
     let budget = cfg.budget_tokens;
     let ratio = cfg.verbatim_budget_ratio.clamp(0.80, 0.85);
     let verbatim_budget = ((budget as f64) * ratio).floor() as usize;
-    let skeleton_budget_target = budget.saturating_sub(verbatim_budget);
     let fw = FastWeights::from_cfg(cfg);
+    let is_o200k = explicit_tokenizer.is_none_or(|t| t.id() == "o200k_base:1");
+    let nl_unit = usize::from(is_o200k);
+    let use_strict_fast_bound = explicit_tokenizer.is_none();
 
-    let mut diff_pairs_buf = [(0usize, 0usize); 64];
+    let mut diff_pairs_buf = [(0usize, 0usize); 128];
     let mut num_diff_pairs = 0usize;
     let mut in_diff_mask: u128 = 0;
     if modality == QueryModality::Diff {
@@ -530,6 +669,52 @@ fn pack_fast_128(
     }
     let diff_pairs = &diff_pairs_buf[..num_diff_pairs];
 
+    let mut dup_drop_mask: u128 = 0;
+    let mut monotonic_ids = true;
+    {
+        let mut prev_id = 0u64;
+        let mut k = 0usize;
+        while k < n {
+            let fid = candidates[k].fact_id;
+            if k > 0 && fid <= prev_id {
+                monotonic_ids = false;
+                break;
+            }
+            prev_id = fid;
+            k += 1;
+        }
+    }
+    if !monotonic_ids {
+        let mut seen_ids = [u64::MAX; 256];
+        let mut seen_id_idx = [0usize; 256];
+        let mut k = 0usize;
+        while k < n {
+            let fid = candidates[k].fact_id;
+            if fid != u64::MAX {
+                let mut fpos = ((fid as usize).wrapping_mul(0x9e37_79b1)) & 255;
+                loop {
+                    let cur = seen_ids[fpos];
+                    if cur == u64::MAX {
+                        seen_ids[fpos] = fid;
+                        seen_id_idx[fpos] = k;
+                        break;
+                    } else if cur == fid {
+                        let prev_i = seen_id_idx[fpos];
+                        if candidates[k].relevance > candidates[prev_i].relevance {
+                            dup_drop_mask |= 1u128 << prev_i;
+                            seen_id_idx[fpos] = k;
+                        } else {
+                            dup_drop_mask |= 1u128 << k;
+                        }
+                        break;
+                    }
+                    fpos = (fpos + 1) & 255;
+                }
+            }
+            k += 1;
+        }
+    }
+
     let mut slot_keys = [0u64; 256];
     let mut slot_ids = [0u16; 256];
     let mut num_slots = 0u16;
@@ -540,12 +725,21 @@ fn pack_fast_128(
 
     let mut fast = [FastCand::default(); 128];
     let mut ub_ratio = [0.0f64; 128];
+    let mut init_g0 = [0.0f64; 128];
     let mut best_single_val = 0.0f64;
     let mut best_single_pick: Option<(usize, Option<usize>, usize)> = None;
+    let mut best_iter0_ratio = 0.0f64;
+    let mut best_iter0_idx: Option<usize> = None;
+
+    let w_rel = fw.w_rel;
+    let w_cov = fw.w_cov;
+    let w_fac_bit = fw.w_fac_global_bit;
+    let slot0_plus_src0 = fw.slot_gain_lut[0] + fw.src_gain_lut[0];
 
     let mut idx = 0usize;
     while idx < n {
         let c = &candidates[idx];
+
         let sh = compute_slot_hash_swar(&c.subject, &c.attribute_key, c.fact_id);
         let mut pos = (sh as usize) & 255;
         let slot_idx = loop {
@@ -578,21 +772,43 @@ fn pack_fast_128(
             spos = (spos + 1) & 255;
         };
 
-        let v_cost = c.verbatim_tokens.clamp(1, u16::MAX as usize) as u16;
-        let s_cost = match c.skeleton_tokens {
-            Some(st) => st.clamp(6, 8) as u16,
-            None => estimate_skeleton_tokens_fast(&c.subject, &c.value) as u16,
+        let v_est = if c.verbatim_tokens == 0 { 1 } else { c.verbatim_tokens };
+        let s_est = if use_strict_fast_bound {
+            let fid = c.fact_id;
+            let id_t = if fid < 1_000 { 1 } else { o200k_u64_digit_tokens(fid) };
+            let ym_b = c.year_month.as_bytes();
+            let ym_t = if ym_b.is_empty() || (ym_b.len() == 7 && ym_b[4] == b'-') {
+                4
+            } else if ym_b.len() < 21 {
+                ym_b.len()
+            } else {
+                21
+            };
+            let sl = c.subject.len();
+            let st = if sl == 0 { 1 } else if sl <= 12 { sl } else if c.subject.is_ascii() { 12 } else { strict_non_ascii_piece_byte_ub(&c.subject, 12) };
+            let vl = c.value.len();
+            let vt = if vl == 0 { 1 } else if vl <= 12 { vl } else if c.value.is_ascii() { 12 } else { strict_non_ascii_piece_byte_ub(&c.value, 12) };
+            let ub = 6 + id_t + ym_t + st + vt;
+            match c.skeleton_tokens {
+                Some(ex) if ex > ub => ex,
+                _ => ub,
+            }
+        } else {
+            estimate_skeleton_tokens_fast_cand(c, is_o200k)
         };
+        let v_cost = if v_est > (u16::MAX as usize) { u16::MAX } else { v_est as u16 };
+        let s_cost = if s_est > (u16::MAX as usize) { u16::MAX } else { s_est as u16 };
+
         let in_pair = (in_diff_mask & (1u128 << idx)) != 0;
         let modal_rel = adjust_relevance_for_modality(c, modality, in_pair);
         let bloom40 = c.bloom40 & BLOOM40_MASK;
-        let inv_v = 1.0 / (v_cost as f64);
-        let inv_s = 1.0 / (s_cost as f64);
+        let inv_v_step = 1.0 / (((v_cost as usize) + nl_unit) as f64);
+        let inv_s_step = 1.0 / (((s_cost as usize) + nl_unit) as f64);
 
         fast[idx] = FastCand {
             modal_rel,
-            inv_v_cost: inv_v,
-            inv_s_cost: inv_s,
+            inv_v_step,
+            inv_s_step,
             bloom40,
             verbatim_cost: v_cost,
             skeleton_cost: s_cost,
@@ -600,13 +816,18 @@ fn pack_fast_128(
             src_idx,
         };
 
-        if (v_cost as usize) <= verbatim_budget {
-            let g0 = fw.w_rel * modal_rel
-                + fw.w_cov * ((bloom40 & mask40).count_ones() as f64)
-                + fw.slot_gain_lut[0]
-                + fw.w_fac_global_bit * (bloom40.count_ones() as f64)
-                + fw.src_gain_lut[0];
-            ub_ratio[idx] = g0 * inv_v;
+        if (dup_drop_mask & (1u128 << idx)) == 0 && (v_cost as usize) <= verbatim_budget {
+            let g0 = w_rel * modal_rel
+                + w_cov * ((bloom40 & mask40).count_ones() as f64)
+                + w_fac_bit * (bloom40.count_ones() as f64)
+                + slot0_plus_src0;
+            init_g0[idx] = g0;
+            ub_ratio[idx] = g0 * inv_v_step;
+            let r0 = g0 / (v_cost as f64);
+            if r0 > best_iter0_ratio {
+                best_iter0_ratio = r0;
+                best_iter0_idx = Some(idx);
+            }
             if g0 > best_single_val {
                 best_single_val = g0;
                 best_single_pick = Some((idx, None, v_cost as usize));
@@ -615,12 +836,36 @@ fn pack_fast_128(
         idx += 1;
     }
 
-    let mut pair_ub_ratio = [0.0f64; 64];
-    for (p_i, &(pi, ci)) in diff_pairs.iter().enumerate() {
-        let pair_cost = (fast[pi].verbatim_cost as usize) + (fast[ci].verbatim_cost as usize);
+    if dup_drop_mask != 0 {
+        best_single_val = 0.0;
+        best_single_pick = None;
+        best_iter0_ratio = 0.0;
+        best_iter0_idx = None;
+        for i in 0..n {
+            if (dup_drop_mask & (1u128 << i)) == 0
+                && (fast[i].verbatim_cost as usize) <= verbatim_budget
+            {
+                let g0 = init_g0[i];
+                let r0 = g0 / (fast[i].verbatim_cost as f64);
+                if r0 > best_iter0_ratio {
+                    best_iter0_ratio = r0;
+                    best_iter0_idx = Some(i);
+                }
+                if g0 > best_single_val {
+                    best_single_val = g0;
+                    best_single_pick = Some((i, None, fast[i].verbatim_cost as usize));
+                }
+            }
+        }
+    }
+
+    for &(pi, ci) in diff_pairs {
+        if (dup_drop_mask & ((1u128 << pi) | (1u128 << ci))) != 0 {
+            continue;
+        }
+        let pair_cost = (fast[pi].verbatim_cost as usize) + (fast[ci].verbatim_cost as usize) + nl_unit;
         if pair_cost <= verbatim_budget {
             let val = pair_gain_raw(0, &[0; 128], &[0; 128], &fast[pi], &fast[ci], mask40, &fw);
-            pair_ub_ratio[p_i] = val / (pair_cost as f64);
             if val > best_single_val {
                 best_single_val = val;
                 best_single_pick = Some((pi, Some(ci), pair_cost));
@@ -628,12 +873,13 @@ fn pack_fast_128(
         }
     }
 
-    let full_mask: u128 = if n == 128 {
+    let full_mask: u128 = (if n == 128 {
         u128::MAX
     } else {
         (1u128 << n) - 1
-    };
+    }) & !dup_drop_mask;
     let mut rem_mask: u128 = full_mask;
+    let mut packed_mask: u128 = 0;
     let mut covered_bloom: u64 = 0;
     let mut slot_counts = [0u16; 128];
     let mut src_counts = [0u16; 128];
@@ -642,39 +888,94 @@ fn pack_fast_128(
     let mut verbatim_picks = [0usize; 128];
     let mut num_verbatim = 0usize;
 
+    // Fast-commit Iteration 0 directly from the pre-scan whenever `num_diff_pairs == 0`
+    // (eliminates an entire 128-candidate scan AND sets `num_verbatim = 1` so all remaining
+    // iterations share uniform `nl_sep == nl_unit` for 100% tight CELF upper-bound pruning!).
+    if num_diff_pairs == 0 {
+        if let Some(i0) = best_iter0_idx {
+            covered_bloom |= fast[i0].bloom40;
+            slot_counts[fast[i0].slot_idx as usize] += 1;
+            src_counts[fast[i0].src_idx as usize] += 1;
+            rem_mask &= !(1u128 << i0);
+            packed_mask |= 1u128 << i0;
+            verbatim_picks[0] = i0;
+            num_verbatim = 1;
+            greedy_obj = init_g0[i0];
+            greedy_cost = fast[i0].verbatim_cost as usize;
+        }
+    }
+
     loop {
         let rem_budget = verbatim_budget.saturating_sub(greedy_cost);
-        if rem_budget == 0 || rem_mask == 0 {
+        if rem_budget == 0 || rem_mask == 0 || num_verbatim >= 128 {
             break;
         }
+        let nl_sep = if num_verbatim > 0 { nl_unit } else { 0 };
 
         let mut best_ratio = 0.0f64;
-        let mut best_choice: Option<(usize, Option<usize>, usize)> = None;
+        let mut best_choice: Option<(usize, Option<usize>, usize, f64)> = None;
 
-        for (p_i, &(pi, ci)) in diff_pairs.iter().enumerate() {
-            let p_bit = (1u128 << pi) | (1u128 << ci);
-            if (rem_mask & p_bit) != p_bit || pair_ub_ratio[p_i] <= best_ratio {
-                continue;
-            }
-            let pair_cost = (fast[pi].verbatim_cost as usize) + (fast[ci].verbatim_cost as usize);
-            if pair_cost > rem_budget {
-                pair_ub_ratio[p_i] = 0.0;
-                continue;
-            }
-            let gain = pair_gain_raw(
-                covered_bloom,
-                &slot_counts,
-                &src_counts,
-                &fast[pi],
-                &fast[ci],
-                mask40,
-                &fw,
-            );
-            let r = gain / (pair_cost as f64);
-            pair_ub_ratio[p_i] = r;
-            if r > best_ratio {
-                best_ratio = r;
-                best_choice = Some((pi, Some(ci), pair_cost));
+        if num_diff_pairs > 0 {
+            for &(pi, ci) in diff_pairs {
+                let p_packed = (packed_mask & (1u128 << pi)) != 0;
+                let c_packed = (packed_mask & (1u128 << ci)) != 0;
+                if !p_packed && !c_packed {
+                    let both_bit = (1u128 << pi) | (1u128 << ci);
+                    if (rem_mask & both_bit) != both_bit || num_verbatim + 2 > 128 {
+                        continue;
+                    }
+                    let pair_cost = nl_sep
+                        + (fast[pi].verbatim_cost as usize)
+                        + nl_unit
+                        + (fast[ci].verbatim_cost as usize);
+                    if pair_cost > rem_budget {
+                        continue;
+                    }
+                    let bonus_extra = newly_completed_pairs_count(
+                        diff_pairs,
+                        packed_mask,
+                        (1u128 << pi) | (1u128 << ci),
+                    )
+                    .saturating_sub(1);
+                    let gain = pair_gain_raw(
+                        covered_bloom,
+                        &slot_counts,
+                        &src_counts,
+                        &fast[pi],
+                        &fast[ci],
+                        mask40,
+                        &fw,
+                    ) + (bonus_extra as f64) * fw.diff_pair_bonus;
+                    let r = gain / (pair_cost as f64);
+                    if r > best_ratio {
+                        best_ratio = r;
+                        best_choice = Some((pi, Some(ci), pair_cost, gain));
+                    }
+                } else if p_packed ^ c_packed {
+                    let partner = if p_packed { ci } else { pi };
+                    if (rem_mask & (1u128 << partner)) == 0 {
+                        continue;
+                    }
+                    let step_cost = nl_sep + (fast[partner].verbatim_cost as usize);
+                    if step_cost > rem_budget {
+                        continue;
+                    }
+                    let completed =
+                        newly_completed_pairs_count(diff_pairs, packed_mask, 1u128 << partner);
+                    let gain = single_gain_raw(
+                        covered_bloom,
+                        &slot_counts,
+                        &src_counts,
+                        &fast[partner],
+                        mask40,
+                        &fw,
+                    ) + (completed as f64) * fw.diff_pair_bonus;
+                    let r = gain / (step_cost as f64);
+                    if r > best_ratio {
+                        best_ratio = r;
+                        best_choice = Some((partner, None, step_cost, gain));
+                    }
+                }
             }
         }
 
@@ -683,267 +984,541 @@ fn pack_fast_128(
             let i = scan.trailing_zeros() as usize;
             scan &= scan - 1;
 
-            if ub_ratio[i] <= best_ratio {
+            if nl_sep == nl_unit && (in_diff_mask & (1u128 << i)) == 0 && ub_ratio[i] <= best_ratio
+            {
                 continue;
             }
             let c = &fast[i];
-            let cost = c.verbatim_cost as usize;
+            let cost = nl_sep + (c.verbatim_cost as usize);
             if cost > rem_budget {
                 ub_ratio[i] = 0.0;
                 rem_mask &= !(1u128 << i);
                 continue;
             }
-            let gain = single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, &fw);
-            let r = gain * c.inv_v_cost;
-            ub_ratio[i] = r;
+            let completed = if num_diff_pairs > 0 && (in_diff_mask & (1u128 << i)) != 0 {
+                newly_completed_pairs_count(diff_pairs, packed_mask, 1u128 << i)
+            } else {
+                0
+            };
+            let base_g = single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, &fw);
+            let step_r = base_g * c.inv_v_step;
+            ub_ratio[i] = step_r;
+            let (gain, r) = if completed == 0 && nl_sep == nl_unit {
+                (base_g, step_r)
+            } else {
+                let g = base_g + (completed as f64) * fw.diff_pair_bonus;
+                (g, g / (cost as f64))
+            };
             if r > best_ratio {
                 best_ratio = r;
-                best_choice = Some((i, None, cost));
+                best_choice = Some((i, None, cost, gain));
             }
         }
 
-        let Some((first_idx, second_opt, step_cost)) = best_choice else {
+        let Some((first_idx, second_opt, step_cost, step_gain)) = best_choice else {
             break;
         };
 
-        let g1 = single_gain_raw(
-            covered_bloom,
-            &slot_counts,
-            &src_counts,
-            &fast[first_idx],
-            mask40,
-            &fw,
-        );
         covered_bloom |= fast[first_idx].bloom40;
         slot_counts[fast[first_idx].slot_idx as usize] += 1;
         src_counts[fast[first_idx].src_idx as usize] += 1;
-        greedy_obj += g1;
         rem_mask &= !(1u128 << first_idx);
+        packed_mask |= 1u128 << first_idx;
         verbatim_picks[num_verbatim] = first_idx;
         num_verbatim += 1;
 
         if let Some(sec_idx) = second_opt {
-            let g2 = single_gain_raw(
-                covered_bloom,
-                &slot_counts,
-                &src_counts,
-                &fast[sec_idx],
-                mask40,
-                &fw,
-            ) + fw.diff_pair_bonus;
             covered_bloom |= fast[sec_idx].bloom40;
             slot_counts[fast[sec_idx].slot_idx as usize] += 1;
             src_counts[fast[sec_idx].src_idx as usize] += 1;
-            greedy_obj += g2;
             rem_mask &= !(1u128 << sec_idx);
+            packed_mask |= 1u128 << sec_idx;
             verbatim_picks[num_verbatim] = sec_idx;
             num_verbatim += 1;
         }
+        greedy_obj += step_gain;
         greedy_cost += step_cost;
     }
 
-    let mut packed_mask: u128 = 0;
     if best_single_val > greedy_obj {
         if let Some((first_idx, second_opt, cost)) = best_single_pick {
             covered_bloom = 0;
             slot_counts = [0u16; 128];
             src_counts = [0u16; 128];
             num_verbatim = 0;
+            packed_mask = 0;
 
-            let g1 = single_gain_raw(
-                covered_bloom,
-                &slot_counts,
-                &src_counts,
-                &fast[first_idx],
-                mask40,
-                &fw,
-            );
             covered_bloom |= fast[first_idx].bloom40;
             slot_counts[fast[first_idx].slot_idx as usize] += 1;
             src_counts[fast[first_idx].src_idx as usize] += 1;
-            greedy_obj = g1;
             verbatim_picks[num_verbatim] = first_idx;
             num_verbatim += 1;
             packed_mask |= 1u128 << first_idx;
 
             if let Some(sec_idx) = second_opt {
-                let g2 = single_gain_raw(
-                    covered_bloom,
-                    &slot_counts,
-                    &src_counts,
-                    &fast[sec_idx],
-                    mask40,
-                    &fw,
-                ) + fw.diff_pair_bonus;
                 covered_bloom |= fast[sec_idx].bloom40;
                 slot_counts[fast[sec_idx].slot_idx as usize] += 1;
                 src_counts[fast[sec_idx].src_idx as usize] += 1;
-                greedy_obj += g2;
                 verbatim_picks[num_verbatim] = sec_idx;
                 num_verbatim += 1;
                 packed_mask |= 1u128 << sec_idx;
             }
+            greedy_obj = best_single_val;
             greedy_cost = cost;
         }
-    } else {
-        for &vi in &verbatim_picks[..num_verbatim] {
-            packed_mask |= 1u128 << vi;
-        }
     }
 
-    let verbatim_used = greedy_cost;
+    let max_skeleton_cap = budget.saturating_sub(greedy_cost);
 
-    let max_skeleton_cap = if num_verbatim == 0 {
-        budget
-    } else {
-        let twenty_pct = ((budget as f64) * 0.20).ceil() as usize;
-        skeleton_budget_target
-            .max(twenty_pct)
-            .min(budget.saturating_sub(verbatim_used))
-    };
-
-    let mut skeleton_picks = [0usize; 64];
+    // Capacity 128 matching the 128-candidate fast path so 65..=128 skeletons never panic!
+    let mut skeleton_picks = [0usize; 128];
     let mut num_skeletons = 0usize;
-    let mut skeleton_used = 0usize;
-
-    if modality == QueryModality::Diff {
-        for &(pi, ci) in diff_pairs {
-            let p_in = (packed_mask & (1u128 << pi)) != 0;
-            let c_in = (packed_mask & (1u128 << ci)) != 0;
-            let partner_opt = if p_in && !c_in {
-                Some(ci)
-            } else if c_in && !p_in {
-                Some(pi)
-            } else {
-                None
-            };
-            if let Some(partner) = partner_opt {
-                let scost = fast[partner].skeleton_cost as usize;
-                if skeleton_used + scost <= max_skeleton_cap {
-                    let g = single_gain_raw(
-                        covered_bloom,
-                        &slot_counts,
-                        &src_counts,
-                        &fast[partner],
-                        mask40,
-                        &fw,
-                    ) + fw.diff_pair_bonus;
-                    covered_bloom |= fast[partner].bloom40;
-                    slot_counts[fast[partner].slot_idx as usize] += 1;
-                    src_counts[fast[partner].src_idx as usize] += 1;
-                    greedy_obj += g;
-                    packed_mask |= 1u128 << partner;
-                    skeleton_picks[num_skeletons] = partner;
-                    num_skeletons += 1;
-                    skeleton_used += scost;
-                }
-            }
-        }
-    }
+    let mut skeleton_used_est = 0usize;
+    let mut sk_fallback_triggered = false;
 
     let mut sk_rem_mask = full_mask & !packed_mask;
-    let sk_stage_budget = max_skeleton_cap.saturating_sub(skeleton_used);
-
-    if sk_stage_budget >= 6 && sk_rem_mask != 0 {
-        let base_bloom = covered_bloom;
+    if max_skeleton_cap > 0 && sk_rem_mask != 0 {
         let base_obj = greedy_obj;
-        let base_num_sk = num_skeletons;
-        let base_sk_used = skeleton_used;
 
+        let first_sk_nl = if num_verbatim > 0 { nl_unit } else { 0 };
         let mut sk_ub = [0.0f64; 128];
-        let mut best_sk_single_gain = 0.0f64;
-        let mut best_sk_single_idx: Option<usize> = None;
+        let mut min_sk_cost = usize::MAX;
+        let mut best_sk_alt_gain = 0.0f64;
+        let mut best_sk_alt_pick: Option<(usize, Option<usize>, usize)> = None;
 
         let mut init_scan = sk_rem_mask;
         while init_scan != 0 {
             let i = init_scan.trailing_zeros() as usize;
             init_scan &= init_scan - 1;
             let c = &fast[i];
-            if (c.skeleton_cost as usize) <= sk_stage_budget {
-                let g = single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, &fw);
-                sk_ub[i] = g * c.inv_s_cost;
-                if g > best_sk_single_gain {
-                    best_sk_single_gain = g;
-                    best_sk_single_idx = Some(i);
+            let c_sk_cost = (c.skeleton_cost as usize) + first_sk_nl;
+            if c_sk_cost <= max_skeleton_cap {
+                if (c.skeleton_cost as usize) < min_sk_cost {
+                    min_sk_cost = c.skeleton_cost as usize;
+                }
+                let completed = if num_diff_pairs > 0 {
+                    newly_completed_pairs_count(diff_pairs, packed_mask, 1u128 << i)
+                } else {
+                    0
+                };
+                let base_g =
+                    single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, &fw);
+                sk_ub[i] = base_g * c.inv_s_step;
+                let g = base_g + (completed as f64) * fw.diff_pair_bonus;
+                if g > best_sk_alt_gain {
+                    best_sk_alt_gain = g;
+                    best_sk_alt_pick = Some((i, None, c_sk_cost));
                 }
             } else {
                 sk_rem_mask &= !(1u128 << i);
             }
         }
 
-        let mut extra_used = 0usize;
-        loop {
-            let rem = sk_stage_budget.saturating_sub(extra_used);
-            if rem < 6 || sk_rem_mask == 0 {
-                break;
-            }
-            let mut best_r = 0.0f64;
-            let mut best_i: Option<(usize, f64)> = None;
-
-            let mut scan = sk_rem_mask;
-            while scan != 0 {
-                let i = scan.trailing_zeros() as usize;
-                scan &= scan - 1;
-                if sk_ub[i] <= best_r {
-                    continue;
-                }
-                let c = &fast[i];
-                if (c.skeleton_cost as usize) > rem {
-                    sk_ub[i] = 0.0;
-                    sk_rem_mask &= !(1u128 << i);
-                    continue;
-                }
-                let g = single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, &fw);
-                let r = g * c.inv_s_cost;
-                sk_ub[i] = r;
-                if r > best_r {
-                    best_r = r;
-                    best_i = Some((i, g));
+        if num_diff_pairs > 0 {
+            for &(pi, ci) in diff_pairs {
+                let both = (1u128 << pi) | (1u128 << ci);
+                if (sk_rem_mask & both) == both {
+                    let pcost = first_sk_nl
+                        + (fast[pi].skeleton_cost as usize)
+                        + nl_unit
+                        + (fast[ci].skeleton_cost as usize);
+                    if pcost <= max_skeleton_cap {
+                        let bonus_extra =
+                            newly_completed_pairs_count(diff_pairs, packed_mask, both)
+                                .saturating_sub(1);
+                        let val = pair_gain_raw(
+                            covered_bloom,
+                            &slot_counts,
+                            &src_counts,
+                            &fast[pi],
+                            &fast[ci],
+                            mask40,
+                            &fw,
+                        ) + (bonus_extra as f64) * fw.diff_pair_bonus;
+                        if val > best_sk_alt_gain {
+                            best_sk_alt_gain = val;
+                            best_sk_alt_pick = Some((pi, Some(ci), pcost));
+                        }
+                    }
                 }
             }
-
-            let Some((chosen, gain)) = best_i else {
-                break;
-            };
-            covered_bloom |= fast[chosen].bloom40;
-            slot_counts[fast[chosen].slot_idx as usize] += 1;
-            src_counts[fast[chosen].src_idx as usize] += 1;
-            greedy_obj += gain;
-            extra_used += fast[chosen].skeleton_cost as usize;
-            sk_rem_mask &= !(1u128 << chosen);
-            packed_mask |= 1u128 << chosen;
-            skeleton_picks[num_skeletons] = chosen;
-            num_skeletons += 1;
         }
-        skeleton_used += extra_used;
 
-        if base_obj + best_sk_single_gain > greedy_obj {
-            if let Some(idx) = best_sk_single_idx {
-                covered_bloom = base_bloom | fast[idx].bloom40;
-                greedy_obj = base_obj + best_sk_single_gain;
-                num_skeletons = base_num_sk;
-                skeleton_picks[num_skeletons] = idx;
+        if min_sk_cost != usize::MAX {
+            loop {
+                let rem = max_skeleton_cap.saturating_sub(skeleton_used_est);
+                if rem < min_sk_cost || sk_rem_mask == 0 || num_skeletons >= 128 {
+                    break;
+                }
+                let nl_sep = if (num_verbatim + num_skeletons) > 0 {
+                    nl_unit
+                } else {
+                    0
+                };
+                let mut best_r = 0.0f64;
+                let mut best_choice: Option<(usize, Option<usize>, usize, f64)> = None;
+
+                if num_diff_pairs > 0 {
+                    for &(pi, ci) in diff_pairs {
+                        let p_packed = (packed_mask & (1u128 << pi)) != 0;
+                        let c_packed = (packed_mask & (1u128 << ci)) != 0;
+                        if !p_packed && !c_packed {
+                            let both = (1u128 << pi) | (1u128 << ci);
+                            if (sk_rem_mask & both) != both || num_skeletons + 2 > 128 {
+                                continue;
+                            }
+                            let pcost = nl_sep
+                                + (fast[pi].skeleton_cost as usize)
+                                + nl_unit
+                                + (fast[ci].skeleton_cost as usize);
+                            if pcost > rem {
+                                continue;
+                            }
+                            let bonus_extra =
+                                newly_completed_pairs_count(diff_pairs, packed_mask, both)
+                                    .saturating_sub(1);
+                            let gain = pair_gain_raw(
+                                covered_bloom,
+                                &slot_counts,
+                                &src_counts,
+                                &fast[pi],
+                                &fast[ci],
+                                mask40,
+                                &fw,
+                            ) + (bonus_extra as f64) * fw.diff_pair_bonus;
+                            let r = gain / (pcost as f64);
+                            if r > best_r {
+                                best_r = r;
+                                best_choice = Some((pi, Some(ci), pcost, gain));
+                            }
+                        } else if p_packed ^ c_packed {
+                            let partner = if p_packed { ci } else { pi };
+                            if (sk_rem_mask & (1u128 << partner)) == 0 {
+                                continue;
+                            }
+                            let scost = nl_sep + (fast[partner].skeleton_cost as usize);
+                            if scost > rem {
+                                continue;
+                            }
+                            let completed = newly_completed_pairs_count(
+                                diff_pairs,
+                                packed_mask,
+                                1u128 << partner,
+                            );
+                            let gain = single_gain_raw(
+                                covered_bloom,
+                                &slot_counts,
+                                &src_counts,
+                                &fast[partner],
+                                mask40,
+                                &fw,
+                            ) + (completed as f64) * fw.diff_pair_bonus;
+                            let r = gain / (scost as f64);
+                            if r > best_r {
+                                best_r = r;
+                                best_choice = Some((partner, None, scost, gain));
+                            }
+                        }
+                    }
+                }
+
+                let mut scan = sk_rem_mask;
+                while scan != 0 {
+                    let i = scan.trailing_zeros() as usize;
+                    scan &= scan - 1;
+                    if nl_sep == nl_unit
+                        && (in_diff_mask & (1u128 << i)) == 0
+                        && sk_ub[i] <= best_r
+                    {
+                        continue;
+                    }
+                    let c = &fast[i];
+                    let scost = nl_sep + (c.skeleton_cost as usize);
+                    if scost > rem {
+                        sk_ub[i] = 0.0;
+                        sk_rem_mask &= !(1u128 << i);
+                        continue;
+                    }
+                    let completed = if num_diff_pairs > 0 && (in_diff_mask & (1u128 << i)) != 0 {
+                        newly_completed_pairs_count(diff_pairs, packed_mask, 1u128 << i)
+                    } else {
+                        0
+                    };
+                    let base_g =
+                        single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, &fw);
+                    let step_r = base_g * c.inv_s_step;
+                    sk_ub[i] = step_r;
+                    let (g, r) = if completed == 0 && nl_sep == nl_unit {
+                        (base_g, step_r)
+                    } else {
+                        let gt = base_g + (completed as f64) * fw.diff_pair_bonus;
+                        (gt, gt / (scost as f64))
+                    };
+                    if r > best_r {
+                        best_r = r;
+                        best_choice = Some((i, None, scost, g));
+                    }
+                }
+
+                let Some((first_sk, second_sk, step_cost, step_gain)) = best_choice else {
+                    break;
+                };
+                covered_bloom |= fast[first_sk].bloom40;
+                slot_counts[fast[first_sk].slot_idx as usize] += 1;
+                src_counts[fast[first_sk].src_idx as usize] += 1;
+                sk_rem_mask &= !(1u128 << first_sk);
+                packed_mask |= 1u128 << first_sk;
+                skeleton_picks[num_skeletons] = first_sk;
                 num_skeletons += 1;
-                skeleton_used = base_sk_used + (fast[idx].skeleton_cost as usize);
-                packed_mask = 0;
-                for &vi in &verbatim_picks[..num_verbatim] {
-                    packed_mask |= 1u128 << vi;
+
+                if let Some(sec_sk) = second_sk {
+                    covered_bloom |= fast[sec_sk].bloom40;
+                    slot_counts[fast[sec_sk].slot_idx as usize] += 1;
+                    src_counts[fast[sec_sk].src_idx as usize] += 1;
+                    sk_rem_mask &= !(1u128 << sec_sk);
+                    packed_mask |= 1u128 << sec_sk;
+                    skeleton_picks[num_skeletons] = sec_sk;
+                    num_skeletons += 1;
                 }
-                for &si in &skeleton_picks[..num_skeletons] {
-                    packed_mask |= 1u128 << si;
+                greedy_obj += step_gain;
+                skeleton_used_est += step_cost;
+            }
+
+            if base_obj + best_sk_alt_gain > greedy_obj {
+                if let Some((first_sk, second_sk, alt_cost)) = best_sk_alt_pick {
+                    skeleton_picks[0] = first_sk;
+                    num_skeletons = 1;
+                    if let Some(sec_sk) = second_sk {
+                        skeleton_picks[1] = sec_sk;
+                        num_skeletons = 2;
+                    }
+                    skeleton_used_est = alt_cost;
+                    sk_fallback_triggered = true;
                 }
             }
         }
     }
 
-    let mut verbatim_fact_ids = Vec::with_capacity(num_verbatim);
-    for &vi in &verbatim_picks[..num_verbatim] {
-        verbatim_fact_ids.push(candidates[vi].fact_id);
+    if let Some(tokenizer) = explicit_tokenizer {
+        return finalize_verified_pack(
+            modality,
+            mask40,
+            candidates,
+            &fast,
+            diff_pairs,
+            &fw,
+            &mut verbatim_picks,
+            &mut num_verbatim,
+            &mut skeleton_picks,
+            &mut num_skeletons,
+            budget,
+            tokenizer,
+        );
     }
 
-    let mut skeletons = Vec::with_capacity(num_skeletons);
-    for &si in &skeleton_picks[..num_skeletons] {
-        skeletons.push(TypedVerbatimSkeleton::from_candidate(&candidates[si]));
+    let mut needs_bpe_audit = false;
+    {
+        let mut k = 0usize;
+        while k < num_verbatim {
+            let c = &candidates[verbatim_picks[k]];
+            if c.verbatim_span.len() > c.verbatim_tokens.wrapping_mul(5) {
+                needs_bpe_audit = true;
+                break;
+            }
+            k += 1;
+        }
+    }
+    if needs_bpe_audit || greedy_cost + skeleton_used_est > budget {
+        return finalize_verified_pack(
+            modality,
+            mask40,
+            candidates,
+            &fast,
+            diff_pairs,
+            &fw,
+            &mut verbatim_picks,
+            &mut num_verbatim,
+            &mut skeleton_picks,
+            &mut num_skeletons,
+            budget,
+            default_o200k_tokenizer(),
+        );
+    }
+
+    let built_skeletons: Vec<TypedVerbatimSkeleton> = skeleton_picks[..num_skeletons]
+        .iter()
+        .map(|&si| {
+            TypedVerbatimSkeleton::from_candidate_o200k_upper_bound(
+                &candidates[si],
+                fast[si].skeleton_cost as usize,
+            )
+        })
+        .collect();
+
+    if !sk_fallback_triggered && num_diff_pairs == 0 {
+        let mut verbatim_fact_ids = Vec::with_capacity(num_verbatim);
+        for &vi in &verbatim_picks[..num_verbatim] {
+            verbatim_fact_ids.push(candidates[vi].fact_id);
+        }
+        return ModalPackResult {
+            modality,
+            verbatim_fact_ids,
+            skeletons: built_skeletons,
+            diff_pairs_covered: Vec::new(),
+            verbatim_tokens: greedy_cost,
+            skeleton_tokens: skeleton_used_est,
+            total_tokens: greedy_cost + skeleton_used_est,
+            covered_bloom40: covered_bloom,
+            objective_value: greedy_obj,
+        };
+    }
+
+    assemble_pack_outcome(
+        modality,
+        mask40,
+        candidates,
+        &fast,
+        diff_pairs,
+        &fw,
+        &verbatim_picks[..num_verbatim],
+        &skeleton_picks[..num_skeletons],
+        built_skeletons,
+        greedy_cost,
+        skeleton_used_est,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_verified_pack<T: Tokenizer + ?Sized>(
+    modality: QueryModality,
+    mask40: u64,
+    candidates: &[ModalCandidate],
+    fast: &[FastCand; 128],
+    diff_pairs: &[(usize, usize)],
+    fw: &FastWeights,
+    verbatim_picks: &mut [usize; 128],
+    num_verbatim: &mut usize,
+    skeleton_picks: &mut [usize; 128],
+    num_skeletons: &mut usize,
+    budget: usize,
+    tokenizer: &T,
+) -> ModalPackResult {
+    let mut built_skeletons: Vec<TypedVerbatimSkeleton> = skeleton_picks[..*num_skeletons]
+        .iter()
+        .map(|&si| TypedVerbatimSkeleton::from_candidate_with_tokenizer(&candidates[si], tokenizer))
+        .collect();
+
+    let (verbatim_tokens, skeleton_tokens) = loop {
+        let mut v_declared_sum = 0usize;
+        let mut v_rendered = String::new();
+        for &vi in &verbatim_picks[..*num_verbatim] {
+            v_declared_sum += candidates[vi].verbatim_tokens.max(1);
+            if !v_rendered.is_empty() {
+                v_rendered.push('\n');
+            }
+            v_rendered.push_str(&candidates[vi].verbatim_span);
+        }
+
+        let s_declared_sum: usize = built_skeletons.iter().map(|s| s.token_cost).sum();
+        let mut full_rendered = v_rendered.clone();
+        for sk in &built_skeletons {
+            if !full_rendered.is_empty() {
+                full_rendered.push('\n');
+            }
+            full_rendered.push_str(&sk.rendered);
+        }
+
+        let full_real = if full_rendered.is_empty() {
+            0
+        } else {
+            tokenizer.encode_text(&full_rendered).len()
+        };
+
+        let (v_toks, s_toks) = if v_declared_sum + s_declared_sum >= full_real {
+            (v_declared_sum, s_declared_sum)
+        } else if *num_verbatim == 0 {
+            (0, full_real)
+        } else if built_skeletons.is_empty() {
+            (full_real, 0)
+        } else {
+            let v_real = if v_rendered.is_empty() {
+                0
+            } else {
+                tokenizer.encode_text(&v_rendered).len()
+            };
+            let vt = v_declared_sum.max(v_real);
+            let st = s_declared_sum.max(full_real.saturating_sub(vt));
+            (vt, st)
+        };
+
+        let total = v_toks + s_toks;
+        if total <= budget && full_real <= budget {
+            break (v_toks, s_toks);
+        }
+
+        if *num_skeletons > 0 {
+            *num_skeletons -= 1;
+            built_skeletons.pop();
+        } else if *num_verbatim > 0 {
+            *num_verbatim -= 1;
+        } else {
+            break (0, 0);
+        }
+    };
+
+    assemble_pack_outcome(
+        modality,
+        mask40,
+        candidates,
+        fast,
+        diff_pairs,
+        fw,
+        &verbatim_picks[..*num_verbatim],
+        &skeleton_picks[..*num_skeletons],
+        built_skeletons,
+        verbatim_tokens,
+        skeleton_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_pack_outcome(
+    modality: QueryModality,
+    mask40: u64,
+    candidates: &[ModalCandidate],
+    fast: &[FastCand; 128],
+    diff_pairs: &[(usize, usize)],
+    fw: &FastWeights,
+    v_slice: &[usize],
+    s_slice: &[usize],
+    built_skeletons: Vec<TypedVerbatimSkeleton>,
+    verbatim_tokens: usize,
+    skeleton_tokens: usize,
+) -> ModalPackResult {
+    let mut packed_mask: u128 = 0;
+    let mut covered_bloom: u64 = 0;
+    let mut slot_counts = [0u16; 128];
+    let mut src_counts = [0u16; 128];
+    let mut obj = 0.0f64;
+
+    let mut verbatim_fact_ids = Vec::with_capacity(v_slice.len());
+    for &vi in v_slice {
+        verbatim_fact_ids.push(candidates[vi].fact_id);
+        let c = &fast[vi];
+        obj += single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, fw);
+        covered_bloom |= c.bloom40;
+        slot_counts[c.slot_idx as usize] += 1;
+        src_counts[c.src_idx as usize] += 1;
+        packed_mask |= 1u128 << vi;
+    }
+
+    for &si in s_slice {
+        let c = &fast[si];
+        obj += single_gain_raw(covered_bloom, &slot_counts, &src_counts, c, mask40, fw);
+        covered_bloom |= c.bloom40;
+        slot_counts[c.slot_idx as usize] += 1;
+        src_counts[c.src_idx as usize] += 1;
+        packed_mask |= 1u128 << si;
     }
 
     let mut diff_pairs_covered = Vec::new();
@@ -951,38 +1526,135 @@ fn pack_fast_128(
         let both = (1u128 << pi) | (1u128 << ci);
         if (packed_mask & both) == both {
             diff_pairs_covered.push((candidates[pi].fact_id, candidates[ci].fact_id));
+            obj += fw.diff_pair_bonus;
         }
     }
 
     ModalPackResult {
         modality,
         verbatim_fact_ids,
-        skeletons,
+        skeletons: built_skeletons,
         diff_pairs_covered,
-        verbatim_tokens: verbatim_used,
-        skeleton_tokens: skeleton_used,
-        total_tokens: verbatim_used + skeleton_used,
+        verbatim_tokens,
+        skeleton_tokens,
+        total_tokens: verbatim_tokens + skeleton_tokens,
         covered_bloom40: covered_bloom,
-        objective_value: greedy_obj,
+        objective_value: obj,
     }
 }
 
-fn pack_general_large(
+#[inline(always)]
+fn newly_completed_pairs_count(
+    diff_pairs: &[(usize, usize)],
+    already_packed: u128,
+    added_bits: u128,
+) -> usize {
+    let next_packed = already_packed | added_bits;
+    let mut count = 0usize;
+    for &(pi, ci) in diff_pairs {
+        let both = (1u128 << pi) | (1u128 << ci);
+        if (already_packed & both) != both && (next_packed & both) == both {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn pack_general_large<T: Tokenizer + ?Sized>(
     modality: QueryModality,
     mask40: u64,
     candidates: &[ModalCandidate],
     cfg: &ModalPackerConfig,
+    explicit_tokenizer: Option<&T>,
 ) -> ModalPackResult {
-    let mut indices: Vec<usize> = (0..candidates.len()).collect();
+    let mut deduped: Vec<ModalCandidate> = Vec::with_capacity(candidates.len().min(256));
+    let mut id_to_idx: std::collections::HashMap<FactId, usize> =
+        std::collections::HashMap::with_capacity(candidates.len());
+    for c in candidates {
+        if let Some(&existing_idx) = id_to_idx.get(&c.fact_id) {
+            if c.relevance > deduped[existing_idx].relevance {
+                deduped[existing_idx] = c.clone();
+            }
+        } else {
+            let idx = deduped.len();
+            id_to_idx.insert(c.fact_id, idx);
+            deduped.push(c.clone());
+        }
+    }
+
+    if deduped.len() <= 128 {
+        return pack_fast_128(modality, mask40, &deduped, cfg, explicit_tokenizer);
+    }
+
+    let m = deduped.len();
+    let is_o200k = explicit_tokenizer.is_none_or(|t| t.id() == "o200k_base:1");
+
+    let mut in_diff_pair = vec![false; m];
+    let mut partners: Vec<Vec<usize>> = vec![Vec::new(); m];
+    if modality == QueryModality::Diff {
+        let all_pairs = discover_diff_pairs_general(&deduped, &id_to_idx);
+        for (pi, ci) in all_pairs {
+            in_diff_pair[pi] = true;
+            in_diff_pair[ci] = true;
+            if !partners[pi].contains(&ci) {
+                partners[pi].push(ci);
+            }
+            if !partners[ci].contains(&pi) {
+                partners[ci].push(pi);
+            }
+        }
+    }
+
+    let mut priorities = Vec::with_capacity(m);
+    for (i, c) in deduped.iter().enumerate() {
+        let modal_rel = adjust_relevance_for_modality(c, modality, in_diff_pair[i]);
+        let q_bits = ((c.bloom40 & BLOOM40_MASK) & mask40).count_ones() as f64;
+        let pair_boost = if in_diff_pair[i] {
+            0.5 * cfg.diff_pair_bonus
+        } else {
+            0.0
+        };
+        let val =
+            cfg.weight_relevance * modal_rel + cfg.weight_query_coverage * q_bits + pair_boost;
+        let v_cost = c.verbatim_tokens.max(1) as f64;
+        let s_cost = estimate_skeleton_tokens_fast_cand(c, is_o200k).max(1) as f64;
+        let density = (val / v_cost).max(0.85 * val / s_cost);
+        priorities.push((density, modal_rel));
+    }
+
+    let mut indices: Vec<usize> = (0..m).collect();
     indices.sort_unstable_by(|&a, &b| {
-        let ra = candidates[a].relevance / (candidates[a].verbatim_tokens.max(1) as f64);
-        let rb = candidates[b].relevance / (candidates[b].verbatim_tokens.max(1) as f64);
-        rb.total_cmp(&ra)
+        priorities[b]
+            .0
+            .total_cmp(&priorities[a].0)
+            .then_with(|| priorities[b].1.total_cmp(&priorities[a].1))
+            .then_with(|| deduped[a].fact_id.cmp(&deduped[b].fact_id))
     });
-    indices.truncate(128);
-    let top_slice: Vec<ModalCandidate> =
-        indices.into_iter().map(|i| candidates[i].clone()).collect();
-    pack_fast_128(modality, mask40, &top_slice, cfg)
+
+    let mut selected = Vec::with_capacity(128);
+    let mut taken = vec![false; m];
+    for &idx in &indices {
+        if selected.len() >= 128 {
+            break;
+        }
+        if taken[idx] {
+            continue;
+        }
+        taken[idx] = true;
+        selected.push(idx);
+
+        if modality == QueryModality::Diff {
+            for &pt in &partners[idx] {
+                if !taken[pt] && selected.len() < 128 {
+                    taken[pt] = true;
+                    selected.push(pt);
+                }
+            }
+        }
+    }
+
+    let top_slice: Vec<ModalCandidate> = selected.into_iter().map(|i| deduped[i].clone()).collect();
+    pack_fast_128(modality, mask40, &top_slice, cfg, explicit_tokenizer)
 }
 
 #[inline(always)]
@@ -1082,27 +1754,27 @@ fn adjust_relevance_for_modality(
 
 fn discover_diff_pairs_128(
     candidates: &[ModalCandidate],
-    out: &mut [(usize, usize); 64],
+    out: &mut [(usize, usize); 128],
 ) -> usize {
     let mut count = 0usize;
-    let mut paired_mask: u128 = 0;
+    let mut has_explicit_pred: u128 = 0;
+    let mut implicit_paired: u128 = 0;
 
     for (curr_idx, curr) in candidates.iter().enumerate() {
-        if count >= 64 {
+        if count >= 128 {
             break;
         }
         if let Some(prev_fid) = curr.supersedes_fact_id {
-            if (paired_mask & (1u128 << curr_idx)) != 0 {
-                continue;
-            }
             for (prev_idx, p) in candidates.iter().enumerate() {
-                if prev_idx != curr_idx
-                    && p.fact_id == prev_fid
-                    && (paired_mask & (1u128 << prev_idx)) == 0
-                {
-                    paired_mask |= (1u128 << prev_idx) | (1u128 << curr_idx);
-                    out[count] = (prev_idx, curr_idx);
-                    count += 1;
+                if prev_idx != curr_idx && p.fact_id == prev_fid {
+                    let dup = out[..count].iter().any(|&(a, b)| {
+                        (a == prev_idx && b == curr_idx) || (a == curr_idx && b == prev_idx)
+                    });
+                    if !dup {
+                        out[count] = (prev_idx, curr_idx);
+                        count += 1;
+                        has_explicit_pred |= 1u128 << curr_idx;
+                    }
                     break;
                 }
             }
@@ -1110,10 +1782,10 @@ fn discover_diff_pairs_128(
     }
 
     for (curr_idx, curr) in candidates.iter().enumerate() {
-        if count >= 64 {
+        if count >= 128 {
             break;
         }
-        if (paired_mask & (1u128 << curr_idx)) != 0
+        if (has_explicit_pred & (1u128 << curr_idx)) != 0
             || curr.is_superseded
             || curr.subject.is_empty()
             || curr.attribute_key.is_empty()
@@ -1122,21 +1794,75 @@ fn discover_diff_pairs_128(
         }
         for (pi, prev) in candidates.iter().enumerate() {
             if pi != curr_idx
-                && (paired_mask & (1u128 << pi)) == 0
+                && (implicit_paired & (1u128 << pi)) == 0
                 && prev.is_superseded
                 && prev.subject.eq_ignore_ascii_case(&curr.subject)
                 && prev.attribute_key.eq_ignore_ascii_case(&curr.attribute_key)
                 && prev.value != curr.value
             {
-                paired_mask |= (1u128 << pi) | (1u128 << curr_idx);
-                out[count] = (pi, curr_idx);
-                count += 1;
+                let dup = out[..count]
+                    .iter()
+                    .any(|&(a, b)| (a == pi && b == curr_idx) || (a == curr_idx && b == pi));
+                if !dup {
+                    implicit_paired |= (1u128 << pi) | (1u128 << curr_idx);
+                    out[count] = (pi, curr_idx);
+                    count += 1;
+                }
                 break;
             }
         }
     }
 
     count
+}
+
+fn discover_diff_pairs_general(
+    candidates: &[ModalCandidate],
+    id_to_idx: &std::collections::HashMap<FactId, usize>,
+) -> Vec<(usize, usize)> {
+    let m = candidates.len();
+    let mut out = Vec::new();
+    let mut has_explicit_pred = vec![false; m];
+    let mut implicit_used = vec![false; m];
+
+    for (curr_idx, curr) in candidates.iter().enumerate() {
+        if let Some(prev_fid) = curr.supersedes_fact_id {
+            if let Some(&prev_idx) = id_to_idx.get(&prev_fid) {
+                if prev_idx != curr_idx
+                    && !out.contains(&(prev_idx, curr_idx))
+                    && !out.contains(&(curr_idx, prev_idx))
+                {
+                    out.push((prev_idx, curr_idx));
+                    has_explicit_pred[curr_idx] = true;
+                }
+            }
+        }
+    }
+
+    for (curr_idx, curr) in candidates.iter().enumerate() {
+        if has_explicit_pred[curr_idx]
+            || curr.is_superseded
+            || curr.subject.is_empty()
+            || curr.attribute_key.is_empty()
+        {
+            continue;
+        }
+        for (pi, prev) in candidates.iter().enumerate() {
+            if pi != curr_idx
+                && !implicit_used[pi]
+                && prev.is_superseded
+                && prev.subject.eq_ignore_ascii_case(&curr.subject)
+                && prev.attribute_key.eq_ignore_ascii_case(&curr.attribute_key)
+                && prev.value != curr.value
+            {
+                implicit_used[pi] = true;
+                out.push((pi, curr_idx));
+                break;
+            }
+        }
+    }
+
+    out
 }
 
 /// 8-byte SWAR case-folded slot hash (`O(len / 8)` word mix with zero per-byte function calls).
@@ -1241,16 +1967,106 @@ fn push_compact_clean(out: &mut String, raw: &str, max_chars: usize) {
 }
 
 #[inline(always)]
-fn estimate_skeleton_tokens_fast(subject: &str, value: &str) -> usize {
-    let s_len = if subject.len() < 12 { subject.len() } else { 12 };
-    let v_len = if value.len() < 12 { value.len() } else { 12 };
-    let approx_len = s_len + v_len;
-    if approx_len <= 8 {
+fn o200k_u64_digit_tokens(v: u64) -> usize {
+    if v < 1_000 {
+        1
+    } else if v < 1_000_000 {
+        2
+    } else if v < 1_000_000_000 {
+        3
+    } else if v < 1_000_000_000_000 {
+        4
+    } else if v < 1_000_000_000_000_000 {
+        5
+    } else if v < 1_000_000_000_000_000_000 {
         6
-    } else if approx_len <= 16 {
-        7
     } else {
-        8
+        7
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn strict_o200k_skeleton_upper_bound_o1(cand: &ModalCandidate) -> usize {
+    let id_toks = o200k_u64_digit_tokens(cand.fact_id);
+    let ym_len = cand.year_month.len();
+    let ym_ub = if ym_len == 0 || (ym_len == 7 && is_canonical_yyyy_mm(&cand.year_month)) {
+        4
+    } else {
+        ym_len.clamp(1, 21)
+    };
+    let subj_ub = if cand.subject.is_ascii() {
+        cand.subject.len().clamp(1, 12)
+    } else {
+        strict_non_ascii_piece_byte_ub(&cand.subject, 12)
+    };
+    let val_ub = if cand.value.is_ascii() {
+        cand.value.len().clamp(1, 12)
+    } else {
+        strict_non_ascii_piece_byte_ub(&cand.value, 12)
+    };
+    let ub = 6 + id_toks + ym_ub + subj_ub + val_ub;
+    match cand.skeleton_tokens {
+        Some(explicit) => explicit.max(ub),
+        None => ub,
+    }
+}
+
+#[inline(always)]
+fn is_canonical_yyyy_mm(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+}
+
+fn strict_non_ascii_piece_byte_ub(raw: &str, max_chars: usize) -> usize {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        count += 1;
+        bytes += ch.len_utf8();
+    }
+    bytes.max(1)
+}
+
+#[inline(always)]
+fn estimate_skeleton_tokens_fast_cand(cand: &ModalCandidate, is_o200k: bool) -> usize {
+    if !is_o200k {
+        return cand.skeleton_tokens.unwrap_or(2).max(1);
+    }
+    let id_toks = o200k_u64_digit_tokens(cand.fact_id);
+    let ym_raw = cand.year_month.trim();
+    let ym_toks = if ym_raw.is_empty() || is_canonical_yyyy_mm(ym_raw) {
+        4
+    } else {
+        ym_raw.len().clamp(1, 7)
+    };
+    let subj_toks = if cand.subject.is_ascii() {
+        cand.subject.len().min(12).div_ceil(4).max(1)
+    } else {
+        cand.subject.chars().take(12).count().saturating_mul(2).max(1)
+    };
+    let val_toks = if cand.value.is_ascii() {
+        cand.value.len().min(12).div_ceil(4).max(1)
+    } else {
+        cand.value.chars().take(12).count().saturating_mul(2).max(1)
+    };
+    let est = 6 + id_toks + ym_toks + subj_toks + val_toks;
+    match cand.skeleton_tokens {
+        Some(explicit) => explicit.max(est),
+        None => est,
     }
 }
 
@@ -1285,6 +2101,28 @@ fn extract_all_years(q_lower: &str) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenizer::NaiveTokenizer;
+
+    fn sample_cand(fact_id: FactId) -> ModalCandidate {
+        ModalCandidate {
+            fact_id,
+            relevance: 5.0,
+            bloom40: (1u64 << ((fact_id % 40) as u32)) & BLOOM40_MASK,
+            verbatim_tokens: 30,
+            skeleton_tokens: None,
+            tier: 3,
+            source_id: (fact_id % 8) as u32,
+            subject: format!("Svc{fact_id}"),
+            attribute_key: "timeout".to_string(),
+            value: format!("{fact_id}ms"),
+            verbatim_span: format!("Svc{fact_id} configures timeout to {fact_id}ms."),
+            year_month: "2026-12".to_string(),
+            valid_from_year: Some(2026),
+            valid_to_year: None,
+            is_superseded: false,
+            supersedes_fact_id: None,
+        }
+    }
 
     #[test]
     fn classifies_modalities_across_en_ja_zh() {
@@ -1372,15 +2210,210 @@ mod tests {
         };
 
         let cfg = ModalPackerConfig::with_budget(100);
-        let res = pack_modal_submodular(
-            QueryModality::Current,
-            0x00ff_ffff,
-            &[trap_small, gold_large],
-            &cfg,
-        );
+        let cands = [trap_small, gold_large];
+        let res = pack_modal_submodular(QueryModality::Current, 0x00ff_ffff, &cands, &cfg);
         assert_eq!(res.verbatim_fact_ids, vec![2]);
         assert_eq!(res.skeletons.len(), 1);
         assert_eq!(res.skeletons[0].fact_id, 1);
         assert!(res.total_tokens <= 100);
+        let rendered = res.render_frame(&cands);
+        assert!(default_o200k_tokenizer().encode_text(&rendered).len() <= 100);
+    }
+
+    #[test]
+    fn packs_over_64_skeletons_without_panic_when_no_verbatim_fits() {
+        let mut cands = Vec::with_capacity(75);
+        for i in 1..=75u64 {
+            let mut c = sample_cand(i);
+            c.verbatim_tokens = 450;
+            c.skeleton_tokens = Some(6);
+            cands.push(c);
+        }
+        let cfg_500 = ModalPackerConfig::with_budget(500);
+        let res_naive = pack_modal_submodular_with_tokenizer(
+            QueryModality::Current,
+            BLOOM40_MASK,
+            &cands,
+            &cfg_500,
+            &NaiveTokenizer,
+        );
+        assert!(res_naive.verbatim_fact_ids.is_empty());
+        assert!(res_naive.skeletons.len() >= 65);
+        assert!(res_naive.total_tokens <= 500);
+
+        let mut cands_o200k = cands;
+        for c in &mut cands_o200k {
+            c.verbatim_tokens = 1500;
+            c.skeleton_tokens = None;
+        }
+        let cfg_1500 = ModalPackerConfig::with_budget(1500);
+        let res_o200k =
+            pack_modal_submodular(QueryModality::Current, BLOOM40_MASK, &cands_o200k, &cfg_1500);
+        assert!(res_o200k.verbatim_fact_ids.is_empty());
+        assert!(res_o200k.skeletons.len() >= 65);
+        let rendered = res_o200k.render_frame(&cands_o200k);
+        assert!(default_o200k_tokenizer().encode_text(&rendered).len() <= 1500);
+    }
+
+    #[test]
+    fn strict_o200k_budget_compliance_with_20_digit_ids_and_newlines() {
+        let mut big = sample_cand(1);
+        big.verbatim_span = "Primary verified system configuration statement covering memory, network, ConsensusTimeout, and durability.".to_string();
+        let tok = default_o200k_tokenizer();
+        big.verbatim_tokens = tok.encode_text(&big.verbatim_span).len();
+
+        let mut cands = vec![big];
+        for k in 0..8u64 {
+            let huge_id = 18_446_744_073_709_551_600 + k;
+            let mut sk_cand = sample_cand(huge_id);
+            sk_cand.verbatim_tokens = 95;
+            sk_cand.subject = "ProductionWorker".to_string();
+            sk_cand.value = "east-region-02".to_string();
+            cands.push(sk_cand);
+        }
+
+        let cfg = ModalPackerConfig::with_budget(100);
+        for res in [
+            pack_for_query("ConsensusTimeout configuration", &cands, &cfg),
+            pack_modal_submodular(QueryModality::Current, BLOOM40_MASK, &cands, &cfg),
+        ] {
+            let rendered = res.render_frame(&cands);
+            let actual_tokens = tok.encode_text(&rendered).len();
+            assert!(
+                actual_tokens <= 100,
+                "O200k rendered frame exceeded budget 100: got {actual_tokens} tokens:\n{rendered}"
+            );
+            assert!(res.total_tokens <= 100);
+            assert!(actual_tokens <= res.total_tokens);
+        }
+    }
+
+    #[test]
+    fn query_bloom40_matches_stored_fact_meta_v2_including_digits_and_cross_script() {
+        let stored_250 = crate::reasoning::compute_fact_content_bloom40("250");
+        let query_250 = compute_content_bloom40_mask("250");
+        assert_ne!(stored_250, 0);
+        assert_eq!(stored_250 & query_250, stored_250);
+
+        let stored_aurora =
+            crate::reasoning::compute_fact_content_bloom40("Aurora listens on port 6380.");
+        let query_katakana = compute_content_bloom40_mask("オーロラのポート");
+        assert_ne!(
+            stored_aurora & query_katakana,
+            0,
+            "expected cross-script phonetic Tag 5/6 overlap between stored Aurora and query オーロラ"
+        );
+
+        let mut irrelevant = sample_cand(1);
+        irrelevant.relevance = 4.1;
+        irrelevant.bloom40 = crate::reasoning::compute_fact_content_bloom40("unrelated filler");
+        irrelevant.verbatim_tokens = 75;
+
+        let mut matched = sample_cand(2);
+        matched.relevance = 4.0;
+        matched.bloom40 = stored_250;
+        matched.verbatim_tokens = 75;
+
+        let cfg = ModalPackerConfig::with_budget(100);
+        let res = pack_for_query("250", &[irrelevant, matched], &cfg);
+        assert_eq!(res.verbatim_fact_ids, vec![2]);
+    }
+
+    #[test]
+    fn chained_diff_transitions_share_intermediate_endpoint_and_skeleton_pairs_co_survive() {
+        let mut a = sample_cand(10);
+        a.subject = "Timeout".to_string();
+        a.attribute_key = "ms".to_string();
+        a.value = "250ms".to_string();
+        a.verbatim_span = "Timeout ms was 250ms.".to_string();
+        a.verbatim_tokens = 12;
+        a.is_superseded = true;
+
+        let mut b = sample_cand(11);
+        b.subject = "Timeout".to_string();
+        b.attribute_key = "ms".to_string();
+        b.value = "180ms".to_string();
+        b.verbatim_span = "Timeout ms changed to 180ms.".to_string();
+        b.verbatim_tokens = 12;
+        b.is_superseded = true;
+        b.supersedes_fact_id = Some(10);
+
+        let mut c = sample_cand(12);
+        c.subject = "Timeout".to_string();
+        c.attribute_key = "ms".to_string();
+        c.value = "120ms".to_string();
+        c.verbatim_span = "Timeout ms changed to 120ms.".to_string();
+        c.verbatim_tokens = 12;
+        c.is_superseded = false;
+        c.supersedes_fact_id = Some(11);
+
+        let res = pack_for_query(
+            "How did Timeout ms change across versions?",
+            &[a.clone(), b.clone(), c.clone()],
+            &ModalPackerConfig::with_budget(120),
+        );
+        assert!(res.diff_pairs_covered.contains(&(10, 11)));
+        assert!(res.diff_pairs_covered.contains(&(11, 12)));
+        assert_eq!(res.verbatim_fact_ids.len(), 3);
+
+        let mut anchor_v = sample_cand(1);
+        anchor_v.relevance = 12.0;
+        anchor_v.verbatim_tokens = 80;
+
+        let mut sk_prev = a;
+        sk_prev.relevance = 2.0;
+        sk_prev.verbatim_tokens = 98;
+
+        let mut sk_curr = b;
+        sk_curr.is_superseded = false;
+        sk_curr.relevance = 3.5;
+        sk_curr.verbatim_tokens = 98;
+
+        let mut solo1 = sample_cand(20);
+        solo1.relevance = 3.2;
+        solo1.verbatim_tokens = 98;
+        let mut solo2 = sample_cand(21);
+        solo2.relevance = 3.1;
+        solo2.verbatim_tokens = 98;
+
+        let res_sk_pair = pack_for_query(
+            "Compare Timeout ms difference",
+            &[anchor_v, sk_prev, sk_curr, solo1, solo2],
+            &ModalPackerConfig::with_budget(115),
+        );
+        assert!(
+            res_sk_pair.diff_pairs_covered.contains(&(10, 11)),
+            "expected [prev, curr] Diff pair (10, 11) to co-survive jointly in skeleton tier: {res_sk_pair:?}"
+        );
+    }
+
+    #[test]
+    fn prefilter_above_128_applies_as_of_modality_and_preserves_diff_partners() {
+        let mut cands = Vec::with_capacity(130);
+        for i in 0..128u64 {
+            let mut c = sample_cand(1000 + i);
+            c.relevance = 10.0;
+            c.valid_from_year = Some(2026);
+            c.valid_to_year = None;
+            cands.push(c);
+        }
+        let mut target_2025 = sample_cand(2025);
+        target_2025.relevance = 9.0;
+        target_2025.valid_from_year = Some(2025);
+        target_2025.valid_to_year = Some(2025);
+        target_2025.is_superseded = true;
+        cands.push(target_2025);
+
+        let res = pack_modal_submodular(
+            QueryModality::AsOf(2025),
+            BLOOM40_MASK,
+            &cands,
+            &ModalPackerConfig::with_budget(120),
+        );
+        assert_eq!(
+            res.verbatim_fact_ids.first().copied(),
+            Some(2025),
+            "129th candidate valid in 2025 must survive >128 pre-filtering and rank #1"
+        );
     }
 }

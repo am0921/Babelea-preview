@@ -6,6 +6,7 @@ use babelea::repack::reflex::{
     try_reflex_short_circuit, try_reflex_short_circuit_detailed, ReflexAttributeKind,
     ReflexCandidate, ReflexConfig, ReflexDecision, ReflexFallbackReason,
 };
+use babelea::tokenizer::Tokenizer;
 
 fn make_l3_candidate(
     fact_id: u64,
@@ -161,12 +162,16 @@ fn issue_21_reflex_falls_back_on_conflicts_ambiguity_and_compositional_queries()
     assert_eq!(dec, ReflexDecision::FallbackToFrame);
     assert_eq!(reason, Some(ReflexFallbackReason::ActiveConflict));
 
-    // 2. Comparative / DIFF and AGGREGATE queries must always fall back to frame packing.
+    // 2. Comparative / DIFF, AGGREGATE, range-temporal, and multi-attribute conjunction queries
+    // must always fall back safely to frame packing.
     for non_reflex_query in [
         "Compare the port of AuroraCache before and after the migration",
         "AuroraCacheのポート番号の変更点と差分を教えてください",
         "How many ports does AuroraCache expose in total?",
         "What is the port and timeout of AuroraCache?",
+        "AuroraCacheのポート番号とタイムアウトは何ですか？",
+        "Who was the CEO of HeliosDB before 2025?",
+        "2025年より前のAuroraCacheのポート番号は何ですか？",
         "Why does AuroraCache listen on port 6380?",
     ] {
         let (d, r) = try_reflex_short_circuit_detailed(
@@ -182,7 +187,7 @@ fn issue_21_reflex_falls_back_on_conflicts_ambiguity_and_compositional_queries()
         assert_eq!(r, Some(ReflexFallbackReason::NonSingleAttributeModality));
     }
 
-    // 3. Attribute mismatch on same subject ("timeout" asked, only "port" candidate present).
+    // 3. Attribute mismatch on same subject — including when both attributes share Numeric type!
     let (d_attr, r_attr) = try_reflex_short_circuit_detailed(
         "What is the timeout of AuroraCache?",
         std::slice::from_ref(&fact_a),
@@ -190,6 +195,44 @@ fn issue_21_reflex_falls_back_on_conflicts_ambiguity_and_compositional_queries()
     );
     assert_eq!(d_attr, ReflexDecision::FallbackToFrame);
     assert_eq!(r_attr, Some(ReflexFallbackReason::InterrogativeMismatch));
+
+    let timeout_numeric = make_l3_candidate(
+        303,
+        9.8,
+        "AuroraCache",
+        "timeout",
+        ReflexAttributeKind::Numeric,
+        "AuroraCache uses a 30s timeout.",
+        "30",
+    );
+    let (d_port_vs_timeout, r_port_vs_timeout) = try_reflex_short_circuit_detailed(
+        "What port does AuroraCache use?",
+        &[timeout_numeric],
+        &cfg,
+    );
+    assert_eq!(d_port_vs_timeout, ReflexDecision::FallbackToFrame);
+    assert_eq!(
+        r_port_vs_timeout,
+        Some(ReflexFallbackReason::InterrogativeMismatch)
+    );
+
+    // 4. Partial subject name overlap ("Papua New Guinea" vs "Guinea") must never certify!
+    let guinea_capital = make_l3_candidate(
+        304,
+        9.6,
+        "Guinea",
+        "capital",
+        ReflexAttributeKind::Location,
+        "Conakry is the capital of Guinea.",
+        "Conakry",
+    );
+    let (d_png, r_png) = try_reflex_short_circuit_detailed(
+        "What is the capital of Papua New Guinea?",
+        &[guinea_capital],
+        &cfg,
+    );
+    assert_eq!(d_png, ReflexDecision::FallbackToFrame);
+    assert_eq!(r_png, Some(ReflexFallbackReason::InterrogativeMismatch));
 }
 
 #[test]
@@ -219,6 +262,7 @@ fn issue_21_reflex_latency_under_200_microseconds() {
 
     // Warm-up + average latency over 200 evaluations to eliminate single-sample jitter while
     // also verifying single-call execution stays strictly below 200µs.
+    let _ = default_o200k_tokenizer();
     let _ = try_reflex_short_circuit("What is the version of SigmaKernel?", &candidates, &cfg);
 
     let start = Instant::now();
@@ -412,8 +456,9 @@ fn issue_22_3hop_conformal_dp_latency_under_2_milliseconds() {
 // ============================================================================
 
 use babelea::repack::modal_packer::{
-    classify_query_modality, compute_content_bloom40_mask, pack_for_query, pack_modal_submodular,
-    ModalCandidate, ModalPackerConfig, QueryModality, TypedVerbatimSkeleton, BLOOM40_MASK,
+    classify_query_modality, compute_content_bloom40_mask, default_o200k_tokenizer, pack_for_query,
+    pack_modal_submodular, ModalCandidate, ModalPackerConfig, QueryModality,
+    TypedVerbatimSkeleton, BLOOM40_MASK,
 };
 
 fn build_128_modal_candidates() -> Vec<ModalCandidate> {
@@ -492,6 +537,7 @@ fn build_128_modal_candidates() -> Vec<ModalCandidate> {
 #[test]
 fn issue_23_modality_routing_diff_pairs_and_skeleton_budgets_100_250_500() {
     let candidates = build_128_modal_candidates();
+    let tok = default_o200k_tokenizer();
 
     // Multilingual modality checks
     assert_eq!(
@@ -511,8 +557,8 @@ fn issue_23_modality_routing_diff_pairs_and_skeleton_budgets_100_250_500() {
         QueryModality::Aggregate
     );
 
-    // Check budgets B in {100, 250, 500}: strict budget non-exceedance, 6-8 tok skeletons,
-    // and [prev, curr] transition pair co-survival in Diff mode!
+    // Check budgets B in {100, 250, 500}: strict real-tokenizer budget non-exceedance,
+    // exact skeleton token measurement, and [prev, curr] transition pair co-survival in Diff mode!
     for budget in [100usize, 250, 500] {
         let cfg = ModalPackerConfig::with_budget(budget);
         let diff_pack = pack_for_query(
@@ -530,6 +576,14 @@ fn issue_23_modality_routing_diff_pairs_and_skeleton_budgets_100_250_500() {
             diff_pack.verbatim_tokens + diff_pack.skeleton_tokens,
             diff_pack.total_tokens
         );
+        let rendered_frame = diff_pack.render_frame(&candidates);
+        let rendered_tokens = tok.encode_text(&rendered_frame).len();
+        assert!(
+            rendered_tokens <= budget,
+            "O200kTokenizer rendered frame exceeded budget {budget}: {rendered_tokens} tokens"
+        );
+        assert!(rendered_tokens <= diff_pack.total_tokens);
+
         // Both old (#10) and new (#11) transition facts MUST survive together!
         assert!(
             diff_pack.contains_fact(10) && diff_pack.contains_fact(11),
@@ -538,24 +592,20 @@ fn issue_23_modality_routing_diff_pairs_and_skeleton_budgets_100_250_500() {
         assert!(diff_pack.diff_pairs_covered.contains(&(10, 11)));
 
         // Skeleton items must exist and format strictly as `@s{id}[L{tier},{ym}]: {Subj}->{Val}`
-        // with 6..=8 token cost.
+        // with exact O200kTokenizer token cost accounting.
         assert!(
             !diff_pack.skeletons.is_empty(),
             "expected compact TypedVerbatimSkeleton items in 15-20% tier at B={budget}"
         );
         for sk in &diff_pack.skeletons {
-            assert!(
-                (6..=8).contains(&sk.token_cost),
-                "skeleton token cost out of 6..=8 range: {}",
-                sk.token_cost
-            );
+            assert_eq!(sk.token_cost, tok.encode_text(&sk.rendered).len());
             assert!(sk.rendered.starts_with("@s"));
             assert!(sk.rendered.contains("]: "));
             assert!(sk.rendered.contains("->"));
         }
     }
 
-    // Verify exact canonical format `@s42[L2,2026-12]: Subj->Val`
+    // Verify exact canonical format `@s42[L2,2026-12]: Subj->Val` and exact O200k token cost
     let sample = ModalCandidate {
         fact_id: 42,
         relevance: 5.0,
@@ -576,7 +626,7 @@ fn issue_23_modality_routing_diff_pairs_and_skeleton_budgets_100_250_500() {
     };
     let sk = TypedVerbatimSkeleton::from_candidate(&sample);
     assert_eq!(sk.rendered, "@s42[L2,2026-12]: Subj->Val");
-    assert!((6..=8).contains(&sk.token_cost));
+    assert_eq!(sk.token_cost, tok.encode_text(&sk.rendered).len());
 }
 
 #[test]
@@ -585,6 +635,7 @@ fn issue_23_128_candidate_submodular_pack_latency_under_100_microseconds() {
     let cfg = ModalPackerConfig::with_budget(250);
     let mask40 = 0x00ff_ffff_ffffu64 & BLOOM40_MASK;
 
+    let _ = default_o200k_tokenizer();
     let warm = pack_modal_submodular(QueryModality::Current, mask40, &candidates, &cfg);
     assert!(warm.total_tokens <= 250);
     assert!(warm.covered_bloom40.count_ones() >= 15);
