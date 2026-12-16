@@ -149,3 +149,4 @@ mod tests {
 }
 
 pub mod bfmi;
+pub mod bwt_mem;
