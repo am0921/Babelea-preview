@@ -648,3 +648,232 @@ fn issue_34_pure_binary_three_way_merge_without_tokenizer_runs_with_zero_bpe_cal
     assert_eq!(res.stats.bpe_decodes_on_surviving_base, 0);
     assert_eq!(res.stats.bpe_decodes_on_changed_deltas, 0);
 }
+
+// ============================================================================
+// Sub-Issue #35: Proof-Carrying Multi-Agent Handoff Integration Tests
+// ============================================================================
+
+use babelea::bpack::BsrcStore;
+use babelea::federated::peer_handoff::{
+    audit_serial_chain_drift, HandoffRejectReason, InboundPeerPayload, PeerShardRegistry,
+    SpanCoordinateRef, VerifiedPeerEnvelope, SCOPE_DATA_ONLY, SCOPE_NEGATION_PINNED,
+    SCOPE_NUMERIC_PINNED, SCOPE_VERBATIM_BSRC,
+};
+
+fn build_pack_and_bsrc(tok: &O200kTokenizer, pack_name: &str, sentences: &[&str]) -> (Bpack, BsrcStore, String) {
+    let mut full_source = String::new();
+    let mut raws = Vec::with_capacity(sentences.len());
+    for s in sentences {
+        if !full_source.is_empty() {
+            full_source.push('\n');
+        }
+        let start = full_source.len();
+        full_source.push_str(s);
+        let end = full_source.len();
+        raws.push(RawFact {
+            statement: (*s).to_string(),
+            source_span: (start, end),
+            aliases: Vec::new(),
+            title: None,
+        });
+    }
+    let mut store = Store::new();
+    let mut index = Index::new();
+    ingest_raw_facts(&mut store, &mut index, tok, &raws, pack_name, 20700);
+    let bpack_bytes = compile_to_bytes(&store, &index, tok, &BuildOptions::default());
+    let pack = Bpack::from_bytes(bpack_bytes).expect("valid peer .bpack");
+
+    // Build in-memory `.bsrc` bytes using a temp path in `/tmp` or `BsrcStore::write` + `open`.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "babelea_phase8a_bsrc_{}_{}.bsrc",
+        pack_name,
+        std::process::id()
+    ));
+    BsrcStore::write(&tmp_path, &full_source).expect("write .bsrc");
+    let bsrc_bytes = std::fs::read(&tmp_path).expect("read .bsrc");
+    let _ = std::fs::remove_file(&tmp_path);
+    let bsrc = BsrcStore::from_bytes(bsrc_bytes).expect("valid .bsrc");
+    (pack, bsrc, full_source)
+}
+
+#[test]
+fn issue_35_three_agent_serial_chain_achieves_zero_numeric_and_negation_drift_and_blocks_rmp2_tampering() {
+    let tok = O200kTokenizer::new();
+    let origin_facts = [
+        "Cryo-Valve-A7 relief setpoint is 14.82 MPa under nominal operation.",
+        "Emergency vent bypass must not open while chamber pressure exceeds 0.15 MPa.",
+        "Secondary boron injection pump delivers 42.75 L/min during scram.",
+    ];
+    let (peer_pack, peer_bsrc, _src_text) =
+        build_pack_and_bsrc(&tok, "safety_shard_alpha", &origin_facts);
+
+    assert_eq!(std::mem::size_of::<SpanCoordinateRef>(), 16);
+
+    // Locate dense_ids in `peer_pack` in the exact order of `origin_facts`.
+    let dense_ids: Vec<u32> = origin_facts
+        .iter()
+        .map(|stmt| {
+            let target = tok.encode_text(stmt);
+            (0..peer_pack.num_facts())
+                .find(|&d| peer_pack.fact_tokens(d) == target)
+                .expect("origin fact present in peer_pack")
+        })
+        .collect();
+
+    // Agent 1 (Extractor) mints a `VerifiedPeerEnvelope` of 16B `SpanCoordinateRef` proofs
+    // directly against `safety_shard_alpha` (.bpack + .bsrc).
+    let mut env_agent1 = VerifiedPeerEnvelope::new("agent-1-extractor", 1);
+    for &d in &dense_ids {
+        let proof = VerifiedPeerEnvelope::mint_bsrc_proof(
+            "safety_shard_alpha",
+            &peer_pack,
+            None,
+            &peer_bsrc,
+            d,
+            None,
+            TrustTier::L2,
+        )
+        .expect("mint bsrc proof");
+        assert_ne!(proof.coord.scope_flags & SCOPE_VERBATIM_BSRC, 0);
+        assert_ne!(proof.coord.scope_flags & SCOPE_DATA_ONLY, 0);
+        assert_ne!(proof.coord.scope_flags & SCOPE_NUMERIC_PINNED, 0);
+        env_agent1.push_proof(proof);
+    }
+    // Second fact ("must not open") must also carry `SCOPE_NEGATION_PINNED`.
+    assert_ne!(
+        env_agent1.proofs[1].coord.scope_flags & SCOPE_NEGATION_PINNED,
+        0
+    );
+
+    // Wire serialization roundtrip between Agent 1 -> Agent 2.
+    let wire_1_to_2 = env_agent1.encode_wire();
+    let env_received_by_2 =
+        VerifiedPeerEnvelope::decode_wire(&wire_1_to_2).expect("valid wire envelope 1->2");
+    assert_eq!(env_received_by_2, env_agent1);
+
+    let mut reg = PeerShardRegistry::new();
+    reg.register_peer_shard("safety_shard_alpha", &peer_pack, None, Some(&peer_bsrc));
+
+    // Agent 2 verifies Agent 1's proofs against the immutable peer shard.
+    let resolved_at_agent2 = reg
+        .verify_inbound_payload(
+            &InboundPeerPayload::ProofEnvelope(env_received_by_2.clone()),
+            Some(&tok),
+        )
+        .expect("Agent 2 verifies Agent 1 proof envelope");
+    assert_eq!(resolved_at_agent2.len(), 3);
+
+    // --- RMP_2 Attack / Failure Mode Checks between Agent 2 -> Agent 3 ---
+    // Attack A: Agent 2 attempts to send an ungrounded free-text summary instead of SpanCoordinateRef proofs!
+    let free_text_attempt = InboundPeerPayload::UngroundedFreeTextSummary(
+        "Cryo-Valve-A7 is around 15 MPa and emergency vent bypass may open above 0.15 MPa."
+            .to_string(),
+    );
+    assert_eq!(
+        reg.verify_inbound_payload(&free_text_attempt, Some(&tok)),
+        Err(HandoffRejectReason::UngroundedFreeTextBanned)
+    );
+
+    // Attack B: Agent 2 keeps valid coordinates/digests, but attaches a rounded numeric paraphrase ("14.8 MPa")!
+    let mut numeric_tampered = env_received_by_2.clone();
+    numeric_tampered.proofs[0].claimed_paraphrase =
+        Some("Cryo-Valve-A7 relief setpoint is 14.8 MPa under nominal operation.".to_string());
+    assert!(matches!(
+        reg.verify_and_resolve(&numeric_tampered, Some(&tok)),
+        Err(HandoffRejectReason::NumericDriftDetected { .. })
+    ));
+
+    // Attack C: Agent 2 drops negation ("must not open" -> "must open") in paraphrase annotation!
+    let mut negation_tampered = env_received_by_2.clone();
+    negation_tampered.proofs[1].claimed_paraphrase =
+        Some("Emergency vent bypass must open while chamber pressure exceeds 0.15 MPa.".to_string());
+    assert!(matches!(
+        reg.verify_and_resolve(&negation_tampered, Some(&tok)),
+        Err(HandoffRejectReason::NegationDriftDetected { .. })
+    ));
+
+    // Attack D: Corrupted FNV-1a slice digest or tampered byte_len!
+    let mut digest_tampered = env_received_by_2.clone();
+    digest_tampered.proofs[2].slice_fnv1a64 ^= 0x1;
+    assert!(matches!(
+        reg.verify_and_resolve(&digest_tampered, Some(&tok)),
+        Err(HandoffRejectReason::SliceDigestMismatch { .. })
+    ));
+
+    // Legitimate Proof-Carrying Relay: Agent 2 -> Agent 3 over binary wire.
+    let env_agent2_to_3 = env_received_by_2.relay_from("agent-2-planner");
+    assert_eq!(env_agent2_to_3.hop_depth, 2);
+    let wire_2_to_3 = env_agent2_to_3.encode_wire();
+    let env_received_by_3 =
+        VerifiedPeerEnvelope::decode_wire(&wire_2_to_3).expect("valid wire envelope 2->3");
+
+    let resolved_at_agent3 = reg
+        .verify_inbound_payload(
+            &InboundPeerPayload::ProofEnvelope(env_received_by_3.clone()),
+            Some(&tok),
+        )
+        .expect("Agent 3 resolves immutable peer spans");
+
+    // Audit 3-agent serial chain (`Agent 1 -> Agent 2 -> Agent 3`): 0.0% numeric & 0.0% negation drift!
+    let drift = audit_serial_chain_drift(&origin_facts, &resolved_at_agent3);
+    assert_eq!(drift.total_spans, 3);
+    assert_eq!(drift.numeric_drifted_spans, 0);
+    assert_eq!(drift.negation_drifted_spans, 0);
+    assert_eq!(drift.numeric_drift_rate, 0.0);
+    assert_eq!(drift.negation_drift_rate, 0.0);
+    for (orig, res) in origin_facts.iter().zip(resolved_at_agent3.iter()) {
+        assert_eq!(&res.verbatim_text, orig);
+    }
+
+    // Tombstone Live-Revocation Check: if `dense_ids[0]` is subsequently tombstoned in `safety_shard_alpha`,
+    // Agent 3 immediately rejects the stale proof envelope!
+    let mut live_tomb = Tombstone::new(peer_pack.num_facts());
+    live_tomb.mark_dead(dense_ids[0]);
+    let mut reg_after_retract = PeerShardRegistry::new();
+    reg_after_retract.register_peer_shard(
+        "safety_shard_alpha",
+        &peer_pack,
+        Some(&live_tomb),
+        Some(&peer_bsrc),
+    );
+    assert!(matches!(
+        reg_after_retract.verify_and_resolve(&env_received_by_3, Some(&tok)),
+        Err(HandoffRejectReason::RetractedOrTombstonedFact { .. })
+    ));
+}
+
+#[test]
+fn issue_35_canonical_token_arena_proof_handoff_works_without_bsrc_sidecar() {
+    let tok = O200kTokenizer::new();
+    let pack = compile_snapshot(
+        &tok,
+        "token_only_shard",
+        20700,
+        &[("Max continuous stator current must not exceed 312.5 A.", None)],
+    );
+
+    let proof = VerifiedPeerEnvelope::mint_canonical_fact_proof(
+        "token_only_shard",
+        &pack,
+        None,
+        &tok,
+        0,
+        TrustTier::L1,
+    )
+    .expect("mint canonical token-arena proof");
+
+    let mut env = VerifiedPeerEnvelope::new("agent-alpha", 1);
+    env.push_proof(proof);
+
+    let mut reg = PeerShardRegistry::new();
+    reg.register_peer_shard("token_only_shard", &pack, None, None);
+
+    let resolved = reg
+        .verify_and_resolve(&env, Some(&tok))
+        .expect("resolve canonical token-arena proof");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(
+        resolved[0].verbatim_text,
+        "Max continuous stator current must not exceed 312.5 A."
+    );
+}
