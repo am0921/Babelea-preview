@@ -442,14 +442,90 @@ impl KvMonotonicSessionLedger {
         })
     }
 
-    /// Persist this ledger atomically to `path`.
+    /// Persist this ledger atomically to `path` with owner-only (`0600`) permissions on Unix
+    /// so private memory pack contents are never exposed to other local users.
     pub fn save_atomic(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                let existed = parent.exists();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                    if !existed {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .mode(0o700)
+                            .create(parent)?;
+                    }
+                    if parent
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n == ".babelea_kv_sessions")
+                    {
+                        let _ = std::fs::set_permissions(
+                            parent,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    if !existed {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
             }
         }
-        crate::bpack::write_atomic_bytes(path, &self.encode())
+
+        let bytes = self.encode();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::path::PathBuf::from(format!(
+            "{}.tmp.{}.{}",
+            path.display(),
+            std::process::id(),
+            seq
+        ));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Look up the active `(FactId, version_serial)` for a `(subject, attribute_key)` slot, if any.
+    #[inline]
+    pub fn slot_active_revision_for(
+        &self,
+        subject: &str,
+        attribute_key: &str,
+    ) -> Option<(FactId, u64)> {
+        if subject.is_empty() || attribute_key.is_empty() {
+            return None;
+        }
+        let slot = slot_key_hash(subject, attribute_key);
+        self.slot_active_revision.get(&slot).copied()
     }
 
     /// Load a persisted ledger from `path`.

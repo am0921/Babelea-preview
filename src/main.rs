@@ -1528,11 +1528,7 @@ fn run_hook_prefetch<T: Tokenizer>(
             kv.suppressed_duplicate_tokens,
             kv.total_suppressed_duplicate_tokens,
         );
-        let delivered = if kv.turn <= 1 {
-            kv.prefix_text.trim().to_string()
-        } else {
-            kv.tail_delta_text.trim().to_string()
-        };
+        let delivered = kv.delivered_text.trim().to_string();
         if !delivered.is_empty() {
             out_parts.push(delivered);
         }
