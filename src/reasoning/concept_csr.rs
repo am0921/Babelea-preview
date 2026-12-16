@@ -1478,7 +1478,7 @@ impl ConceptCsrIndex {
     }
 
     /// Resolves `query` via `fst` and executes Block-Max WAND retrieval over `TAG_CONCEPT_CSR`.
-    /// Must call [`Self::finalize`] after adding facts (or use [`Self::search_mut`]).
+    /// Must call [`Self::finalize`] after adding facts (or use [`Self::search_concepts`]).
     pub fn search(
         &self,
         query: &str,
