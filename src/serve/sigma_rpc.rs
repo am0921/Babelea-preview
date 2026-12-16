@@ -607,8 +607,10 @@ pub fn is_sigma_rpc_method(method: &str) -> bool {
         method,
         "babelea_verify_proof"
             | "babelea/verify_proof"
+            | "babelea/sigma_verify_proof"
             | "babelea_issue_proof"
             | "babelea/issue_proof"
+            | "babelea/sigma_issue_proof"
             | "babelea_sigma_capabilities"
             | "babelea/sigma_capabilities"
             | "babelea_sigma_bench"
@@ -655,7 +657,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
     let effective_toggles = base_toggles.with_json_overrides(args.get("toggles"))?;
 
     match method {
-        "babelea_issue_proof" | "babelea/issue_proof" => {
+        "babelea_issue_proof" | "babelea/issue_proof" | "babelea/sigma_issue_proof" => {
             if !effective_toggles.bproof_verifier {
                 return Err(
                     "Sigma feature 'bproof_verifier' is disabled by feature toggles".to_string(),
@@ -897,7 +899,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             ]))
         }
 
-        "babelea_verify_proof" | "babelea/verify_proof" => {
+        "babelea_verify_proof" | "babelea/verify_proof" | "babelea/sigma_verify_proof" => {
             if !effective_toggles.bproof_verifier {
                 return Err(
                     "Sigma feature 'bproof_verifier' is disabled by feature toggles".to_string(),
