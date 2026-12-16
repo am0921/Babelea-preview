@@ -324,6 +324,260 @@ fn issue18_allowed_trust_mask_filters_multi_shard_block_max_wand() {
     assert_eq!(all_hits.len(), 3);
 }
 
+#[test]
+fn issue18_overlay_engine_opens_saves_and_filters_bman_v3_alongside_v1_v2() {
+    use babelea::bpack::write_bpack;
+    use babelea::overlay::{manifest_path_for, OverlayEngine};
+    use babelea::tokenizer::O200kTokenizer;
+
+    let tok = O200kTokenizer::new();
+    let day = days_from_civil(2026, 12, 16);
+    let dir = std::env::temp_dir().join(format!(
+        "babelea_issue18_overlay_v3_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let write_shard = |path: &std::path::Path, stmt: &str, pack: &str| {
+        let mut store = Store::new();
+        let mut index = Index::new();
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            stmt,
+            pack,
+            day,
+        );
+        write_bpack(path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    };
+
+    let anchor_bp = dir.join("kb.bpack");
+    let s1_bp = dir.join("kb.s00000001.bpack");
+    let s2_bp = dir.join("kb.s00000002.bpack");
+    let s3_bp = dir.join("kb.s00000003.bpack");
+    let wal_path = dir.join("kb.bwal");
+    let mpath = manifest_path_for(&anchor_bp);
+
+    write_shard(
+        &anchor_bp,
+        "AtlasCore cluster primary region is TokyoAxiom.",
+        "axiom",
+    );
+    write_shard(
+        &s1_bp,
+        "AtlasCore cluster replica region is OsakaCorroborated.",
+        "l1",
+    );
+    write_shard(
+        &s2_bp,
+        "AtlasCore cluster staging region is NagoyaStaging.",
+        "l0",
+    );
+    write_shard(
+        &s3_bp,
+        "AtlasCore cluster archive region is SapporoCold.",
+        "cold",
+    );
+
+    let bloom_l1 = domain_bloom64_mask(0x1111_2222) | domain_bloom64_mask(0x3333_4444);
+    let bloom_l0 = domain_bloom64_mask(0x5555_6666);
+    let bloom_cold = domain_bloom64_mask(0x7777_8888);
+
+    // 1) Legacy BMAN v1 and BMAN v2 on-disk manifests open identically in OverlayEngine.
+    let v1_raw = build_raw_bman_v1(&[
+        (0, 2, "kb.bpack", ""),
+        (1, 1, "kb.s00000001.bpack", ""),
+    ]);
+    std::fs::write(&mpath, &v1_raw).unwrap();
+    let eng_v1 = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        eng_v1.shard_trust_tiers(),
+        vec![TrustTier::L2Verified, TrustTier::L2Verified]
+    );
+    assert_eq!(eng_v1.shard_origin_domain_blooms(), vec![0, 0]);
+    let (v1_hits, _) = eng_v1.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(v1_hits.len(), 2);
+    drop(eng_v1);
+
+    let v2_manifest = Bmanifest {
+        generation: 4,
+        next_shard_id: 2,
+        entries: vec![
+            BmanifestEntry {
+                shard_id: 0,
+                level: 2,
+                bpack_rel: "kb.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestEntry {
+                shard_id: 1,
+                level: 1,
+                bpack_rel: "kb.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    v2_manifest.save_atomic(&mpath).unwrap();
+    let eng_v2 = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        eng_v2.shard_trust_tiers(),
+        vec![TrustTier::L2Verified, TrustTier::L2Verified]
+    );
+    let (v2_hits, _) = eng_v2.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(v2_hits.len(), 2);
+    drop(eng_v2);
+
+    // 2) Write BMAN v3 manifest with all trust tiers & Bloom masks, then open via OverlayEngine.
+    let v3_manifest = BmanifestV3 {
+        generation: 9,
+        next_shard_id: 10,
+        entries: vec![
+            BmanifestV3Entry {
+                shard_id: 0,
+                level: 3,
+                trust_tier: TrustTier::L3Axiom,
+                origin_domain_bloom: 0,
+                bpack_rel: "kb.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 1,
+                level: 1,
+                trust_tier: TrustTier::L1Corroborated,
+                origin_domain_bloom: bloom_l1,
+                bpack_rel: "kb.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 2,
+                level: 1,
+                trust_tier: TrustTier::L0Staging,
+                origin_domain_bloom: bloom_l0,
+                bpack_rel: "kb.s00000002.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 3,
+                level: 0,
+                trust_tier: TrustTier::ColdArchive,
+                origin_domain_bloom: bloom_cold,
+                bpack_rel: "kb.s00000003.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    v3_manifest.save_atomic(&mpath).unwrap();
+
+    // Legacy Bmanifest::load_from_path also seamlessly decodes BMAN v3.
+    let compat_loaded = Bmanifest::load_from_path(&mpath).expect("Bmanifest::decode on BMAN v3");
+    assert_eq!(compat_loaded.entries.len(), 4);
+
+    let mut eng = OverlayEngine::open_with_wal(&anchor_bp, None, Some(&wal_path), &tok)
+        .expect("OverlayEngine::open_with_wal must load BMAN v3 seamlessly");
+    assert_eq!(
+        eng.shard_trust_tiers(),
+        vec![
+            TrustTier::L3Axiom,
+            TrustTier::L1Corroborated,
+            TrustTier::L0Staging,
+            TrustTier::ColdArchive,
+        ]
+    );
+    assert_eq!(
+        eng.shard_origin_domain_blooms(),
+        vec![0, bloom_l1, bloom_l0, bloom_cold]
+    );
+
+    // Default search (TRUST_MASK_VERIFIED_DEFAULT) includes ONLY L3Axiom + L1Corroborated.
+    let (def_hits, _) = eng.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    let def_texts: Vec<String> = def_hits.iter().map(|h| eng.hit_text(&tok, h)).collect();
+    assert_eq!(def_texts.len(), 2);
+    assert!(def_texts.iter().any(|t| t.contains("TokyoAxiom")));
+    assert!(def_texts.iter().any(|t| t.contains("OsakaCorroborated")));
+    assert!(!def_texts.iter().any(|t| t.contains("NagoyaStaging")));
+    assert!(!def_texts.iter().any(|t| t.contains("SapporoCold")));
+
+    // Active mask includes L0Staging while still excluding ColdArchive.
+    let (act_hits, _) = eng.search_with_trust_mask(
+        &tok,
+        "AtlasCore cluster region",
+        &[],
+        None,
+        TRUST_MASK_ACTIVE_ALL,
+        10,
+    );
+    assert_eq!(act_hits.len(), 3);
+
+    // Full diagnostic mask includes all 4 shards.
+    let (all_hits, _) = eng.search_with_trust_mask(
+        &tok,
+        "AtlasCore cluster region",
+        &[],
+        None,
+        TRUST_MASK_ALL,
+        10,
+    );
+    assert_eq!(all_hits.len(), 4);
+
+    // Flush a new L2Verified delta shard via auto-compact and verify BMAN v3 persists all tiers & Blooms.
+    eng.set_auto_compact(1, anchor_bp.clone());
+    eng.upsert_fact(
+        &tok,
+        "AtlasCore cluster edge region is FukuokaVerified.",
+        "l2",
+        None,
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    drop(eng);
+
+    let raw_saved = std::fs::read(&mpath).unwrap();
+    assert_eq!(&raw_saved[..8], &BMAN_V3_MAGIC);
+
+    let reopened = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        reopened.shard_trust_tiers(),
+        vec![
+            TrustTier::L3Axiom,
+            TrustTier::L1Corroborated,
+            TrustTier::L0Staging,
+            TrustTier::ColdArchive,
+            TrustTier::L2Verified,
+        ]
+    );
+    assert_eq!(
+        reopened.shard_origin_domain_blooms(),
+        vec![0, bloom_l1, bloom_l0, bloom_cold, 0]
+    );
+    let (re_hits, _) = reopened.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(re_hits.len(), 3); // L3Axiom + L1Corroborated + L2Verified
+
+    // Also verify ColdArchive duplicate statement never pollutes BibaConflictTracker.
+    let mut tracker = BibaConflictTracker::new();
+    assert_eq!(
+        tracker.apply_write(1, TrustTier::L2Verified, "NodeX runs in Tokyo."),
+        BibaResolution::Supersede
+    );
+    assert_eq!(
+        tracker.apply_write(2, TrustTier::ColdArchive, "NodeX runs in Tokyo."),
+        BibaResolution::Retain
+    );
+    assert_eq!(tracker.live_count_at_tier(TrustTier::ColdArchive), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ============================================================================
 // Sub-Issue #19: Linear-Time HTML Extractor & State-Transition Surprise Gate
 // ============================================================================
@@ -516,4 +770,135 @@ fn issue19_surprise_neighborhood_from_real_bpack_3hop_relation_csr() {
         evaluate_surprise_gate("Tokyo is located in Kanto.", &nb, 0.9, &cfg),
         GateDecision::SkipNearDuplicate
     );
+}
+
+#[test]
+fn issue19_unclosed_cdata_multibyte_utf8_and_unmatched_closing_tags_stay_linear_o_n() {
+    // 1) Unclosed CDATA ending in 2/3/4-byte UTF-8 characters (and partial `]` / `]]`) MUST NOT panic.
+    for sample in [
+        "<p><![CDATA[あ",
+        "<p><![CDATA[あ]",
+        "<p><![CDATA[あ]]",
+        "<article><p><![CDATA[東京メトロの運行状況は正常です。🚀",
+        "<article><p>Valid sentence before unclosed tag.</p><!-- 閉じていないコメント あ",
+        "<article><p>Valid sentence before script.</p><script>const s = 'あ",
+        "<article><p>Valid sentence before attr.</p><div title=\"あ",
+    ] {
+        let out = extract_clean_body_from_html(sample);
+        if sample.contains("東京メトロ") {
+            assert!(out.contains("東京メトロの運行状況は正常です。🚀"));
+        }
+    }
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ"), "あ");
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ]"), "あ]");
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ]]"), "あ]]");
+    assert_eq!(extract_clean_body_from_html("<![CDATA[あ]]>"), "あ");
+
+    // 2) 10,000 nested <nav> tags + 10,000 unmatched </footer>/</aside>/</svg> closing tags MUST run in O(N).
+    let mut adv_html = String::with_capacity(260_000);
+    adv_html.push_str("<article><p>Leading body paragraph stays intact.</p>");
+    for _ in 0..10_000 {
+        adv_html.push_str("<nav>");
+    }
+    for idx in 0..10_000 {
+        match idx % 3 {
+            0 => adv_html.push_str("</footer>"),
+            1 => adv_html.push_str("</aside>"),
+            _ => adv_html.push_str("</svg>"),
+        }
+    }
+    for _ in 0..10_000 {
+        adv_html.push_str("</nav>");
+    }
+    adv_html.push_str("<p>Trailing body paragraph after 30000 tags stays intact.</p></article>");
+
+    let t0 = std::time::Instant::now();
+    let extracted = extract_clean_body_from_html(&adv_html);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(extracted.contains("Leading body paragraph stays intact."));
+    assert!(extracted.contains("Trailing body paragraph after 30000 tags stays intact."));
+    assert!(
+        elapsed_ms < 250,
+        "10k nested + 10k unmatched closing tags must complete in linear O(N) time (< 250 ms), took {elapsed_ms} ms"
+    );
+}
+
+#[test]
+fn issue19_directional_role_swap_not_discarded_and_distinct_predicate_not_misclassified() {
+    let cfg = SurpriseGateConfig::default();
+
+    // 1) Subject/object role swap, passive voice swap, prepositional swap, JA particle swap, and number-binding swap.
+    let nb = SurpriseNeighborhood::from_statements(&[
+        "Alice Smith replaced Bob Jones as managing director.",
+        "HQ transferred funds from Tokyo to Osaka.",
+        "NodeA has 4 cores and NodeB has 16 cores.",
+        "佐藤が鈴木を後任に指名した。",
+    ]);
+
+    // Re-ingesting the original fact (or article/auxiliary restatement) IS suppressed as near-duplicate.
+    assert_eq!(
+        evaluate_surprise_gate(
+            "Alice Smith replaced Bob Jones as managing director.",
+            &nb,
+            0.85,
+            &cfg,
+        ),
+        GateDecision::SkipNearDuplicate
+    );
+    assert_eq!(
+        evaluate_surprise_gate(
+            "Alice Smith has replaced Bob Jones as the managing director.",
+            &nb,
+            0.85,
+            &cfg,
+        ),
+        GateDecision::SkipNearDuplicate
+    );
+
+    // Swapped subject/object or inverted directional roles MUST NOT be discarded as SkipNearDuplicate!
+    for swapped in [
+        "Bob Jones replaced Alice Smith as managing director.",
+        "Alice Smith was replaced by Bob Jones as managing director.",
+        "HQ transferred funds from Osaka to Tokyo.",
+        "NodeA has 16 cores and NodeB has 4 cores.",
+        "鈴木が佐藤を後任に指名した。",
+    ] {
+        let dec = evaluate_surprise_gate(swapped, &nb, 0.85, &cfg);
+        assert_ne!(
+            dec,
+            GateDecision::SkipNearDuplicate,
+            "role-inverted fact ({swapped}) must NEVER be discarded as SkipNearDuplicate"
+        );
+    }
+
+    // 2) Fallback state-transition predicate isolation:
+    // Known: "Alice Smith manages Kyoto operations."
+    // Low-reliability (0.20 < 0.35) distinct predicate "Alice Smith never visited Kyoto." shares
+    // proper nouns ("Alice Smith", "Kyoto") and flips negation, but has a DIFFERENT predicate ("visited")
+    // so it MUST NOT trigger state_transition and MUST route to ArchiveCold.
+    let pred_nb = SurpriseNeighborhood::from_statements(&[
+        "Alice Smith manages Kyoto operations.",
+    ]);
+    let diff_pred_eval = evaluate_surprise_gate_detailed(
+        "Alice Smith never visited Kyoto.",
+        &pred_nb,
+        0.20,
+        &cfg,
+    );
+    assert!(
+        !diff_pred_eval.state_transition,
+        "distinct predicate sharing only subject/location entities must not trigger state_transition"
+    );
+    assert_eq!(diff_pred_eval.decision, GateDecision::ArchiveCold);
+
+    // Conversely, negation flip on the SAME predicate ("manages operations" -> "does not manage operations")
+    // at reliability 0.20 (>= min_transition_reliability 0.15) MUST trigger state_transition -> AdmitActiveL0.
+    let same_pred_neg = evaluate_surprise_gate_detailed(
+        "Alice Smith does not manage Kyoto operations.",
+        &pred_nb,
+        0.20,
+        &cfg,
+    );
+    assert!(same_pred_neg.state_transition);
+    assert_eq!(same_pred_neg.decision, GateDecision::AdmitActiveL0);
 }
