@@ -733,3 +733,4 @@ mod tests {
 }
 
 pub mod draft_tree;
+pub mod dfa_mask;
