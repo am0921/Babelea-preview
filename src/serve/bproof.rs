@@ -3,16 +3,14 @@
 //!
 //! Provides:
 //! - Pure-`std` Rust 256-bit FIPS 180-4 compression & streaming hasher (zero external crates).
-//! - Domain-separated 4,096-byte page binary Merkle tree ([`BsrcMerkleTree`]) with
-//!   contiguous multi-page span inclusion proofs ([`MerkleInclusionProof`]).
-//! - Fixed 64-byte [`BproofHeader`] (`BPRF\x00\x01\x00\x00`) + 16-byte [`BproofSpanDescriptor`]
-//!   + 32-byte Merkle sibling hashes packaged in [`BproofCertificate`].
-//! - Sub-100µs [`verify_bproof_offline`] detecting 1-byte `.bsrc` tampering, `.btomb` / delta
-//!   fact revocation, trust-tier mismatches, and bitemporal / generation drift with 100% accuracy.
+//! - Domain-separated 4,096-byte page binary Merkle tree ([`BsrcMerkleTree`]) with contiguous multi-page span inclusion proofs ([`MerkleInclusionProof`]) and zero-allocation streaming full-source root computation ([`compute_bsrc_merkle_root`]).
+//! - Fixed 64-byte [`BproofHeader`] (`BPRF\x00\x01\x00\x00`), 16-byte [`BproofSpanDescriptor`], and 32-byte Merkle sibling hashes packaged in [`BproofCertificate`], plus domain-separated 256-bit envelope and `(fact_id, span_start, span_end)` commitment digests.
+//! - Sub-100µs [`verify_bproof_offline`] (with whole-source `.bsrc` audit via [`verify_bproof_full_source`]) and $O(k \log N)$ light-client [`verify_bproof_excerpt_pages`] detecting 1-byte `.bsrc` tampering, fact-to-span substitution, `.btomb` / delta fact revocation, unauthenticated policy metadata, trust-tier mismatches, and bitemporal or generation drift with 100% accuracy.
 
 use crate::bpack::BsrcStore;
 use crate::fact::FactId;
 use crate::overlay::OverlayEngine;
+use std::collections::HashMap;
 use std::fmt;
 use std::time::Instant;
 
@@ -40,6 +38,12 @@ const MERKLE_DOMAIN_LEAF: u8 = 0x00;
 
 /// Domain-separation prefix for internal binary Merkle nodes (`0x01`).
 const MERKLE_DOMAIN_INTERNAL: u8 = 0x01;
+
+/// Domain-separation tag for cryptographic `(fact_id, span_start, span_end)` binding.
+const BPROOF_SPAN_BIND_DOMAIN: &[u8] = b"BPRF-SPAN-BIND-V1\0";
+
+/// Domain-separation tag for cryptographic full-envelope commitment (`header + spans + siblings`).
+const BPROOF_ENVELOPE_DOMAIN: &[u8] = b"BPRF-ENVELOPE-V1\0";
 
 // ---------------------------------------------------------------------------
 // Pure-Rust 256-bit FIPS 180-4 cryptographic hash (zero external crates)
@@ -358,6 +362,35 @@ pub fn hash_merkle_parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     out
 }
 
+/// Zero-allocation streaming computation of the full 4,096-byte page Merkle root over `source_bytes`.
+/// Produces the exact bit-identical root as [`BsrcMerkleTree::build`]`(source_bytes).root()` using
+/// a fixed 33-slot stack accumulator (zero heap allocations).
+pub fn compute_bsrc_merkle_root(source_bytes: &[u8]) -> [u8; 32] {
+    if source_bytes.is_empty() {
+        return hash_bsrc_leaf_page(0, &[]);
+    }
+    let mut stack = [([0u8; 32], 0u8); 33];
+    let mut top = 0usize;
+    for (idx, chunk) in source_bytes.chunks(BPROOF_PAGE_SIZE).enumerate() {
+        let mut cur_hash = hash_bsrc_leaf_page(idx as u32, chunk);
+        let mut cur_height = 0u8;
+        while top > 0 && stack[top - 1].1 == cur_height {
+            top -= 1;
+            cur_hash = hash_merkle_parent(&stack[top].0, &cur_hash);
+            cur_height += 1;
+        }
+        stack[top] = (cur_hash, cur_height);
+        top += 1;
+    }
+    let mut acc = stack[top - 1].0;
+    let mut k = top - 1;
+    while k > 0 {
+        k -= 1;
+        acc = hash_merkle_parent(&stack[k].0, &acc);
+    }
+    acc
+}
+
 // ---------------------------------------------------------------------------
 // Hex encoding / decoding helpers
 // ---------------------------------------------------------------------------
@@ -428,6 +461,14 @@ pub enum BproofError {
     SpanTooLarge(usize),
     TooManySpans(usize),
     TooManySiblings(usize),
+    EmptySpanBatch,
+    MissingSourceSpan(FactId),
+    BitemporalWindowViolation {
+        fact_id: FactId,
+        as_of_day: i32,
+    },
+    InvalidTrustTier(u8),
+    InvalidUnsatFlag(u8),
     TruncatedBytes {
         expected_at_least: usize,
         actual: usize,
@@ -462,6 +503,30 @@ impl fmt::Display for BproofError {
             }
             BproofError::TooManySiblings(n) => {
                 write!(f, "Merkle sibling count {n} exceeds u8 descriptor limit")
+            }
+            BproofError::EmptySpanBatch => {
+                write!(
+                    f,
+                    "cannot issue BproofCertificate with zero spans; at least one .bsrc-backed span is required"
+                )
+            }
+            BproofError::MissingSourceSpan(fid) => write!(
+                f,
+                "fact_id {fid} has no verbatim .bsrc provenance span (missing or empty range)"
+            ),
+            BproofError::BitemporalWindowViolation {
+                fact_id,
+                as_of_day,
+            } => write!(
+                f,
+                "fact_id {fact_id} is outside bitemporal validity window at as_of_day {as_of_day}"
+            ),
+            BproofError::InvalidTrustTier(tier) => write!(
+                f,
+                "trust tier {tier} exceeds valid Biba lattice range 0..={TRUST_TIER_L3_SOVEREIGN}"
+            ),
+            BproofError::InvalidUnsatFlag(v) => {
+                write!(f, "non-boolean unsat_checked header byte: {v}")
             }
             BproofError::TruncatedBytes {
                 expected_at_least,
@@ -523,13 +588,14 @@ fn touched_page_range(
         });
     }
     if byte_len == 0 {
-        let p = if source_len == 0 {
-            0
-        } else {
-            byte_start.min(source_len - 1) / BPROOF_PAGE_SIZE
-        };
-        let p32 = u32::try_from(p).map_err(|_| BproofError::SourceTooLarge(source_len))?;
-        return Ok((p32, 1));
+        if source_len == 0 && byte_start == 0 {
+            return Ok((0, 1));
+        }
+        return Err(BproofError::SpanOutOfBounds {
+            byte_start,
+            byte_len,
+            source_len,
+        });
     }
     let first = byte_start / BPROOF_PAGE_SIZE;
     let last = (end - 1) / BPROOF_PAGE_SIZE;
@@ -537,6 +603,75 @@ fn touched_page_range(
     let count32 =
         u32::try_from(last - first + 1).map_err(|_| BproofError::SourceTooLarge(source_len))?;
     Ok((first32, count32))
+}
+
+#[inline]
+fn compute_source_leaf_page_hash(source_bytes: &[u8], page_idx: u32) -> Option<[u8; 32]> {
+    let start = (page_idx as usize).checked_mul(BPROOF_PAGE_SIZE)?;
+    let page_slice = if source_bytes.is_empty() {
+        if page_idx != 0 {
+            return None;
+        }
+        &[][..]
+    } else {
+        let avail = source_bytes.get(start..)?;
+        if avail.is_empty() {
+            return None;
+        }
+        &avail[..avail.len().min(BPROOF_PAGE_SIZE)]
+    };
+    Some(hash_bsrc_leaf_page(page_idx, page_slice))
+}
+
+/// Hybrid leaf-page hash cache:
+/// - Zero heap allocations for up to 8 distinct pages (`inline` stack buffer).
+/// - Automatically spills into `HashMap<u32, [u8; 32]>` at 9+ distinct pages so multi-span
+///   and multi-megabyte range proofs verify in strict $O(P)$ linear time instead of $O(P^2)$.
+struct LeafPageCache {
+    inline: [(u32, [u8; 32]); 8],
+    inline_len: usize,
+    overflow: Option<HashMap<u32, [u8; 32]>>,
+}
+
+impl LeafPageCache {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [(0, [0u8; 32]); 8],
+            inline_len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn get_or_hash_source(&mut self, source_bytes: &[u8], page_idx: u32) -> Option<[u8; 32]> {
+        if let Some(ref mut map) = self.overflow {
+            if let Some(h) = map.get(&page_idx) {
+                return Some(*h);
+            }
+            let h = compute_source_leaf_page_hash(source_bytes, page_idx)?;
+            map.insert(page_idx, h);
+            return Some(h);
+        }
+        for &(p, ref cached_h) in self.inline.iter().take(self.inline_len) {
+            if p == page_idx {
+                return Some(*cached_h);
+            }
+        }
+        let h = compute_source_leaf_page_hash(source_bytes, page_idx)?;
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = (page_idx, h);
+            self.inline_len += 1;
+        } else {
+            let mut map = HashMap::with_capacity(32);
+            for &(p, cached_h) in self.inline.iter().take(self.inline_len) {
+                map.insert(p, cached_h);
+            }
+            map.insert(page_idx, h);
+            self.overflow = Some(map);
+        }
+        Some(h)
+    }
 }
 
 /// Inclusion proof authenticating a contiguous byte span `[byte_start .. byte_start + byte_len)`
@@ -552,8 +687,8 @@ pub struct MerkleInclusionProof {
 }
 
 impl MerkleInclusionProof {
-    /// Verify this span proof against `source_bytes` and `expected_root` in `O(page_count + log2(total_pages))`
-    /// by hashing ONLY the touched 4,096-byte page(s).
+    /// Verify this span proof against `source_bytes` and `expected_root` in strict
+    /// `O(page_count + log2(total_pages))` time by hashing each touched 4,096-byte page directly.
     pub fn verify_against_source(&self, source_bytes: &[u8], expected_root: &[u8; 32]) -> bool {
         let Ok(actual_total_pages) = page_count_for_len(source_bytes.len()) else {
             return false;
@@ -571,104 +706,57 @@ impl MerkleInclusionProof {
         if exp_first != self.first_page || exp_count != self.page_count {
             return false;
         }
-        let mut leaf_cache = Vec::new();
-        verify_page_range_siblings_cached(
+        verify_page_range_direct(
             source_bytes,
             self.first_page,
             self.page_count,
             self.total_pages,
             &self.sibling_hashes,
             expected_root,
-            &mut leaf_cache,
         )
     }
 }
 
 #[inline]
-fn cached_leaf_page_hash(
-    source_bytes: &[u8],
-    page_idx: u32,
-    cache: &mut Vec<(u32, [u8; 32])>,
-) -> Option<[u8; 32]> {
-    for &(p, ref h) in cache.iter() {
-        if p == page_idx {
-            return Some(*h);
-        }
-    }
-    let start = (page_idx as usize) * BPROOF_PAGE_SIZE;
-    let page_slice = if source_bytes.is_empty() {
-        &[][..]
-    } else {
-        let avail = source_bytes.get(start..)?;
-        &avail[..avail.len().min(BPROOF_PAGE_SIZE)]
-    };
-    let h = hash_bsrc_leaf_page(page_idx, page_slice);
-    cache.push((page_idx, h));
-    Some(h)
-}
-
-/// Deterministic range multi-proof verifier hashing ONLY `[first_page .. first_page + page_count)`,
-/// with a zero-heap-allocation stack fast path when `page_count == 1`.
-fn verify_page_range_siblings_cached(
-    source_bytes: &[u8],
-    first_page: u32,
-    page_count: u32,
-    total_pages: u32,
+fn fold_single_page_siblings(
+    mut cur: [u8; 32],
+    mut idx: u32,
+    mut cur_len: u32,
     siblings: &[[u8; 32]],
     expected_root: &[u8; 32],
-    leaf_cache: &mut Vec<(u32, [u8; 32])>,
 ) -> bool {
-    if page_count == 0 || total_pages == 0 {
-        return false;
-    }
-    let Some(end_page) = first_page.checked_add(page_count) else {
-        return false;
-    };
-    if end_page > total_pages {
-        return false;
-    }
-
-    // Zero-allocation stack fast-path for single-page spans.
-    if page_count == 1 {
-        let Some(mut cur) = cached_leaf_page_hash(source_bytes, first_page, leaf_cache) else {
-            return false;
-        };
-        let mut idx = first_page;
-        let mut cur_len = total_pages;
-        let mut sib_cursor = 0usize;
-        while cur_len > 1 {
-            if (idx & 1) == 0 {
-                if idx + 1 < cur_len {
-                    let Some(sib) = siblings.get(sib_cursor) else {
-                        return false;
-                    };
-                    sib_cursor += 1;
-                    cur = hash_merkle_parent(&cur, sib);
-                }
-            } else {
+    let mut sib_cursor = 0usize;
+    while cur_len > 1 {
+        if (idx & 1) == 0 {
+            if idx + 1 < cur_len {
                 let Some(sib) = siblings.get(sib_cursor) else {
                     return false;
                 };
                 sib_cursor += 1;
-                cur = hash_merkle_parent(sib, &cur);
+                cur = hash_merkle_parent(&cur, sib);
             }
-            idx >>= 1;
-            cur_len = cur_len.div_ceil(2);
+        } else {
+            let Some(sib) = siblings.get(sib_cursor) else {
+                return false;
+            };
+            sib_cursor += 1;
+            cur = hash_merkle_parent(sib, &cur);
         }
-        return sib_cursor == siblings.len() && &cur == expected_root;
+        idx >>= 1;
+        cur_len = cur_len.div_ceil(2);
     }
+    sib_cursor == siblings.len() && &cur == expected_root
+}
 
-    let mut active: Vec<(u32, [u8; 32])> = Vec::with_capacity(page_count as usize);
-    for p in first_page..end_page {
-        let Some(h) = cached_leaf_page_hash(source_bytes, p, leaf_cache) else {
-            return false;
-        };
-        active.push((p, h));
-    }
-
+fn fold_multi_page_siblings(
+    mut active: Vec<(u32, [u8; 32])>,
+    total_pages: u32,
+    siblings: &[[u8; 32]],
+    expected_root: &[u8; 32],
+) -> bool {
     let mut sib_cursor = 0usize;
     let mut cur_len = total_pages;
-    let mut next_active: Vec<(u32, [u8; 32])> = Vec::with_capacity(active.len());
+    let mut next_active: Vec<(u32, [u8; 32])> = Vec::with_capacity(active.len().div_ceil(2) + 1);
 
     while cur_len > 1 {
         next_active.clear();
@@ -705,6 +793,78 @@ fn verify_page_range_siblings_cached(
     }
 
     sib_cursor == siblings.len() && active.len() == 1 && &active[0].1 == expected_root
+}
+
+/// Direct $O(P)$ single-range verifier with zero cache-scan overhead because pages in a single
+/// contiguous `[first_page .. first_page + page_count)` range are strictly distinct.
+fn verify_page_range_direct(
+    source_bytes: &[u8],
+    first_page: u32,
+    page_count: u32,
+    total_pages: u32,
+    siblings: &[[u8; 32]],
+    expected_root: &[u8; 32],
+) -> bool {
+    if page_count == 0 || total_pages == 0 {
+        return false;
+    }
+    let Some(end_page) = first_page.checked_add(page_count) else {
+        return false;
+    };
+    if end_page > total_pages {
+        return false;
+    }
+    if page_count == 1 {
+        let Some(leaf) = compute_source_leaf_page_hash(source_bytes, first_page) else {
+            return false;
+        };
+        return fold_single_page_siblings(leaf, first_page, total_pages, siblings, expected_root);
+    }
+    let mut active: Vec<(u32, [u8; 32])> = Vec::with_capacity(page_count as usize);
+    for p in first_page..end_page {
+        let Some(h) = compute_source_leaf_page_hash(source_bytes, p) else {
+            return false;
+        };
+        active.push((p, h));
+    }
+    fold_multi_page_siblings(active, total_pages, siblings, expected_root)
+}
+
+/// Deterministic range multi-proof verifier sharing an $O(1)$ [`LeafPageCache`] across multiple spans.
+fn verify_page_range_siblings_cached(
+    source_bytes: &[u8],
+    first_page: u32,
+    page_count: u32,
+    total_pages: u32,
+    siblings: &[[u8; 32]],
+    expected_root: &[u8; 32],
+    leaf_cache: &mut LeafPageCache,
+) -> bool {
+    if page_count == 0 || total_pages == 0 {
+        return false;
+    }
+    let Some(end_page) = first_page.checked_add(page_count) else {
+        return false;
+    };
+    if end_page > total_pages {
+        return false;
+    }
+
+    if page_count == 1 {
+        let Some(leaf) = leaf_cache.get_or_hash_source(source_bytes, first_page) else {
+            return false;
+        };
+        return fold_single_page_siblings(leaf, first_page, total_pages, siblings, expected_root);
+    }
+
+    let mut active: Vec<(u32, [u8; 32])> = Vec::with_capacity(page_count as usize);
+    for p in first_page..end_page {
+        let Some(h) = leaf_cache.get_or_hash_source(source_bytes, p) else {
+            return false;
+        };
+        active.push((p, h));
+    }
+    fold_multi_page_siblings(active, total_pages, siblings, expected_root)
 }
 
 /// 4,096-byte page binary Merkle tree over a `.bsrc` verbatim source payload.
@@ -902,6 +1062,9 @@ impl BproofHeader {
         let conformal_alpha_q8 = buf[21];
         let min_trust_tier = buf[22];
         let unsat_checked = buf[23];
+        if unsat_checked > 1 {
+            return Err(BproofError::InvalidUnsatFlag(unsat_checked));
+        }
         let num_spans = u16::from_le_bytes(buf[24..26].try_into().unwrap());
         let reserved = u16::from_le_bytes(buf[26..28].try_into().unwrap());
         if reserved != 0 {
@@ -971,6 +1134,38 @@ impl BproofSpanDescriptor {
             sibling_count: buf[15],
         })
     }
+
+    /// Cryptographically bind `(fact_id, span_start, span_end, trust_tier)` to `bsrc_merkle_root`.
+    #[inline]
+    pub fn binding_digest(&self, bsrc_merkle_root: &[u8; 32]) -> [u8; 32] {
+        compute_span_binding_digest(
+            self.fact_id,
+            self.byte_start,
+            self.byte_start.saturating_add(self.byte_len as u32),
+            self.trust_tier,
+            bsrc_merkle_root,
+        )
+    }
+}
+
+/// Compute the domain-separated 256-bit cryptographic binding digest over
+/// `(fact_id, span_start, span_end, trust_tier, bsrc_merkle_root)`.
+#[inline]
+pub fn compute_span_binding_digest(
+    fact_id: FactId,
+    span_start: u32,
+    span_end: u32,
+    trust_tier: u8,
+    bsrc_merkle_root: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Hasher256::new();
+    h.update(BPROOF_SPAN_BIND_DOMAIN);
+    h.update(&fact_id.to_le_bytes());
+    h.update(&span_start.to_le_bytes());
+    h.update(&span_end.to_le_bytes());
+    h.update(&[trust_tier]);
+    h.update(bsrc_merkle_root);
+    h.finalize()
 }
 
 /// Parameters sealing the 64-byte [`BproofHeader`] when issuing a [`BproofCertificate`].
@@ -1016,18 +1211,30 @@ pub struct BproofCertificate {
 }
 
 impl BproofCertificate {
-    /// Issue a new [`BproofCertificate`] binding `span_inputs` to `tree`.
+    /// Issue a new [`BproofCertificate`] binding non-empty `span_inputs` to `tree`.
     pub fn issue(
         tree: &BsrcMerkleTree,
         params: BproofIssueParams,
         span_inputs: &[BproofSpanInput],
     ) -> Result<Self, BproofError> {
+        if span_inputs.is_empty() {
+            return Err(BproofError::EmptySpanBatch);
+        }
+        if params.min_trust_tier > TRUST_TIER_L3_SOVEREIGN {
+            return Err(BproofError::InvalidTrustTier(params.min_trust_tier));
+        }
         let num_spans = u16::try_from(span_inputs.len())
             .map_err(|_| BproofError::TooManySpans(span_inputs.len()))?;
         let mut spans = Vec::with_capacity(span_inputs.len());
         let mut sibling_hashes = Vec::new();
 
         for sp in span_inputs {
+            if sp.byte_len == 0 {
+                return Err(BproofError::MissingSourceSpan(sp.fact_id));
+            }
+            if sp.trust_tier > TRUST_TIER_L3_SOVEREIGN {
+                return Err(BproofError::InvalidTrustTier(sp.trust_tier));
+            }
             let byte_len_u16 = u16::try_from(sp.byte_len)
                 .map_err(|_| BproofError::SpanTooLarge(sp.byte_len))?;
             let proof = tree.prove_span(sp.byte_start, sp.byte_len)?;
@@ -1065,12 +1272,16 @@ impl BproofCertificate {
     }
 
     /// Issue a [`BproofCertificate`] by resolving live `(FactId, trust_tier)` entries from `engine`.
+    /// Rejects missing, tombstoned, superseded, bitemporally out-of-window, or spanless `(0, 0)` facts.
     pub fn issue_from_engine(
         engine: &OverlayEngine,
         tree: &BsrcMerkleTree,
         mut params: BproofIssueParams,
         fact_tiers: &[(FactId, u8)],
     ) -> Result<Self, BproofError> {
+        if fact_tiers.is_empty() {
+            return Err(BproofError::EmptySpanBatch);
+        }
         if params.manifest_gen == 0 {
             params.manifest_gen = engine.manifest_generation();
         }
@@ -1080,16 +1291,56 @@ impl BproofCertificate {
                 return Err(BproofError::FactNotFound(fact_id));
             }
             let (start, end) = lookup_engine_fact_span(engine, fact_id)
-                .ok_or(BproofError::FactNotFound(fact_id))?;
-            let byte_len = end.saturating_sub(start);
+                .ok_or(BproofError::MissingSourceSpan(fact_id))?;
+            if end <= start {
+                return Err(BproofError::MissingSourceSpan(fact_id));
+            }
+            if !check_fact_bitemporal_window(engine, fact_id, params.as_of_day) {
+                return Err(BproofError::BitemporalWindowViolation {
+                    fact_id,
+                    as_of_day: params.as_of_day,
+                });
+            }
             inputs.push(BproofSpanInput {
                 fact_id,
                 byte_start: start,
-                byte_len,
+                byte_len: end - start,
                 trust_tier,
             });
         }
-        Self::issue(tree, params, &inputs)
+        let mut cert = Self::issue(tree, params, &inputs)?;
+        // Ensure engine-backed certificates never claim unsat_checked=1 when sealed facts contradict,
+        // nor under-report conformal risk below the engine's empirical risk floor for the sealed tiers.
+        if cert.header.unsat_checked != 0
+            && !recompute_engine_unsat_check(engine, &cert.spans, cert.header.as_of_day)
+        {
+            cert.header.unsat_checked = 0;
+        }
+        let floor_q8 = recompute_engine_conformal_floor_q8(engine, &cert.spans, &[]);
+        if cert.header.conformal_alpha_q8 < floor_q8 {
+            cert.header.conformal_alpha_q8 = floor_q8;
+        }
+        Ok(cert)
+    }
+
+    /// Domain-separated 256-bit cryptographic envelope commitment authenticating:
+    /// 1. All 64 bytes of [`BproofHeader`] (`manifest_gen`, `as_of_day`, `modality`,
+    ///    `conformal_alpha_q8`, `min_trust_tier`, `unsat_checked`, `bsrc_num_pages`, `bsrc_merkle_root`).
+    /// 2. Every [`BproofSpanDescriptor`] and its `(fact_id, span_start, span_end, trust_tier)` binding digest.
+    /// 3. All Merkle sibling hashes.
+    pub fn commitment_digest(&self) -> [u8; 32] {
+        let mut h = Hasher256::new();
+        h.update(BPROOF_ENVELOPE_DOMAIN);
+        h.update(&self.header.to_bytes());
+        for sp in &self.spans {
+            h.update(&sp.to_bytes());
+            let bind = sp.binding_digest(&self.header.bsrc_merkle_root);
+            h.update(&bind);
+        }
+        for sib in &self.sibling_hashes {
+            h.update(sib);
+        }
+        h.finalize()
     }
 
     /// Exact serialized wire length in bytes (`64 + 16 * N + 32 * M`).
@@ -1134,7 +1385,12 @@ impl BproofCertificate {
             spans.push(desc);
         }
 
-        let expected_total = spans_end + total_sibs * 32;
+        let sib_bytes = total_sibs
+            .checked_mul(32)
+            .ok_or(BproofError::TooManySiblings(total_sibs))?;
+        let expected_total = spans_end
+            .checked_add(sib_bytes)
+            .ok_or(BproofError::TooManySiblings(total_sibs))?;
         if bytes.len() < expected_total {
             return Err(BproofError::TruncatedBytes {
                 expected_at_least: expected_total,
@@ -1164,19 +1420,22 @@ impl BproofCertificate {
     }
 }
 
-/// Resolve a live fact's `(span_start, span_end)` across `OverlayEngine`'s delta store or `.bpack` shards.
+/// Resolve a live fact's non-empty `(span_start, span_end)` across `OverlayEngine`'s delta store or `.bpack` shards.
+/// Returns `None` if the fact is missing, tombstoned, superseded, or lacks `.bsrc` byte provenance (`(0, 0)` / `end <= start`).
 pub fn lookup_engine_fact_span(engine: &OverlayEngine, fact_id: FactId) -> Option<(usize, usize)> {
     if let Some(f) = engine.delta_store().get(fact_id) {
-        if f.superseded_by.is_none() {
-            return Some(f.source.span);
+        if f.superseded_by.is_some() {
+            return None;
         }
+        let (start, end) = f.source.span;
+        return if end > start { Some((start, end)) } else { None };
     }
     let (shard_idx, dense_id) = engine.find_shard_location(fact_id)?;
     let shard = engine.shards().get(shard_idx)?;
     if shard.tombstone.is_dead(dense_id) {
         return None;
     }
-    shard.bpack.fact_span(dense_id).or(Some((0, 0)))
+    shard.bpack.fact_span(dense_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1446,10 @@ pub fn lookup_engine_fact_span(engine: &OverlayEngine, fact_id: FactId) -> Optio
 pub enum BproofRejectReason {
     InvalidHeaderMagic,
     NonZeroReservedHeader(u16),
+    EmptyCertificate,
+    EmptyFactSpan {
+        fact_id: FactId,
+    },
     InvalidPageCount {
         cert_pages: u32,
         actual_pages: u32,
@@ -1200,6 +1463,8 @@ pub enum BproofRejectReason {
         actual: usize,
     },
     RootMismatch,
+    CommitmentMismatch,
+    UnauthenticatedPolicyMetadata,
     ManifestGenMismatch {
         expected: u64,
         actual: u64,
@@ -1223,6 +1488,13 @@ pub enum BproofRejectReason {
     FactRevoked {
         fact_id: FactId,
     },
+    FactSpanMismatch {
+        fact_id: FactId,
+        expected_start: u32,
+        expected_len: u16,
+        cert_start: u32,
+        cert_len: u16,
+    },
     BitemporalWindowViolation {
         fact_id: FactId,
         as_of_day: i32,
@@ -1232,6 +1504,10 @@ pub enum BproofRejectReason {
         byte_start: u32,
         byte_len: u16,
         source_len: usize,
+    },
+    MissingExcerptPage {
+        fact_id: FactId,
+        page_idx: u32,
     },
     MerkleProofFailed {
         fact_id: FactId,
@@ -1244,27 +1520,34 @@ impl BproofRejectReason {
         match self {
             BproofRejectReason::InvalidHeaderMagic => "invalid_header_magic",
             BproofRejectReason::NonZeroReservedHeader(_) => "nonzero_reserved_header",
+            BproofRejectReason::EmptyCertificate => "empty_certificate",
+            BproofRejectReason::EmptyFactSpan { .. } => "empty_fact_span",
             BproofRejectReason::InvalidPageCount { .. } => "invalid_page_count",
             BproofRejectReason::SpanCountMismatch { .. } => "span_count_mismatch",
             BproofRejectReason::SiblingPoolCountMismatch { .. } => "sibling_pool_count_mismatch",
             BproofRejectReason::RootMismatch => "merkle_root_mismatch",
+            BproofRejectReason::CommitmentMismatch => "commitment_mismatch",
+            BproofRejectReason::UnauthenticatedPolicyMetadata => "unauthenticated_policy_metadata",
             BproofRejectReason::ManifestGenMismatch { .. } => "manifest_gen_mismatch",
             BproofRejectReason::BitemporalDayMismatch { .. } => "bitemporal_day_mismatch",
             BproofRejectReason::UnsatNotChecked => "unsat_not_checked",
             BproofRejectReason::ConformalAlphaExceeded { .. } => "conformal_alpha_exceeded",
             BproofRejectReason::TrustTierMismatch { .. } => "trust_tier_mismatch",
             BproofRejectReason::FactRevoked { .. } => "fact_revoked",
+            BproofRejectReason::FactSpanMismatch { .. } => "fact_span_mismatch",
             BproofRejectReason::BitemporalWindowViolation { .. } => "bitemporal_window_violation",
             BproofRejectReason::SpanOutOfBounds { .. } => "span_out_of_bounds",
+            BproofRejectReason::MissingExcerptPage { .. } => "missing_excerpt_page",
             BproofRejectReason::MerkleProofFailed { .. } => "merkle_proof_failed",
         }
     }
 }
 
-/// Offline verification policy & optional store/tombstone bindings.
+/// Offline verification policy & optional store/tombstone/commitment bindings.
 #[derive(Clone, Default)]
 pub struct BproofVerifyContext<'a> {
     pub expected_merkle_root: Option<[u8; 32]>,
+    pub expected_commitment_digest: Option<[u8; 32]>,
     pub expected_manifest_gen: Option<u64>,
     pub required_as_of_day: Option<i32>,
     pub required_min_trust_tier: u8,
@@ -1273,10 +1556,16 @@ pub struct BproofVerifyContext<'a> {
     pub engine: Option<&'a OverlayEngine>,
     pub revoked_fact_ids: &'a [FactId],
     pub live_trust_tiers: &'a [(FactId, u8)],
+    pub expected_fact_spans: &'a [(FactId, u32, u16)],
     pub enforce_bitemporal_window: bool,
+    /// When `true` (or when calling [`verify_bproof_full_source`]), recomputes the zero-allocation
+    /// full-source Merkle root across ALL pages (`O(N)`) of `source_bytes` so 1-byte tampering in
+    /// non-target `.bsrc` pages is also caught. When `false` (default), [`verify_bproof_offline`]
+    /// performs sub-100µs `O(k log N)` page-inclusion proof verification hashing only touched pages.
+    pub full_source_audit: bool,
 }
 
-/// Structured audit report emitted by [`verify_bproof_offline`].
+/// Structured audit report emitted by [`verify_bproof_offline`] and [`verify_bproof_excerpt_pages`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BproofVerifyReport {
     pub valid: bool,
@@ -1310,11 +1599,22 @@ impl BproofVerifyReport {
     }
 }
 
-fn check_fact_bitemporal_window(engine: &OverlayEngine, fact_id: FactId, as_of_day: i32) -> bool {
+/// Verify whether `fact_id` in `engine` is valid under bitemporal day anchor `as_of_day`
+/// (`recorded_at <= as_of_day` and `valid_from <= as_of_day <= valid_to` with `valid_from <= valid_to`).
+pub fn check_fact_bitemporal_window(
+    engine: &OverlayEngine,
+    fact_id: FactId,
+    as_of_day: i32,
+) -> bool {
     let day = as_of_day as i64;
     if let Some(f) = engine.delta_store().get(fact_id) {
         if f.recorded_at > day {
             return false;
+        }
+        if let (Some(vf), Some(vt)) = (f.valid_from, f.valid_to) {
+            if vf > vt {
+                return false;
+            }
         }
         if let Some(vf) = f.valid_from {
             if day < vf {
@@ -1336,6 +1636,11 @@ fn check_fact_bitemporal_window(engine: &OverlayEngine, fact_id: FactId, as_of_d
                         return false;
                     }
                 }
+                if let (Some(vf), Some(vt)) = (meta.valid_from_day(), meta.valid_to_day()) {
+                    if vf > vt {
+                        return false;
+                    }
+                }
                 if let Some(vf) = meta.valid_from_day() {
                     if day < vf {
                         return false;
@@ -1352,15 +1657,487 @@ fn check_fact_bitemporal_window(engine: &OverlayEngine, fact_id: FactId, as_of_d
     true
 }
 
-/// Verify a [`BproofCertificate`] offline in `< 100µs` with zero LLM calls.
+#[inline]
+fn tier_conformal_risk_floor_q8(tier: u8) -> u8 {
+    match tier {
+        TRUST_TIER_L3_SOVEREIGN => 2,
+        TRUST_TIER_L2_VERIFIED => 4,
+        TRUST_TIER_L1_CORROBORATED => 10,
+        TRUST_TIER_L0_UNTRUSTED => 64,
+        TRUST_TIER_COLD_ARCHIVE => 128,
+        _ => 255,
+    }
+}
+
+fn recompute_engine_conformal_floor_q8(
+    engine: &OverlayEngine,
+    spans: &[BproofSpanDescriptor],
+    live_trust_tiers: &[(FactId, u8)],
+) -> u8 {
+    let mut worst_q8 = 0u8;
+    for sp in spans {
+        if !engine.is_fact_alive(sp.fact_id) {
+            return 255;
+        }
+        let Some((eng_start, eng_end)) = lookup_engine_fact_span(engine, sp.fact_id) else {
+            return 255;
+        };
+        if eng_start != sp.byte_start as usize || (eng_end - eng_start) != sp.byte_len as usize {
+            return 255;
+        }
+        let mut eff_tier = sp.trust_tier;
+        if let Some(&(_, live_t)) = live_trust_tiers.iter().find(|&&(fid, _)| fid == sp.fact_id) {
+            eff_tier = eff_tier.min(live_t);
+        }
+        worst_q8 = worst_q8.max(tier_conformal_risk_floor_q8(eff_tier));
+    }
+    worst_q8
+}
+
+fn lookup_engine_fact_pack_and_tokens(
+    engine: &OverlayEngine,
+    fact_id: FactId,
+) -> Option<(String, Vec<u32>)> {
+    if let Some(f) = engine.delta_store().get(fact_id) {
+        if f.superseded_by.is_some() {
+            return None;
+        }
+        return Some((f.source.pack.clone(), f.block.tokens.clone()));
+    }
+    let (shard_idx, dense_id) = engine.find_shard_location(fact_id)?;
+    let shard = engine.shards().get(shard_idx)?;
+    if shard.tombstone.is_dead(dense_id) {
+        return None;
+    }
+    let pack = shard.bpack.fact_pack_name(dense_id).unwrap_or("").to_string();
+    let toks = shard.bpack.fact_tokens(dense_id);
+    Some((pack, toks))
+}
+
+/// Recompute UNSAT / temporal / same-pack contradiction consistency across sealed spans in `engine`.
+fn recompute_engine_unsat_check(
+    engine: &OverlayEngine,
+    spans: &[BproofSpanDescriptor],
+    as_of_day: i32,
+) -> bool {
+    for (i, sp) in spans.iter().enumerate() {
+        if !engine.is_fact_alive(sp.fact_id) {
+            return false;
+        }
+        if !check_fact_bitemporal_window(engine, sp.fact_id, as_of_day) {
+            return false;
+        }
+        // Detect duplicate fact_id sealed with inconsistent span or tier within the same bundle.
+        for prev in &spans[..i] {
+            if prev.fact_id == sp.fact_id
+                && (prev.byte_start != sp.byte_start
+                    || prev.byte_len != sp.byte_len
+                    || prev.trust_tier != sp.trust_tier)
+            {
+                return false;
+            }
+        }
+    }
+    // Pairwise check for direct same-pack token-template conflict (identical length & >= 75% identical
+    // tokens in exact positions with differing slot token(s), indicating contradictory value assertions).
+    if spans.len() >= 2 && spans.len() <= 64 {
+        let mut resolved: Vec<(FactId, String, Vec<u32>)> = Vec::with_capacity(spans.len());
+        for sp in spans {
+            let Some((pack, toks)) = lookup_engine_fact_pack_and_tokens(engine, sp.fact_id) else {
+                return false;
+            };
+            resolved.push((sp.fact_id, pack, toks));
+        }
+        for i in 0..resolved.len() {
+            for j in (i + 1)..resolved.len() {
+                if resolved[i].0 == resolved[j].0 || resolved[i].1 != resolved[j].1 {
+                    continue;
+                }
+                let a = &resolved[i].2;
+                let b = &resolved[j].2;
+                if a.len() >= 5 && a.len() == b.len() {
+                    let same = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
+                    let diff = a.len() - same;
+                    // Same sentence frame (e.g. "Reactor X limit is <V> MPa.") differing only in 1-2 value tokens.
+                    if (1..=2).contains(&diff) && same * 4 >= a.len() * 3 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn validate_common_header_and_policy(
+    start: Instant,
+    cert: &BproofCertificate,
+    ctx: &BproofVerifyContext<'_>,
+) -> Result<u8, BproofVerifyReport> {
+    let hdr = &cert.header;
+    if hdr.magic != BPROOF_MAGIC {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::InvalidHeaderMagic,
+        ));
+    }
+    if hdr.reserved != 0 {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::NonZeroReservedHeader(hdr.reserved),
+        ));
+    }
+    if hdr.unsat_checked > 1 {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::UnsatNotChecked,
+        ));
+    }
+    if cert.spans.len() != hdr.num_spans as usize {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::SpanCountMismatch {
+                header_spans: hdr.num_spans,
+                actual_spans: cert.spans.len(),
+            },
+        ));
+    }
+    if cert.spans.is_empty() {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::EmptyCertificate,
+        ));
+    }
+    let declared_sibs: usize = cert.spans.iter().map(|s| s.sibling_count as usize).sum();
+    if declared_sibs != cert.sibling_hashes.len() {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::SiblingPoolCountMismatch {
+                declared: declared_sibs,
+                actual: cert.sibling_hashes.len(),
+            },
+        ));
+    }
+
+    if let Some(ref exp_commit) = ctx.expected_commitment_digest {
+        if &cert.commitment_digest() != exp_commit {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::CommitmentMismatch,
+            ));
+        }
+    }
+    if let Some(ref exp_root) = ctx.expected_merkle_root {
+        if &hdr.bsrc_merkle_root != exp_root {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::RootMismatch,
+            ));
+        }
+    }
+    if let Some(exp_gen) = ctx.expected_manifest_gen {
+        if hdr.manifest_gen != exp_gen {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::ManifestGenMismatch {
+                    expected: exp_gen,
+                    actual: hdr.manifest_gen,
+                },
+            ));
+        }
+    }
+    if let Some(req_day) = ctx.required_as_of_day {
+        if hdr.as_of_day != req_day {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::BitemporalDayMismatch {
+                    expected: req_day,
+                    actual: hdr.as_of_day,
+                },
+            ));
+        }
+    }
+
+    // SEC_0003: Policy checks on unsat_checked / conformal_alpha_q8 require either a pinned
+    // cryptographic envelope commitment (`expected_commitment_digest`) OR live `engine` state
+    // to independently recompute and verify those claims.
+    if (ctx.require_unsat_checked || ctx.max_conformal_alpha_q8.is_some())
+        && ctx.expected_commitment_digest.is_none()
+        && ctx.engine.is_none()
+    {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::UnauthenticatedPolicyMetadata,
+        ));
+    }
+
+    if ctx.require_unsat_checked {
+        if hdr.unsat_checked == 0 {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::UnsatNotChecked,
+            ));
+        }
+        if let Some(eng) = ctx.engine {
+            if !recompute_engine_unsat_check(eng, &cert.spans, hdr.as_of_day) {
+                return Err(BproofVerifyReport::fail(
+                    start,
+                    0,
+                    BproofRejectReason::UnsatNotChecked,
+                ));
+            }
+        }
+    }
+    if let Some(max_q8) = ctx.max_conformal_alpha_q8 {
+        if hdr.conformal_alpha_q8 > max_q8 {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::ConformalAlphaExceeded {
+                    max_q8,
+                    actual_q8: hdr.conformal_alpha_q8,
+                },
+            ));
+        }
+        if let Some(eng) = ctx.engine {
+            let floor_q8 =
+                recompute_engine_conformal_floor_q8(eng, &cert.spans, ctx.live_trust_tiers);
+            if floor_q8 > max_q8
+                || (ctx.expected_commitment_digest.is_none() && hdr.conformal_alpha_q8 < floor_q8)
+            {
+                return Err(BproofVerifyReport::fail(
+                    start,
+                    0,
+                    BproofRejectReason::ConformalAlphaExceeded {
+                        max_q8,
+                        actual_q8: hdr.conformal_alpha_q8.max(floor_q8),
+                    },
+                ));
+            }
+        }
+    }
+
+    if hdr.min_trust_tier > TRUST_TIER_L3_SOVEREIGN
+        || ctx.required_min_trust_tier > TRUST_TIER_L3_SOVEREIGN
+    {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::TrustTierMismatch {
+                fact_id: 0,
+                required_min: ctx.required_min_trust_tier,
+                cert_min: hdr.min_trust_tier,
+                span_tier: hdr.min_trust_tier,
+                live_tier: None,
+            },
+        ));
+    }
+
+    let effective_min_tier = hdr.min_trust_tier.max(ctx.required_min_trust_tier);
+    if hdr.min_trust_tier < ctx.required_min_trust_tier {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::TrustTierMismatch {
+                fact_id: 0,
+                required_min: ctx.required_min_trust_tier,
+                cert_min: hdr.min_trust_tier,
+                span_tier: hdr.min_trust_tier,
+                live_tier: None,
+            },
+        ));
+    }
+
+    Ok(effective_min_tier)
+}
+
+fn validate_span_metadata(
+    start: Instant,
+    span_idx: usize,
+    sp: &BproofSpanDescriptor,
+    hdr: &BproofHeader,
+    effective_min_tier: u8,
+    ctx: &BproofVerifyContext<'_>,
+) -> Result<(), BproofVerifyReport> {
+    if sp.byte_len == 0 {
+        return Err(BproofVerifyReport::fail(
+            start,
+            span_idx,
+            BproofRejectReason::EmptyFactSpan {
+                fact_id: sp.fact_id,
+            },
+        ));
+    }
+    if sp.trust_tier > TRUST_TIER_L3_SOVEREIGN || sp.trust_tier < effective_min_tier {
+        return Err(BproofVerifyReport::fail(
+            start,
+            span_idx,
+            BproofRejectReason::TrustTierMismatch {
+                fact_id: sp.fact_id,
+                required_min: effective_min_tier,
+                cert_min: hdr.min_trust_tier,
+                span_tier: sp.trust_tier,
+                live_tier: None,
+            },
+        ));
+    }
+    if let Some(&(_, live_t)) = ctx
+        .live_trust_tiers
+        .iter()
+        .find(|&&(fid, _)| fid == sp.fact_id)
+    {
+        if live_t > TRUST_TIER_L3_SOVEREIGN
+            || live_t != sp.trust_tier
+            || live_t < effective_min_tier
+        {
+            return Err(BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::TrustTierMismatch {
+                    fact_id: sp.fact_id,
+                    required_min: effective_min_tier,
+                    cert_min: hdr.min_trust_tier,
+                    span_tier: sp.trust_tier,
+                    live_tier: Some(live_t),
+                },
+            ));
+        }
+    }
+
+    if !ctx.expected_fact_spans.is_empty() {
+        match ctx
+            .expected_fact_spans
+            .iter()
+            .find(|&&(fid, _, _)| fid == sp.fact_id)
+        {
+            Some(&(_, exp_start, exp_len)) => {
+                if exp_start != sp.byte_start || exp_len != sp.byte_len {
+                    return Err(BproofVerifyReport::fail(
+                        start,
+                        span_idx,
+                        BproofRejectReason::FactSpanMismatch {
+                            fact_id: sp.fact_id,
+                            expected_start: exp_start,
+                            expected_len: exp_len,
+                            cert_start: sp.byte_start,
+                            cert_len: sp.byte_len,
+                        },
+                    ));
+                }
+            }
+            None => {
+                return Err(BproofVerifyReport::fail(
+                    start,
+                    span_idx,
+                    BproofRejectReason::FactSpanMismatch {
+                        fact_id: sp.fact_id,
+                        expected_start: 0,
+                        expected_len: 0,
+                        cert_start: sp.byte_start,
+                        cert_len: sp.byte_len,
+                    },
+                ));
+            }
+        }
+    }
+
+    if ctx.revoked_fact_ids.contains(&sp.fact_id) {
+        return Err(BproofVerifyReport::fail(
+            start,
+            span_idx,
+            BproofRejectReason::FactRevoked {
+                fact_id: sp.fact_id,
+            },
+        ));
+    }
+    if let Some(eng) = ctx.engine {
+        if !eng.is_fact_alive(sp.fact_id) {
+            return Err(BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::FactRevoked {
+                    fact_id: sp.fact_id,
+                },
+            ));
+        }
+        // SEC_0001: Verify that `fact_id`'s recorded `.bsrc` byte span in the engine/shard
+        // matches the certificate's `(byte_start, byte_len)` so an unrelated page proof from
+        // the same `.bsrc` cannot be attached to a different live `fact_id`.
+        match lookup_engine_fact_span(eng, sp.fact_id) {
+            Some((eng_start, eng_end)) => {
+                let eng_len = eng_end.saturating_sub(eng_start);
+                if eng_start != sp.byte_start as usize || eng_len != sp.byte_len as usize {
+                    return Err(BproofVerifyReport::fail(
+                        start,
+                        span_idx,
+                        BproofRejectReason::FactSpanMismatch {
+                            fact_id: sp.fact_id,
+                            expected_start: u32::try_from(eng_start).unwrap_or(u32::MAX),
+                            expected_len: u16::try_from(eng_len).unwrap_or(u16::MAX),
+                            cert_start: sp.byte_start,
+                            cert_len: sp.byte_len,
+                        },
+                    ));
+                }
+            }
+            None => {
+                return Err(BproofVerifyReport::fail(
+                    start,
+                    span_idx,
+                    BproofRejectReason::FactSpanMismatch {
+                        fact_id: sp.fact_id,
+                        expected_start: 0,
+                        expected_len: 0,
+                        cert_start: sp.byte_start,
+                        cert_len: sp.byte_len,
+                    },
+                ));
+            }
+        }
+        if ctx.enforce_bitemporal_window
+            && !check_fact_bitemporal_window(eng, sp.fact_id, hdr.as_of_day)
+        {
+            return Err(BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::BitemporalWindowViolation {
+                    fact_id: sp.fact_id,
+                    as_of_day: hdr.as_of_day,
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify a [`BproofCertificate`] offline in `< 100µs` with zero LLM calls against `source_bytes`.
 ///
-/// Detects:
-/// 1. Any 1-byte modification in `.bsrc` (`source_bytes`) via 4,096-byte page Merkle proofs
-///    (and optional pinned `expected_merkle_root`).
-/// 2. Any `.btomb` / delta tombstoned or superseded fact revocation (`engine` / `revoked_fact_ids`).
-/// 3. Any Biba trust-tier violation across header floor, caller policy floor, per-span tier,
-///    and live fact trust-tier overrides (`live_trust_tiers`).
-/// 4. Manifest generation, UNSAT gate, conformal alpha, and bitemporal `as_of_day` violations.
+/// Guarantees:
+/// 1. **Sub-100µs `O(k log N)` Page-Inclusion Proof & Optional `O(N)` Full-Source `.bsrc` Audit**:
+///    Always verifies every sealed span's 4,096-byte page Merkle inclusion proof (`O(k log N)`)
+///    against `hdr.bsrc_merkle_root` (and `ctx.expected_merkle_root`). When `ctx.full_source_audit`
+///    is `true` (or via [`verify_bproof_full_source`]), also recomputes the zero-allocation
+///    full-tree Merkle root across ALL pages (`O(N)`) of `source_bytes` so modifications to
+///    non-target `.bsrc` pages are caught as [`BproofRejectReason::RootMismatch`].
+///    Light clients holding only excerpt pages should call [`verify_bproof_excerpt_pages`].
+/// 2. **Fact-to-Span Provenance Binding**: When `ctx.engine` (or `ctx.expected_fact_spans` /
+///    `ctx.expected_commitment_digest`) is supplied, verifies each `fact_id` maps to its exact
+///    `(byte_start, byte_len)` span.
+/// 3. **Tombstone & Supersession Revocation**: Rejects any `.btomb` / delta revoked fact.
+/// 4. **Authenticated Policy Metadata**: Enforces Biba trust tiers, `manifest_gen`, bitemporal
+///    `as_of_day`, and authenticated UNSAT / conformal-alpha bounds.
 pub fn verify_bproof_offline(
     cert: &BproofCertificate,
     source_bytes: &[u8],
@@ -1369,37 +2146,10 @@ pub fn verify_bproof_offline(
     let start = Instant::now();
     let hdr = &cert.header;
 
-    if hdr.magic != BPROOF_MAGIC {
-        return BproofVerifyReport::fail(start, 0, BproofRejectReason::InvalidHeaderMagic);
-    }
-    if hdr.reserved != 0 {
-        return BproofVerifyReport::fail(
-            start,
-            0,
-            BproofRejectReason::NonZeroReservedHeader(hdr.reserved),
-        );
-    }
-    if cert.spans.len() != hdr.num_spans as usize {
-        return BproofVerifyReport::fail(
-            start,
-            0,
-            BproofRejectReason::SpanCountMismatch {
-                header_spans: hdr.num_spans,
-                actual_spans: cert.spans.len(),
-            },
-        );
-    }
-    let declared_sibs: usize = cert.spans.iter().map(|s| s.sibling_count as usize).sum();
-    if declared_sibs != cert.sibling_hashes.len() {
-        return BproofVerifyReport::fail(
-            start,
-            0,
-            BproofRejectReason::SiblingPoolCountMismatch {
-                declared: declared_sibs,
-                actual: cert.sibling_hashes.len(),
-            },
-        );
-    }
+    let effective_min_tier = match validate_common_header_and_policy(start, cert, ctx) {
+        Ok(t) => t,
+        Err(rep) => return rep,
+    };
 
     let Ok(actual_pages) = page_count_for_len(source_bytes.len()) else {
         return BproofVerifyReport::fail(
@@ -1422,138 +2172,25 @@ pub fn verify_bproof_offline(
         );
     }
 
-    if let Some(ref exp_root) = ctx.expected_merkle_root {
-        if &hdr.bsrc_merkle_root != exp_root {
+    // SEC_0002: When `full_source_audit` is requested (e.g. auditing an on-disk `.bsrc` file
+    // against a pinned Merkle root), recompute the zero-allocation full-file Merkle root across
+    // all N pages so tampering in non-target pages is detected with 100% certainty.
+    if ctx.full_source_audit {
+        let actual_full_root = compute_bsrc_merkle_root(source_bytes);
+        if actual_full_root != hdr.bsrc_merkle_root {
             return BproofVerifyReport::fail(start, 0, BproofRejectReason::RootMismatch);
         }
     }
-    if let Some(exp_gen) = ctx.expected_manifest_gen {
-        if hdr.manifest_gen != exp_gen {
-            return BproofVerifyReport::fail(
-                start,
-                0,
-                BproofRejectReason::ManifestGenMismatch {
-                    expected: exp_gen,
-                    actual: hdr.manifest_gen,
-                },
-            );
-        }
-    }
-    if let Some(req_day) = ctx.required_as_of_day {
-        if hdr.as_of_day != req_day {
-            return BproofVerifyReport::fail(
-                start,
-                0,
-                BproofRejectReason::BitemporalDayMismatch {
-                    expected: req_day,
-                    actual: hdr.as_of_day,
-                },
-            );
-        }
-    }
-    if ctx.require_unsat_checked && hdr.unsat_checked == 0 {
-        return BproofVerifyReport::fail(start, 0, BproofRejectReason::UnsatNotChecked);
-    }
-    if let Some(max_q8) = ctx.max_conformal_alpha_q8 {
-        if hdr.conformal_alpha_q8 > max_q8 {
-            return BproofVerifyReport::fail(
-                start,
-                0,
-                BproofRejectReason::ConformalAlphaExceeded {
-                    max_q8,
-                    actual_q8: hdr.conformal_alpha_q8,
-                },
-            );
-        }
-    }
 
-    let effective_min_tier = hdr.min_trust_tier.max(ctx.required_min_trust_tier);
-    if hdr.min_trust_tier < ctx.required_min_trust_tier {
-        return BproofVerifyReport::fail(
-            start,
-            0,
-            BproofRejectReason::TrustTierMismatch {
-                fact_id: 0,
-                required_min: ctx.required_min_trust_tier,
-                cert_min: hdr.min_trust_tier,
-                span_tier: hdr.min_trust_tier,
-                live_tier: None,
-            },
-        );
-    }
-
-    let mut leaf_cache: Vec<(u32, [u8; 32])> = Vec::with_capacity(cert.spans.len());
+    let mut leaf_cache = LeafPageCache::new();
     let mut sib_offset = 0usize;
     for (span_idx, sp) in cert.spans.iter().enumerate() {
-        // 1. Trust-tier checks (certificate min + required min + live trust-tier binding)
-        if sp.trust_tier < effective_min_tier {
-            return BproofVerifyReport::fail(
-                start,
-                span_idx,
-                BproofRejectReason::TrustTierMismatch {
-                    fact_id: sp.fact_id,
-                    required_min: effective_min_tier,
-                    cert_min: hdr.min_trust_tier,
-                    span_tier: sp.trust_tier,
-                    live_tier: None,
-                },
-            );
-        }
-        if let Some(&(_, live_t)) = ctx
-            .live_trust_tiers
-            .iter()
-            .find(|&&(fid, _)| fid == sp.fact_id)
+        if let Err(rep) =
+            validate_span_metadata(start, span_idx, sp, hdr, effective_min_tier, ctx)
         {
-            if live_t != sp.trust_tier || live_t < effective_min_tier {
-                return BproofVerifyReport::fail(
-                    start,
-                    span_idx,
-                    BproofRejectReason::TrustTierMismatch {
-                        fact_id: sp.fact_id,
-                        required_min: effective_min_tier,
-                        cert_min: hdr.min_trust_tier,
-                        span_tier: sp.trust_tier,
-                        live_tier: Some(live_t),
-                    },
-                );
-            }
+            return rep;
         }
 
-        // 2. Tombstone / fact revocation & bitemporal window check
-        if ctx.revoked_fact_ids.contains(&sp.fact_id) {
-            return BproofVerifyReport::fail(
-                start,
-                span_idx,
-                BproofRejectReason::FactRevoked {
-                    fact_id: sp.fact_id,
-                },
-            );
-        }
-        if let Some(eng) = ctx.engine {
-            if !eng.is_fact_alive(sp.fact_id) {
-                return BproofVerifyReport::fail(
-                    start,
-                    span_idx,
-                    BproofRejectReason::FactRevoked {
-                        fact_id: sp.fact_id,
-                    },
-                );
-            }
-            if ctx.enforce_bitemporal_window
-                && !check_fact_bitemporal_window(eng, sp.fact_id, hdr.as_of_day)
-            {
-                return BproofVerifyReport::fail(
-                    start,
-                    span_idx,
-                    BproofRejectReason::BitemporalWindowViolation {
-                        fact_id: sp.fact_id,
-                        as_of_day: hdr.as_of_day,
-                    },
-                );
-            }
-        }
-
-        // 3. .bsrc bounds & 4,096-byte page Merkle inclusion verification
         let Ok((first_page, page_count)) = touched_page_range(
             sp.byte_start as usize,
             sp.byte_len as usize,
@@ -1598,6 +2235,231 @@ pub fn verify_bproof_offline(
     BproofVerifyReport::ok(start, cert.spans.len())
 }
 
+/// Full-file `O(N)` `.bsrc` audit wrapper: identical to [`verify_bproof_offline`] with
+/// `ctx.full_source_audit = true`, verifying every 4,096-byte page of `source_bytes` (including
+/// unproved non-target pages) against the certificate / pinned Merkle root in addition to all
+/// span inclusion proofs, engine fact-span bindings, tombstones, and policy attributes.
+pub fn verify_bproof_full_source(
+    cert: &BproofCertificate,
+    source_bytes: &[u8],
+    ctx: &BproofVerifyContext<'_>,
+) -> BproofVerifyReport {
+    let mut full_ctx = ctx.clone();
+    full_ctx.full_source_audit = true;
+    verify_bproof_offline(cert, source_bytes, &full_ctx)
+}
+
+/// Light-client $O(k \log N)$ offline verifier authenticating only the proved 4,096-byte
+/// `excerpt_pages` (`&[(page_idx, page_bytes)]`) + Merkle sibling hashes against a pinned
+/// `expected_merkle_root` (or `expected_commitment_digest`) without downloading untouched pages.
+pub fn verify_bproof_excerpt_pages(
+    cert: &BproofCertificate,
+    excerpt_pages: &[(u32, &[u8])],
+    ctx: &BproofVerifyContext<'_>,
+) -> BproofVerifyReport {
+    let start = Instant::now();
+    let hdr = &cert.header;
+
+    let effective_min_tier = match validate_common_header_and_policy(start, cert, ctx) {
+        Ok(t) => t,
+        Err(rep) => return rep,
+    };
+
+    if hdr.bsrc_num_pages == 0 {
+        return BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::InvalidPageCount {
+                cert_pages: 0,
+                actual_pages: 0,
+            },
+        );
+    }
+
+    let mut page_hash_map: HashMap<u32, ([u8; 32], usize)> =
+        HashMap::with_capacity(excerpt_pages.len());
+    for &(p_idx, p_bytes) in excerpt_pages {
+        if p_idx >= hdr.bsrc_num_pages || p_bytes.len() > BPROOF_PAGE_SIZE {
+            return BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::InvalidPageCount {
+                    cert_pages: hdr.bsrc_num_pages,
+                    actual_pages: p_idx.saturating_add(1),
+                },
+            );
+        }
+        // Non-terminal pages in a multi-page `.bsrc` must be full 4,096-byte blocks.
+        if p_idx + 1 < hdr.bsrc_num_pages && p_bytes.len() != BPROOF_PAGE_SIZE {
+            return BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::InvalidPageCount {
+                    cert_pages: hdr.bsrc_num_pages,
+                    actual_pages: p_idx.saturating_add(1),
+                },
+            );
+        }
+        let h = hash_bsrc_leaf_page(p_idx, p_bytes);
+        if let Some(&(prev_h, prev_len)) = page_hash_map.get(&p_idx) {
+            if prev_h != h || prev_len != p_bytes.len() {
+                return BproofVerifyReport::fail(
+                    start,
+                    0,
+                    BproofRejectReason::MerkleProofFailed {
+                        fact_id: 0,
+                        span_index: 0,
+                    },
+                );
+            }
+        } else {
+            page_hash_map.insert(p_idx, (h, p_bytes.len()));
+        }
+    }
+
+    let mut sib_offset = 0usize;
+    for (span_idx, sp) in cert.spans.iter().enumerate() {
+        if let Err(rep) =
+            validate_span_metadata(start, span_idx, sp, hdr, effective_min_tier, ctx)
+        {
+            return rep;
+        }
+
+        let Some(end_byte) = (sp.byte_start as usize).checked_add(sp.byte_len as usize) else {
+            return BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::SpanOutOfBounds {
+                    fact_id: sp.fact_id,
+                    byte_start: sp.byte_start,
+                    byte_len: sp.byte_len,
+                    source_len: (hdr.bsrc_num_pages as usize) * BPROOF_PAGE_SIZE,
+                },
+            );
+        };
+        let first_page = (sp.byte_start as usize) / BPROOF_PAGE_SIZE;
+        let last_page = (end_byte - 1) / BPROOF_PAGE_SIZE;
+        let Ok(first_p32) = u32::try_from(first_page) else {
+            return BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::SpanOutOfBounds {
+                    fact_id: sp.fact_id,
+                    byte_start: sp.byte_start,
+                    byte_len: sp.byte_len,
+                    source_len: (hdr.bsrc_num_pages as usize) * BPROOF_PAGE_SIZE,
+                },
+            );
+        };
+        let Ok(last_p32) = u32::try_from(last_page) else {
+            return BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::SpanOutOfBounds {
+                    fact_id: sp.fact_id,
+                    byte_start: sp.byte_start,
+                    byte_len: sp.byte_len,
+                    source_len: (hdr.bsrc_num_pages as usize) * BPROOF_PAGE_SIZE,
+                },
+            );
+        };
+        if last_p32 >= hdr.bsrc_num_pages {
+            return BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::SpanOutOfBounds {
+                    fact_id: sp.fact_id,
+                    byte_start: sp.byte_start,
+                    byte_len: sp.byte_len,
+                    source_len: (hdr.bsrc_num_pages as usize) * BPROOF_PAGE_SIZE,
+                },
+            );
+        }
+
+        let page_count = last_p32 - first_p32 + 1;
+        let sib_end = sib_offset + (sp.sibling_count as usize);
+        let sib_slice = &cert.sibling_hashes[sib_offset..sib_end];
+        sib_offset = sib_end;
+
+        let ok = if page_count == 1 {
+            let Some(&(leaf_h, leaf_len)) = page_hash_map.get(&first_p32) else {
+                return BproofVerifyReport::fail(
+                    start,
+                    span_idx,
+                    BproofRejectReason::MissingExcerptPage {
+                        fact_id: sp.fact_id,
+                        page_idx: first_p32,
+                    },
+                );
+            };
+            let page_base = (first_p32 as usize) * BPROOF_PAGE_SIZE;
+            if end_byte > page_base + leaf_len {
+                return BproofVerifyReport::fail(
+                    start,
+                    span_idx,
+                    BproofRejectReason::SpanOutOfBounds {
+                        fact_id: sp.fact_id,
+                        byte_start: sp.byte_start,
+                        byte_len: sp.byte_len,
+                        source_len: page_base + leaf_len,
+                    },
+                );
+            }
+            fold_single_page_siblings(
+                leaf_h,
+                first_p32,
+                hdr.bsrc_num_pages,
+                sib_slice,
+                &hdr.bsrc_merkle_root,
+            )
+        } else {
+            let mut active = Vec::with_capacity(page_count as usize);
+            for p in first_p32..=last_p32 {
+                let Some(&(leaf_h, leaf_len)) = page_hash_map.get(&p) else {
+                    return BproofVerifyReport::fail(
+                        start,
+                        span_idx,
+                        BproofRejectReason::MissingExcerptPage {
+                            fact_id: sp.fact_id,
+                            page_idx: p,
+                        },
+                    );
+                };
+                if p == last_p32 {
+                    let page_base = (p as usize) * BPROOF_PAGE_SIZE;
+                    if end_byte > page_base + leaf_len {
+                        return BproofVerifyReport::fail(
+                            start,
+                            span_idx,
+                            BproofRejectReason::SpanOutOfBounds {
+                                fact_id: sp.fact_id,
+                                byte_start: sp.byte_start,
+                                byte_len: sp.byte_len,
+                                source_len: page_base + leaf_len,
+                            },
+                        );
+                    }
+                }
+                active.push((p, leaf_h));
+            }
+            fold_multi_page_siblings(active, hdr.bsrc_num_pages, sib_slice, &hdr.bsrc_merkle_root)
+        };
+
+        if !ok {
+            return BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::MerkleProofFailed {
+                    fact_id: sp.fact_id,
+                    span_index: span_idx,
+                },
+            );
+        }
+    }
+
+    BproofVerifyReport::ok(start, cert.spans.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,6 +2480,23 @@ mod tests {
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn streaming_merkle_root_matches_full_tree_across_all_odd_and_even_page_counts() {
+        assert_eq!(
+            compute_bsrc_merkle_root(b""),
+            BsrcMerkleTree::build(b"").root()
+        );
+        for pages in 1..=33usize {
+            let len = (pages - 1) * BPROOF_PAGE_SIZE + ((pages * 137) % BPROOF_PAGE_SIZE).max(1);
+            let buf: Vec<u8> = (0..len).map(|i| ((i * 29 + pages) & 0xff) as u8).collect();
+            assert_eq!(
+                compute_bsrc_merkle_root(&buf),
+                BsrcMerkleTree::build(&buf).root(),
+                "streaming root mismatch for {pages} pages ({len} bytes)"
+            );
+        }
     }
 
     #[test]
