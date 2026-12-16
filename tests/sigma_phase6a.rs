@@ -323,3 +323,197 @@ fn issue18_allowed_trust_mask_filters_multi_shard_block_max_wand() {
         search_trusted_shards_block_max_wand(&shards, TRUST_MASK_ALL, &q, None, 10);
     assert_eq!(all_hits.len(), 3);
 }
+
+// ============================================================================
+// Sub-Issue #19: Linear-Time HTML Extractor & State-Transition Surprise Gate
+// ============================================================================
+
+use babelea::ingest::ingest_gate::{
+    evaluate_surprise_gate, evaluate_surprise_gate_detailed, extract_clean_body_from_html,
+    GateDecision, SurpriseGateConfig, SurpriseNeighborhood,
+};
+
+#[test]
+fn issue19_html_extractor_linear_time_malformed_utf8_and_boilerplate_density() {
+    let html = concat!(
+        "<!DOCTYPE html><html><head><style>.menu{color:red}</style>",
+        "<script>const x = '<footer>fake</footer>'; if (a < b && c > d) {}</script></head>",
+        "<body><!-- multi-line\ncomment -->",
+        "<nav><ul><li><a href='/a'>Home</a></li><li><a href='/b'>Sign In</a></li></ul></nav>",
+        "<div class='sidebar-links'><a href='/1'>One</a> <a href='/2'>Two</a> <a href='/3'>Three</a></div>",
+        "<article>",
+        "<h1>東京メトロ &#x306E; 運行統計 2026</h1>",
+        "<p>銀座線の1日平均輸送人員は 950,000 人に達し、前年比 &gt; 12% 増加しました。</p>",
+        "<p>System throughput reached &quot;140k ops/s&quot; &amp; tail latency stayed &lt; 2 ms in &#50;&#48;&#50;&#54;.</p>",
+        "</article>",
+        "<aside><p>Advertisement banner &amp; related widgets</p></aside>",
+        "<svg width='16' height='16'><path d='M0 0'/><desc>icon</desc></svg>",
+        "<footer>Privacy Policy | Terms of Use</footer>",
+        "<!-- unclosed trailing tag test: <div attr=\"unterminated"
+    );
+
+    let extracted = extract_clean_body_from_html(html);
+    assert!(extracted.contains("東京メトロ の 運行統計 2026"));
+    assert!(extracted.contains("銀座線の1日平均輸送人員は 950,000 人に達し、前年比 > 12% 増加しました。"));
+    assert!(extracted.contains("System throughput reached \"140k ops/s\" & tail latency stayed < 2 ms in 2026."));
+    assert!(!extracted.contains("Sign In"));
+    assert!(!extracted.contains("One Two Three"));
+    assert!(!extracted.contains("Advertisement banner"));
+    assert!(!extracted.contains("Privacy Policy"));
+    assert!(!extracted.contains("const x"));
+
+    // Adversarial O(N) check: 40,000 bare '&' characters without ';' must finish in milliseconds.
+    let adversarial = format!("<p>{}. Valid trailing sentence.</p>", "&a".repeat(40_000));
+    let start = std::time::Instant::now();
+    let adv_out = extract_clean_body_from_html(&adversarial);
+    assert!(adv_out.ends_with("Valid trailing sentence."));
+    assert!(
+        start.elapsed().as_millis() < 500,
+        "HTML entity scan must remain strictly linear O(N)"
+    );
+}
+
+#[test]
+fn issue19_surprise_gate_8_to_1_noisy_stream_reduction_and_100pct_update_retention() {
+    let cfg = SurpriseGateConfig::default();
+    let mut neighborhood = SurpriseNeighborhood::new();
+
+    // Seed initial baseline facts for 30 entities so state-transition updates have prior slots.
+    for id in 0..30usize {
+        neighborhood.insert_statement(&format!(
+            "ReactorUnit{id} thermal output is {} megawatts on 2025-01-15.",
+            100 + id
+        ));
+    }
+    for id in 0..20usize {
+        neighborhood.insert_statement(&format!(
+            "GatewayNode{id} failover link is active in production."
+        ));
+    }
+
+    // Build an 8:1 noisy stream:
+    // - 50 genuine novel facts (completely new entities/domains)
+    // - 30 genuine numeric + date state-transition updates on ReactorUnit0..30
+    // - 20 genuine negation polarity state-transition updates on GatewayNode0..20
+    // Total genuine = 100 items (all MUST route to AdmitActiveL0 -> 100% recall).
+    // Plus 800 noisy items (8x = 8:1 noise ratio):
+    // - 400 near-duplicates of seeded/ingested facts
+    // - 250 low-novelty recombinations of already-known vocabulary
+    // - 150 low-reliability unverified scraper rumors (reliability = 0.12)
+    let mut genuine_kept = 0usize;
+    let genuine_total = 100usize;
+    let mut noisy_admitted_active = 0usize;
+    let mut noisy_archived_cold = 0usize;
+    let mut noisy_skipped_dup = 0usize;
+    let noisy_total = 800usize;
+
+    for step in 0..100usize {
+        let (genuine_stmt, rel) = if step < 50 {
+            (
+                format!(
+                    "Observatory{step} discovered exoplanet KeplerSigma{step} orbiting at {} parsecs.",
+                    40 + step * 3
+                ),
+                0.85,
+            )
+        } else if step < 80 {
+            let id = step - 50;
+            (
+                format!(
+                    "ReactorUnit{id} thermal output is {} megawatts on 2026-12-01.",
+                    250 + id * 5
+                ),
+                0.80,
+            )
+        } else {
+            let id = step - 80;
+            (
+                format!("GatewayNode{id} failover link is not active in production."),
+                0.80,
+            )
+        };
+
+        let ev = evaluate_surprise_gate_detailed(&genuine_stmt, &neighborhood, rel, &cfg);
+        assert_eq!(
+            ev.decision,
+            GateDecision::AdmitActiveL0,
+            "genuine item #{step} ({genuine_stmt}) must be admitted to Active L0"
+        );
+        if step >= 50 {
+            assert!(
+                ev.state_transition,
+                "update item #{step} ({genuine_stmt}) must trigger state_transition"
+            );
+        }
+        genuine_kept += 1;
+        neighborhood.insert_statement(&genuine_stmt);
+
+        // Emit 8 noisy items for this 1 genuine item (8:1 ratio).
+        for k in 0..8usize {
+            let (noise_stmt, noise_rel) = match k {
+                0..=3 => (genuine_stmt.clone(), 0.75), // exact / near duplicate
+                4..=5 => (
+                    // Low-novelty recombination using only already-seen neighborhood stems & digits
+                    format!(
+                        "ReactorUnit{} thermal output megawatts active production.",
+                        step % 30
+                    ),
+                    0.50,
+                ),
+                _ => (
+                    // Low-reliability scraper chatter
+                    format!("Unverified rumor feed {step}-{k} chatter."),
+                    0.12,
+                ),
+            };
+            match evaluate_surprise_gate(&noise_stmt, &neighborhood, noise_rel, &cfg) {
+                GateDecision::AdmitActiveL0 => noisy_admitted_active += 1,
+                GateDecision::ArchiveCold => noisy_archived_cold += 1,
+                GateDecision::SkipNearDuplicate => noisy_skipped_dup += 1,
+            }
+        }
+    }
+
+    assert_eq!(genuine_kept, genuine_total, "100% genuine retention required");
+    assert!(noisy_skipped_dup >= 400);
+    assert!(noisy_archived_cold >= 350);
+
+    let noise_reduction = 1.0 - (noisy_admitted_active as f64 / noisy_total as f64);
+    assert!(
+        noise_reduction >= 0.85,
+        "expected >= 85% active noise reduction on 8:1 stream, got {:.2}% (admitted {noisy_admitted_active}/{noisy_total})",
+        noise_reduction * 100.0
+    );
+}
+
+#[test]
+fn issue19_surprise_neighborhood_from_real_bpack_3hop_relation_csr() {
+    let tok = babelea::tokenizer::O200kTokenizer::new();
+    let day = days_from_civil(2026, 12, 16);
+    let mut store = Store::new();
+    let mut index = Index::new();
+
+    // 3-hop chain in RelationCsr: Shibuya -> Tokyo -> Kanto -> Japan
+    ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        &tok,
+        "Shibuya is located in Tokyo. Tokyo is located in Kanto. Kanto is located in Japan.",
+        "geo",
+        day,
+    );
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let bpack = Bpack::from_bytes(bytes).expect("open 3-hop bpack");
+
+    let nb = SurpriseNeighborhood::from_bpack_3hop(&bpack, &["Shibuya"], None, &tok);
+    assert_ne!(nb.union_bloom40, 0);
+    assert!(!nb.records.is_empty());
+
+    // Re-ingesting one of the 3-hop facts must be caught as a near-duplicate.
+    let cfg = SurpriseGateConfig::default();
+    assert_eq!(
+        evaluate_surprise_gate("Tokyo is located in Kanto.", &nb, 0.9, &cfg),
+        GateDecision::SkipNearDuplicate
+    );
+}
