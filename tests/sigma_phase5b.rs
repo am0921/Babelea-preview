@@ -250,3 +250,124 @@ fn issue_14_block_max_wand_skips_blocks_and_bloom_filters_have_zero_false_negati
     let (_, miss_stats) = csr.search_concepts(&[ConceptMatch::new(unindexed, 0.70)], 5);
     assert!(miss_stats.shard_bloom_checked && !miss_stats.shard_bloom_passed);
 }
+
+// ============================================================================
+// Sub-Issue #15: Multi-Script Universal Phonetic Skeletonization Tests
+// ============================================================================
+
+#[test]
+fn issue_15_cross_script_convergence_across_katakana_latin_cyrillic_hangul() {
+    use babelea::reasoning::multi_phonetic::{
+        cyrillic_char_phoneme, decompose_hangul_syllable, extract_multi_script_phonetics,
+        fold_latin_extended_char, multi_phonetic_skeletons_match, universal_phonetic_skeleton,
+        universal_phonetic_skeleton_buf, universal_phonetic_skeleton_str, CYRILLIC_SOUND_TABLE_64,
+        MIN_PHONETIC_SKELETON_LEN, PhoneticScript,
+    };
+
+    assert_eq!(CYRILLIC_SOUND_TABLE_64.len(), 64);
+    assert_eq!(MIN_PHONETIC_SKELETON_LEN, 3);
+
+    // 1. Exact 4-script convergence on "algorithm" and 9 other cross-script proper/technical terms.
+    let quads: &[(&str, [&str; 4])] = &[
+        ("rkrsm", ["アルゴリズム", "algorithm", "алгоритм", "알고리즘"]),
+        ("brtkr", ["プロトコル", "protocol", "протокол", "프로토콜"]),
+        ("brn", ["ベルリン", "Berlin", "Берлин", "베를린"]),
+        ("tkn", ["トークン", "token", "токен", "토큰"]),
+        ("stm", ["システム", "system", "система", "시스템"]),
+        ("krnk", ["クリニック", "clinic", "клиника", "클리닉"]),
+        ("brkrm", ["プログラム", "program", "программа", "프로그램"]),
+        ("mtrks", ["マトリックス", "matrix", "матрикс", "매트릭스"]),
+        ("mnhn", ["ミュンヘン", "München", "Мюнхен", "뮌헨"]),
+        ("srh", ["チューリッヒ", "Zürich", "Цюрих", "취리히"]),
+    ];
+
+    for (expected, quad) in quads {
+        let code0 = universal_phonetic_skeleton(quad[0]).expect("valid >=3-phoneme code");
+        for &w in quad {
+            assert_eq!(
+                universal_phonetic_skeleton(w),
+                Some(code0),
+                "u64 skeleton mismatch for {w}"
+            );
+            assert_eq!(
+                universal_phonetic_skeleton_str(w).as_deref(),
+                Some(*expected),
+                "string skeleton mismatch for {w}"
+            );
+        }
+    }
+
+    // 2. Latin Extended diacritic folding (U+00C0..U+024F, U+1E00..U+1EFF) + NFD combining marks
+    //    + halfwidth/NFD Katakana equivalence.
+    assert_eq!(
+        universal_phonetic_skeleton("Mu\u{0308}nchen"),
+        universal_phonetic_skeleton("München")
+    );
+    assert_eq!(
+        universal_phonetic_skeleton("ｱﾙｺﾞﾘｽﾞﾑ"),
+        universal_phonetic_skeleton("アルゴリズム")
+    );
+    assert_eq!(
+        universal_phonetic_skeleton("アルコ\u{3099}リス\u{3099}ム"),
+        universal_phonetic_skeleton("アルゴリズム")
+    );
+    // Polish Ł, Latin Extended-B Pinyin carons, and Latin Extended Additional (U+1E00..U+1EFF).
+    assert_eq!(fold_latin_extended_char('Ł').0[0], b'l');
+    assert_eq!(fold_latin_extended_char('ǎ').0[0], b'a');
+    assert_eq!(fold_latin_extended_char("Nguyễn".chars().nth(4).unwrap()).0[0], b'e');
+    assert_eq!(
+        universal_phonetic_skeleton("algorithme"),
+        universal_phonetic_skeleton("algoritmo")
+    );
+
+    // Verify French NFD cedilla, mixed-script handakuten/dakuten, and voiced Wa-row parity.
+    assert_eq!(
+        universal_phonetic_skeleton("Franc\u{0327}ois"),
+        universal_phonetic_skeleton("François")
+    );
+    assert_eq!(universal_phonetic_skeleton("Webページ"), None);
+    assert_eq!(universal_phonetic_skeleton("Webヘ\u{309A}ーシ\u{3099}"), None);
+    assert_eq!(universal_phonetic_skeleton("Webﾍﾟｰｼﾞ"), None);
+    assert_eq!(
+        universal_phonetic_skeleton("ワ\u{3099}イオリン"),
+        universal_phonetic_skeleton("ヷイオリン")
+    );
+    assert_eq!(
+        universal_phonetic_skeleton("Аҫҡын"),
+        universal_phonetic_skeleton("Аскино")
+    );
+
+    // 3. Cyrillic extended range U+0400..U+04FF & Hangul arithmetic Jamo check.
+    assert_eq!(cyrillic_char_phoneme('Ё'), 0);
+    assert_eq!(cyrillic_char_phoneme('Ґ'), b'k');
+    assert_eq!(decompose_hangul_syllable('알'), Some((11, 0, 8)));
+    assert_eq!(decompose_hangul_syllable('즘'), Some((12, 18, 16)));
+
+    // 4. Rhotic vs non-rhotic 4+ phoneme tolerance (`транзистор` trnstr vs `トランジスタ`/`트랜지스터` trnst).
+    let sk_ja = universal_phonetic_skeleton_buf("トランジスタ").unwrap();
+    let sk_ko = universal_phonetic_skeleton_buf("트랜지스터").unwrap();
+    let sk_en = universal_phonetic_skeleton_buf("transistor").unwrap();
+    let sk_ru = universal_phonetic_skeleton_buf("транзистор").unwrap();
+    assert_eq!(sk_ja, sk_ko);
+    assert_eq!(sk_ja, sk_en);
+    assert!(multi_phonetic_skeletons_match(&sk_ja, &sk_ru));
+
+    // 5. Minimum 3-phoneme guard blocks 1-2 phoneme words and short vowel-less acronyms.
+    for blocked in ["cache", "キャッシュ", "кеш", "캐시", "SQL", "GRPC", "API", "DB", "키"] {
+        assert_eq!(
+            universal_phonetic_skeleton(blocked),
+            None,
+            "expected None from 3-phoneme/acronym guard for {blocked}"
+        );
+    }
+
+    // 6. Multi-script running text extraction identifies each token's originating script.
+    let extracted = extract_multi_script_phonetics(
+        "アルゴリズム uses protocol протокол 및 시스템",
+    );
+    assert_eq!(extracted.len(), 4);
+    assert_eq!(extracted[0].script, PhoneticScript::Katakana);
+    assert_eq!(extracted[1].script, PhoneticScript::Latin);
+    assert_eq!(extracted[2].script, PhoneticScript::Cyrillic);
+    assert_eq!(extracted[3].script, PhoneticScript::Hangul);
+}
