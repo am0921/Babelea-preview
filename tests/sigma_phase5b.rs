@@ -54,6 +54,16 @@ fn issue_14_multilingual_fst_resolves_9_languages_under_50us_per_query() {
         }
     }
 
+    // Verify Arabic proclitic compound (`وقاعدة البيانات`) & Unicode NBSP/newline multi-word resolution.
+    assert!(fst
+        .resolve_text_concepts("وقاعدة\u{00A0}البيانات")
+        .iter()
+        .any(|m| m.concept_id == concepts::DATABASE));
+    assert!(fst
+        .resolve_text_concepts("base de\u{00A0}\n données")
+        .iter()
+        .any(|m| m.concept_id == concepts::DATABASE));
+
     // Verify < 50 µs average query lookup latency across 1,000 multilingual queries.
     let iterations = 1_000usize;
     let start = Instant::now();
