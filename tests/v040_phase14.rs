@@ -480,3 +480,160 @@ fn ffi_dfa_vocab_mask_and_sub_15us_roundtrip_latency() {
         babelea_draft_handle_free(draft);
     }
 }
+
+// ============================================================================
+// Sub-Issue #95: WASM32-compatible 4KiB Paged Edge `.bpack` & `.bproof` Tests
+// ============================================================================
+
+#[test]
+fn edge_paged_bpack_view_matches_full_bpack_within_300kb_budget() {
+    use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions, PagedBpackEdgeView};
+    use babelea::index::Index;
+    use babelea::atomize::SentenceAtomizer;
+    use babelea::ingest::ingest;
+    use babelea::store::Store;
+    use babelea::tokenizer::paged_backing::{
+        as_corrupt_page_error, compute_page_fnv1a_list, VirtualByteFetcher,
+        DEFAULT_WASM32_CACHE_PAGES, PAGE_SIZE,
+    };
+
+    let tok = O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+    for i in 0..80 {
+        let doc = format!(
+            "Babelea edge shard fact #{i} records deterministic latency of {i}.21 us on wasm32 page {i}."
+        );
+        let _ = ingest(&mut store, &mut index, &SentenceAtomizer, &tok, &doc, "edge", 20_804);
+    }
+
+    let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let full = Bpack::from_bytes(bpack_bytes.clone()).expect("full Bpack::from_bytes");
+    let page_hashes = compute_page_fnv1a_list(&bpack_bytes);
+
+    let edge = PagedBpackEdgeView::open_with_wasm32_budget(
+        VirtualByteFetcher::new(bpack_bytes.clone()),
+        page_hashes,
+    )
+    .expect("PagedBpackEdgeView::open_with_wasm32_budget");
+
+    assert_eq!(edge.num_facts(), full.num_facts());
+    assert!(edge.num_facts() >= 80);
+    // Cold open should fetch only the header/directory page(s), staying far under 300 KB.
+    assert!(edge.pages_fetched() <= 2);
+    assert!(edge.resident_cache_bytes() < 300 * 1024);
+    assert_eq!(
+        edge.backing().max_cache_bytes(),
+        DEFAULT_WASM32_CACHE_PAGES * PAGE_SIZE
+    );
+
+    // Verify exact parity of FactMetaV2, contains_fact_id, and fact_tokens_into.
+    let mut edge_toks = Vec::new();
+    let mut full_toks = Vec::new();
+    for dense_id in [0u32, edge.num_facts() / 2, edge.num_facts() - 1] {
+        let m_edge = edge
+            .fact_meta_v2(dense_id)
+            .expect("edge fact_meta_v2")
+            .expect("meta exists");
+        let m_full = full.fact_meta_v2(dense_id).expect("full meta exists");
+        assert_eq!(m_edge, m_full);
+        assert!(edge
+            .contains_fact_id(m_full.fact_id_hash)
+            .expect("edge contains_fact_id"));
+
+        assert!(edge
+            .fact_tokens_into(dense_id, &mut edge_toks)
+            .expect("edge fact_tokens_into"));
+        full.fact_tokens_into(dense_id, &mut full_toks);
+        assert_eq!(edge_toks, full_toks);
+        assert!(!edge_toks.is_empty());
+    }
+    assert!(!edge
+        .contains_fact_id(0xDEAD_BEEF_CAFE_BABEu64)
+        .expect("missing fact id"));
+
+    // Verify shard Bloom filter query via paged reads matches full Bpack.
+    assert!(full.bloom_might_match_tokens(&edge_toks));
+    assert!(edge
+        .bloom_might_match_tokens(&edge_toks)
+        .expect("edge bloom check"));
+    assert!(edge.resident_cache_bytes() < 300 * 1024);
+
+    // Inject a single-bit flip in the last page (if > 1 page) and verify fail-closed FNV-1a rejection.
+    let total_pages = bpack_bytes.len().div_ceil(PAGE_SIZE);
+    if total_pages >= 2 {
+        let corrupt_page = total_pages - 1;
+        let corrupt_off = corrupt_page * PAGE_SIZE;
+        // Evict/reopen with corrupted final page so fetch hits FNV-1a verification.
+        let mut corrupt_fetcher = VirtualByteFetcher::new(bpack_bytes.clone());
+        corrupt_fetcher.flip_bit(corrupt_off, 0);
+        let hashes = compute_page_fnv1a_list(&bpack_bytes);
+        let corrupt_view = PagedBpackEdgeView::open_with_wasm32_budget(corrupt_fetcher, hashes)
+            .expect("header page 0 is untouched");
+        let err = corrupt_view
+            .backing()
+            .read_range(corrupt_off, 1)
+            .expect_err("bit-flipped page must fail FNV-1a verification");
+        let cpe = as_corrupt_page_error(&err).expect("downcast CorruptPageError");
+        assert_eq!(cpe.page_index, corrupt_page);
+    }
+}
+
+#[test]
+fn edge_paged_bproof_excerpt_verification_without_filesystem() {
+    use babelea::serve::bproof::{
+        verify_bproof_excerpt_pages, BproofCertificate, BproofIssueParams, BproofSpanInput,
+        BproofVerifyContext, BsrcMerkleTree,
+    };
+    use babelea::tokenizer::paged_backing::{
+        compute_page_fnv1a_list, PagedCacheBacking, VirtualByteFetcher, PAGE_SIZE,
+    };
+
+    // Build a multi-page (32 KiB = 8 pages) virtual `.bsrc` image.
+    let mut source = vec![b'A'; PAGE_SIZE * 8];
+    let needle = b"Babelea Phase 14 WASM32 edge proof excerpt verified on page 5.";
+    let span_start = PAGE_SIZE * 5 + 64;
+    let span_end = span_start + needle.len();
+    source[span_start..span_end].copy_from_slice(needle);
+
+    let merkle = BsrcMerkleTree::build(&source);
+    let cert = BproofCertificate::issue(
+        &merkle,
+        BproofIssueParams::default(),
+        &[BproofSpanInput {
+            fact_id: 42,
+            byte_start: span_start,
+            byte_len: needle.len(),
+            trust_tier: 2,
+        }],
+    )
+    .expect("issue BproofCertificate");
+
+    let cert_bytes = cert.to_bytes();
+    let parsed_cert = BproofCertificate::from_bytes(&cert_bytes).expect("parse BproofCertificate");
+
+    // Edge client fetches ONLY page 5 via 4KiB PagedCacheBacking (< 300 KB budget, FNV-1a verified).
+    let hashes = compute_page_fnv1a_list(&source);
+    let backing = PagedCacheBacking::with_wasm32_budget(VirtualByteFetcher::new(source), hashes)
+        .expect("PagedCacheBacking::with_wasm32_budget");
+    let fetched = backing
+        .fetch_verified_pages(&[5])
+        .expect("fetch only page 5");
+    assert_eq!(backing.pages_fetched(), 1);
+    assert!(backing.resident_cache_bytes() <= PAGE_SIZE);
+
+    let excerpt_refs: Vec<(u32, &[u8])> = fetched
+        .iter()
+        .map(|(idx, data)| (*idx, data.as_slice()))
+        .collect();
+    let ctx = BproofVerifyContext {
+        expected_merkle_root: Some(merkle.root()),
+        ..BproofVerifyContext::default()
+    };
+    let report = verify_bproof_excerpt_pages(&parsed_cert, &excerpt_refs, &ctx);
+    assert!(
+        report.valid,
+        "edge paged bproof verification failed: {:?}",
+        report.reject_reason
+    );
+}
