@@ -97,3 +97,34 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
     assert_eq!(merged[1].unit(), UnitDimension::TempKelvin);
     assert!((merged[1].val_hi - 353.15).abs() < 1e-2);
 }
+
+#[test]
+fn issue25_review_audit_regressions() {
+    // 1) Negated English verbal operators & LHS copula stripping
+    let a_ge = compile_constraint_atoms(100, "pressure is no less than 5 MPa")[0];
+    let a_ref = compile_constraint_atoms(101, "pressure >= 5 MPa")[0];
+    assert_eq!(a_ge.op(), ConstraintOp::Ge);
+    assert!(!a_ge.is_strict_lo());
+    assert_eq!(a_ge.subj_hash32, a_ref.subj_hash32);
+    assert_eq!(a_ge.prop_id, a_ref.prop_id);
+
+    let l_verbal = compile_constraint_atoms(102, "latency is at most 5 ms")[0];
+    let l_sym = compile_constraint_atoms(103, "latency <= 5 ms")[0];
+    assert_eq!(l_verbal.subj_hash32, l_sym.subj_hash32);
+    assert_eq!(l_verbal.prop_id, l_sym.prop_id);
+
+    // 2) Year-like numeric range `2000..2100 ms` must not be stripped as calendar years
+    let rng = compile_constraint_atoms(104, "timeout = 2000..2100 ms");
+    assert_eq!(rng.len(), 1);
+    assert_eq!(rng[0].op(), ConstraintOp::Between);
+    assert!((rng[0].val_lo - 2.0).abs() < 1e-6);
+    assert!((rng[0].val_hi - 2.1).abs() < 1e-6);
+
+    // 3) Temperature delta vs absolute offset, exact strict DiffLe, and unknown unit rejection
+    let diff_c = compile_constraint_atoms(105, "probe - ambient <= 5 °C")[0];
+    assert_eq!(diff_c.val_hi, 5.0);
+    let strict_diff = compile_constraint_atoms(106, "a - b < 1 s")[0];
+    assert_eq!(strict_diff.val_hi, 1.0);
+    assert!(strict_diff.is_strict_hi());
+    assert!(compile_constraint_atoms(107, "pressure <= 10 psi").is_empty());
+}
