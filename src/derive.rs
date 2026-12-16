@@ -74,6 +74,29 @@ use std::collections::{HashMap, HashSet};
 /// pathological hierarchies.
 pub const MAX_DERIVATION_DEPTH: u8 = 3;
 
+std::thread_local! {
+    static DERIVATION_SUPPRESS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Scoped RAII guard suppressing write-time transitive relation derivation on the current thread
+/// (e.g. during bulk AST call-graph ingestion in `babelea sync`), while preserving typed
+/// `RelationEdge` extraction for `.bpack` `TAG_RELATION_CSR` and query-time multi-hop / Stigmergy.
+pub struct DerivationSuppressGuard {
+    _private: (),
+}
+
+impl Drop for DerivationSuppressGuard {
+    fn drop(&mut self) {
+        DERIVATION_SUPPRESS_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Temporarily suppress [`derive_from`] on the current thread until the returned guard drops.
+pub fn suppress_derivation() -> DerivationSuppressGuard {
+    DERIVATION_SUPPRESS_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
+    DerivationSuppressGuard { _private: () }
+}
+
 /// Whether write-time derivation is enabled. Default on;
 /// `BABELEA_DERIVE=0` disables it (and the relation supersession
 /// exemption) to reproduce pre-cycle-5 packs exactly with the
@@ -82,6 +105,12 @@ pub fn derivation_enabled() -> bool {
     use std::sync::OnceLock;
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| !std::env::var("BABELEA_DERIVE").is_ok_and(|v| v == "0"))
+}
+
+/// Whether transitive derivation materialization is currently suppressed on this thread.
+#[inline]
+pub fn is_derivation_suppressed() -> bool {
+    DERIVATION_SUPPRESS_DEPTH.with(|c| c.get() > 0)
 }
 
 /// Whether the cycle-18 emergence algebra (§12.18) is enabled:
@@ -755,7 +784,7 @@ pub fn derive_from<T: Tokenizer>(
     fact_id: FactId,
     recorded_at: Day,
 ) -> Vec<FactId> {
-    if !derivation_enabled() {
+    if !derivation_enabled() || is_derivation_suppressed() {
         return Vec::new();
     }
     let mut created = Vec::new();
@@ -913,7 +942,7 @@ pub fn derive_all<T: Tokenizer>(
     tokenizer: &T,
     recorded_at: Day,
 ) -> Vec<FactId> {
-    if !derivation_enabled() {
+    if !derivation_enabled() || is_derivation_suppressed() {
         return Vec::new();
     }
     let seeds: Vec<FactId> = store

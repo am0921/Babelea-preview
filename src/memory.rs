@@ -159,6 +159,12 @@ impl MemoryIndex {
         self.turns.is_empty()
     }
 
+    /// Read `(day, session_id, turn_id, norm_text)` for live turn `idx`.
+    pub fn turn_view(&self, idx: usize) -> Option<(Day, &str, &str, &str)> {
+        let t = self.turns.get(idx)?;
+        Some((t.day, t.session_id.as_str(), t.turn_id.as_str(), t.norm_text.as_str()))
+    }
+
     /// Registers an optional caller-provided alias / domain-lexicon entry
     /// (empty by default so `MemoryIndex` stays 100% corpus-driven unless opted in).
     /// Both `term` and `expansions` are normalized with the index stemmer.
@@ -842,7 +848,7 @@ impl MemoryIndex {
             let strong_hits = base_sc.iter().filter(|&&v| v >= 2.5).count();
             if strong_hits < 5 {
                 let scale = if strong_hits < 2 { 0.70 } else { 0.30 };
-                for ti in 0..n_turns {
+                for (ti, prof_val) in profile_sc.iter_mut().enumerate().take(n_turns) {
                     let is_target = self.turns[ti]
                         .speaker_stem
                         .as_ref()
@@ -867,7 +873,7 @@ impl MemoryIndex {
                         idfs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
                         let k = idfs.len().min(3);
                         let sal = idfs.iter().take(k).sum::<f64>() / (k as f64);
-                        profile_sc[ti] = scale * (sal / 5.0).min(1.2);
+                        *prof_val = scale * (sal / 5.0).min(1.2);
                     }
                 }
             }

@@ -589,7 +589,7 @@ impl Drop for Backing {
 /// Atomically write `bytes` to `path` via a unique same-directory temp file,
 /// `sync_all()`, and `rename`, preserving existing `mmap`ped inodes (avoiding
 /// `SIGBUS` / torn reads in concurrent readers).
-pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

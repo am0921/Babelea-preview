@@ -320,6 +320,105 @@ fn has_shani() -> bool {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2,neon")]
+unsafe fn compress256_blocks_arm_sha2(state: &mut [u32; 8], mut blocks: &[u8]) {
+    use std::arch::aarch64::*;
+    const K256: [[u32; 4]; 16] = [
+        [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5],
+        [0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5],
+        [0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3],
+        [0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174],
+        [0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc],
+        [0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da],
+        [0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7],
+        [0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967],
+        [0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13],
+        [0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85],
+        [0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3],
+        [0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070],
+        [0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5],
+        [0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3],
+        [0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208],
+        [0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2],
+    ];
+
+    let mut abcd = vld1q_u32(state.as_ptr());
+    let mut efgh = vld1q_u32(state.as_ptr().add(4));
+
+    while blocks.len() >= 64 {
+        let ptr = blocks.as_ptr();
+        let abcd_save = abcd;
+        let efgh_save = efgh;
+
+        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
+        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
+        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
+        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
+
+        macro_rules! arm_rnd4 {
+            ($msg:ident, $idx:expr) => {{
+                let wk = vaddq_u32($msg, vld1q_u32(K256[$idx].as_ptr()));
+                let prev_abcd = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, wk);
+                efgh = vsha256h2q_u32(efgh, prev_abcd, wk);
+            }};
+        }
+
+        macro_rules! arm_sched_rnd4 {
+            ($w0:ident, $w1:ident, $w2:ident, $w3:ident, $idx:expr) => {{
+                arm_rnd4!($w0, $idx);
+                $w0 = vsha256su0q_u32($w0, $w1);
+                $w0 = vsha256su1q_u32($w0, $w2, $w3);
+            }};
+        }
+
+        arm_sched_rnd4!(m0, m1, m2, m3, 0);
+        arm_sched_rnd4!(m1, m2, m3, m0, 1);
+        arm_sched_rnd4!(m2, m3, m0, m1, 2);
+        arm_sched_rnd4!(m3, m0, m1, m2, 3);
+
+        arm_sched_rnd4!(m0, m1, m2, m3, 4);
+        arm_sched_rnd4!(m1, m2, m3, m0, 5);
+        arm_sched_rnd4!(m2, m3, m0, m1, 6);
+        arm_sched_rnd4!(m3, m0, m1, m2, 7);
+
+        arm_sched_rnd4!(m0, m1, m2, m3, 8);
+        arm_sched_rnd4!(m1, m2, m3, m0, 9);
+        arm_sched_rnd4!(m2, m3, m0, m1, 10);
+        arm_sched_rnd4!(m3, m0, m1, m2, 11);
+
+        arm_rnd4!(m0, 12);
+        arm_rnd4!(m1, 13);
+        arm_rnd4!(m2, 14);
+        arm_rnd4!(m3, 15);
+
+        abcd = vaddq_u32(abcd, abcd_save);
+        efgh = vaddq_u32(efgh, efgh_save);
+        blocks = &blocks[64..];
+    }
+
+    vst1q_u32(state.as_mut_ptr(), abcd);
+    vst1q_u32(state.as_mut_ptr().add(4), efgh);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn has_arm_sha2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let ok = std::arch::is_aarch64_feature_detected!("sha2")
+                && std::arch::is_aarch64_feature_detected!("neon");
+            CACHED.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
 #[inline]
 fn compress256(state: &mut [u32; 8], b: &[u8; 64]) {
     #[cfg(target_arch = "x86_64")]
@@ -327,6 +426,14 @@ fn compress256(state: &mut [u32; 8], b: &[u8; 64]) {
         if has_shani() {
             // SAFETY: runtime feature check confirmed `sha`, `sse4.1`, and `ssse3`.
             unsafe { compress256_blocks_shani(state, b) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_arm_sha2() {
+            // SAFETY: runtime feature check confirmed `sha2` and `neon`.
+            unsafe { compress256_blocks_arm_sha2(state, b) };
             return;
         }
     }
@@ -342,6 +449,17 @@ fn compress256_blocks(state: &mut [u32; 8], blocks: &[u8]) {
             if aligned_len > 0 {
                 // SAFETY: runtime feature check confirmed `sha`, `sse4.1`, and `ssse3`.
                 unsafe { compress256_blocks_shani(state, &blocks[..aligned_len]) };
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_arm_sha2() {
+            let aligned_len = blocks.len() & !63;
+            if aligned_len > 0 {
+                // SAFETY: runtime feature check confirmed `sha2` and `neon`.
+                unsafe { compress256_blocks_arm_sha2(state, &blocks[..aligned_len]) };
             }
             return;
         }

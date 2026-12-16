@@ -24,12 +24,14 @@ enum SuppressedContainer {
     Svg = 3,
     Noscript = 4,
     Template = 5,
+    Select = 6,
 }
 
 #[derive(Default)]
 struct BlockAccumulator {
     buf: String,
     last_was_space: bool,
+    pending_inline_gap: bool,
     text_bytes: usize,
     tag_bytes: usize,
     anchor_text_bytes: usize,
@@ -41,6 +43,7 @@ impl BlockAccumulator {
     fn reset(&mut self) {
         self.buf.clear();
         self.last_was_space = false;
+        self.pending_inline_gap = false;
         self.text_bytes = 0;
         self.tag_bytes = 0;
         self.anchor_text_bytes = 0;
@@ -48,8 +51,16 @@ impl BlockAccumulator {
         self.is_heading = false;
     }
 
+    #[inline]
+    fn request_inline_gap(&mut self) {
+        if !self.buf.is_empty() && !self.last_was_space {
+            self.pending_inline_gap = true;
+        }
+    }
+
     fn push_char(&mut self, ch: char, in_anchor: bool) {
         if ch.is_whitespace() || ch == '\u{00a0}' {
+            self.pending_inline_gap = false;
             if !self.buf.is_empty() && !self.last_was_space {
                 self.buf.push(' ');
                 self.last_was_space = true;
@@ -58,6 +69,20 @@ impl BlockAccumulator {
         }
         if ch.is_control() {
             return;
+        }
+        if self.pending_inline_gap {
+            self.pending_inline_gap = false;
+            if !self.buf.is_empty()
+                && !self.last_was_space
+                && !is_closing_or_prose_punct(ch)
+                && !self
+                    .buf
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_opening_bracket_char)
+            {
+                self.buf.push(' ');
+            }
         }
         let ulen = ch.len_utf8();
         self.buf.push(ch);
@@ -133,6 +158,16 @@ fn is_prose_punctuation(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn is_closing_or_prose_punct(ch: char) -> bool {
+    is_prose_punctuation(ch) || matches!(ch, ')' | ']' | '}' | '）' | '」' | '』' | '】')
+}
+
+#[inline]
+fn is_opening_bracket_char(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '（' | '「' | '『' | '【')
+}
+
 /// Extract clean prose body paragraphs from `raw` HTML in strict $O(|\text{HTML}|)$ linear time
 /// with zero regexes, zero external dependencies, and zero panic risk on arbitrary UTF-8 or
 /// malformed markup.
@@ -152,8 +187,12 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
 
     let mut saw_html_markup = false;
     let mut suppressed_stack: Vec<SuppressedContainer> = Vec::new();
-    let mut suppressed_counts = [0usize; 6];
+    let mut suppressed_counts = [0usize; 7];
+    let mut aria_hidden_root = [0u8; 16];
+    let mut aria_hidden_root_len: usize = 0;
+    let mut aria_hidden_depth: usize = 0;
     let mut anchor_depth: usize = 0;
+    let mut badge_span_depth: usize = 0;
     let mut pending_wrapper_tag_bytes: usize = 0;
     let mut block = BlockAccumulator::default();
     let mut out_blocks: Vec<String> = Vec::new();
@@ -181,7 +220,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                     cur += 1;
                 }
                 let found_close = cur + 3 <= len;
-                if suppressed_stack.is_empty() {
+                if suppressed_stack.is_empty() && aria_hidden_depth == 0 {
                     let content_end = if found_close { cur } else { len };
                     block.push_text_slice(&raw[start..content_end], anchor_depth > 0);
                 }
@@ -201,7 +240,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                 i + 2 < len && bytes[i + 1] == b'/' && bytes[i + 2].is_ascii_alphabetic();
             let is_opening = i + 1 < len && bytes[i + 1].is_ascii_alphabetic();
             if !is_closing && !is_opening {
-                if suppressed_stack.is_empty() {
+                if suppressed_stack.is_empty() && aria_hidden_depth == 0 {
                     block.push_char('<', anchor_depth > 0);
                 }
                 i += 1;
@@ -250,6 +289,8 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                         }
                     }
                 } else if !self_closing {
+                    aria_hidden_depth = 0;
+                    badge_span_depth = 0;
                     block.tag_bytes += pending_wrapper_tag_bytes;
                     pending_wrapper_tag_bytes = 0;
                     block.flush_into(&mut out_blocks, saw_html_markup);
@@ -265,14 +306,62 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                 continue;
             }
 
+            // Suppress `aria-hidden="true"` visual duplicate subtrees (e.g. KaTeX `<span class="katex-html" aria-hidden="true">`).
+            if aria_hidden_depth > 0 {
+                if lower_name_buf[..name_len] == aria_hidden_root[..aria_hidden_root_len] {
+                    if is_closing {
+                        aria_hidden_depth -= 1;
+                    } else if !self_closing {
+                        aria_hidden_depth += 1;
+                    }
+                } else if is_closing && (is_heading_element(tag_name) || is_block_element(tag_name))
+                {
+                    // Guard against malformed unclosed inline `<span aria-hidden="true">` swallowing following blocks.
+                    aria_hidden_depth = 0;
+                }
+                if aria_hidden_depth > 0
+                    || lower_name_buf[..name_len] == aria_hidden_root[..aria_hidden_root_len]
+                {
+                    i = tag_end;
+                    continue;
+                }
+            } else if !is_closing && !self_closing && has_aria_hidden_true(&bytes[name_end..tag_end])
+            {
+                aria_hidden_root[..name_len].copy_from_slice(&lower_name_buf[..name_len]);
+                aria_hidden_root_len = name_len;
+                aria_hidden_depth = 1;
+                i = tag_end;
+                continue;
+            }
+
+            // Canonical `<math ...>...</math>` extraction: emit `$LaTeX$` / `$$LaTeX$$` once from
+            // `alttext` (ar5iv/LaTeXML) or `<annotation encoding="application/x-tex">` (KaTeX/MathJax),
+            // falling back to visible MathML text tokens without tripling formulas or inflating tag bytes.
+            if !is_closing && !self_closing && tag_name == "math" {
+                let (math_tex, next_pos) =
+                    extract_math_element_text(raw, name_end, tag_end);
+                if let Some(rendered_math) = math_tex {
+                    if pending_wrapper_tag_bytes > 0 {
+                        block.tag_bytes += pending_wrapper_tag_bytes;
+                        pending_wrapper_tag_bytes = 0;
+                    }
+                    block.tag_bytes += 6;
+                    block.push_text_slice(&rendered_math, anchor_depth > 0);
+                }
+                i = next_pos;
+                continue;
+            }
+
             if tag_name == "a" {
                 block.tag_bytes += tag_byte_len;
+                block.request_inline_gap();
                 if is_closing {
                     anchor_depth = anchor_depth.saturating_sub(1);
                 } else if !self_closing {
                     anchor_depth += 1;
                 }
             } else if is_heading_element(tag_name) {
+                badge_span_depth = 0;
                 if is_closing {
                     block.flush_into(&mut out_blocks, saw_html_markup);
                 } else {
@@ -282,6 +371,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                     block.is_heading = true;
                 }
             } else if is_block_element(tag_name) {
+                badge_span_depth = 0;
                 if is_closing {
                     block.tag_bytes += pending_wrapper_tag_bytes;
                     pending_wrapper_tag_bytes = 0;
@@ -293,6 +383,30 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
                     // keeping bare `<p>` / `<div>` wrappers neutral.
                     pending_wrapper_tag_bytes = tag_byte_len.saturating_sub(8);
                 }
+            } else if is_inline_gap_element(tag_name) {
+                block.tag_bytes += tag_byte_len;
+                block.request_inline_gap();
+            } else if tag_name == "span" {
+                if is_closing {
+                    if badge_span_depth > 0 {
+                        badge_span_depth -= 1;
+                        block.request_inline_gap();
+                    }
+                    block.tag_bytes += 2;
+                } else {
+                    let attrs = &bytes[name_end..tag_end];
+                    if is_math_wrapper_attrs(attrs) {
+                        block.tag_bytes += 1;
+                    } else if is_badge_or_titled_attrs(attrs) {
+                        block.tag_bytes += tag_byte_len.min(16);
+                        block.request_inline_gap();
+                        if !self_closing {
+                            badge_span_depth += 1;
+                        }
+                    } else {
+                        block.tag_bytes += tag_byte_len;
+                    }
+                }
             } else {
                 block.tag_bytes += tag_byte_len;
             }
@@ -302,7 +416,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
         }
 
         if b == b'&' {
-            if suppressed_stack.is_empty() {
+            if suppressed_stack.is_empty() && aria_hidden_depth == 0 {
                 if let Some((decoded_ch, consumed)) = decode_html_entity(&bytes[i..]) {
                     block.push_char(decoded_ch, anchor_depth > 0);
                     i += consumed;
@@ -321,7 +435,7 @@ pub fn extract_clean_body_from_html(raw: &str) -> String {
         while i < len && bytes[i] != b'<' && bytes[i] != b'&' {
             i += 1;
         }
-        if suppressed_stack.is_empty() {
+        if suppressed_stack.is_empty() && aria_hidden_depth == 0 {
             if pending_wrapper_tag_bytes > 0 {
                 block.tag_bytes += pending_wrapper_tag_bytes;
                 pending_wrapper_tag_bytes = 0;
@@ -395,7 +509,339 @@ fn classify_suppressed_container(tag_name: &str) -> Option<SuppressedContainer> 
         "svg" => Some(SuppressedContainer::Svg),
         "noscript" => Some(SuppressedContainer::Noscript),
         "template" => Some(SuppressedContainer::Template),
+        "select" => Some(SuppressedContainer::Select),
         _ => None,
+    }
+}
+
+#[inline]
+fn is_inline_gap_element(tag_name: &str) -> bool {
+    matches!(tag_name, "button" | "option" | "label" | "time")
+}
+
+/// Extract the unquoted or quoted value of `target_attr` (ASCII lowercase) from a tag attribute
+/// slice `bytes` (`&raw.as_bytes()[name_end..tag_end]`) in linear time.
+fn find_html_attr_value<'a>(attr_bytes: &'a [u8], target_attr_lower: &[u8]) -> Option<&'a [u8]> {
+    let n = attr_bytes.len();
+    let mut p = 0usize;
+    while p < n {
+        while p < n && (attr_bytes[p].is_ascii_whitespace() || attr_bytes[p] == b'/' || attr_bytes[p] == b'>') {
+            p += 1;
+        }
+        if p >= n {
+            break;
+        }
+        let name_s = p;
+        while p < n
+            && !attr_bytes[p].is_ascii_whitespace()
+            && attr_bytes[p] != b'='
+            && attr_bytes[p] != b'>'
+            && attr_bytes[p] != b'/'
+        {
+            p += 1;
+        }
+        let attr_name = &attr_bytes[name_s..p];
+        while p < n && attr_bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < n && attr_bytes[p] == b'=' {
+            p += 1;
+            while p < n && attr_bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let val_slice = if p < n && (attr_bytes[p] == b'"' || attr_bytes[p] == b'\'') {
+                let q = attr_bytes[p];
+                p += 1;
+                let vs = p;
+                while p < n && attr_bytes[p] != q {
+                    p += 1;
+                }
+                let ve = p;
+                if p < n {
+                    p += 1;
+                }
+                &attr_bytes[vs..ve]
+            } else {
+                let vs = p;
+                while p < n
+                    && !attr_bytes[p].is_ascii_whitespace()
+                    && attr_bytes[p] != b'>'
+                    && attr_bytes[p] != b'/'
+                {
+                    p += 1;
+                }
+                &attr_bytes[vs..p]
+            };
+            if attr_name.eq_ignore_ascii_case(target_attr_lower) {
+                return Some(val_slice);
+            }
+        } else if attr_name.eq_ignore_ascii_case(target_attr_lower) {
+            return Some(&[]);
+        }
+    }
+    None
+}
+
+#[inline]
+fn has_aria_hidden_true(attr_bytes: &[u8]) -> bool {
+    find_html_attr_value(attr_bytes, b"aria-hidden")
+        .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"true"))
+}
+
+#[inline]
+fn is_math_wrapper_attrs(attr_bytes: &[u8]) -> bool {
+    let Some(cls) = find_html_attr_value(attr_bytes, b"class") else {
+        return false;
+    };
+    cls.split(|b| b.is_ascii_whitespace()).any(|tok| {
+        tok.eq_ignore_ascii_case(b"katex")
+            || tok.eq_ignore_ascii_case(b"katex-mathml")
+            || tok.eq_ignore_ascii_case(b"katex-display")
+            || tok.eq_ignore_ascii_case(b"math")
+            || tok.eq_ignore_ascii_case(b"math-inline")
+            || tok.eq_ignore_ascii_case(b"math-display")
+            || tok.eq_ignore_ascii_case(b"ltx_Math")
+    })
+}
+
+#[inline]
+fn is_badge_or_titled_attrs(attr_bytes: &[u8]) -> bool {
+    if find_html_attr_value(attr_bytes, b"title").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let Some(cls) = find_html_attr_value(attr_bytes, b"class") else {
+        return false;
+    };
+    cls.split(|b| b.is_ascii_whitespace()).any(|tok| {
+        tok.eq_ignore_ascii_case(b"tag")
+            || tok.eq_ignore_ascii_case(b"badge")
+            || tok.eq_ignore_ascii_case(b"pill")
+            || tok.eq_ignore_ascii_case(b"chip")
+            || tok.eq_ignore_ascii_case(b"btn")
+            || tok.eq_ignore_ascii_case(b"button")
+    })
+}
+
+fn decode_entities_and_collapse_ws(raw_slice: &str) -> String {
+    let bytes = raw_slice.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut last_space = true;
+    let mut p = 0usize;
+    while p < len {
+        if bytes[p] == b'&' {
+            if let Some((ch, consumed)) = decode_html_entity(&bytes[p..]) {
+                if ch.is_whitespace() || ch == '\u{00a0}' {
+                    if !last_space {
+                        out.push(' ');
+                        last_space = true;
+                    }
+                } else if !ch.is_control() {
+                    out.push(ch);
+                    last_space = false;
+                }
+                p += consumed;
+                continue;
+            }
+        }
+        let Some(ch) = raw_slice[p..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() || ch == '\u{00a0}' {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+            last_space = false;
+        }
+        p += ch.len_utf8();
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Linear-time `<math ...>...</math>` extractor returning canonical `$LaTeX$` / `$$LaTeX$$`
+/// (from `alttext` or `<annotation encoding="application/x-tex">`) or deduplicated MathML text,
+/// along with the byte index immediately past `</math>`.
+fn extract_math_element_text(
+    raw: &str,
+    math_attr_start: usize,
+    math_open_end: usize,
+) -> (Option<String>, usize) {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let math_attrs = &bytes[math_attr_start..math_open_end];
+    let is_display = find_html_attr_value(math_attrs, b"display")
+        .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"block"))
+        || find_html_attr_value(math_attrs, b"mode")
+            .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"display"));
+
+    let alttext_tex = find_html_attr_value(math_attrs, b"alttext")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .map(decode_entities_and_collapse_ws)
+        .filter(|s| !s.is_empty());
+
+    // Scan linearly to matching `</math>`, simultaneously locating any TeX `<annotation>`
+    // and collecting fallback visible MathML text outside `<annotation*>` subtrees.
+    let mut depth = 1usize;
+    let mut pos = math_open_end;
+    let mut tex_annotation: Option<String> = None;
+    let mut fallback_text = String::new();
+    let mut skip_annot_depth = 0usize;
+
+    while pos < len {
+        if bytes[pos] == b'<' {
+            if pos + 4 <= len && &bytes[pos..pos + 4] == b"<!--" {
+                pos += 4;
+                while pos + 3 <= len && &bytes[pos..pos + 3] != b"-->" {
+                    pos += 1;
+                }
+                pos = if pos + 3 <= len { pos + 3 } else { len };
+                continue;
+            }
+            let is_close =
+                pos + 2 < len && bytes[pos + 1] == b'/' && bytes[pos + 2].is_ascii_alphabetic();
+            let is_open = pos + 1 < len && bytes[pos + 1].is_ascii_alphabetic();
+            if is_close || is_open {
+                let ns = if is_close { pos + 2 } else { pos + 1 };
+                let mut ne = ns;
+                while ne < len
+                    && (bytes[ne].is_ascii_alphanumeric()
+                        || bytes[ne] == b'-'
+                        || bytes[ne] == b':')
+                {
+                    ne += 1;
+                }
+                let local_ns = bytes[ns..ne]
+                    .iter()
+                    .rposition(|&c| c == b':')
+                    .map_or(ns, |k| ns + k + 1);
+                let local_name = &bytes[local_ns..ne];
+                let te = scan_tag_end(bytes, ne);
+                let self_close = !is_close && ends_with_self_close(bytes, ne, te);
+
+                if local_name.eq_ignore_ascii_case(b"math") {
+                    if is_close {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            pos = te;
+                            break;
+                        }
+                    } else if !self_close {
+                        depth += 1;
+                    }
+                    pos = te;
+                    continue;
+                }
+
+                if local_name.eq_ignore_ascii_case(b"annotation")
+                    || local_name.eq_ignore_ascii_case(b"annotation-xml")
+                {
+                    if is_close {
+                        skip_annot_depth = skip_annot_depth.saturating_sub(1);
+                        pos = te;
+                        continue;
+                    }
+                    if local_name.eq_ignore_ascii_case(b"annotation")
+                        && tex_annotation.is_none()
+                        && !self_close
+                    {
+                        let enc = find_html_attr_value(&bytes[ne..te], b"encoding");
+                        let is_tex = enc.is_some_and(|v| {
+                            let vt = v.trim_ascii();
+                            vt.eq_ignore_ascii_case(b"application/x-tex")
+                                || vt.eq_ignore_ascii_case(b"application/x-latex")
+                                || vt.eq_ignore_ascii_case(b"tex")
+                                || vt.eq_ignore_ascii_case(b"latex")
+                        });
+                        if is_tex {
+                            // Scan linearly to `</annotation>`
+                            let content_s = te;
+                            let mut cur = te;
+                            let mut content_e = len;
+                            let mut after_close = len;
+                            while cur < len {
+                                if bytes[cur] == b'<'
+                                    && cur + 2 < len
+                                    && bytes[cur + 1] == b'/'
+                                {
+                                    let cns = cur + 2;
+                                    let mut cne = cns;
+                                    while cne < len
+                                        && (bytes[cne].is_ascii_alphanumeric()
+                                            || bytes[cne] == b'-'
+                                            || bytes[cne] == b':')
+                                    {
+                                        cne += 1;
+                                    }
+                                    let clocal_ns = bytes[cns..cne]
+                                        .iter()
+                                        .rposition(|&c| c == b':')
+                                        .map_or(cns, |k| cns + k + 1);
+                                    if bytes[clocal_ns..cne].eq_ignore_ascii_case(b"annotation") {
+                                        content_e = cur;
+                                        after_close = scan_tag_end(bytes, cne);
+                                        break;
+                                    }
+                                }
+                                cur += 1;
+                            }
+                            let decoded =
+                                decode_entities_and_collapse_ws(&raw[content_s..content_e]);
+                            if !decoded.is_empty() {
+                                tex_annotation = Some(decoded);
+                            }
+                            pos = after_close;
+                            continue;
+                        }
+                    }
+                    if !self_close {
+                        skip_annot_depth += 1;
+                    }
+                    pos = te;
+                    continue;
+                }
+
+                pos = te;
+                continue;
+            }
+        }
+
+        let run_s = pos;
+        pos += 1;
+        while pos < len && bytes[pos] != b'<' {
+            pos += 1;
+        }
+        if skip_annot_depth == 0 && alttext_tex.is_none() && tex_annotation.is_none() {
+            let piece = decode_entities_and_collapse_ws(&raw[run_s..pos]);
+            if !piece.is_empty() {
+                fallback_text.push_str(&piece);
+            }
+        }
+    }
+
+    if let Some(tex) = alttext_tex.or(tex_annotation) {
+        let clean_tex = tex.trim_matches('$').trim();
+        if clean_tex.is_empty() {
+            return (None, pos);
+        }
+        let wrapped = if is_display {
+            format!("$${clean_tex}$$")
+        } else {
+            format!("${clean_tex}$")
+        };
+        return (Some(wrapped), pos);
+    }
+
+    let fb = fallback_text.trim();
+    if fb.is_empty() {
+        (None, pos)
+    } else {
+        (Some(fb.to_string()), pos)
     }
 }
 
@@ -1418,5 +1864,30 @@ mod tests {
             ),
             GateDecision::ArchiveCold
         );
+    }
+
+    #[test]
+    fn html_extractor_deduplicates_katex_mathml_and_separates_adjacent_badges() {
+        let html = r#"
+        <article>
+          <div class="meta-bar">
+            <span class="tag">AI-generated<!-- --> text</span><span class="tag tag-muted" title="Human author verification">Human understanding: <!-- -->all parts</span><a href="/search?subject=cs.CG" class="tag tag-gold">cs.CG — Computational Geometry</a><a href="/search?subject=cs.CC" class="tag">cs.CC — Computational Complexity</a>
+          </div>
+          <select name="subject"><option value="">Select a subject</option><option value="math.NT">math.NT</option></select>
+          <p>We prove that for <span class="katex"><span class="katex-mathml"><math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>n</mi><mo>&ge;</mo><mn>3</mn></mrow><annotation encoding="application/x-tex">n \ge 3</annotation></semantics></math></span><span class="katex-html" aria-hidden="true"><span class="base"><span class="mord mathnormal">n</span><span class="mrel">≥</span><span class="mord">3</span></span></span></span>, the upper bound is <span class="katex"><span class="katex-mathml"><math><semantics><mrow><msup><mn>2</mn><mrow><mi>O</mi><mo>(</mo><mi>n</mi><mo>)</mo></mrow></msup></mrow><annotation encoding="application/x-tex">2^{O(n)}</annotation></semantics></math></span><span class="katex-html" aria-hidden="true">2O(n)</span></span> and ar5iv <math alttext="\mathcal{O}(n \log n)" display="inline"><mi>O</mi><mo>(</mo><mi>n</mi><mi>log</mi><mi>n</mi><mo>)</mo></math>.</p>
+        </article>
+        "#;
+
+        let clean = extract_clean_body_from_html(html);
+        assert!(
+            clean.contains("AI-generated text Human understanding: all parts cs.CG — Computational Geometry cs.CC — Computational Complexity"),
+            "adjacent badges/tags should be cleanly space-separated, got:\n{clean}"
+        );
+        assert!(
+            clean.contains("We prove that for $n \\ge 3$, the upper bound is $2^{O(n)}$ and ar5iv $\\mathcal{O}(n \\log n)$."),
+            "KaTeX and ar5iv <math> should normalize to single $LaTeX$ spans without triple duplication, got:\n{clean}"
+        );
+        assert!(!clean.contains("2O(n)2^{O(n)}"));
+        assert!(!clean.contains("Select a subject"));
     }
 }

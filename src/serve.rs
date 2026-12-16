@@ -640,9 +640,8 @@ fn tool_schema(
 }
 
 fn tools_list_result() -> JsonVal {
-    obj(vec![(
-        "tools",
-        JsonVal::Arr(vec![
+    let tools = {
+        let mut tools = vec![
             tool_schema(
                 "babelea_query",
                 "Run deterministic Block-Max WAND + cross-script Katakana<->ASCII Metaphone + delta overlay retrieval over the resident .bpack (with optional 2-3 hop bridge expansion, conflict-safe DedupSignature, attribute/possessive U4 gate, non-shared slot output, and deterministic reasoning).",
@@ -833,8 +832,13 @@ fn tools_list_result() -> JsonVal {
                 vec![],
                 &[],
             ),
-        ]),
-    )])
+        ];
+        if sigma_rpc::expose_sigma_mcp_tools() {
+            tools.extend(sigma_rpc::sigma_tool_schemas());
+        }
+        tools
+    };
+    obj(vec![("tools", JsonVal::Arr(tools))])
 }
 
 #[derive(Debug)]

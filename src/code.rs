@@ -2503,8 +2503,15 @@ fn collect_sync_files(
         if ft.is_dir() {
             collect_sync_files(root, &path, depth + 1, out)?;
         } else if ft.is_file() {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if matches!(ext, "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "md" | "txt") {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                ext.as_str(),
+                "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "md" | "txt" | "html" | "htm"
+            ) {
                 if let Ok(bytes) = std::fs::read(&path) {
                     let rel = path
                         .strip_prefix(root)

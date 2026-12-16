@@ -1997,6 +1997,41 @@ fn read_u64_le(b: &[u8], off: usize) -> u64 {
 // Built-in Multilingual Concept Synsets (EN, JA, ZH, DE, FR, ES, KO, RU, AR)
 // ============================================================================
 
+/// Shared singleton [`ConceptPivotFst`] compiled once on first cross-lingual query.
+pub fn global_concept_pivot_fst() -> &'static ConceptPivotFst {
+    static GLOBAL_FST: std::sync::OnceLock<ConceptPivotFst> = std::sync::OnceLock::new();
+    GLOBAL_FST.get_or_init(ConceptPivotFst::builtin)
+}
+
+/// Expand a multilingual query (e.g. JA / ZH / DE / FR / ES / KO / RU / AR) into up to
+/// `max_anchors` canonical ASCII technical anchor surfaces via [`ConceptPivotFst`], bridging
+/// cross-lingual queries directly to English/code `.bpack` postings with zero LLM calls.
+pub fn expand_cross_lingual_query_anchors(query: &str, max_anchors: usize) -> Vec<String> {
+    if query.trim().is_empty() || max_anchors == 0 {
+        return Vec::new();
+    }
+    let matches = global_concept_pivot_fst().resolve_text_concepts(query);
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    let q_lower = query.to_ascii_lowercase();
+    let synsets = builtin_multilingual_synsets();
+    let mut out = Vec::new();
+    for cm in matches {
+        if let Some(syn) = synsets.iter().find(|s| s.concept_id == cm.concept_id) {
+            for &surf in syn.surfaces.iter().filter(|s| s.is_ascii()).take(2) {
+                if !q_lower.contains(surf) && !out.iter().any(|x: &String| x == surf) {
+                    out.push(surf.to_string());
+                    if out.len() >= max_anchors {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Well-known built-in 24-bit [`ConceptId`] constants for core cross-lingual technical & temporal concepts.
 pub mod concepts {
     use super::ConceptId;
