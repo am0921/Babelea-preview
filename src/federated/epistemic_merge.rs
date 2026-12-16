@@ -23,8 +23,9 @@ use crate::bpack::{
 };
 use crate::fact::{fnv1a, Day, FactId, TokenId};
 use crate::federated::epistemic_diff::{
-    decode_meta_validity, detect_pair_contradiction, is_bpack_fact_live, match_shift_anchor,
-    AnalyzedFact, EpistemicSidecarMap, FactEpistemicSidecar, TrustPromotion, TrustTier,
+    decode_meta_validity, detect_pair_contradiction, is_bpack_fact_live, json_escape,
+    match_shift_anchor, AnalyzedFact, EpistemicSidecarMap, FactEpistemicSidecar, TrustPromotion,
+    TrustTier,
 };
 use crate::tokenizer::Tokenizer;
 use std::collections::HashMap;
@@ -143,6 +144,182 @@ pub struct EpistemicMergeResult {
     pub trust_promotions: Vec<TrustPromotion>,
     pub conflict_forks: Vec<MergeConflictFork>,
     pub stats: MergeExecutionStats,
+}
+
+impl EpistemicMergeResult {
+    /// Returns `true` if one or more `DISPUTED_BY` conflict forks were recorded.
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflict_forks.is_empty()
+    }
+
+    /// Deterministic CLI-ready Markdown rendering of the 3-way epistemic merge report.
+    pub fn to_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Epistemic Merge Report\n\n");
+        out.push_str(&format!(
+            "- Summary: merged_live={} (base={}, ours={}, theirs={}, surviving_base={}, +ours={}, +theirs={}, +convergent={}, -single={}, -bilateral={})\n",
+            self.stats.merged_live_facts,
+            self.stats.base_live_facts,
+            self.stats.ours_live_facts,
+            self.stats.theirs_live_facts,
+            self.stats.surviving_base_facts,
+            self.stats.ours_additions,
+            self.stats.theirs_additions,
+            self.stats.convergent_additions,
+            self.stats.single_sided_retractions,
+            self.stats.bilateral_retractions,
+        ));
+        out.push_str(&format!(
+            "- Zero-retokenize telemetry: bpe_reencodes={}, base_decodes={}, delta_decodes={}, trust_promotions={}, conflict_forks={}\n\n",
+            self.stats.bpe_reencodes_performed,
+            self.stats.bpe_decodes_on_surviving_base,
+            self.stats.bpe_decodes_on_changed_deltas,
+            self.stats.trust_promotions,
+            self.stats.conflict_forks,
+        ));
+
+        out.push_str("## TrustPromotions\n");
+        if self.trust_promotions.is_empty() {
+            out.push_str("- (none)\n");
+        } else {
+            for p in &self.trust_promotions {
+                out.push_str(&format!(
+                    "- ^ [0x{:016x} -> 0x{:016x}] {} -> {} (domains: {} -> {})\n",
+                    p.old_fact_id,
+                    p.new_fact_id,
+                    p.old_tier.as_str(),
+                    p.new_tier.as_str(),
+                    p.old_domain_bloom.count_ones(),
+                    p.new_domain_bloom.count_ones(),
+                ));
+            }
+        }
+        out.push('\n');
+
+        out.push_str("## ConflictForks\n");
+        if self.conflict_forks.is_empty() {
+            out.push_str("- (none)\n");
+        } else {
+            for f in &self.conflict_forks {
+                let ours_txt = f
+                    .ours_fact
+                    .decoded_text
+                    .as_deref()
+                    .or(f.ours_fact.numeric_value.as_deref())
+                    .unwrap_or("<token-space block>");
+                let theirs_txt = f
+                    .theirs_fact
+                    .decoded_text
+                    .as_deref()
+                    .or(f.theirs_fact.numeric_value.as_deref())
+                    .unwrap_or("<token-space block>");
+                out.push_str(&format!(
+                    "- {} [anchor=0x{:016x}] ours=0x{:016x} ({}) vs theirs=0x{:016x} ({})\n",
+                    f.disputed_tag,
+                    f.anchor_hash,
+                    f.ours_fact.fact_id,
+                    ours_txt,
+                    f.theirs_fact.fact_id,
+                    theirs_txt,
+                ));
+            }
+        }
+
+        out
+    }
+
+    /// Deterministic zero-dependency JSON serialization of the 3-way epistemic merge report.
+    pub fn to_json(&self) -> String {
+        fn opt_str(s: Option<&str>) -> String {
+            match s {
+                Some(v) => format!("\"{}\"", json_escape(v)),
+                None => "null".to_string(),
+            }
+        }
+        fn opt_day(d: Option<Day>) -> String {
+            match d {
+                Some(v) => v.to_string(),
+                None => "null".to_string(),
+            }
+        }
+        fn branch_fact_json(bf: &ConflictBranchFact) -> String {
+            format!(
+                "{{\"fact_id\":\"0x{:016x}\",\"dense_id\":{},\"valid_from_day\":{},\"valid_to_day\":{},\"title\":{},\"token_len\":{},\"numeric_value\":{},\"decoded_text\":{}}}",
+                bf.fact_id,
+                bf.dense_id,
+                opt_day(bf.validity.0),
+                opt_day(bf.validity.1),
+                opt_str(bf.title.as_deref()),
+                bf.tokens.len(),
+                opt_str(bf.numeric_value.as_deref()),
+                opt_str(bf.decoded_text.as_deref()),
+            )
+        }
+
+        let mut out = String::from("{");
+        out.push_str(&format!(
+            "\"has_conflicts\":{},\"merged_bytes\":{},",
+            self.has_conflicts(),
+            self.merged_bpack_bytes.len(),
+        ));
+        out.push_str(&format!(
+            "\"stats\":{{\"base_live_facts\":{},\"ours_live_facts\":{},\"theirs_live_facts\":{},\"merged_live_facts\":{},\"surviving_base_facts\":{},\"ours_additions\":{},\"theirs_additions\":{},\"convergent_additions\":{},\"single_sided_retractions\":{},\"bilateral_retractions\":{},\"trust_promotions\":{},\"conflict_forks\":{},\"bpe_reencodes_performed\":{},\"bpe_decodes_on_surviving_base\":{},\"bpe_decodes_on_changed_deltas\":{}}},",
+            self.stats.base_live_facts,
+            self.stats.ours_live_facts,
+            self.stats.theirs_live_facts,
+            self.stats.merged_live_facts,
+            self.stats.surviving_base_facts,
+            self.stats.ours_additions,
+            self.stats.theirs_additions,
+            self.stats.convergent_additions,
+            self.stats.single_sided_retractions,
+            self.stats.bilateral_retractions,
+            self.stats.trust_promotions,
+            self.stats.conflict_forks,
+            self.stats.bpe_reencodes_performed,
+            self.stats.bpe_decodes_on_surviving_base,
+            self.stats.bpe_decodes_on_changed_deltas,
+        ));
+
+        out.push_str("\"trust_promotions\":[");
+        for (idx, p) in self.trust_promotions.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"old_fact_id\":\"0x{:016x}\",\"new_fact_id\":\"0x{:016x}\",\"old_tier\":\"{}\",\"new_tier\":\"{}\",\"old_domain_popcnt\":{},\"new_domain_popcnt\":{},\"decoded_text\":{}}}",
+                p.old_fact_id,
+                p.new_fact_id,
+                p.old_tier.as_str(),
+                p.new_tier.as_str(),
+                p.old_domain_bloom.count_ones(),
+                p.new_domain_bloom.count_ones(),
+                opt_str(p.decoded_text.as_deref()),
+            ));
+        }
+        out.push_str("],");
+
+        out.push_str("\"conflict_forks\":[");
+        for (idx, f) in self.conflict_forks.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let base_json = match &f.base_fact {
+                Some(b) => branch_fact_json(b),
+                None => "null".to_string(),
+            };
+            out.push_str(&format!(
+                "{{\"anchor_hash\":\"0x{:016x}\",\"disputed_tag\":\"{}\",\"base_fact\":{},\"ours_fact\":{},\"theirs_fact\":{}}}",
+                f.anchor_hash,
+                f.disputed_tag,
+                base_json,
+                branch_fact_json(&f.ours_fact),
+                branch_fact_json(&f.theirs_fact),
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

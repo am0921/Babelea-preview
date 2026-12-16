@@ -13,6 +13,8 @@
 //! - `babelea mem-ingest <repo_dir> [<input_file_or_text>] [--today YYYY-MM-DD] [--subject S] [--core] [--pin]`
 //! - `babelea mem-decay <repo_dir> [--today YYYY-MM-DD]`
 //! - `babelea mem-index <repo_dir>`
+//! - `babelea diff <old.bpack> <new.bpack> [--json]`
+//! - `babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]`
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
@@ -20,6 +22,10 @@ use babelea::code::{
     atomize_source_auto, call_edges_to_raw_facts, extract_call_edges, SyncManifest,
 };
 use babelea::fact::{Day, TokenId};
+use babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer;
+use babelea::federated::epistemic_merge::{
+    three_way_merge_epistemic_with_tokenizer, EpistemicBranchInput,
+};
 use babelea::index::Index;
 use babelea::ingest::{ingest, ingest_raw_facts, RawFact};
 use babelea::ingest::Atomizer;
@@ -1574,6 +1580,107 @@ fn run_hook_ingest<T: Tokenizer>(
     }
 }
 
+fn run_diff_cmd(old_path: &str, new_path: &str, as_json: bool) {
+    let old_pack = Bpack::open(Path::new(old_path)).unwrap_or_else(|e| {
+        eprintln!("cannot open {old_path}: {e}");
+        std::process::exit(1);
+    });
+    let new_pack = Bpack::open(Path::new(new_path)).unwrap_or_else(|e| {
+        eprintln!("cannot open {new_path}: {e}");
+        std::process::exit(1);
+    });
+    let use_naive =
+        old_pack.verify_tokenizer(&NaiveTokenizer) && new_pack.verify_tokenizer(&NaiveTokenizer);
+    let report = if use_naive {
+        diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &NaiveTokenizer)
+    } else {
+        match O200kTokenizer::try_new() {
+            Some(tok) => diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &tok),
+            None => diff_bpacks_with_tokenizer(&old_pack, None, &new_pack, None, &NaiveTokenizer),
+        }
+    };
+    if as_json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.to_markdown());
+    }
+}
+
+fn run_merge_cmd(
+    base_path: &str,
+    ours_path: &str,
+    theirs_path: &str,
+    out_path: &str,
+    as_json: bool,
+) {
+    let base_pack = Bpack::open(Path::new(base_path)).unwrap_or_else(|e| {
+        eprintln!("cannot open {base_path}: {e}");
+        std::process::exit(1);
+    });
+    let ours_pack = Bpack::open(Path::new(ours_path)).unwrap_or_else(|e| {
+        eprintln!("cannot open {ours_path}: {e}");
+        std::process::exit(1);
+    });
+    let theirs_pack = Bpack::open(Path::new(theirs_path)).unwrap_or_else(|e| {
+        eprintln!("cannot open {theirs_path}: {e}");
+        std::process::exit(1);
+    });
+    let base_in = EpistemicBranchInput::new(&base_pack);
+    let ours_in = EpistemicBranchInput::new(&ours_pack);
+    let theirs_in = EpistemicBranchInput::new(&theirs_pack);
+    let opts = BuildOptions::default();
+
+    let use_naive = base_pack.verify_tokenizer(&NaiveTokenizer)
+        && ours_pack.verify_tokenizer(&NaiveTokenizer)
+        && theirs_pack.verify_tokenizer(&NaiveTokenizer);
+    let merged = if use_naive {
+        three_way_merge_epistemic_with_tokenizer(
+            base_in,
+            ours_in,
+            theirs_in,
+            Some(&NaiveTokenizer),
+            &opts,
+        )
+    } else {
+        match O200kTokenizer::try_new() {
+            Some(tok) => three_way_merge_epistemic_with_tokenizer(
+                base_in,
+                ours_in,
+                theirs_in,
+                Some(&tok),
+                &opts,
+            ),
+            None => three_way_merge_epistemic_with_tokenizer(
+                base_in,
+                ours_in,
+                theirs_in,
+                Some(&NaiveTokenizer),
+                &opts,
+            ),
+        }
+    }
+    .unwrap_or_else(|e| {
+        eprintln!("merge failed: {e}");
+        std::process::exit(1);
+    });
+
+    std::fs::write(Path::new(out_path), &merged.merged_bpack_bytes).unwrap_or_else(|e| {
+        eprintln!("cannot write {out_path}: {e}");
+        std::process::exit(1);
+    });
+
+    if as_json {
+        println!("{}", merged.to_json());
+    } else {
+        print!("{}", merged.to_markdown());
+        println!(
+            "output: {} ({} bytes)",
+            out_path,
+            merged.merged_bpack_bytes.len()
+        );
+    }
+}
+
 const USAGE_TEXT: &str = "usage:\n  \
      babelea --version | -V\n  \
      babelea --help | -h\n  \
@@ -1592,7 +1699,9 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea bench [<file.bpack>...] [--synthetic N] [--queries FILE] [--iters N] [--budget N] [--top-k N] [--profile FILE]\n  \
      babelea mem-ingest <repo_dir> [<input_file_or_text>] [--today YYYY-MM-DD] [--subject S] [--core] [--pin]\n  \
      babelea mem-decay <repo_dir> [--today YYYY-MM-DD]\n  \
-     babelea mem-index <repo_dir>";
+     babelea mem-index <repo_dir>\n  \
+     babelea diff <old.bpack> <new.bpack> [--json]\n  \
+     babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]";
 
 fn usage() -> ! {
     eprintln!("{USAGE_TEXT}");
@@ -2500,6 +2609,53 @@ fn main() {
                 std::process::exit(1);
             });
             println!("mem-index complete: active_entries={count}");
+        }
+        "diff" => {
+            if args.len() < 3 {
+                usage();
+            }
+            let old_path = expand_tilde_path(require_positional(&args, 1));
+            let new_path = expand_tilde_path(require_positional(&args, 2));
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            run_diff_cmd(&old_path, &new_path, as_json);
+        }
+        "merge" => {
+            if args.len() < 6 {
+                usage();
+            }
+            let base_path = expand_tilde_path(require_positional(&args, 1));
+            let ours_path = expand_tilde_path(require_positional(&args, 2));
+            let theirs_path = expand_tilde_path(require_positional(&args, 3));
+            let mut out_path: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 4;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--out" => {
+                        out_path = Some(expand_tilde_path(require_flag_value(&args, i)));
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let Some(out_p) = out_path else {
+                usage();
+            };
+            run_merge_cmd(&base_path, &ours_path, &theirs_path, &out_p, as_json);
         }
         "run" => {
             if args.len() < 3 {
