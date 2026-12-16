@@ -16,6 +16,8 @@
 //! - `babelea diff <old.bpack> <new.bpack> [--json]`
 //! - `babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]`
 //! - `babelea what-if <file.bpack> --change <expr|signature> [--json]`
+//! - `babelea verify-proof <proof.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone FILE] [--json]`
+//! - `babelea sigma-bench [--seed N] [--json]`
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
@@ -50,7 +52,12 @@ use babelea::reasoning::{
 };
 use babelea::retrieve::candidates_for_query;
 use babelea::serialize::{serialize, split_pack_tokens_into_slots};
-use babelea::serve::{parse_json, serve_stdio};
+use babelea::serve::bproof::{
+    hex_encode_32, verify_bproof_offline, BproofCertificate, BproofVerifyContext,
+};
+use babelea::serve::sigma_bench::run_sigma_benchmark_suite_with_tokenizer;
+use babelea::serve::sigma_rpc::DEFAULT_SIGMA_BENCH_SEED;
+use babelea::serve::{parse_json, serve_stdio, JsonVal};
 use babelea::store::Store;
 use babelea::text_norm::{DedupSignature, DEFAULT_DEDUP_THRESHOLD};
 use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
@@ -1722,6 +1729,170 @@ fn run_what_if_cmd(pack_path: &str, change_raw: &str, budget: usize, as_json: bo
     }
 }
 
+fn parse_seed_u64(raw: &str) -> Result<u64, std::num::ParseIntError> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        raw.parse::<u64>()
+    }
+}
+
+fn run_verify_proof_cmd(
+    proof_path: &str,
+    bsrc_path: &str,
+    bpack_path: Option<&str>,
+    tomb_path: Option<&str>,
+    as_json: bool,
+) {
+    let proof_bytes = std::fs::read(Path::new(proof_path)).unwrap_or_else(|e| {
+        eprintln!("cannot read {proof_path}: {e}");
+        std::process::exit(1);
+    });
+    let bsrc_bytes = std::fs::read(Path::new(bsrc_path)).unwrap_or_else(|e| {
+        eprintln!("cannot read {bsrc_path}: {e}");
+        std::process::exit(1);
+    });
+
+    let cert = match BproofCertificate::from_bytes(&proof_bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            if as_json {
+                let mut m = BTreeMap::new();
+                m.insert("valid".to_string(), JsonVal::Bool(false));
+                m.insert(
+                    "reject_reason".to_string(),
+                    JsonVal::Str("invalid_certificate_format".to_string()),
+                );
+                m.insert("reject_detail".to_string(), JsonVal::Str(format!("{e:?}")));
+                m.insert("verified_spans".to_string(), JsonVal::UInt(0));
+                m.insert("elapsed_us".to_string(), JsonVal::Num(0.0));
+                println!("{}", JsonVal::Obj(m).to_json_string());
+            } else {
+                println!("valid: false");
+                println!("reject_reason: invalid_certificate_format");
+                println!("reject_detail: {e:?}");
+            }
+            std::process::exit(1);
+        }
+    };
+
+    let auto_tomb: Option<String> = if tomb_path.is_none() {
+        bpack_path.and_then(|bp| {
+            let candidate = format!("{bp}.btomb");
+            if Path::new(&candidate).is_file() {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let effective_tomb = tomb_path.or(auto_tomb.as_deref());
+
+    let engine_opt: Option<OverlayEngine> = bpack_path.map(|bp| {
+        let pack_meta = Bpack::open(Path::new(bp)).unwrap_or_else(|e| {
+            eprintln!("cannot open {bp}: {e}");
+            std::process::exit(1);
+        });
+        let use_naive = pack_meta.verify_tokenizer(&NaiveTokenizer);
+        let res = if use_naive {
+            OverlayEngine::open_with_wal(
+                Path::new(bp),
+                effective_tomb.map(Path::new),
+                None,
+                &NaiveTokenizer,
+            )
+        } else {
+            match O200kTokenizer::try_new() {
+                Some(tok) => OverlayEngine::open_with_wal(
+                    Path::new(bp),
+                    effective_tomb.map(Path::new),
+                    None,
+                    &tok,
+                ),
+                None => OverlayEngine::open_with_wal(
+                    Path::new(bp),
+                    effective_tomb.map(Path::new),
+                    None,
+                    &NaiveTokenizer,
+                ),
+            }
+        };
+        res.unwrap_or_else(|e| {
+            eprintln!("cannot open overlay {bp}: {e}");
+            std::process::exit(1);
+        })
+    });
+
+    let ctx = BproofVerifyContext {
+        engine: engine_opt.as_ref(),
+        ..BproofVerifyContext::default()
+    };
+    let report = verify_bproof_offline(&cert, &bsrc_bytes, &ctx);
+
+    if as_json {
+        let mut m = BTreeMap::new();
+        m.insert("valid".to_string(), JsonVal::Bool(report.valid));
+        m.insert(
+            "reject_reason".to_string(),
+            match &report.reject_reason {
+                Some(r) => JsonVal::Str(r.code().to_string()),
+                None => JsonVal::Null,
+            },
+        );
+        m.insert(
+            "reject_detail".to_string(),
+            match &report.reject_reason {
+                Some(r) => JsonVal::Str(format!("{r:?}")),
+                None => JsonVal::Null,
+            },
+        );
+        m.insert(
+            "verified_spans".to_string(),
+            JsonVal::UInt(report.verified_spans as u64),
+        );
+        m.insert("elapsed_us".to_string(), JsonVal::Num(report.elapsed_us()));
+        m.insert(
+            "merkle_root".to_string(),
+            JsonVal::Str(hex_encode_32(&cert.header.bsrc_merkle_root)),
+        );
+        m.insert(
+            "num_pages".to_string(),
+            JsonVal::UInt(cert.header.bsrc_num_pages as u64),
+        );
+        println!("{}", JsonVal::Obj(m).to_json_string());
+    } else {
+        println!("valid: {}", report.valid);
+        println!("verified_spans: {}", report.verified_spans);
+        println!("elapsed_us: {:.3}", report.elapsed_us());
+        println!(
+            "merkle_root: {}",
+            hex_encode_32(&cert.header.bsrc_merkle_root)
+        );
+        if let Some(reason) = &report.reject_reason {
+            println!("reject_reason: {}", reason.code());
+            println!("reject_detail: {reason:?}");
+        }
+    }
+
+    if !report.valid {
+        std::process::exit(1);
+    }
+}
+
+fn run_sigma_bench_cmd(seed: u64, as_json: bool) {
+    let report = match O200kTokenizer::try_new() {
+        Some(tok) => run_sigma_benchmark_suite_with_tokenizer(seed, &tok),
+        None => run_sigma_benchmark_suite_with_tokenizer(seed, &NaiveTokenizer),
+    };
+    if as_json {
+        println!("{}", report.to_json().to_json_string());
+    } else {
+        print!("{}", report.to_markdown_table());
+    }
+}
+
 const USAGE_TEXT: &str = "usage:\n  \
      babelea --version | -V\n  \
      babelea --help | -h\n  \
@@ -1743,7 +1914,9 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea mem-index <repo_dir>\n  \
      babelea diff <old.bpack> <new.bpack> [--json]\n  \
      babelea merge <base.bpack> <ours.bpack> <theirs.bpack> -o <out.bpack> [--json]\n  \
-     babelea what-if <file.bpack> --change <expr|signature> [--budget N] [--json]";
+     babelea what-if <file.bpack> --change <expr|signature> [--budget N] [--json]\n  \
+     babelea verify-proof <proof.bproof> --bsrc <file.bsrc> [--bpack <file.bpack>] [--tombstone FILE] [--json]\n  \
+     babelea sigma-bench [--seed N] [--json]";
 
 fn usage() -> ! {
     eprintln!("{USAGE_TEXT}");
@@ -2737,6 +2910,68 @@ fn main() {
                 usage();
             };
             run_what_if_cmd(&pack_path, &ch, budget, as_json);
+        }
+        "verify-proof" => {
+            if args.len() < 4 {
+                usage();
+            }
+            let proof_path = expand_tilde_path(require_positional(&args, 1));
+            let mut bsrc_path: Option<String> = None;
+            let mut bpack_path: Option<String> = None;
+            let mut tomb_path: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--bsrc" => {
+                        bsrc_path = Some(expand_tilde_path(require_flag_value(&args, i)));
+                        i += 2;
+                    }
+                    "--bpack" => {
+                        bpack_path = Some(expand_tilde_path(require_flag_value(&args, i)));
+                        i += 2;
+                    }
+                    "--tombstone" => {
+                        tomb_path = Some(expand_tilde_path(require_flag_value(&args, i)));
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let Some(bsrc_p) = bsrc_path else {
+                usage();
+            };
+            run_verify_proof_cmd(
+                &proof_path,
+                &bsrc_p,
+                bpack_path.as_deref(),
+                tomb_path.as_deref(),
+                as_json,
+            );
+        }
+        "sigma-bench" => {
+            let mut seed = DEFAULT_SIGMA_BENCH_SEED;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seed" => {
+                        seed = parse_seed_u64(require_flag_value(&args, i))
+                            .unwrap_or_else(|_| usage());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            run_sigma_bench_cmd(seed, as_json);
         }
         "run" => {
             if args.len() < 3 {

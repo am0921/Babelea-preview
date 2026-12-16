@@ -479,3 +479,228 @@ fn cli_what_if_signature_mutation_computes_transitive_blast_radius() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_help_lists_verify_proof_and_sigma_bench() {
+    let out = run_cli(&["--help"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("babelea verify-proof <proof.bproof> --bsrc <file.bsrc>"),
+        "help must list verify-proof, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("babelea sigma-bench [--seed N] [--json]"),
+        "help must list sigma-bench, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn cli_verify_proof_valid_exits_zero_and_tamper_or_revoked_exits_nonzero() {
+    use babelea::bpack::{write_bpack, Bpack, BuildOptions, Tombstone};
+    use babelea::index::Index;
+    use babelea::ingest::{ingest_raw_facts, RawFact};
+    use babelea::serve::bproof::{
+        BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree,
+        TRUST_TIER_L2_VERIFIED,
+    };
+    use babelea::store::Store;
+    use babelea::tokenizer::NaiveTokenizer;
+
+    let dir = temp_dir("verify_proof");
+    let source_text = "Osaka datacenter maintains 99.99% uptime under SLA-2026.\n";
+    let bsrc_path = dir.join("source.bsrc");
+    std::fs::write(&bsrc_path, source_text.as_bytes()).unwrap();
+
+    // Build a matching .bpack with exact source_span so --bpack verification succeeds
+    let tok = NaiveTokenizer;
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let raws = vec![RawFact {
+        statement: source_text.trim().to_string(),
+        source_span: (0, source_text.len()),
+        aliases: Vec::new(),
+        title: Some("sla.md".to_string()),
+    }];
+    ingest_raw_facts(&mut store, &mut index, &tok, &raws, "sla", 20400);
+    let bpack_path = dir.join("sla.bpack");
+    write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+
+    let opened = Bpack::open(&bpack_path).unwrap();
+    let fact_id = opened.fact_meta_v2(0).unwrap().fact_id_hash;
+
+    let tree = BsrcMerkleTree::build(source_text.as_bytes());
+    let cert = BproofCertificate::issue(
+        &tree,
+        BproofIssueParams::default(),
+        &[BproofSpanInput {
+            fact_id,
+            byte_start: 0,
+            byte_len: source_text.len(),
+            trust_tier: TRUST_TIER_L2_VERIFIED,
+        }],
+    )
+    .unwrap();
+    let proof_bytes = cert.to_bytes();
+    let proof_path = dir.join("sla.bproof");
+    std::fs::write(&proof_path, &proof_bytes).unwrap();
+
+    // 1. Valid proof without --bpack -> exit 0
+    let ok_out = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        bsrc_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        ok_out.status.success(),
+        "valid proof must exit 0: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json = parse_json(String::from_utf8_lossy(&ok_out.stdout).trim()).unwrap();
+    assert_eq!(ok_json.get("valid").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        ok_json.get("verified_spans").and_then(|v| v.as_f64()),
+        Some(1.0)
+    );
+
+    // 2. Valid proof WITH --bpack -> exit 0
+    let ok_bpack = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        bsrc_path.to_str().unwrap(),
+        "--bpack",
+        bpack_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        ok_bpack.status.success(),
+        "valid proof with --bpack must exit 0: {}",
+        String::from_utf8_lossy(&ok_bpack.stdout)
+    );
+
+    // 3. 1-bit tamper on .bsrc -> non-zero exit + reject_reason
+    let tampered_bsrc = dir.join("tampered.bsrc");
+    let mut bad_src = source_text.as_bytes().to_vec();
+    bad_src[0] ^= 0x01;
+    std::fs::write(&tampered_bsrc, &bad_src).unwrap();
+    let tamper_src_out = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        tampered_bsrc.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !tamper_src_out.status.success(),
+        "1-bit tampered .bsrc must exit non-zero"
+    );
+    let tamper_src_json =
+        parse_json(String::from_utf8_lossy(&tamper_src_out.stdout).trim()).unwrap();
+    assert_eq!(
+        tamper_src_json.get("valid").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        tamper_src_json
+            .get("reject_reason")
+            .and_then(|v| v.as_str())
+            .is_some(),
+        "must report reject_reason on tampered .bsrc"
+    );
+
+    // 4. 1-bit tamper on .bproof -> non-zero exit + reject_reason
+    let tampered_proof = dir.join("tampered.bproof");
+    let mut bad_proof = proof_bytes.clone();
+    let last = bad_proof.len() - 1;
+    bad_proof[last] ^= 0x01;
+    std::fs::write(&tampered_proof, &bad_proof).unwrap();
+    let tamper_proof_out = run_cli(&[
+        "verify-proof",
+        tampered_proof.to_str().unwrap(),
+        "--bsrc",
+        bsrc_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !tamper_proof_out.status.success(),
+        "1-bit tampered .bproof must exit non-zero"
+    );
+    let tamper_proof_json =
+        parse_json(String::from_utf8_lossy(&tamper_proof_out.stdout).trim()).unwrap();
+    assert_eq!(
+        tamper_proof_json.get("valid").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+
+    // 5. Revoked (tombstoned) fact in --bpack -> non-zero exit + reject_reason
+    let tomb_path = dir.join("sla.bpack.btomb");
+    let mut tomb = Tombstone::new(opened.num_facts());
+    tomb.mark_dead(0);
+    tomb.save_to_path(&tomb_path).unwrap();
+    let revoked_out = run_cli(&[
+        "verify-proof",
+        proof_path.to_str().unwrap(),
+        "--bsrc",
+        bsrc_path.to_str().unwrap(),
+        "--bpack",
+        bpack_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !revoked_out.status.success(),
+        "revoked/tombstoned fact in --bpack must exit non-zero"
+    );
+    let revoked_json = parse_json(String::from_utf8_lossy(&revoked_out.stdout).trim()).unwrap();
+    assert_eq!(
+        revoked_json.get("valid").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(
+        revoked_json
+            .get("reject_reason")
+            .and_then(|v| v.as_str())
+            .is_some(),
+        "must report reject_reason on revoked proof"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_sigma_bench_outputs_markdown_and_deterministic_json() {
+    let md_out = run_cli(&["sigma-bench", "--seed", "20261216"]);
+    assert!(
+        md_out.status.success(),
+        "babelea sigma-bench failed: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let md_txt = String::from_utf8_lossy(&md_out.stdout);
+    assert!(
+        md_txt.contains("Babelea Sigma 7D Benchmark Report") && md_txt.contains("| 7 |"),
+        "expected 7D markdown table, got:\n{md_txt}"
+    );
+
+    let json_a = run_cli(&["sigma-bench", "--seed", "20261216", "--json"]);
+    let json_b = run_cli(&["sigma-bench", "--seed", "20261216", "--json"]);
+    assert!(json_a.status.success() && json_b.status.success());
+
+    let parsed_a = parse_json(String::from_utf8_lossy(&json_a.stdout).trim()).unwrap();
+    let parsed_b = parse_json(String::from_utf8_lossy(&json_b.stdout).trim()).unwrap();
+    assert_eq!(
+        parsed_a.get("num_dimensions").and_then(|v| v.as_f64()),
+        Some(7.0)
+    );
+    assert_eq!(
+        parsed_a.get("corpus_digest_hex"),
+        parsed_b.get("corpus_digest_hex"),
+        "sigma-bench corpus digest must be deterministic for the same seed"
+    );
+    assert_eq!(
+        parsed_a.get("seed").and_then(|v| v.as_f64()),
+        Some(20261216.0)
+    );
+}
