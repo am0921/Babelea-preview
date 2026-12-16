@@ -36,10 +36,9 @@ fn score_set(
     query_set: &std::collections::HashSet<TokenId>,
 ) -> f64 {
     let mut total = 0.0;
-    let mut seen: Vec<TokenId> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for &t in &fact.surface_tokens {
-        if query_set.contains(&t) && !seen.contains(&t) {
-            seen.push(t);
+        if query_set.contains(&t) && seen.insert(t) {
             total += index.surprisal(t);
         }
     }
@@ -105,7 +104,11 @@ const JA_FUNCTION_TOKENS: [&str; 30] = [
 /// letter is not; script, not length, is the mechanical line.
 pub fn is_content_token<T: Tokenizer>(tokenizer: &T, token: TokenId) -> bool {
     let text = tokenizer.decode(&[token]);
-    let word = text.trim().to_lowercase();
+    is_content_text(text.trim())
+}
+
+fn is_content_text(text: &str) -> bool {
+    let word = text.to_lowercase();
     if FUNCTION_WORDS.contains(&word.as_str()) || JA_FUNCTION_TOKENS.contains(&word.as_str()) {
         return false;
     }
@@ -120,14 +123,35 @@ pub fn is_content_token<T: Tokenizer>(tokenizer: &T, token: TokenId) -> bool {
     }
 }
 
-/// Whether a character is in a CJK script range (Hiragana,
-/// Katakana, Han ideographs incl. extensions and compatibility).
-fn is_cjk_char(c: char) -> bool {
-    matches!(c,
-        '\u{3040}'..='\u{30FF}'
-        | '\u{3400}'..='\u{4DBF}'
-        | '\u{4E00}'..='\u{9FFF}'
-        | '\u{F900}'..='\u{FAFF}')
+use crate::text_norm::is_cjk as is_cjk_char;
+
+// A UTF-8 scalar can straddle up to four BPE tokens. Classify a
+// complete sequence once, retaining all constituent IDs in order.
+fn filter_query_tokens<T: Tokenizer>(
+    tokenizer: &T,
+    mut ids: &[TokenId],
+    keep: impl Fn(&str) -> bool,
+) -> Vec<TokenId> {
+    let mut result = Vec::new();
+    while !ids.is_empty() {
+        let mut len = 1;
+        let mut text = tokenizer.decode(&ids[..1]);
+        if text.contains('\u{fffd}') {
+            for n in 2..=ids.len().min(4) {
+                let joined = tokenizer.decode(&ids[..n]);
+                if !joined.contains('\u{fffd}') {
+                    len = n;
+                    text = joined;
+                    break;
+                }
+            }
+        }
+        if keep(text.trim()) {
+            result.extend_from_slice(&ids[..len]);
+        }
+        ids = &ids[len..];
+    }
+    result
 }
 
 /// The subset of query tokens that are content tokens (see
@@ -136,10 +160,8 @@ pub fn content_query_tokens<T: Tokenizer>(
     tokenizer: &T,
     query_tokens: &[TokenId],
 ) -> std::collections::HashSet<TokenId> {
-    query_tokens
-        .iter()
-        .copied()
-        .filter(|&t| is_content_token(tokenizer, t))
+    filter_query_tokens(tokenizer, query_tokens, is_content_text)
+        .into_iter()
         .collect()
 }
 
@@ -417,10 +439,10 @@ pub fn gate_evidence<T: Tokenizer>(
             entity_ids.contains(t)
                 || entity_words.contains(tokenizer.decode(&[*t]).trim().to_lowercase().as_str())
         });
-    let predicate_applicable = fact.predicate_token_seqs.iter().any(|seq| {
-        seq.iter()
-            .any(|t| tokenizer.decode(&[*t]).chars().any(is_cjk_char))
-    });
+    let predicate_applicable = fact
+        .predicate_token_seqs
+        .iter()
+        .any(|seq| tokenizer.decode(seq).chars().any(is_cjk_char));
     let predicate_word_shared = fact
         .predicate_token_seqs
         .iter()
@@ -466,20 +488,14 @@ pub fn surface_fold_enabled() -> bool {
 /// [`candidates_for_query_params`]). A single CJK character
 /// is a content unit (see [`is_content_token`]) and stays.
 fn drop_short_tokens<T: Tokenizer>(tokenizer: &T, query_tokens: &[TokenId]) -> Vec<TokenId> {
-    query_tokens
-        .iter()
-        .copied()
-        .filter(|&t| {
-            let text = tokenizer.decode(&[t]);
-            let word = text.trim();
-            let mut chars = word.chars();
-            match (chars.next(), chars.next()) {
-                (Some(_), Some(_)) => true,
-                (Some(c), None) => is_cjk_char(c),
-                _ => false,
-            }
-        })
-        .collect()
+    filter_query_tokens(tokenizer, query_tokens, |word| {
+        let mut chars = word.chars();
+        match (chars.next(), chars.next()) {
+            (Some(_), Some(_)) => true,
+            (Some(c), None) => is_cjk_char(c),
+            _ => false,
+        }
+    })
 }
 
 /// Content-only seed scoring mode (cycle 62, SPEC §12.62;
@@ -528,6 +544,7 @@ pub fn folded_word_tokens_excluding<T: Tokenizer>(
     exclude: &std::collections::HashSet<String>,
 ) -> Vec<TokenId> {
     let mut out: Vec<TokenId> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for word in text.split(|c: char| !c.is_alphanumeric()) {
         if word.is_empty() || !word.is_ascii() {
             continue;
@@ -536,7 +553,7 @@ pub fn folded_word_tokens_excluding<T: Tokenizer>(
             continue;
         }
         for t in tokenizer.encode_text(&format!(" {}", word.to_lowercase())) {
-            if !out.contains(&t) {
+            if seen.insert(t) {
                 out.push(t);
             }
         }
@@ -746,15 +763,14 @@ fn subject_word_score(
     let Some(subject) = fact.subject.as_deref() else {
         return 0.0;
     };
-    let mut seen: Vec<u64> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut total = 0.0;
     for word in subject.split(|c: char| !c.is_alphanumeric()) {
         if word.is_empty() || !word.is_ascii() {
             continue;
         }
         let h = crate::fact::fnv1a(word.to_lowercase().as_bytes());
-        if qhashes.contains(&h) && !seen.contains(&h) {
-            seen.push(h);
+        if qhashes.contains(&h) && seen.insert(h) {
             total += index.word_surprisal(h);
         }
     }
@@ -978,9 +994,7 @@ fn katakana_runs(text: &str) -> Vec<String> {
     // whole predicate sequence): a predicate anchor bonuses the
     // facts asserted through that relation, not every fact whose
     // alias bag contains the characters.
-    let is_katakana = |c: char| {
-        ('\u{30A0}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c)
-    };
+    let is_katakana = |c| crate::text_norm::is_katakana(c) || crate::text_norm::is_kanji(c);
     let mut out = Vec::new();
     let mut run = String::new();
     for c in text.chars() {
@@ -1370,9 +1384,13 @@ fn word_channel_top(
     k: usize,
 ) -> Vec<(FactId, f64)> {
     let mut hashes = crate::fact::word_hashes(query_text);
+    let mut seen = hashes
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
     for text in extra_anchor_texts {
         for h in crate::fact::word_hashes(text) {
-            if !hashes.contains(&h) {
+            if seen.insert(h) {
                 hashes.push(h);
             }
         }
@@ -1675,15 +1693,19 @@ pub fn candidates_for_query_params<T: Tokenizer>(
 ) -> (Vec<(FactId, f64)>, usize) {
     let raw_query_tokens = tokenizer.encode_text(query_text);
     let mut query_tokens = raw_query_tokens.clone();
+    let mut query_ids = raw_query_tokens
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
     if surface_fold_enabled() {
         for t in folded_word_tokens(tokenizer, query_text) {
-            if !query_tokens.contains(&t) {
+            if query_ids.insert(t) {
                 query_tokens.push(t);
             }
         }
         for text in extra_anchor_texts {
             for t in folded_word_tokens(tokenizer, text) {
-                if !query_tokens.contains(&t) {
+                if query_ids.insert(t) {
                     query_tokens.push(t);
                 }
             }
@@ -1997,10 +2019,13 @@ pub fn candidates_for_query_params<T: Tokenizer>(
     // candidate score sharing its source title, before the
     // pack floor and gain race see it, on code-shaped
     // surfaces only. Default 0 = off.
-    let title_alpha: f64 = std::env::var("BABELEA_SEED_TITLE_ALPHA")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
+    static TITLE_ALPHA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let title_alpha = *TITLE_ALPHA.get_or_init(|| {
+        std::env::var("BABELEA_SEED_TITLE_ALPHA")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0)
+    });
     if title_alpha > 0.0 && code_shaped_seeds(store, &scored) {
         // Best and second-best score per title, so a defining
         // fact never inherits from itself.

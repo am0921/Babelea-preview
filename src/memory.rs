@@ -890,7 +890,7 @@ impl MemoryIndex {
                     if let Some(&prev_ti) = pos.checked_sub(1).and_then(|p| sess_turns.get(p)) {
                         sc += cfg.neighbor_weight * base_sc[prev_ti];
                     }
-                    if let Some(&next_ti) = sess_turns.get(pos + 1) {
+                    if let Some(&next_ti) = sess_turns.get(pos.saturating_add(1)) {
                         sc += cfg.neighbor_weight * base_sc[next_ti];
                     }
                 }
@@ -898,7 +898,7 @@ impl MemoryIndex {
                     if let Some(&prev2_ti) = pos.checked_sub(2).and_then(|p| sess_turns.get(p)) {
                         sc += cfg.neighbor2_weight * base_sc[prev2_ti];
                     }
-                    if let Some(&next2_ti) = sess_turns.get(pos + 2) {
+                    if let Some(&next2_ti) = sess_turns.get(pos.saturating_add(2)) {
                         sc += cfg.neighbor2_weight * base_sc[next2_ti];
                     }
                 }
@@ -946,7 +946,11 @@ impl MemoryIndex {
                     if sc > 0.0 || is_narrow {
                         sc += boost;
                     }
-                } else if is_narrow && d >= min_d - 5 && d <= max_d + 5 && sc > 0.0 {
+                } else if is_narrow
+                    && d >= min_d.saturating_sub(5)
+                    && d <= max_d.saturating_add(5)
+                    && sc > 0.0
+                {
                     sc += cfg.date_window_weight * 0.65;
                 }
             }
@@ -2118,6 +2122,27 @@ impl MemoryIndex {
         Ok(bytes.len())
     }
 
+    // A shard can store turns in a different physical order. Restore both
+    // the session traversal order and the parity-dependent scoring totals.
+    fn restore_session_order(&mut self) {
+        for rows in self.session_turns.values_mut() {
+            rows.sort_by_key(|&i| self.turns[i].pos_in_session);
+        }
+        self.even_count = 0;
+        self.odd_count = 0;
+        self.even_stem_len = 0.0;
+        self.odd_stem_len = 0.0;
+        for turn in &self.turns {
+            if turn.pos_in_session % 2 == 0 {
+                self.even_count += 1;
+                self.even_stem_len += turn.stem_len;
+            } else {
+                self.odd_count += 1;
+                self.odd_stem_len += turn.stem_len;
+            }
+        }
+    }
+
     /// Load a `MemoryIndex` from `.bmem` v2 or v3 bytes, verifying magic and FNV-1a checksum.
     pub fn from_bytes<T: Tokenizer>(bytes: &[u8], tokenizer: &T) -> std::io::Result<Self> {
         if bytes.len() >= BMEM_V3_DIR_END && bytes[..8] == BMEM_V3_MAGIC {
@@ -2133,11 +2158,15 @@ impl MemoryIndex {
                 let (day, sid, tid, txt) = mapped.turn_view(ti).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt turn in .bmem v3")
                 })?;
-                idx.add_turn(tokenizer, sid, tid, day, txt);
+                let idx_turn = idx.add_turn(tokenizer, sid, tid, day, txt);
+                if let Some(meta) = mapped.turn_meta_v3(ti) {
+                    idx.turns[idx_turn].pos_in_session = usize::from(meta.pos_in_session);
+                }
             }
             for (k, exps) in mapped.lexicon_entries() {
                 idx.add_alias_stemmed(k, exps);
             }
+            idx.restore_session_order();
             return Ok(idx);
         }
 
@@ -2173,7 +2202,9 @@ impl MemoryIndex {
             let session_id = get_str(payload, &mut pos)?.to_string();
             let turn_id = get_str(payload, &mut pos)?.to_string();
             let norm_text = get_str(payload, &mut pos)?.to_string();
-            let _pos_in_session = get_varint(payload, &mut pos)?;
+            let position = usize::try_from(get_varint(payload, &mut pos)?).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "session position overflow")
+            })?;
             if pos >= payload.len() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -2181,7 +2212,8 @@ impl MemoryIndex {
                 ));
             }
             pos += 1;
-            idx.add_turn(tokenizer, &session_id, &turn_id, day, &norm_text);
+            let ti = idx.add_turn(tokenizer, &session_id, &turn_id, day, &norm_text);
+            idx.turns[ti].pos_in_session = position;
         }
 
         // Skip postings section (rebuilt identically by add_turn) and read lexicon
@@ -2225,6 +2257,7 @@ impl MemoryIndex {
             }
             idx.add_alias_stemmed(k, &exps);
         }
+        idx.restore_session_order();
         Ok(idx)
     }
 
@@ -2253,8 +2286,10 @@ pub struct MappedMemoryPack {
     lexicon_cache: Vec<(String, Vec<String>)>,
     // Legacy v2 fields (empty on v3, so v3 open does zero O(N) turn scanning!)
     v2_stem_dir_offset: usize,
-    v2_turn_offsets: Vec<usize>,
+    // (record offset, serialized position within session)
+    v2_turn_offsets: Vec<(usize, u64)>,
     v2_turn_stem_lens: Vec<f64>,
+    session_order: std::sync::OnceLock<HashMap<String, Vec<u32>>>,
 }
 
 impl MappedMemoryPack {
@@ -2444,6 +2479,7 @@ impl MappedMemoryPack {
             sections,
             speaker_stems_cache,
             lexicon_cache,
+            session_order: Default::default(),
             v2_stem_dir_offset: 0,
             v2_turn_offsets: Vec::new(),
             v2_turn_stem_lens: Vec::new(),
@@ -2518,7 +2554,7 @@ impl MappedMemoryPack {
                         "truncated turn day in .bmem",
                     ));
                 };
-                v2_turn_offsets.push(pos);
+                let record_offset = pos;
                 pos = after_day;
                 let _ = get_str(bytes, &mut pos)?;
                 let _ = get_str(bytes, &mut pos)?;
@@ -2530,7 +2566,7 @@ impl MappedMemoryPack {
                 let dl = (content_stems(body).len() + 2).max(1) as f64;
                 v2_turn_stem_lens.push(dl);
                 total_dl += dl;
-                let _ = get_varint(bytes, &mut pos)?;
+                v2_turn_offsets.push((record_offset, get_varint(bytes, &mut pos)?));
                 if pos >= bytes.len() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -2624,6 +2660,7 @@ impl MappedMemoryPack {
             sections: [(0, 0); BMEM_V3_NUM_SECTIONS],
             speaker_stems_cache,
             lexicon_cache,
+            session_order: Default::default(),
             v2_stem_dir_offset: stem_dir_offset,
             v2_turn_offsets,
             v2_turn_stem_lens,
@@ -2740,6 +2777,27 @@ impl MappedMemoryPack {
         TurnMetaV3::decode_at(self.section_slice(SEC_MEM_TURN_META), idx)
     }
 
+    fn session_indices(&self, sid: &str) -> &[u32] {
+        let sessions = self.session_order.get_or_init(|| {
+            let mut map: HashMap<String, Vec<u32>> = HashMap::new();
+            for ti in 0..self.num_turns() {
+                if let Some((_, s, _, _)) = self.turn_view(ti) {
+                    map.entry(s.to_string()).or_default().push(ti as u32);
+                }
+            }
+            for rows in map.values_mut() {
+                rows.sort_by_key(|&ti| {
+                    let i = ti as usize;
+                    self.turn_meta_v3(i)
+                        .map(|m| u64::from(m.pos_in_session))
+                        .or_else(|| self.v2_turn_offsets.get(i).map(|&(_, pos)| pos))
+                });
+            }
+            map
+        });
+        sessions.get(sid).map_or(&[], Vec::as_slice)
+    }
+
     /// Read `(day, session_id, turn_id, norm_text)` for turn `idx` in $O(1)$ with zero heap allocation.
     pub fn turn_view(&self, idx: usize) -> Option<(Day, &str, &str, &str)> {
         if self.version == 3 {
@@ -2757,7 +2815,7 @@ impl MappedMemoryPack {
         }
 
         let bytes = self.backing.as_slice();
-        let mut pos = *self.v2_turn_offsets.get(idx)?;
+        let (mut pos, _) = *self.v2_turn_offsets.get(idx)?;
         let day = i64::from_le_bytes(bytes.get(pos..pos + 8)?.try_into().ok()?);
         pos += 8;
         let sid = get_str(bytes, &mut pos).ok()?;
@@ -3151,6 +3209,7 @@ pub fn merge_bmem_shards<T: Tokenizer>(
     let mut merged_flags: u32 = BMEM_FLAG_HEADER_CRC_O1;
     let mut session_ord_map: HashMap<String, u32> = HashMap::new();
     let mut next_sess_ord: u32 = 0;
+    let mut positions = HashMap::new();
 
     for (s_idx, sh) in shards.iter().enumerate() {
         merged_flags |= sh.flags & (BMEM_FLAG_EXPLICIT_UA | BMEM_FLAG_INFERRED_UA);
@@ -3366,6 +3425,9 @@ pub fn merge_bmem_shards<T: Tokenizer>(
             meta.tok_off = new_tok_off;
             meta.tok_len = new_tok_len;
             meta.session_ord = s_ord;
+            let pos = positions.entry(s_ord).or_insert(0u16);
+            meta.pos_in_session = *pos;
+            *pos = pos.saturating_add(1);
             total_stem_len_sum += meta.stem_len();
             meta.encode_into(&mut turn_metas);
 
@@ -3566,12 +3628,17 @@ pub fn merge_bmem_shards<T: Tokenizer>(
     let mut all_lex: HashMap<String, Vec<String>> = HashMap::new();
     for sh in shards {
         for sp in sh.speaker_stems() {
-            all_speakers.insert(sp.clone());
+            if all_speakers.len() < BMEM_AUX_MAX_SPEAKERS {
+                all_speakers.insert(sp.clone());
+            }
         }
         for (k, exps) in sh.lexicon_entries() {
+            if all_lex.len() >= BMEM_AUX_MAX_ALIASES && !all_lex.contains_key(k) {
+                continue;
+            }
             let entry = all_lex.entry(k.clone()).or_default();
             for e in exps {
-                if !entry.contains(e) {
+                if entry.len() < BMEM_AUX_MAX_ALIAS_EXPANSIONS && !entry.contains(e) {
                     entry.push(e.clone());
                 }
             }
@@ -3714,7 +3781,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         for (k, exps) in sh.lexicon_entries() {
             let entry = all_lexicon.entry(k.clone()).or_default();
             for e in exps {
-                if !entry.contains(e) {
+                if entry.len() < BMEM_AUX_MAX_ALIAS_EXPANSIONS && !entry.contains(e) {
                     entry.push(e.clone());
                 }
             }
@@ -4082,6 +4149,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
     let mut candidate_set: HashSet<MultiTurnRef> = base_keys.iter().map(|(k, _)| *k).collect();
     let mut sess_hits: HashMap<String, Vec<f64>> = HashMap::new();
 
+    let mut neighbors: HashMap<MultiTurnRef, f64> = HashMap::new();
     for &(tref, sc) in &base_keys {
         if sc <= 0.05 {
             continue;
@@ -4092,26 +4160,54 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         if sc > 0.08 {
             sess_hits.entry(sid.clone()).or_default().push(sc);
         }
-        let shard_len = if tref.shard_ord == live_ord {
-            live.len()
-        } else {
-            shards[tref.shard_ord as usize].num_turns()
-        };
-        let ti = tref.turn_idx as usize;
-        for delta in [-2isize, -1, 1, 2] {
-            if (delta.abs() == 1 && cfg.neighbor_weight <= 0.0)
-                || (delta.abs() == 2 && cfg.neighbor2_weight <= 0.0)
-            {
-                continue;
+    }
+    // Positions restart at every flush. Concatenate per-session runs in
+    // shard order and propagate both ways, including across the live edge.
+    if cfg.neighbor_weight > 0.0 || cfg.neighbor2_weight > 0.0 {
+        let sessions: HashSet<_> = base_keys
+            .iter()
+            .filter_map(|&(key, _)| turn_session_id(key))
+            .collect();
+        for sid in sessions {
+            let mut rows = Vec::new();
+            for (ord, shard) in shards.iter().enumerate() {
+                rows.extend(
+                    shard
+                        .session_indices(&sid)
+                        .iter()
+                        .map(|&turn_idx| MultiTurnRef {
+                            shard_ord: ord as u16,
+                            turn_idx,
+                        }),
+                );
             }
-            let n_ti = ti as isize + delta;
-            if n_ti >= 0 && (n_ti as usize) < shard_len {
-                let nref = MultiTurnRef {
-                    shard_ord: tref.shard_ord,
-                    turn_idx: n_ti as u32,
+            if let Some(indices) = live.session_turns.get(&sid) {
+                rows.extend(indices.iter().map(|&ti| MultiTurnRef {
+                    shard_ord: live_ord,
+                    turn_idx: ti as u32,
+                }));
+            }
+            for (i, &key) in rows.iter().enumerate() {
+                let Some(&score) = base_sc.get(&key) else {
+                    continue;
                 };
-                if turn_session_id(nref).as_deref() == Some(sid.as_str()) {
-                    candidate_set.insert(nref);
+                if score <= 0.0 {
+                    continue;
+                }
+                for (distance, weight) in [(1, cfg.neighbor_weight), (2, cfg.neighbor2_weight)] {
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    for &other in [
+                        i.checked_sub(distance).and_then(|p| rows.get(p)),
+                        rows.get(i + distance),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        candidate_set.insert(other);
+                        *neighbors.entry(other).or_default() += score * weight;
+                    }
                 }
             }
         }
@@ -4186,51 +4282,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
             continue;
         };
 
-        let ti = tref.turn_idx as usize;
-        if cfg.neighbor_weight > 0.0 {
-            if ti > 0 {
-                let prev = MultiTurnRef {
-                    shard_ord: tref.shard_ord,
-                    turn_idx: (ti - 1) as u32,
-                };
-                if let Some(&psc) = base_sc.get(&prev) {
-                    if turn_session_id(prev).as_deref() == Some(sid_str) {
-                        sc += cfg.neighbor_weight * psc;
-                    }
-                }
-            }
-            let next = MultiTurnRef {
-                shard_ord: tref.shard_ord,
-                turn_idx: (ti + 1) as u32,
-            };
-            if let Some(&nsc) = base_sc.get(&next) {
-                if turn_session_id(next).as_deref() == Some(sid_str) {
-                    sc += cfg.neighbor_weight * nsc;
-                }
-            }
-        }
-        if cfg.neighbor2_weight > 0.0 {
-            if ti >= 2 {
-                let prev2 = MultiTurnRef {
-                    shard_ord: tref.shard_ord,
-                    turn_idx: (ti - 2) as u32,
-                };
-                if let Some(&psc) = base_sc.get(&prev2) {
-                    if turn_session_id(prev2).as_deref() == Some(sid_str) {
-                        sc += cfg.neighbor2_weight * psc;
-                    }
-                }
-            }
-            let next2 = MultiTurnRef {
-                shard_ord: tref.shard_ord,
-                turn_idx: (ti + 2) as u32,
-            };
-            if let Some(&nsc) = base_sc.get(&next2) {
-                if turn_session_id(next2).as_deref() == Some(sid_str) {
-                    sc += cfg.neighbor2_weight * nsc;
-                }
-            }
-        }
+        sc += neighbors.get(&tref).copied().unwrap_or_default();
 
         if cfg.session_weight > 0.0 {
             let ss = sess_sc.get(sid_str).copied().unwrap_or(0.0);
@@ -4264,7 +4316,11 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                 if sc > 0.0 || is_narrow {
                     sc += boost;
                 }
-            } else if is_narrow && d >= min_d - 5 && d <= max_d + 5 && sc > 0.0 {
+            } else if is_narrow
+                && d >= min_d.saturating_sub(5)
+                && d <= max_d.saturating_add(5)
+                && sc > 0.0
+            {
                 sc += cfg.date_window_weight * 0.65;
             }
         }

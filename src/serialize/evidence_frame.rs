@@ -10,14 +10,14 @@
 //! [`serialize_evidence_frame`] emits ultra-compact status headers bounded to `<= 12%`
 //! metadata token overhead across `100..=500` token budgets, maintaining strict 1-to-1
 //! correspondence between emitted `#s<id>` citation headers, `emitted_span_ids`, and
-//! [`SerializedEvidenceFrame::to_dfa_spans`], with clean `0`-token
+//! [`SerializedEvidenceFrame::grounded_spans`], with clean `0`-token
 //! [`FrameCertification::NoCertifiedEvidence`] passthrough when ungrounded.
 
 use crate::fact::{Day, FactId, TokenId};
 use crate::pack::{
     assess_hit_confidence, violates_interrogative_attribute_gate, Pack, PackConfidence,
 };
-use crate::serialize::dfa_mask::{
+use crate::serialize::span_lexicon::{
     extract_numeric_literals, extract_technical_identifiers, normalize_span_id, GroundedSpanInput,
 };
 use crate::store::Store;
@@ -771,8 +771,8 @@ impl EvidenceFrame {
             .filter(|e| e.status == FrameStatus::Active)
     }
 
-    /// Export grounded span inputs (`Active` and `L0Unverified` entries) for [`crate::serialize::dfa_mask::GroundedDecodingDfa`].
-    pub fn to_dfa_spans(&self) -> Vec<GroundedSpanInput> {
+    /// Export grounded span inputs (`Active` and `L0Unverified` entries) for [`crate::serialize::span_lexicon::SpanLexicon`].
+    pub fn grounded_spans(&self) -> Vec<GroundedSpanInput> {
         self.entries
             .iter()
             .filter(|e| matches!(e.status, FrameStatus::Active | FrameStatus::L0Unverified))
@@ -791,7 +791,7 @@ struct EmittedFrameBlock {
 
 /// Output of [`serialize_evidence_frame`], tracking exact content vs metadata token counts
 /// and maintaining 1-to-1 correspondence between emitted `#s<id>` headers in `tokens`,
-/// `emitted_span_ids`, and [`Self::to_dfa_spans`].
+/// `emitted_span_ids`, and [`Self::grounded_spans`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SerializedEvidenceFrame {
     pub certification: FrameCertification,
@@ -829,9 +829,9 @@ impl SerializedEvidenceFrame {
         }
     }
 
-    /// Export DFA span descriptors matching the exact `#s<id>` blocks actually emitted in `self.tokens`
+    /// Export lexicon span descriptors matching the exact `#s<id>` blocks actually emitted in `self.tokens`
     /// (including any short compatible entries coalesced under the same `#s<id>` header).
-    pub fn to_dfa_spans(&self) -> Vec<GroundedSpanInput> {
+    pub fn grounded_spans(&self) -> Vec<GroundedSpanInput> {
         self.emitted_blocks
             .iter()
             .filter(|b| matches!(b.status, FrameStatus::Active | FrameStatus::L0Unverified))
@@ -851,7 +851,7 @@ fn status_priority(status: FrameStatus) -> u8 {
 
 /// Deterministically serialize `frame` within `budget_tokens`, keeping structural header
 /// and delimiter overhead `<= 12%` across `100..=500` token budgets, keeping 1-to-1 alignment
-/// between emitted `#s<id>` headers and `emitted_span_ids` / [`SerializedEvidenceFrame::to_dfa_spans`],
+/// between emitted `#s<id>` headers and `emitted_span_ids` / [`SerializedEvidenceFrame::grounded_spans`],
 /// and returning a clean `0`-token passthrough when `frame` is [`FrameCertification::NoCertifiedEvidence`].
 pub fn serialize_evidence_frame<T: Tokenizer>(
     frame: &EvidenceFrame,
@@ -1092,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn coalesced_short_spans_maintain_strict_1_to_1_emitted_ids_and_dfa_spans() {
+    fn coalesced_short_spans_maintain_strict_1_to_1_emitted_ids_and_lexicon_spans() {
         // Regression test for Devin #70-2: `#s0` (port 8443) + `#s1` (port 9443) coalesced under `#s0`.
         let tok = O200kTokenizer::new();
         let c0 = EvidenceCandidate::new(0, tok.encode_text("Port is 8443."), "Port is 8443.");
@@ -1109,11 +1109,11 @@ mod tests {
         }
         assert_eq!(ser.emitted_span_ids, vec!["#s0".to_string()]);
 
-        let dfa_spans = ser.to_dfa_spans();
-        assert_eq!(dfa_spans.len(), 1);
-        assert_eq!(dfa_spans[0].span_id, "#s0");
-        assert!(dfa_spans[0].verbatim_text.contains("8443"));
-        assert!(dfa_spans[0].verbatim_text.contains("9443"));
+        let lexicon_spans = ser.grounded_spans();
+        assert_eq!(lexicon_spans.len(), 1);
+        assert_eq!(lexicon_spans[0].span_id, "#s0");
+        assert!(lexicon_spans[0].verbatim_text.contains("8443"));
+        assert!(lexicon_spans[0].verbatim_text.contains("9443"));
     }
 
     #[test]

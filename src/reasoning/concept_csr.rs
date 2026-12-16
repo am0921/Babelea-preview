@@ -440,6 +440,9 @@ impl ConceptPivotFst {
         let mut outputs = Vec::with_capacity(sorted.len());
         let mut keys: Vec<(&[u8], u32)> = Vec::with_capacity(sorted.len());
         for (k, res) in sorted {
+            if k.len() > 256 {
+                continue;
+            }
             let slice = res.as_slice();
             if slice.is_empty() {
                 continue;
@@ -1616,7 +1619,7 @@ impl ConceptCsrIndex {
             return (Vec::new(), stats);
         }
 
-        let mut top_hits: Vec<(u32, f64, Vec<ConceptId>)> = Vec::with_capacity(top_k + 1);
+        let mut top_hits: Vec<(u32, f64, Vec<ConceptId>)> = Vec::with_capacity(top_k.min(4096) + 1);
         let mut threshold = 0.0f64;
 
         loop {

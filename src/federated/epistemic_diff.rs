@@ -57,10 +57,10 @@ impl TrustTier {
         self as u8
     }
 
-    /// Auto-promote `L0 -> L1` when independent domain observations reach `popcnt >= 2`.
+    /// Auto-promote `L0 -> L1` only when more bits are set than one domain can contribute.
     #[inline]
     pub fn effective_with_domain_bloom(self, origin_domain_bloom: u64) -> Self {
-        if self == TrustTier::L0 && origin_domain_bloom.count_ones() >= 2 {
+        if self == TrustTier::L0 && origin_domain_bloom.count_ones() > 2 {
             TrustTier::L1
         } else {
             self

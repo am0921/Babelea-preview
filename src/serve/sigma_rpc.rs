@@ -1,10 +1,3 @@
-//! Phase 9 (`#40`): Babelea Sigma JSON-RPC methods, `SigmaFeatureToggles`,
-//! and optional `Babelea-Minidora` L3 `AssociativeCoprocessor` integration trait.
-//!
-//! Preserves 100% compatibility with the 16 existing MCP tools in `src/serve.rs`
-//! and enforces strict bound-directory path confinement (including symlink rejection
-//! on both explicit and default sidecar paths) plus atomic `.bproof` writes.
-
 use super::bproof::{
     check_fact_bitemporal_window, hex_decode, hex_decode_32, hex_encode, hex_encode_32,
     lookup_engine_fact_span, verify_bproof_offline, BproofCertificate, BproofIssueParams,
@@ -15,7 +8,7 @@ use super::{
     current_utc_day, normalize_for_compare, obj, parse_fact_id_val, parse_optional_day_arg,
     str_list, tool_schema, JsonVal, MAX_BUDGET_TOKENS, MAX_TOP_K,
 };
-use crate::bpack::{Bpack, BsrcStore, Tombstone};
+use crate::bpack::{Bpack, Tombstone};
 use crate::code::what_if::{
     analyze_counterfactual_what_if_with_tokenizer, CounterfactualWorkspace, DecisionMemoryRecord,
     HypotheticalChange, SpecConstraintRecord, WhatIfConfig,
@@ -24,10 +17,10 @@ use crate::code::{atomize_rust, CodeFactOptions, Symbol};
 use crate::fact::FactId;
 use crate::federated::epistemic_diff::diff_bpacks_with_tokenizer;
 use crate::ingest::biba_manifest::TrustTier as BibaTrustTier;
-use crate::overlay::OverlayEngine;
+use crate::overlay::{OverlayEngine, OverlayHit, OverlaySource};
 use crate::reasoning::concept_csr::expand_cross_lingual_query_anchors;
 use crate::reasoning::reason_over_pack;
-use crate::repack::modal_packer::{classify_query_modality, QueryModality};
+use crate::repack::modality::{classify_query_modality, QueryModality};
 use crate::serialize::evidence_frame::{
     serialize_evidence_frame, EvidenceCandidate, EvidenceFrame, FrameStatus,
     TrustTier as FrameTrustTier,
@@ -36,231 +29,10 @@ use crate::serialize::subclaim_repair::{RepairMode, SubClaimRepair};
 use crate::tokenizer::Tokenizer;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-
-static EXPOSE_SIGMA_MCP_TOOLS: AtomicBool = AtomicBool::new(false);
-
-/// Enable or disable exposing Sigma tools in MCP `tools/list` responses (`--sigma` / `BABELEA_SIGMA_MCP=1`).
-pub fn set_expose_sigma_mcp_tools(enabled: bool) {
-    EXPOSE_SIGMA_MCP_TOOLS.store(enabled, Ordering::Relaxed);
-}
-
-/// Whether MCP `tools/list` should advertise the Sigma tool schemas in addition to the 16 baseline tools.
-pub fn expose_sigma_mcp_tools() -> bool {
-    if EXPOSE_SIGMA_MCP_TOOLS.load(Ordering::Relaxed) {
-        return true;
-    }
-    std::env::var("BABELEA_SIGMA_MCP")
-        .ok()
-        .and_then(|v| parse_env_bool(&v))
-        .unwrap_or(false)
-}
-
-/// Reference L3-resident memory footprint (`7.55 MiB`) of `Babelea-Minidora`.
-pub const MINIDORA_L3_FOOTPRINT_BYTES: usize = 7_916_748;
-
-/// Default deterministic seed for `babelea_sigma_bench` when `seed` is omitted.
-pub const DEFAULT_SIGMA_BENCH_SEED: u64 = 0x516A_2026;
 
 /// Maximum batch size for `spans`, `fact_ids`, `revoked_fact_ids`, and `live_trust_tiers` in RPC calls.
 pub const MAX_RPC_PROOF_BATCH: usize = 4096;
-
-const BSRC_FILE_MAGIC: [u8; 8] = *b"BSRC\x00\x01\x00\x00";
-
-// ---------------------------------------------------------------------------
-// Optional Babelea-Minidora L3 AssociativeCoprocessor trait
-// ---------------------------------------------------------------------------
-
-/// One associative seed hint suggested by an attached [`AssociativeCoprocessor`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct AssociativeSeedHint {
-    pub surface: String,
-    pub boost_weight: f64,
-    pub surprise_score: f64,
-}
-
-/// Pluggable hook for an L3-resident associative memory coprocessor (such as
-/// `Babelea-Minidora` 7.55 MiB zero-dependency associative memory) providing
-/// sub-microsecond seed hints and surprise scoring without coupling core crates.
-pub trait AssociativeCoprocessor: Send + Sync {
-    /// Human-readable coprocessor identifier (e.g. `"null"` or `"babelea-minidora-l3"`).
-    fn name(&self) -> &'static str;
-
-    /// Whether an active associative memory instance is attached.
-    fn is_attached(&self) -> bool;
-
-    /// Resident memory footprint in bytes (`0` for [`NullCoprocessor`]).
-    fn resident_bytes(&self) -> usize;
-
-    /// Suggest up to `max_hints` associative anchor phrases for `query`.
-    fn suggest_seeds(&self, query: &str, max_hints: usize) -> Vec<AssociativeSeedHint>;
-
-    /// Compute an associative surprise score in `[0.0, 1.0]` for `span_text`.
-    fn score_surprise(&self, span_text: &str) -> f64;
-
-    /// Optional plastic feedback hook after an accepted retrieval turn.
-    fn observe_feedback(&mut self, _query: &str, _accepted_spans: &[String]) {}
-}
-
-/// Zero-overhead default when no external `Babelea-Minidora` L3 coprocessor is attached.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NullCoprocessor;
-
-impl AssociativeCoprocessor for NullCoprocessor {
-    #[inline]
-    fn name(&self) -> &'static str {
-        "null"
-    }
-
-    #[inline]
-    fn is_attached(&self) -> bool {
-        false
-    }
-
-    #[inline]
-    fn resident_bytes(&self) -> usize {
-        0
-    }
-
-    #[inline]
-    fn suggest_seeds(&self, _query: &str, _max_hints: usize) -> Vec<AssociativeSeedHint> {
-        Vec::new()
-    }
-
-    #[inline]
-    fn score_surprise(&self, _span_text: &str) -> f64 {
-        0.0
-    }
-}
-
-/// Deterministic in-memory L3 associative adapter modeling `Babelea-Minidora`
-/// cue-to-seed associations and novelty/surprise scoring for embedded harnesses.
-#[derive(Clone, Debug)]
-pub struct L3AssociativeAdapter {
-    associations: BTreeMap<String, Vec<AssociativeSeedHint>>,
-    familiar_terms: BTreeMap<String, f64>,
-    footprint_bytes: usize,
-}
-
-impl Default for L3AssociativeAdapter {
-    fn default() -> Self {
-        Self::new(MINIDORA_L3_FOOTPRINT_BYTES)
-    }
-}
-
-impl L3AssociativeAdapter {
-    pub fn new(footprint_bytes: usize) -> Self {
-        Self {
-            associations: BTreeMap::new(),
-            familiar_terms: BTreeMap::new(),
-            footprint_bytes,
-        }
-    }
-
-    pub fn register_association(
-        &mut self,
-        cue: &str,
-        seed_surface: &str,
-        boost_weight: f64,
-        surprise_score: f64,
-    ) {
-        let key = cue.trim().to_ascii_lowercase();
-        if key.is_empty() || seed_surface.trim().is_empty() {
-            return;
-        }
-        self.associations
-            .entry(key)
-            .or_default()
-            .push(AssociativeSeedHint {
-                surface: seed_surface.trim().to_string(),
-                boost_weight: boost_weight.clamp(0.0, 16.0),
-                surprise_score: surprise_score.clamp(0.0, 1.0),
-            });
-    }
-
-    pub fn register_familiarity(&mut self, token: &str, familiarity: f64) {
-        let key = token.trim().to_ascii_lowercase();
-        if !key.is_empty() {
-            self.familiar_terms
-                .insert(key, familiarity.clamp(0.0, 1.0));
-        }
-    }
-}
-
-impl AssociativeCoprocessor for L3AssociativeAdapter {
-    fn name(&self) -> &'static str {
-        "babelea-minidora-l3"
-    }
-
-    fn is_attached(&self) -> bool {
-        true
-    }
-
-    fn resident_bytes(&self) -> usize {
-        self.footprint_bytes
-    }
-
-    fn suggest_seeds(&self, query: &str, max_hints: usize) -> Vec<AssociativeSeedHint> {
-        if max_hints == 0 {
-            return Vec::new();
-        }
-        let lowered = query.to_ascii_lowercase();
-        let mut out = Vec::new();
-        for (cue, hints) in &self.associations {
-            if lowered.contains(cue.as_str()) {
-                for h in hints {
-                    if !out
-                        .iter()
-                        .any(|existing: &AssociativeSeedHint| existing.surface == h.surface)
-                    {
-                        out.push(h.clone());
-                        if out.len() >= max_hints {
-                            return out;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn score_surprise(&self, span_text: &str) -> f64 {
-        let mut total = 0usize;
-        let mut novel_sum = 0.0f64;
-        for word in span_text.split(|c: char| !c.is_alphanumeric()) {
-            if word.len() < 3 {
-                continue;
-            }
-            total += 1;
-            let fam = self
-                .familiar_terms
-                .get(&word.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0.15);
-            novel_sum += 1.0 - fam;
-        }
-        if total == 0 {
-            0.0
-        } else {
-            (novel_sum / (total as f64)).clamp(0.0, 1.0)
-        }
-    }
-
-    fn observe_feedback(&mut self, _query: &str, accepted_spans: &[String]) {
-        for sp in accepted_spans {
-            for word in sp.split(|c: char| !c.is_alphanumeric()) {
-                if word.len() >= 3 {
-                    let entry = self
-                        .familiar_terms
-                        .entry(word.to_ascii_lowercase())
-                        .or_insert(0.3);
-                    *entry = (*entry + 0.2).min(1.0);
-                }
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Runtime SigmaFeatureToggles (JSON & environment parsing)
@@ -270,24 +42,18 @@ impl AssociativeCoprocessor for L3AssociativeAdapter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SigmaFeatureToggles {
     pub bproof_verifier: bool,
-    pub associative_coprocessor: bool,
     pub conformal_packing: bool,
     pub unsat_gate: bool,
-    pub vocab_mask: bool,
     pub epistemic_git: bool,
-    pub benchmark_suite: bool,
 }
 
 impl Default for SigmaFeatureToggles {
     fn default() -> Self {
         Self {
             bproof_verifier: true,
-            associative_coprocessor: true,
             conformal_packing: true,
             unsat_gate: true,
-            vocab_mask: true,
             epistemic_git: true,
-            benchmark_suite: true,
         }
     }
 }
@@ -306,12 +72,9 @@ impl SigmaFeatureToggles {
     pub fn from_env() -> Self {
         let keys = [
             "BABELEA_SIGMA_BPROOF",
-            "BABELEA_SIGMA_COPROCESSOR",
             "BABELEA_SIGMA_CONFORMAL",
             "BABELEA_SIGMA_UNSAT",
-            "BABELEA_SIGMA_VOCAB_MASK",
             "BABELEA_SIGMA_EPISTEMIC_GIT",
-            "BABELEA_SIGMA_BENCH",
         ];
         let mut owned = Vec::new();
         for k in keys {
@@ -334,12 +97,9 @@ impl SigmaFeatureToggles {
             };
             match k {
                 "BABELEA_SIGMA_BPROOF" => t.bproof_verifier = flag,
-                "BABELEA_SIGMA_COPROCESSOR" => t.associative_coprocessor = flag,
                 "BABELEA_SIGMA_CONFORMAL" => t.conformal_packing = flag,
                 "BABELEA_SIGMA_UNSAT" => t.unsat_gate = flag,
-                "BABELEA_SIGMA_VOCAB_MASK" => t.vocab_mask = flag,
                 "BABELEA_SIGMA_EPISTEMIC_GIT" => t.epistemic_git = flag,
-                "BABELEA_SIGMA_BENCH" => t.benchmark_suite = flag,
                 _ => {}
             }
         }
@@ -368,13 +128,10 @@ impl SigmaFeatureToggles {
                 .as_bool()
                 .ok_or_else(|| format!("feature toggle '{k}' must be a boolean"))?;
             match k.as_str() {
-                "bproof_verifier" => out.bproof_verifier = b,
-                "associative_coprocessor" => out.associative_coprocessor = b,
-                "conformal_packing" => out.conformal_packing = b,
-                "unsat_gate" => out.unsat_gate = b,
-                "vocab_mask" => out.vocab_mask = b,
-                "epistemic_git" => out.epistemic_git = b,
-                "benchmark_suite" => out.benchmark_suite = b,
+                "bproof_verifier" => out.bproof_verifier &= b,
+                "conformal_packing" => out.conformal_packing &= b,
+                "unsat_gate" => out.unsat_gate &= b,
+                "epistemic_git" => out.epistemic_git &= b,
                 unknown => return Err(format!("unknown Sigma feature toggle '{unknown}'")),
             }
         }
@@ -384,15 +141,9 @@ impl SigmaFeatureToggles {
     pub fn to_json(&self) -> JsonVal {
         obj(vec![
             ("bproof_verifier", JsonVal::Bool(self.bproof_verifier)),
-            (
-                "associative_coprocessor",
-                JsonVal::Bool(self.associative_coprocessor),
-            ),
             ("conformal_packing", JsonVal::Bool(self.conformal_packing)),
             ("unsat_gate", JsonVal::Bool(self.unsat_gate)),
-            ("vocab_mask", JsonVal::Bool(self.vocab_mask)),
             ("epistemic_git", JsonVal::Bool(self.epistemic_git)),
-            ("benchmark_suite", JsonVal::Bool(self.benchmark_suite)),
         ])
     }
 }
@@ -477,67 +228,55 @@ pub fn resolve_bound_sidecar_path(
     Ok(normalized)
 }
 
-fn decode_bsrc_file_bytes(raw_bytes: Vec<u8>, label: &str) -> Result<Vec<u8>, String> {
-    if raw_bytes.len() >= BSRC_FILE_MAGIC.len() && raw_bytes[..8] == BSRC_FILE_MAGIC {
-        let store =
-            BsrcStore::from_bytes(raw_bytes).map_err(|e| format!("corrupt {label} .bsrc: {e}"))?;
-        return Ok(store.as_str().as_bytes().to_vec());
-    }
-    Ok(raw_bytes)
-}
-
-fn load_bsrc_bytes_from_args(engine: &OverlayEngine, args: &JsonVal) -> Result<Vec<u8>, String> {
-    if let Some(txt_val) = args.get("bsrc_text") {
-        if !matches!(txt_val, JsonVal::Null) {
-            let txt = txt_val
-                .as_str()
-                .ok_or_else(|| "field 'bsrc_text' must be a string".to_string())?;
-            return Ok(txt.as_bytes().to_vec());
+fn request_tree(
+    engine: &OverlayEngine,
+    args: &JsonVal,
+    bound: bool,
+) -> Result<std::sync::Arc<BsrcMerkleTree>, String> {
+    let text = args
+        .get("bsrc_text")
+        .filter(|v| !matches!(v, JsonVal::Null));
+    let hex = args.get("bsrc_hex").filter(|v| !matches!(v, JsonVal::Null));
+    if !bound {
+        if args.get("bsrc_path").is_some() {
+            return Err("detached proofs require inline bytes".into());
         }
-    }
-    if let Some(hex_val) = args.get("bsrc_hex") {
-        if !matches!(hex_val, JsonVal::Null) {
-            let hex_s = hex_val
-                .as_str()
-                .ok_or_else(|| "field 'bsrc_hex' must be a hex string".to_string())?;
-            return hex_decode(hex_s).map_err(|e| format!("invalid 'bsrc_hex': {e}"));
-        }
-    }
-    if let Some(raw_p) = args.get("bsrc_path") {
-        if !matches!(raw_p, JsonVal::Null) {
-            let Some(p_str) = raw_p.as_str() else {
-                return Err("field 'bsrc_path' must be a string".to_string());
-            };
-            let path = resolve_bound_sidecar_path(engine, p_str, "bsrc_path", "bsrc")?;
-            let raw_bytes =
-                std::fs::read(&path).map_err(|e| format!("failed to read bound .bsrc: {e}"))?;
-            return decode_bsrc_file_bytes(raw_bytes, "bound");
-        }
-    }
-    // SEC_0001: Confine & canonicalize even the default sibling `<bound_stem>.bsrc` against
-    // the bound directory so a symlinked default `<pack>.bsrc` can never escape the workspace.
-    if let Some(bound_bpack) = engine.bpack_path() {
-        let default_bsrc = bound_bpack.with_extension("bsrc");
-        if let Ok(sym_meta) = std::fs::symlink_metadata(&default_bsrc) {
-            if sym_meta.file_type().is_symlink() {
-                return Err(
-                    "refusing default sibling .bsrc: symlink sidecar paths are forbidden"
-                        .to_string(),
-                );
+        let tree = match (text, hex) {
+            (Some(JsonVal::Str(s)), None) => BsrcMerkleTree::build(s.as_bytes()),
+            (None, Some(JsonVal::Str(s))) => {
+                BsrcMerkleTree::build(&hex_decode(s).map_err(|e| e.to_string())?)
             }
-            let Some(fname) = default_bsrc.file_name().and_then(|n| n.to_str()) else {
-                return Err("invalid default sibling .bsrc filename".to_string());
-            };
-            let confined_path =
-                resolve_bound_sidecar_path(engine, fname, "default_bsrc_path", "bsrc")?;
-            if confined_path.is_file() {
-                let raw_bytes = std::fs::read(&confined_path)
-                    .map_err(|e| format!("failed to read sibling .bsrc: {e}"))?;
-                return decode_bsrc_file_bytes(raw_bytes, "sibling");
-            }
+            _ => return Err("detached proofs require either bsrc_text or bsrc_hex".into()),
+        };
+        return Ok(std::sync::Arc::new(tree));
+    }
+    if text.is_some() || hex.is_some() {
+        return Err(
+            "engine proofs require the bound .bsrc; use explicit detached mode for inline text"
+                .into(),
+        );
+    }
+    if let Some(raw) = args
+        .get("bsrc_path")
+        .filter(|v| !matches!(v, JsonVal::Null))
+    {
+        let path = resolve_bound_sidecar_path(
+            engine,
+            raw.as_str().ok_or("expected string bsrc_path")?,
+            "bsrc_path",
+            "bsrc",
+        )?;
+        if normalize_for_compare(&path)
+            != engine
+                .bpack_path()
+                .and_then(|p| normalize_for_compare(&p.with_extension("bsrc")))
+        {
+            return Err("source path differs from the bound .bsrc".into());
         }
     }
-    Err("missing .bsrc payload: provide 'bsrc_text', 'bsrc_hex', or a bound 'bsrc_path'".to_string())
+    engine
+        .proof_tree()
+        .map_err(|e| format!("{e}; symlink sidecars are forbidden"))
 }
 
 fn parse_u8_field(args: &JsonVal, field: &str, default: u8) -> Result<u8, String> {
@@ -583,20 +322,22 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
     let mut schemas = vec![
         tool_schema(
             "babelea_codex_locate",
-            "CALL THIS FIRST BEFORE shell rg/grep/cat: Pre-indexed sub-millisecond Sigma Locator over this workspace's entire Rust codebase (exact file:line + signatures + call-graph), operational ADRs/incidents/specs, and episodic memory. Bridges Japanese/Katakana/multilingual & conceptual queries to ASCII code identifiers automatically (ConceptPivotFst + multi-script phonetics), runs Multi-Wave Stigmergic Blackboard recall across all mounted .bpack shards, resolves active vs superseded EvidenceFrame statuses, and returns exact file:line locations and verbatim facts in one call.",
+            "Look up indexed code and evidence by query, symbol or exact fact ID across mounted packs.",
             vec![
-                ("query", "string", "Natural-language, multilingual (EN/JA/ZH/etc.), or identifier query."),
+                ("query", "string", "Natural-language or identifier query."),
+                ("symbol","string","Qualified or bare symbol."),
+                ("fact_id","string","Exact decimal or hexadecimal fact ID."),
                 ("budget_tokens", "integer", "Exact BPE token budget for EvidenceFrame + Stigmergy premise (default 384, max 131072)."),
                 ("top_k", "integer", "Candidate pool size per shard/wave (default 24, max 4096)."),
                 ("max_waves", "integer", "Maximum Stigmergic Blackboard relay waves across Memory -> Code -> Knowledge (1..5, default 3)."),
                 ("as_of_day", "integer", "Optional Unix day anchor for bitemporal validity evaluation."),
                 ("anchors", "array", "Optional extra anchor phrases to seed Wave-1 retrieval."),
             ],
-            &["query"],
+            &[],
         ),
         tool_schema(
             "babelea_what_if",
-            "Phase 7A Counterfactual What-If Blast-Radius & Minimal Unsatisfiable Core (MUC) Constraint/UNSAT Analyzer: builds a 512-symbol bit-parallel AST call-graph + SI-unit/Allen-temporal constraint workspace from resident + mounted .bpack shards (and optional inline Rust/spec overrides), then computes violated MUC spec pairs, hop-ranked transitive affected code symbols (file, line, signature), and affected architectural decision turns in sub-millisecond time.",
+            "Check proposed constraint or signature changes against indexed specifications, callers and decision records.",
             vec![
                 ("spec_mutation", "string", "Counterfactual numeric/unit/temporal spec constraint statement to test (e.g. 'Reactor-Kestrel operating pressure <= 12.0 MPa'). Provide either 'spec_mutation' or 'symbol'+'new_signature'."),
                 ("symbol", "string", "Target Rust/code symbol (qualified or bare name) for counterfactual signature mutation."),
@@ -610,7 +351,7 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
         ),
         tool_schema(
             "babelea_verify_claims",
-            "Phase 7B Sub-500us SubClaimRepair Grounded Response Verifier & Auto-Repairer: audits a draft response against live retrieved EvidenceFrame spans (or explicit 'spans') for signed numeric/unit/date fidelity, technical identifier grounding, SCOPE_NEGATED polarity swaps, and L0 provenance prefixes, returning violations and a repaired text.",
+            "Check draft claims against supplied or retrieved spans and return violations and repairs.",
             vec![
                 ("draft_response", "string", "Draft answer text (optionally containing [#s0] span citations) to audit and repair."),
                 ("query", "string", "Optional query used to populate the reference EvidenceFrame from resident + mounted shards when 'spans' is omitted."),
@@ -621,7 +362,7 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
         ),
         tool_schema(
             "babelea_epistemic_diff",
-            "Phase 8A O(N) Streaming Epistemic .bpack Diff: compares two .bpack snapshots inside the server's bound directory with zero BPE decodes on unchanged facts, classifying AddedFacts, RetractedFacts, ValueAndTemporalShifts, TrustPromotions, and ContradictionCandidates.",
+            "Compare two packs and their tombstones for additions, removals, shifts, promotions and contradictions.",
             vec![
                 ("old_bpack_path", "string", "Old .bpack filename inside the server's bound .bpack directory."),
                 ("new_bpack_path", "string", "New .bpack filename inside the server's bound .bpack directory (defaults to the server's bound .bpack if omitted)."),
@@ -630,28 +371,33 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
         ),
         tool_schema(
             "babelea_issue_proof",
-            "Issue a 64-byte BproofCertificate sealing .bsrc 4KiB page Merkle inclusion proofs, manifest generation, bitemporal as_of_day, Biba trust tiers, and UNSAT status.",
+            "Issue a certificate binding source spans, trust tiers and optional constraint checks to a Merkle root.",
             vec![
-                ("bsrc_text", "string", "Inline UTF-8 verbatim .bsrc source text."),
+                ("bsrc_text", "string", "Inline UTF-8 source text for a detached proof."),
+                ("bsrc_hex", "string", "Hex-encoded source bytes for a detached proof."),
                 ("bsrc_path", "string", "Optional .bsrc filename inside the server's bound .bpack directory."),
                 ("query", "string", "Optional query to retrieve and seal matching live .bsrc-backed facts."),
                 ("fact_ids", "array", "Optional non-empty list of 64-bit decimal FactId strings to seal (max 4096)."),
+                ("spans", "array", "Explicit fact IDs and byte ranges. Required for detached proofs."),
+                ("out_proof_path", "string", "Optional .bproof filename in the bound directory."),
                 ("as_of_day", "integer", "Optional Unix day anchor (defaults to current UTC day)."),
                 ("min_trust_tier", "integer", "Minimum Biba trust tier (0..=4, default 2 = L1)."),
-                ("default_span_trust_tier", "integer", "Default span trust tier when sealing fact_ids/query hits (0..=4, default 2 = L1)."),
+                ("default_span_trust_tier", "integer", "Default tier for detached spans only. Engine proofs use authenticated shard tiers."),
+                ("check_engine_liveness","boolean","Use the bound engine by default. Set false with inline source and explicit spans for a detached proof."),
                 ("modality", "integer", "Modality tag (0..=255, default 0)."),
                 ("conformal_alpha_q8", "integer", "Conformal risk alpha in Q0.8 (0..=255, default 13)."),
-                ("unsat_checked", "boolean", "Whether MUC/constraint UNSAT gate passed (default true)."),
+                ("unsat_checked", "boolean", "Request constraint extraction and a satisfiability check (default false)."),
             ],
             &[],
         ),
         tool_schema(
             "babelea_verify_proof",
-            "Verify a 64-byte BproofCertificate offline against .bsrc bytes, bound OverlayEngine tombstones and span bindings, Biba trust-tier floors, and bitemporal policy.",
+            "Verify source inclusion, live fact bindings, trust and temporal policy, or inspect a detached proof.",
             vec![
                 ("certificate_hex", "string", "Hex-encoded BproofCertificate wire bytes."),
                 ("proof_path", "string", "Optional .bproof filename inside the server's bound .bpack directory."),
-                ("bsrc_text", "string", "Inline UTF-8 verbatim .bsrc source text."),
+                ("bsrc_text", "string", "Inline UTF-8 source text for a detached proof."),
+                ("bsrc_hex", "string", "Hex-encoded source bytes for a detached proof."),
                 ("bsrc_path", "string", "Optional .bsrc filename inside the server's bound .bpack directory."),
                 ("expected_merkle_root_hex", "string", "Optional 64-char hex expected 256-bit Merkle root."),
                 ("expected_commitment_hex", "string", "Optional 64-char hex expected 256-bit envelope commitment digest."),
@@ -660,30 +406,18 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
                 ("required_min_trust_tier", "integer", "Minimum required Biba trust tier (0..=4, default 0)."),
                 ("require_unsat_checked", "boolean", "Require authenticated unsat_checked == 1 (default false)."),
                 ("check_engine_liveness", "boolean", "Check live tombstone/supersession/span-binding state in resident OverlayEngine (default true)."),
-                ("full_source_audit", "boolean", "Audit all 4KiB pages of .bsrc (default true; set false for O(k log N) page-inclusion mode)."),
+                ("full_source_audit", "boolean", "Rehash every source page. Engine proofs reuse the verified tree by default."),
             ],
             &[],
         ),
         tool_schema(
             "babelea_sigma_capabilities",
-            "Inspect Babelea Sigma protocol capabilities, active SigmaFeatureToggles, bound path confinement state, and attached AssociativeCoprocessor metadata.",
-            vec![
-                ("probe_query", "string", "Optional query string to probe AssociativeCoprocessor seed hints and surprise scoring."),
-            ],
-            &[],
-        ),
-        tool_schema(
-            "babelea_sigma_bench",
-            "Run deterministic zero-GPU, zero-network Babelea Sigma evaluation benchmark and return structured JSON scores plus a Markdown report table.",
-            vec![
-                ("seed", "integer", "Deterministic PRNG seed (default 1365909542 / 0x516A2026)."),
-            ],
+            "Inspect protocol capabilities.",
+            vec![],
             &[],
         ),
     ];
-    if expose_sigma_mcp_tools() {
-        schemas.extend(research_schemas());
-    }
+    schemas.extend(research_schemas());
     schemas
 }
 
@@ -974,45 +708,6 @@ fn research_rpc<T: Tokenizer>(
     ]))
 }
 
-/// Whether `method` names one of the Phase 9 Sigma JSON-RPC / MCP methods.
-pub fn is_sigma_rpc_method(method: &str) -> bool {
-    if research_method(method).is_some() {
-        return expose_sigma_mcp_tools();
-    }
-    matches!(
-        method,
-        "babelea_codex_locate"
-            | "babelea/codex_locate"
-            | "babelea_what_if"
-            | "babelea/what_if"
-            | "babelea_verify_claims"
-            | "babelea/verify_claims"
-            | "babelea_epistemic_diff"
-            | "babelea/epistemic_diff"
-            | "babelea_verify_proof"
-            | "babelea/verify_proof"
-            | "babelea_issue_proof"
-            | "babelea/issue_proof"
-            | "babelea_sigma_capabilities"
-            | "babelea/sigma_capabilities"
-            | "babelea_sigma_bench"
-            | "babelea/sigma_bench"
-    )
-}
-
-/// Dispatch helper used by `src/serve.rs` fallback routing (`None` if `method` is not a Sigma method).
-pub fn try_dispatch_sigma_tool<T: Tokenizer>(
-    engine: &mut OverlayEngine,
-    tokenizer: &T,
-    method: &str,
-    args: &JsonVal,
-) -> Option<Result<JsonVal, String>> {
-    if !is_sigma_rpc_method(method) {
-        return None;
-    }
-    Some(handle_sigma_rpc_method(engine, tokenizer, method, args))
-}
-
 fn biba_to_frame_trust(t: BibaTrustTier) -> FrameTrustTier {
     match t {
         BibaTrustTier::ColdArchive | BibaTrustTier::L0Staging => FrameTrustTier::L0Unverified,
@@ -1050,12 +745,89 @@ type RankedMountHit = (
     BibaTrustTier,
 );
 
+fn evidence_candidate(
+    engine: &OverlayEngine,
+    idx: usize,
+    row: &RankedMountHit,
+) -> EvidenceCandidate {
+    let (mount, hit, tokens, text, _, _, tier) = row;
+    let eng = if mount == "primary" {
+        engine
+    } else {
+        engine
+            .peer_mounts()
+            .iter()
+            .find(|(n, _, _)| n == mount)
+            .map(|(_, _, e)| e)
+            .unwrap_or(engine)
+    };
+    let mut cand = EvidenceCandidate::new(idx as u32, tokens.clone(), text.clone())
+        .with_trust(biba_to_frame_trust(*tier))
+        .with_score(hit.score);
+    if matches!(hit.source, OverlaySource::Delta) {
+        if let Some(f) = eng.delta_store().get(hit.fact_id) {
+            cand.serial = eng
+                .shards()
+                .iter()
+                .map(|sh| sh.shard_id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            cand.timestamp_day = Some(f.recorded_at);
+            cand.subject = f.subject.clone();
+            cand.predicate = f.predicate.clone();
+            cand = cand.with_validity_interval(f.valid_from, f.valid_to, f.validity_explicit);
+        }
+    } else if let Some((si, d)) = eng.find_shard_location(hit.fact_id) {
+        let sh = &eng.shards()[si];
+        cand.serial = sh.shard_id;
+        cand.timestamp_day = sh.bpack.fact_recorded_day(d);
+        if let Some(meta) = sh.bpack.fact_meta(d) {
+            cand = cand.with_validity_interval(
+                meta.valid_from_day(),
+                meta.valid_to_day(),
+                meta.kind_flags & crate::bpack::FLAG_EXPLICIT_VALIDITY != 0,
+            );
+        }
+        if let Some((subject, predicate)) =
+            crate::ingest::biba_manifest::BibaConflictTracker::slot_key_for_statement(text)
+        {
+            cand = cand.with_slot(subject, predicate);
+        }
+    }
+    cand
+}
+
+fn direct_hit(eng: &OverlayEngine, id: FactId) -> Option<OverlayHit> {
+    let (source, tier) = if eng.delta_store().get(id).is_some() {
+        (OverlaySource::Delta, crate::overlay::LOCAL_WRITE_TIER)
+    } else {
+        let (idx, dense_id) = eng.find_shard_location(id)?;
+        (
+            OverlaySource::Shard {
+                shard_idx: idx.try_into().ok()?,
+                dense_id,
+            },
+            eng.shards()[idx].trust_tier,
+        )
+    };
+    (eng.is_fact_alive(id) && tier.bit_mask() & eng.allowed_trust_mask() != 0).then_some(
+        OverlayHit {
+            source,
+            fact_id: id,
+            score: 1.0,
+            anchor_matched: true,
+        },
+    )
+}
+
 fn collect_ranked_hits_across_mounts<T: Tokenizer>(
     engine: &OverlayEngine,
     tokenizer: &T,
     query: &str,
     anchors: &[String],
     top_k: usize,
+    direct: Option<&[FactId]>,
 ) -> Vec<RankedMountHit> {
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -1064,7 +836,15 @@ fn collect_ranked_hits_across_mounts<T: Tokenizer>(
                      eng: &OverlayEngine,
                      all_out: &mut Vec<_>,
                      seen: &mut HashSet<FactId>| {
-        let (hits, _) = eng.search_multihop(tokenizer, query, anchors, None, top_k);
+        let hits = if let Some(ids) = direct {
+            ids.iter()
+                .filter_map(|&id| direct_hit(eng, id))
+                .take(top_k)
+                .collect()
+        } else {
+            eng.search_multihop(tokenizer, query, anchors, None, top_k)
+                .0
+        };
         for h in hits {
             if !seen.insert(h.fact_id) {
                 continue;
@@ -1098,22 +878,175 @@ fn collect_ranked_hits_across_mounts<T: Tokenizer>(
     all
 }
 
+fn definition(text: &str) -> Option<(&str, &str, usize, &'static str)> {
+    let (qual, rhs) = text
+        .trim()
+        .trim_end_matches('.')
+        .split_once(" is defined in ")?;
+    let (loc, kind) = rhs.rsplit_once(" as a ")?;
+    let (file, line) = loc.rsplit_once(" at line ")?;
+    let kind = [
+        "function",
+        "method",
+        "struct",
+        "enum",
+        "trait",
+        "type",
+        "constant",
+        "static",
+        "module",
+        "test",
+        "macro",
+        "union",
+        "class",
+        "interface",
+    ]
+    .into_iter()
+    .find(|s| *s == kind)?;
+    Some((qual, file, line.parse().ok()?, kind))
+}
+
+#[derive(PartialEq, Eq)]
+struct WorkspaceVersion {
+    generation: u64,
+    delta: u64,
+    mask: u8,
+    turns: usize,
+    shards: Vec<(u64, u64, u64, usize)>,
+}
+impl WorkspaceVersion {
+    fn of(eng: &OverlayEngine) -> Self {
+        Self {
+            generation: eng.manifest_generation(),
+            delta: eng.delta_store().version(),
+            mask: eng.allowed_trust_mask(),
+            turns: eng.total_memory_turns(),
+            shards: eng
+                .shards()
+                .iter()
+                .map(|s| {
+                    (
+                        s.shard_id,
+                        s.bpack.header().checksum,
+                        s.bpack.header().pad,
+                        s.tombstone.dead_count(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+pub(crate) struct WorkspaceCache {
+    versions: Vec<WorkspaceVersion>,
+    tokenizer: String,
+    workspace: std::sync::Arc<CounterfactualWorkspace>,
+    next_id: u32,
+    definitions: BTreeMap<String, Vec<FactId>>,
+}
+
+// Defer edges until every mounted symbol is available. A caller and
+// its callee need not be stored in the same shard or mount.
+#[derive(Default)]
+struct PendingSymbols {
+    edges: Vec<(String, String)>,
+    mentions: Vec<(String, String)>,
+    definitions: BTreeMap<String, Vec<FactId>>,
+}
+fn cached_workspace<T: Tokenizer>(
+    engine: &mut OverlayEngine,
+    tokenizer: &T,
+) -> (std::sync::Arc<CounterfactualWorkspace>, u32) {
+    let versions = std::iter::once(WorkspaceVersion::of(engine))
+        .chain(
+            engine
+                .peer_mounts()
+                .iter()
+                .map(|(_, _, e)| WorkspaceVersion::of(e)),
+        )
+        .collect::<Vec<_>>();
+    if let Some(hit) = engine
+        .workspace_cache
+        .as_ref()
+        .filter(|c| c.versions == versions && c.tokenizer == tokenizer.id())
+    {
+        return (std::sync::Arc::clone(&hit.workspace), hit.next_id);
+    }
+    let mut ws = CounterfactualWorkspace::new();
+    let mut next_id = 1;
+    let mut pending = PendingSymbols::default();
+    populate_what_if_workspace_from_engine(
+        &mut ws,
+        "primary",
+        engine,
+        tokenizer,
+        &mut next_id,
+        &mut pending,
+    );
+    for (name, _, peer) in engine.peer_mounts() {
+        populate_what_if_workspace_from_engine(
+            &mut ws,
+            name,
+            peer,
+            tokenizer,
+            &mut next_id,
+            &mut pending,
+        );
+    }
+    for (caller, callee) in pending.edges {
+        ws.add_call_edge_names(&caller, &callee);
+    }
+    for (name, words) in pending.mentions {
+        ws.add_mentions(&name, &words);
+    }
+    let workspace = std::sync::Arc::new(ws);
+    engine.workspace_cache = Some(WorkspaceCache {
+        versions,
+        definitions: pending.definitions,
+        tokenizer: tokenizer.id().to_string(),
+        workspace: std::sync::Arc::clone(&workspace),
+        next_id,
+    });
+    (workspace, next_id)
+}
+
 fn populate_what_if_workspace_from_engine<T: Tokenizer>(
     ws: &mut CounterfactualWorkspace,
     shard_label: &str,
     eng: &OverlayEngine,
     tokenizer: &T,
     next_spec_id: &mut u32,
+    pending: &mut PendingSymbols,
 ) {
     let mut pending_sigs: BTreeMap<String, String> = BTreeMap::new();
-    let mut pending_edges: Vec<(String, String)> = Vec::new();
-    let mut pending_mentions: Vec<(String, String)> = Vec::new();
     let mut pending_specs: Vec<(String, (usize, usize), String)> = Vec::new();
     let mut discovered_syms: BTreeMap<String, Symbol> = BTreeMap::new();
 
-    let mut process_fact = |stmt_raw: String, title: Option<String>, span: (usize, usize)| {
+    let mut process_fact = |id: FactId,
+                            stmt_raw: String,
+                            title: Option<String>,
+                            span: (usize, usize)| {
         let stmt = stmt_raw.trim().trim_end_matches('.');
         if stmt.is_empty() {
+            return;
+        }
+        if let Some((qual, file, line, kind)) = definition(stmt) {
+            pending.definitions.entry(qual.into()).or_default().push(id);
+            if let Some((_, bare)) = qual.rsplit_once("::") {
+                pending.definitions.entry(bare.into()).or_default().push(id);
+            }
+            discovered_syms.insert(
+                qual.into(),
+                Symbol {
+                    qualified: qual.into(),
+                    name: qual.rsplit("::").next().unwrap_or(qual).into(),
+                    file: file.into(),
+                    line,
+                    kind,
+                    signature: String::new(),
+                    doc: None,
+                    is_test: kind == "test",
+                },
+            );
             return;
         }
         // Parse `<qualified> is a <kind> defined in <file>[:<line>]`
@@ -1184,19 +1117,27 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
             return;
         }
         if let Some((caller, callee)) = stmt.split_once(" calls ") {
-            pending_edges.push((caller.trim().to_string(), callee.trim().to_string()));
+            pending
+                .edges
+                .push((caller.trim().to_string(), callee.trim().to_string()));
             return;
         }
         if let Some((caller, callee)) = stmt.split_once(" depends on ") {
-            pending_edges.push((caller.trim().to_string(), callee.trim().to_string()));
+            pending
+                .edges
+                .push((caller.trim().to_string(), callee.trim().to_string()));
             return;
         }
         if let Some((test_fn, target)) = stmt.split_once(" covers ") {
-            pending_edges.push((test_fn.trim().to_string(), target.trim().to_string()));
+            pending
+                .edges
+                .push((test_fn.trim().to_string(), target.trim().to_string()));
             return;
         }
         if let Some((qual_raw, words)) = stmt.split_once(" mentions ") {
-            pending_mentions.push((qual_raw.trim().to_string(), words.trim().to_string()));
+            pending
+                .mentions
+                .push((qual_raw.trim().to_string(), words.trim().to_string()));
             return;
         }
         let doc_title = title.unwrap_or_else(|| shard_label.to_string());
@@ -1204,11 +1145,15 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
     };
 
     for sh in eng.shards() {
+        if sh.trust_tier.bit_mask() & eng.allowed_trust_mask() == 0 {
+            continue;
+        }
         let n = sh.bpack.num_facts();
         for d in 0..n {
-            if sh.tombstone.is_dead(d)
-                || sh.bpack.fact_meta_v2(d).is_some_and(|m| m.is_superseded())
-            {
+            let Some(meta) = sh.bpack.fact_meta_v2(d) else {
+                continue;
+            };
+            if sh.tombstone.is_dead(d) || meta.is_superseded() {
                 continue;
             }
             let toks = sh.bpack.fact_tokens(d);
@@ -1218,12 +1163,16 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
             let stmt = tokenizer.decode(&toks);
             let title = sh.bpack.fact_title(d).map(str::to_string);
             let span = sh.bpack.fact_span(d).unwrap_or((0, 0));
-            process_fact(stmt, title, span);
+            process_fact(meta.fact_id_hash, stmt, title, span);
         }
     }
-    for f in eng.delta_store().active_facts() {
+    for f in eng
+        .delta_store()
+        .active_facts()
+        .filter(|_| eng.allowed_trust_mask() & crate::overlay::LOCAL_WRITE_TIER.bit_mask() != 0)
+    {
         let stmt = tokenizer.decode(&f.block.tokens);
-        process_fact(stmt, f.source.title.clone(), f.source.span);
+        process_fact(f.id, stmt, f.source.title.clone(), f.source.span);
     }
 
     for (qual, mut sym) in discovered_syms {
@@ -1244,26 +1193,6 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
             doc: None,
             is_test: false,
         });
-    }
-    for (caller, callee) in pending_edges {
-        ws.add_call_edge_names(&caller, &callee);
-    }
-    for (qual, words) in pending_mentions {
-        let mut fake = crate::code::CodeFacts {
-            raws: vec![crate::ingest::RawFact {
-                statement: format!("{qual} mentions {words}."),
-                source_span: (0, 0),
-                aliases: Vec::new(),
-                title: None,
-            }],
-            symbols: Vec::new(),
-            units: Vec::new(),
-            counts: Vec::new(),
-            call_sites: 0,
-            call_edges: 0,
-        };
-        ws.add_rust_code_facts(&fake);
-        fake.raws.clear();
     }
     for (doc_title, span, stmt_raw) in pending_specs {
         let did = *next_spec_id;
@@ -1302,52 +1231,56 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
     }
 }
 
-/// Handle a Phase 9 Sigma JSON-RPC method using process-env [`SigmaFeatureToggles`]
-/// and the zero-overhead [`NullCoprocessor`] default.
+/// Handle a Sigma JSON-RPC method using process-env [`SigmaFeatureToggles`]
 pub fn handle_sigma_rpc_method<T: Tokenizer>(
     engine: &mut OverlayEngine,
     tokenizer: &T,
     method: &str,
     args: &JsonVal,
 ) -> Result<JsonVal, String> {
+    if args.as_obj().is_none() {
+        return Err("expected object arguments".into());
+    }
     let toggles = SigmaFeatureToggles::from_env();
-    let null_coproc = NullCoprocessor;
-    handle_sigma_rpc_method_with(engine, tokenizer, &null_coproc, &toggles, method, args)
-}
-
-/// Handle a Phase 9 Sigma JSON-RPC method with an explicit [`AssociativeCoprocessor`]
-/// and [`SigmaFeatureToggles`].
-pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
-    engine: &mut OverlayEngine,
-    tokenizer: &T,
-    coprocessor: &C,
-    base_toggles: &SigmaFeatureToggles,
-    method: &str,
-    args: &JsonVal,
-) -> Result<JsonVal, String> {
+    let effective_toggles = toggles.with_json_overrides(args.get("toggles"))?;
     if let Some(name) = research_method(method) {
-        if !expose_sigma_mcp_tools() {
-            return Err("research tools require Sigma".into());
-        }
         return research_rpc(engine, tokenizer, name, args);
     }
-    let effective_toggles = base_toggles.with_json_overrides(args.get("toggles"))?;
-
     match method {
         "babelea_codex_locate" | "babelea/codex_locate" => {
             let t0 = Instant::now();
+            let direct = args
+                .get("fact_id")
+                .map(|v| parse_fact_id_val(v, "fact_id"))
+                .transpose()?;
+            let symbol = args
+                .get("symbol")
+                .map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("invalid symbol")
+                })
+                .transpose()?;
+            if symbol.is_some() && direct.is_some() {
+                return Err("choose either symbol or fact_id".into());
+            }
             let query = args
-                .get("query")
+                .get("symbol")
+                .or_else(|| args.get("query"))
                 .and_then(JsonVal::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .or_else(|| direct.map(|_| ""))
                 .ok_or_else(|| "missing non-empty 'query'".to_string())?;
             let budget = match args.get("budget_tokens") {
                 None | Some(JsonVal::Null) => 384usize,
                 Some(v) => v
                     .as_usize()
-                    .ok_or_else(|| "invalid 'budget_tokens': expected positive integer".to_string())?
-                    .clamp(32, MAX_BUDGET_TOKENS),
+                    .ok_or_else(|| {
+                        "invalid 'budget_tokens': expected positive integer".to_string()
+                    })?
+                    .min(MAX_BUDGET_TOKENS),
             };
             let top_k = match args.get("top_k") {
                 None | Some(JsonVal::Null) => 24usize,
@@ -1373,21 +1306,12 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     anchors.push(cp.clone());
                 }
             }
-            let mut coproc_hints = Vec::new();
-            if effective_toggles.associative_coprocessor && coprocessor.is_attached() {
-                for hint in coprocessor.suggest_seeds(query, 6) {
-                    if !anchors.contains(&hint.surface) {
-                        coproc_hints.push(hint.surface.clone());
-                        anchors.push(hint.surface);
-                    }
-                }
-            }
 
-            let expanded_query = if concept_pivots.is_empty() && coproc_hints.is_empty() {
+            let expanded_query = if concept_pivots.is_empty() {
                 query.to_string()
             } else {
                 let mut q = query.to_string();
-                for a in concept_pivots.iter().chain(coproc_hints.iter()) {
+                for a in concept_pivots.iter() {
                     q.push(' ');
                     q.push_str(a);
                 }
@@ -1395,8 +1319,12 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             };
 
             // 1. Multi-Wave Stigmergic Blackboard across primary + all mounted peer shards.
-            let stig_budget = (budget * 2 / 3).max(64);
-            let stig = engine.stigmergic_pack(
+            let stig_budget = if direct.is_some() || symbol.is_some() {
+                0
+            } else {
+                budget * 2 / 3
+            };
+            let mut stig = engine.stigmergic_pack(
                 tokenizer,
                 &expanded_query,
                 &anchors,
@@ -1406,12 +1334,25 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             );
 
             // 2. Direct multi-hop + provenance collection across all shards for exact file locations & EvidenceFrame.
+            let ids = if let Some(name) = symbol {
+                cached_workspace(engine, tokenizer);
+                Some(
+                    engine
+                        .workspace_cache
+                        .as_ref()
+                        .and_then(|c| c.definitions.get(name))
+                        .map_or(&[][..], Vec::as_slice),
+                )
+            } else {
+                direct.as_ref().map(std::slice::from_ref)
+            };
             let ranked = collect_ranked_hits_across_mounts(
                 engine,
                 tokenizer,
                 &expanded_query,
                 &anchors,
                 top_k,
+                ids,
             );
 
             let mut frame_cands = Vec::with_capacity(ranked.len().min(24));
@@ -1419,17 +1360,16 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             let mut file_locations = Vec::new();
             let mut distinct_files = Vec::new();
 
-            for (idx, (shard_name, hit, toks, stmt, title, span, biba_tier)) in
+            for (idx, (shard_name, hit, _toks, stmt, title, span, biba_tier)) in
                 ranked.iter().take(24).enumerate()
             {
                 slot_strings.push(stmt.clone());
-                let cand = EvidenceCandidate::new(idx as u32, toks.clone(), stmt.clone())
-                    .with_serial((24 - idx) as u64)
-                    .with_trust(biba_to_frame_trust(*biba_tier))
-                    .with_score(hit.score);
-                frame_cands.push(cand);
-
-                if let Some(f) = title {
+                frame_cands.push(evidence_candidate(engine, idx, &ranked[idx]));
+                let location = definition(stmt);
+                let title = location
+                    .map(|(_, file, _, _)| file.to_string())
+                    .or_else(|| title.clone());
+                if let Some(f) = &title {
                     if !distinct_files.contains(f) {
                         distinct_files.push(f.clone());
                     }
@@ -1445,6 +1385,19 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                             None => JsonVal::Null,
                         },
                     ),
+                    (
+                        "line",
+                        location
+                            .map_or(JsonVal::Null, |(_, _, line, _)| JsonVal::UInt(line as u64)),
+                    ),
+                    (
+                        "symbol",
+                        location.map_or(JsonVal::Null, |(s, _, _, _)| JsonVal::Str(s.into())),
+                    ),
+                    (
+                        "kind",
+                        location.map_or(JsonVal::Null, |(_, _, _, k)| JsonVal::Str(k.into())),
+                    ),
                     ("byte_start", JsonVal::UInt(span.0 as u64)),
                     ("byte_end", JsonVal::UInt(span.1 as u64)),
                     ("trust_tier", JsonVal::UInt(*biba_tier as u64)),
@@ -1457,8 +1410,25 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             }
 
             let resolved_frame = EvidenceFrame::resolve_as_of(frame_cands, as_of_day);
-            let serialized_frame = serialize_evidence_frame(&resolved_frame, tokenizer, budget);
-            let evidence_frame_text = tokenizer.decode(&serialized_frame.tokens);
+            let mut stig_tokens = tokenizer.encode_text(&stig.intrinsic_premise).len();
+            if stig_tokens > budget {
+                stig.intrinsic_premise.clear();
+                stig_tokens = 0;
+            }
+            let remaining = budget - stig_tokens;
+            let mut frame_budget = remaining;
+            let (evidence_frame_text, frame_tokens) = loop {
+                if frame_budget == 0 {
+                    break (String::new(), 0);
+                }
+                let frame = serialize_evidence_frame(&resolved_frame, tokenizer, frame_budget);
+                let text = tokenizer.decode(&frame.tokens);
+                let used = tokenizer.encode_text(&text).len();
+                if used <= remaining {
+                    break (text, used);
+                }
+                frame_budget = frame_budget.saturating_sub(used - remaining);
+            };
             let frame_entries_json: Vec<JsonVal> = resolved_frame
                 .entries
                 .iter()
@@ -1468,6 +1438,22 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                         ("span_id", JsonVal::Str(e.span_id.clone())),
                         ("status", JsonVal::Str(frame_status_label(e.status))),
                         ("negated", JsonVal::Bool(e.negated)),
+                        ("serial", JsonVal::UInt(e.serial)),
+                        (
+                            "recorded_at",
+                            e.timestamp_day
+                                .map_or(JsonVal::Null, |d| JsonVal::Num(d as f64)),
+                        ),
+                        (
+                            "valid_from",
+                            e.valid_from
+                                .map_or(JsonVal::Null, |d| JsonVal::Num(d as f64)),
+                        ),
+                        (
+                            "valid_to",
+                            e.valid_to.map_or(JsonVal::Null, |d| JsonVal::Num(d as f64)),
+                        ),
+                        ("validity_explicit", JsonVal::Bool(e.validity_explicit)),
                         ("text", JsonVal::Str(e.verbatim_text.clone())),
                     ])
                 })
@@ -1554,12 +1540,14 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     },
                 ),
                 ("abstain_u4", JsonVal::Bool(reasoning.abstain)),
+                ("stigmergy_tokens", JsonVal::UInt(stig_tokens as u64)),
+                (
+                    "total_tokens",
+                    JsonVal::UInt((stig_tokens + frame_tokens) as u64),
+                ),
                 ("stigmergy_premise", JsonVal::Str(stig.intrinsic_premise)),
                 ("evidence_frame", JsonVal::Str(evidence_frame_text)),
-                (
-                    "evidence_frame_tokens",
-                    JsonVal::UInt(serialized_frame.total_tokens() as u64),
-                ),
+                ("evidence_frame_tokens", JsonVal::UInt(frame_tokens as u64)),
                 ("episodic_memory", JsonVal::Str(mem_text)),
                 ("neveremem_context", JsonVal::Str(neveremem_text)),
                 ("frame_entries", JsonVal::Arr(frame_entries_json)),
@@ -1589,59 +1577,22 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     .clamp(1, 6),
             };
 
-            let mut ws = CounterfactualWorkspace::new();
-            let mut next_spec_id = 1u32;
-
-            if let Some(src) = args
-                .get("extra_rust_source")
-                .and_then(JsonVal::as_str)
-                .filter(|s| !s.trim().is_empty())
+            if args.get("spec_mutation").is_some()
+                && (args.get("symbol").is_some() || args.get("new_signature").is_some())
             {
-                let cf = atomize_rust(
-                    &[("inline.rs".to_string(), src.to_string())],
-                    CodeFactOptions::default(),
-                );
-                ws.add_rust_code_facts(&cf);
+                return Err("choose either a specification or a signature change".into());
             }
-
-            populate_what_if_workspace_from_engine(
-                &mut ws,
-                "primary",
-                engine,
-                tokenizer,
-                &mut next_spec_id,
-            );
-            for (m_name, _dom, m_eng) in engine.peer_mounts() {
-                populate_what_if_workspace_from_engine(
-                    &mut ws,
-                    m_name,
-                    m_eng,
-                    tokenizer,
-                    &mut next_spec_id,
-                );
-            }
-
-            for extra_spec in str_list(args.get("extra_specs")) {
-                if !extra_spec.trim().is_empty() {
-                    let did = next_spec_id;
-                    next_spec_id = next_spec_id.saturating_add(1);
-                    ws.add_spec_record(SpecConstraintRecord::from_statement(
-                        did,
-                        "extra_spec",
-                        (0, extra_spec.len()),
-                        extra_spec,
-                        Vec::new(),
-                    ));
-                }
-            }
-
             let change = if let Some(spec_stmt) = args
                 .get("spec_mutation")
                 .and_then(JsonVal::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                HypotheticalChange::mutate_spec_statement(999_001, spec_stmt)
+                let change = HypotheticalChange::mutate_spec_statement(999_001, spec_stmt);
+                if matches!(&change, HypotheticalChange::MutateSpecValue { explicit_atoms, .. } if explicit_atoms.is_empty()) {
+                    return Err("spec_mutation contains no supported constraint".into());
+                }
+                change
             } else if let Some(sym) = args
                 .get("symbol")
                 .and_then(JsonVal::as_str)
@@ -1663,6 +1614,45 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                         .to_string(),
                 );
             };
+
+            if args
+                .get("extra_rust_source")
+                .is_some_and(|v| v.as_str().is_none())
+                || args.get("extra_specs").is_some_and(|v| {
+                    v.as_arr()
+                        .is_none_or(|xs| xs.iter().any(|s| s.as_str().is_none()))
+                })
+            {
+                return Err("expected source string and array of spec strings".into());
+            }
+            let (mut ws, mut next_spec_id) = cached_workspace(engine, tokenizer);
+            if let Some(src) = args
+                .get("extra_rust_source")
+                .and_then(JsonVal::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let cf = atomize_rust(
+                    &[("inline.rs".to_string(), src.to_string())],
+                    CodeFactOptions::default(),
+                );
+                std::sync::Arc::make_mut(&mut ws).add_rust_code_facts(&cf);
+            }
+
+            for extra_spec in str_list(args.get("extra_specs")) {
+                if !extra_spec.trim().is_empty() {
+                    let did = next_spec_id;
+                    next_spec_id = next_spec_id.saturating_add(1);
+                    std::sync::Arc::make_mut(&mut ws).add_spec_record(
+                        SpecConstraintRecord::from_statement(
+                            did,
+                            "extra_spec",
+                            (0, extra_spec.len()),
+                            extra_spec,
+                            Vec::new(),
+                        ),
+                    );
+                }
+            }
 
             let cfg = WhatIfConfig {
                 budget_tokens: budget,
@@ -1760,13 +1750,14 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             let draft = args
                 .get("draft_response")
                 .and_then(JsonVal::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "missing string 'draft_response'".to_string())?;
             let budget = match args.get("budget_tokens") {
                 None | Some(JsonVal::Null) => 384usize,
                 Some(v) => v
                     .as_usize()
                     .ok_or_else(|| "invalid 'budget_tokens'".to_string())?
-                    .clamp(32, MAX_BUDGET_TOKENS),
+                    .min(MAX_BUDGET_TOKENS),
             };
 
             let explicit_spans = str_list(args.get("spans"));
@@ -1791,17 +1782,19 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 } else {
                     format!("{q} {}", pivots.join(" "))
                 };
-                let ranked =
-                    collect_ranked_hits_across_mounts(engine, tokenizer, &expanded_q, &pivots, 16);
+                let ranked = collect_ranked_hits_across_mounts(
+                    engine,
+                    tokenizer,
+                    &expanded_q,
+                    &pivots,
+                    16,
+                    None,
+                );
                 ranked
                     .into_iter()
                     .take(16)
                     .enumerate()
-                    .map(|(i, (_sh, h, toks, stmt, _title, _sp, tier))| {
-                        EvidenceCandidate::new(i as u32, toks, stmt)
-                            .with_trust(biba_to_frame_trust(tier))
-                            .with_score(h.score)
-                    })
+                    .map(|(i, row)| evidence_candidate(engine, i, &row))
                     .collect()
             } else {
                 return Err(
@@ -1811,9 +1804,9 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
 
             let frame = EvidenceFrame::resolve(cands);
             let _ = serialize_evidence_frame(&frame, tokenizer, budget);
-            let dfa = SubClaimRepair::build_dfa_for_frame(tokenizer, &frame);
+            let lexicon = SubClaimRepair::build_lexicon_for_frame(tokenizer, &frame);
             let verifier =
-                SubClaimRepair::new(&frame, &dfa).with_mode(RepairMode::ReplaceWithBsrcOrPrune);
+                SubClaimRepair::new(&frame, &lexicon).with_mode(RepairMode::ReplaceWithBsrcOrPrune);
             let rep = verifier.verify_and_repair(draft);
             let clauses_json: Vec<JsonVal> = rep
                 .clauses
@@ -1842,8 +1835,14 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 .collect();
             let elapsed_us = (t0.elapsed().as_secs_f64() * 1_000_000.0 * 100.0).round() / 100.0;
             Ok(obj(vec![
-                ("valid", JsonVal::Bool(rep.total_violations == 0)),
-                ("total_violations", JsonVal::UInt(rep.total_violations as u64)),
+                (
+                    "valid",
+                    JsonVal::Bool(!rep.clauses.is_empty() && rep.total_violations == 0),
+                ),
+                (
+                    "total_violations",
+                    JsonVal::UInt(rep.total_violations as u64),
+                ),
                 ("preserved_count", JsonVal::UInt(rep.preserved_count as u64)),
                 ("replaced_count", JsonVal::UInt(rep.replaced_count as u64)),
                 ("prefixed_l0_count", JsonVal::UInt(rep.prefixed_l0_count as u64)),
@@ -1882,18 +1881,8 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 Bpack::open(&old_path).map_err(|e| format!("failed to open old .bpack: {e}"))?;
             let new_bp =
                 Bpack::open(&new_path).map_err(|e| format!("failed to open new .bpack: {e}"))?;
-            let old_tomb_p = old_path.with_extension("btomb");
-            let new_tomb_p = new_path.with_extension("btomb");
-            let old_tomb = if old_tomb_p.is_file() {
-                Tombstone::load_from_path(&old_tomb_p).ok()
-            } else {
-                None
-            };
-            let new_tomb = if new_tomb_p.is_file() {
-                Tombstone::load_from_path(&new_tomb_p).ok()
-            } else {
-                None
-            };
+            let old_tomb = Tombstone::for_pack(&old_path, &old_bp).map_err(|e| e.to_string())?;
+            let new_tomb = Tombstone::for_pack(&new_path, &new_bp).map_err(|e| e.to_string())?;
 
             let diff = diff_bpacks_with_tokenizer(
                 &old_bp,
@@ -2003,8 +1992,11 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     "Sigma feature 'bproof_verifier' is disabled by feature toggles".to_string(),
                 );
             }
-            let bsrc_bytes = load_bsrc_bytes_from_args(engine, args)?;
-            let tree = BsrcMerkleTree::build(&bsrc_bytes);
+            let bind_engine_spans = parse_bool_field(args, "check_engine_liveness", true)?;
+            if !bind_engine_spans && args.get("spans").and_then(JsonVal::as_arr).is_none() {
+                return Err("detached proofs require explicit spans".into());
+            }
+            let tree = request_tree(engine, args, bind_engine_spans)?;
 
             let day64 =
                 parse_optional_day_arg(args, "as_of_day")?.unwrap_or_else(current_utc_day);
@@ -2021,7 +2013,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 0
             };
             let unsat_checked = if effective_toggles.unsat_gate {
-                parse_bool_field(args, "unsat_checked", true)?
+                parse_bool_field(args, "unsat_checked", false)?
             } else {
                 false
             };
@@ -2031,7 +2023,9 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     .as_u64()
                     .ok_or_else(|| "invalid 'manifest_gen': expected unsigned integer".to_string())?,
             };
-            let bind_engine_spans = parse_bool_field(args, "check_engine_liveness", true)?;
+            if bind_engine_spans && manifest_gen != engine.manifest_generation() {
+                return Err("manifest generation mismatch".into());
+            }
 
             let params = BproofIssueParams {
                 manifest_gen,
@@ -2042,7 +2036,6 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 unsat_checked,
             };
 
-            let mut coproc_hints_used: Vec<String> = Vec::new();
             let cert = if let Some(spans_val) =
                 args.get("spans").filter(|v| !matches!(v, JsonVal::Null))
             {
@@ -2109,10 +2102,15 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                         trust_tier,
                     });
                 }
-                BproofCertificate::issue(&tree, params, &inputs).map_err(|e| e.to_string())?
-            } else if let Some(fid_val) = args
-                .get("fact_ids")
-                .filter(|v| !matches!(v, JsonVal::Null))
+                if bind_engine_spans {
+                    let ids: Vec<_> = inputs.iter().map(|s| (s.fact_id, s.trust_tier)).collect();
+                    BproofCertificate::issue_from_engine(engine, &tree, params, &ids)
+                } else {
+                    BproofCertificate::issue(&tree, params, &inputs)
+                }
+                .map_err(|e| e.to_string())?
+            } else if let Some(fid_val) =
+                args.get("fact_ids").filter(|v| !matches!(v, JsonVal::Null))
             {
                 let fid_arr = fid_val
                     .as_arr()
@@ -2158,20 +2156,8 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                         })?
                         .clamp(1, MAX_BUDGET_TOKENS),
                 };
-                let mut anchors = str_list(args.get("anchors"));
-                if effective_toggles.associative_coprocessor && coprocessor.is_attached() {
-                    for hint in coprocessor.suggest_seeds(query, 8) {
-                        if !anchors.contains(&hint.surface) {
-                            coproc_hints_used.push(hint.surface.clone());
-                            anchors.push(hint.surface);
-                        }
-                    }
-                }
-                let effective_query = if coproc_hints_used.is_empty() {
-                    query.to_string()
-                } else {
-                    format!("{query} {}", coproc_hints_used.join(" "))
-                };
+                let anchors = str_list(args.get("anchors"));
+                let effective_query = query.to_string();
                 let (hits, stats) =
                     engine.search(tokenizer, &effective_query, &anchors, None, top_k);
                 let eligible_hits: Vec<_> = hits
@@ -2179,7 +2165,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     .filter(|h| {
                         check_fact_bitemporal_window(engine, h.fact_id, as_of_day)
                             && lookup_engine_fact_span(engine, h.fact_id)
-                                .is_some_and(|(s, e)| e > s && e <= bsrc_bytes.len())
+                                .is_some_and(|(s, e)| e > s && e <= tree.source_len())
                     })
                     .collect();
                 let packed = engine.pack_hits(tokenizer, &eligible_hits, budget, 0.0, stats);
@@ -2218,6 +2204,18 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             }
 
             Ok(obj(vec![
+                (
+                    "proof_mode",
+                    JsonVal::Str(
+                        if bind_engine_spans {
+                            "engine"
+                        } else {
+                            "detached"
+                        }
+                        .into(),
+                    ),
+                ),
+                ("engine_backed", JsonVal::Bool(bind_engine_spans)),
                 ("certificate_hex", JsonVal::Str(hex_encode(&wire_bytes))),
                 ("commitment_digest_hex", JsonVal::Str(commitment_hex)),
                 ("header_bytes", JsonVal::UInt(BPROOF_HEADER_BYTES as u64)),
@@ -2232,10 +2230,6 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 ("min_trust_tier", JsonVal::UInt(cert.header.min_trust_tier as u64)),
                 ("unsat_checked", JsonVal::Bool(cert.header.unsat_checked != 0)),
                 ("num_spans", JsonVal::UInt(cert.header.num_spans as u64)),
-                (
-                    "coprocessor_hints_used",
-                    JsonVal::Arr(coproc_hints_used.into_iter().map(JsonVal::Str).collect()),
-                ),
             ]))
         }
 
@@ -2271,7 +2265,6 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
 
             let cert = BproofCertificate::from_bytes(&cert_bytes)
                 .map_err(|e| format!("malformed BproofCertificate: {e}"))?;
-            let bsrc_bytes = load_bsrc_bytes_from_args(engine, args)?;
 
             let expected_merkle_root = match args.get("expected_merkle_root_hex") {
                 None | Some(JsonVal::Null) => None,
@@ -2321,7 +2314,7 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             let check_liveness = parse_bool_field(args, "check_engine_liveness", true)?;
             let enforce_bitemporal_window =
                 parse_bool_field(args, "enforce_bitemporal_window", check_liveness)?;
-            let full_source_audit = parse_bool_field(args, "full_source_audit", true)?;
+            let full_source_audit = parse_bool_field(args, "full_source_audit", !check_liveness)?;
 
             let mut revoked_ids = Vec::new();
             if let Some(rev_val) = args
@@ -2392,9 +2385,15 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 full_source_audit,
             };
 
-            let report = verify_bproof_offline(&cert, &bsrc_bytes, &verify_ctx);
+            let tree = request_tree(engine, args, check_liveness)?;
+            let report = verify_bproof_offline(&cert, tree.bytes(), &verify_ctx);
             let elapsed_us = (report.elapsed_us() * 1000.0).round() / 1000.0;
             Ok(obj(vec![
+                (
+                    "proof_mode",
+                    JsonVal::Str(if check_liveness { "engine" } else { "detached" }.into()),
+                ),
+                ("engine_backed", JsonVal::Bool(check_liveness)),
                 ("valid", JsonVal::Bool(report.valid)),
                 (
                     "failure_code",
@@ -2420,127 +2419,30 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             ]))
         }
 
-        "babelea_sigma_capabilities" | "babelea/sigma_capabilities" => {
-            let coproc_active =
-                effective_toggles.associative_coprocessor && coprocessor.is_attached();
-            let (probe_hints, probe_surprise) =
-                if let Some(q) = args.get("probe_query").and_then(JsonVal::as_str) {
-                    if coproc_active {
-                        let hints = coprocessor
-                            .suggest_seeds(q, 8)
-                            .into_iter()
-                            .map(|h| {
-                                obj(vec![
-                                    ("surface", JsonVal::Str(h.surface)),
-                                    (
-                                        "boost_weight",
-                                        JsonVal::Num((h.boost_weight * 1000.0).round() / 1000.0),
-                                    ),
-                                    (
-                                        "surprise_score",
-                                        JsonVal::Num((h.surprise_score * 1000.0).round() / 1000.0),
-                                    ),
-                                ])
-                            })
-                            .collect();
-                        let surp = (coprocessor.score_surprise(q) * 1000.0).round() / 1000.0;
-                        (hints, JsonVal::Num(surp))
-                    } else {
-                        (Vec::new(), JsonVal::Num(0.0))
-                    }
-                } else {
-                    (Vec::new(), JsonVal::Null)
-                };
-
-            Ok(obj(vec![
-                ("sigma_phase", JsonVal::UInt(9)),
-                ("protocol", JsonVal::Str("babelea-sigma/1.0".to_string())),
-                ("bproof_header_bytes", JsonVal::UInt(BPROOF_HEADER_BYTES as u64)),
-                ("bproof_span_bytes", JsonVal::UInt(BPROOF_SPAN_BYTES as u64)),
-                ("bproof_page_bytes", JsonVal::UInt(BPROOF_PAGE_SIZE as u64)),
-                ("bound_bpack", JsonVal::Bool(engine.bpack_path().is_some())),
-                ("bound_mem_repo", JsonVal::Bool(engine.mem_repo().is_some())),
-                ("feature_toggles", effective_toggles.to_json()),
-                (
-                    "coprocessor",
-                    obj(vec![
-                        ("name", JsonVal::Str(coprocessor.name().to_string())),
-                        ("attached", JsonVal::Bool(coprocessor.is_attached())),
-                        ("active", JsonVal::Bool(coproc_active)),
-                        (
-                            "resident_bytes",
-                            JsonVal::UInt(coprocessor.resident_bytes() as u64),
-                        ),
-                        ("probe_hints", JsonVal::Arr(probe_hints)),
-                        ("probe_surprise", probe_surprise),
-                    ]),
-                ),
-                (
-                    "methods",
-                    JsonVal::Arr(
-                        [
-                            "babelea_codex_locate",
-                            "babelea_what_if",
-                            "babelea_verify_claims",
-                            "babelea_epistemic_diff",
-                            "babelea_issue_proof",
-                            "babelea_verify_proof",
-                            "babelea_sigma_capabilities",
-                            "babelea_sigma_bench",
-                        ]
-                        .into_iter()
-                        .map(|m| JsonVal::Str(m.to_string()))
+        "babelea_sigma_capabilities" | "babelea/sigma_capabilities" => Ok(obj(vec![
+            ("sigma_phase", JsonVal::UInt(9)),
+            ("protocol", JsonVal::Str("babelea-sigma/1.0".to_string())),
+            (
+                "bproof_header_bytes",
+                JsonVal::UInt(BPROOF_HEADER_BYTES as u64),
+            ),
+            ("bproof_span_bytes", JsonVal::UInt(BPROOF_SPAN_BYTES as u64)),
+            ("bproof_page_bytes", JsonVal::UInt(BPROOF_PAGE_SIZE as u64)),
+            ("bound_bpack", JsonVal::Bool(engine.bpack_path().is_some())),
+            ("bound_mem_repo", JsonVal::Bool(engine.mem_repo().is_some())),
+            ("feature_toggles", effective_toggles.to_json()),
+            (
+                "methods",
+                JsonVal::Arr(
+                    super::tool_registry()
+                        .iter()
+                        .filter(|s| super::tool_enabled(s, &effective_toggles))
+                        .filter_map(|s| s.get("name").cloned())
                         .collect(),
-                    ),
                 ),
-            ]))
-        }
-
-        "babelea_sigma_bench" | "babelea/sigma_bench" => {
-            if !effective_toggles.benchmark_suite {
-                return Err(
-                    "Sigma feature 'benchmark_suite' is disabled by feature toggles".to_string(),
-                );
-            }
-            let seed = match args.get("seed") {
-                None | Some(JsonVal::Null) => DEFAULT_SIGMA_BENCH_SEED,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| "invalid 'seed': expected unsigned 64-bit integer".to_string())?,
-            };
-            Ok(super::sigma_bench::run_sigma_benchmark_suite(seed).to_json())
-        }
+            ),
+        ])),
 
         other => Err(format!("unknown Sigma RPC method '{other}'")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn null_coprocessor_is_zero_overhead_and_toggles_parse_env_and_json() {
-        let null_c = NullCoprocessor;
-        assert_eq!(null_c.name(), "null");
-        assert!(!null_c.is_attached());
-        assert_eq!(null_c.resident_bytes(), 0);
-        assert!(null_c.suggest_seeds("reactor pressure", 4).is_empty());
-        assert_eq!(null_c.score_surprise("reactor pressure"), 0.0);
-
-        let toggles = SigmaFeatureToggles::from_env_pairs([
-            ("BABELEA_SIGMA_VOCAB_MASK", "false"),
-            ("BABELEA_SIGMA_BENCH", "0"),
-            ("BABELEA_SIGMA_BPROOF", "true"),
-        ]);
-        assert!(toggles.bproof_verifier);
-        assert!(!toggles.vocab_mask);
-        assert!(!toggles.benchmark_suite);
-
-        let override_json =
-            super::super::parse_json(r#"{"vocab_mask":true,"unsat_gate":false}"#).unwrap();
-        let merged = toggles.with_json_overrides(Some(&override_json)).unwrap();
-        assert!(merged.vocab_mask);
-        assert!(!merged.unsat_gate);
     }
 }

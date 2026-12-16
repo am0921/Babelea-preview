@@ -1,4 +1,4 @@
-//! Babelea Σ — Phase 8A Integration Test Suite (Parent Epic #7: Sub-Issues #33, #34, #35).
+//! Epistemic change tracking and three-way merges.
 
 use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions, Tombstone};
 use babelea::fact::{fact_id_for, FactId, TokenBlock, TokenId};
@@ -88,7 +88,10 @@ fn compile_snapshot(
 }
 
 fn find_dense_id_by_fact_id(pack: &Bpack, target: FactId) -> Option<u32> {
-    (0..pack.num_facts()).find(|&d| pack.fact_meta_v2(d).is_some_and(|m| m.fact_id_hash == target))
+    (0..pack.num_facts()).find(|&d| {
+        pack.fact_meta_v2(d)
+            .is_some_and(|m| m.fact_id_hash == target)
+    })
 }
 
 #[test]
@@ -187,7 +190,7 @@ fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal
         promoted_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b0011, // popcnt == 2 -> auto-promotes L0 -> L1
+            origin_domain_bloom: 0b1111, // popcnt == 4 -> auto-promotes L0 -> L1
             ..Default::default()
         },
     );
@@ -203,7 +206,11 @@ fn issue_33_streaming_diff_classifies_all_five_epistemic_categories_with_minimal
     );
 
     // Zero BPE re-encodes, and ONLY changed items decoded (60 unchanged items incur 0 decodes!).
-    assert_eq!(counting.total_encodes(), 0, "diff must perform 0 BPE encodes");
+    assert_eq!(
+        counting.total_encodes(),
+        0,
+        "diff must perform 0 BPE encodes"
+    );
     assert_eq!(report.stats.unchanged_live_facts, 61);
     assert_eq!(counting.total_decodes(), report.stats.bpe_decodes_performed);
     assert!(
@@ -348,8 +355,7 @@ fn issue_33_zero_tokenizer_binary_diff_and_surviving_peer_muc_probe_decode_zero_
     }
 
     let counting = CountingTokenizer::new(&tok);
-    let typed_rep =
-        EpistemicDiffEngine::new().diff_typed_records(&r_old, &r_new, Some(&counting));
+    let typed_rep = EpistemicDiffEngine::new().diff_typed_records(&r_old, &r_new, Some(&counting));
     assert_eq!(typed_rep.stats.unchanged_live_facts, 19_999);
     assert_eq!(typed_rep.value_and_temporal_shifts.len(), 1);
     assert_eq!(
@@ -440,12 +446,14 @@ fn issue_33_adversarial_multilingual_utf8_comma_numbers_ja_negatives_and_unrelat
 
     // (8) Non-numeric text + temporal validity change must classify as `TokenAndTemporal` (`token_sequence+temporal`),
     //     NEVER `NumericAndTemporal`!
-    let mut rec_old = TypedEpistemicRecord::new_live(42, 0, tok.encode_text("Pump A status is standby."));
+    let mut rec_old =
+        TypedEpistemicRecord::new_live(42, 0, tok.encode_text("Pump A status is standby."));
     rec_old.text = Some("Pump A status is standby.".to_string());
     rec_old.valid_from_day = Some(100);
     rec_old.valid_to_day = Some(110);
 
-    let mut rec_new = TypedEpistemicRecord::new_live(42, 0, tok.encode_text("Pump A status is active."));
+    let mut rec_new =
+        TypedEpistemicRecord::new_live(42, 0, tok.encode_text("Pump A status is active."));
     rec_new.text = Some("Pump A status is active.".to_string());
     rec_new.valid_from_day = Some(100);
     rec_new.valid_to_day = Some(130);
@@ -466,7 +474,8 @@ fn issue_33_adversarial_multilingual_utf8_comma_numbers_ja_negatives_and_unrelat
 }
 
 #[test]
-fn issue_33_adversarial_beyond_top8_survivor_contradiction_same_id_validity_overlap_and_20k_bulk_linear_time() {
+fn issue_33_adversarial_beyond_top8_survivor_contradiction_same_id_validity_overlap_and_20k_bulk_linear_time(
+) {
     let tok = O200kTokenizer::new();
 
     // (4) Existing conflicting bound ranked beyond top-8 BM25 hits due to 12 overlapping distractor facts:
@@ -531,12 +540,14 @@ fn issue_33_adversarial_beyond_top8_survivor_contradiction_same_id_validity_over
         single_valued: true,
         ..Default::default()
     };
-    let mut a_old = TypedEpistemicRecord::new_live(101, 0, tok.encode_text("Target pressure is 5 MPa."));
+    let mut a_old =
+        TypedEpistemicRecord::new_live(101, 0, tok.encode_text("Target pressure is 5 MPa."));
     a_old.valid_from_day = Some(1);
     a_old.valid_to_day = Some(10);
     a_old.sidecar = anchor_sc;
 
-    let mut b_both = TypedEpistemicRecord::new_live(102, 1, tok.encode_text("Target pressure is 7 MPa."));
+    let mut b_both =
+        TypedEpistemicRecord::new_live(102, 1, tok.encode_text("Target pressure is 7 MPa."));
     b_both.valid_from_day = Some(11);
     b_both.valid_to_day = Some(20);
     b_both.sidecar = anchor_sc;
@@ -580,11 +591,8 @@ fn issue_33_adversarial_beyond_top8_survivor_contradiction_same_id_validity_over
         .collect();
 
     let t0 = std::time::Instant::now();
-    let bulk_rep = EpistemicDiffEngine::new().diff_typed_records(
-        &[],
-        &bulk_new,
-        None::<&O200kTokenizer>,
-    );
+    let bulk_rep =
+        EpistemicDiffEngine::new().diff_typed_records(&[], &bulk_new, None::<&O200kTokenizer>);
     let elapsed = t0.elapsed();
     assert_eq!(bulk_rep.added_facts.len(), 20_000);
     assert_eq!(bulk_rep.contradiction_candidates.len(), 0);
@@ -739,7 +747,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         corr_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b0100, // Node-West independent corroboration!
+            origin_domain_bloom: 0b110000, // Node-West independent corroboration!
             ..Default::default()
         },
     );
@@ -747,7 +755,7 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         conv_id,
         FactEpistemicSidecar {
             trust_tier: TrustTier::L0,
-            origin_domain_bloom: 0b1000, // Node-West independent observation!
+            origin_domain_bloom: 0b11000000, // Node-West independent observation!
             ..Default::default()
         },
     );
@@ -797,7 +805,10 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         let t = tok.encode_text(stmt);
         (0..merged.merged_bpack.num_facts()).any(|d| merged.merged_bpack.fact_tokens(d) == t)
     };
-    assert!(!has_stmt(retract_by_ours), "ours-only retraction must be applied");
+    assert!(
+        !has_stmt(retract_by_ours),
+        "ours-only retraction must be applied"
+    );
     assert!(
         !has_stmt(retract_by_theirs),
         "theirs-only tombstone retraction must be applied"
@@ -814,16 +825,16 @@ fn issue_34_three_way_epistemic_merge_zero_retokenize_bloom_promotion_and_confli
         "BOTH divergent single-valued branch facts (12.0 MPa and 16.5 MPa) must be losslessly preserved!"
     );
 
-    // 3. Verify `origin_domain_bloom` union (`popcnt >= 2`) auto-promoted `L0 -> L1` for both `corr_id` and `conv_id`.
+    // 3. Verify `origin_domain_bloom` union (`popcnt > 2`) auto-promoted `L0 -> L1` for both `corr_id` and `conv_id`.
     assert_eq!(merged.trust_promotions.len(), 2);
     let corr_merged_sc = merged.merged_sidecars.get(&corr_id).unwrap();
-    assert_eq!(corr_merged_sc.origin_domain_bloom, 0b0101);
-    assert_eq!(corr_merged_sc.origin_domain_bloom.count_ones(), 2);
+    assert_eq!(corr_merged_sc.origin_domain_bloom, 0b110001);
+    assert_eq!(corr_merged_sc.origin_domain_bloom.count_ones(), 3);
     assert_eq!(corr_merged_sc.trust_tier, TrustTier::L1);
 
     let conv_merged_sc = merged.merged_sidecars.get(&conv_id).unwrap();
-    assert_eq!(conv_merged_sc.origin_domain_bloom, 0b1010);
-    assert_eq!(conv_merged_sc.origin_domain_bloom.count_ones(), 2);
+    assert_eq!(conv_merged_sc.origin_domain_bloom, 0b11000010);
+    assert_eq!(conv_merged_sc.origin_domain_bloom.count_ones(), 3);
     assert_eq!(conv_merged_sc.trust_tier, TrustTier::L1);
 
     // 4. Verify explicit `MergeConflictFork { base_fact, ours_fact, theirs_fact }`.
@@ -886,11 +897,15 @@ fn issue_34_pure_binary_three_way_merge_without_tokenizer_runs_with_zero_bpe_cal
 }
 
 #[test]
-fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multilingual_and_doc_title_safety() {
+fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multilingual_and_doc_title_safety(
+) {
     let tok = O200kTokenizer::new();
 
     // Helper building a `.bpack` from `RawFact`s with explicit aliases and optional supersession/validity.
-    let build_custom_pack = |raws: Vec<RawFact>, superseded_stmts: &[&str], valid_overrides: &[(&str, Option<i64>, Option<i64>)]| -> Bpack {
+    let build_custom_pack = |raws: Vec<RawFact>,
+                             superseded_stmts: &[&str],
+                             valid_overrides: &[(&str, Option<i64>, Option<i64>)]|
+     -> Bpack {
         let mut store = Store::new();
         let mut index = Index::new();
         ingest_raw_facts(&mut store, &mut index, &tok, &raws, "merge_adv", 20600);
@@ -937,11 +952,8 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
         title: None,
     };
 
-    let base_mutual = build_custom_pack(
-        vec![mk_raw(stmt_a), mk_raw(stmt_b)],
-        &[stmt_a, stmt_b],
-        &[],
-    );
+    let base_mutual =
+        build_custom_pack(vec![mk_raw(stmt_a), mk_raw(stmt_b)], &[stmt_a, stmt_b], &[]);
     let ours_mutual = build_custom_pack(
         vec![mk_raw(stmt_a), mk_raw(stmt_b)],
         &[stmt_b], // `stmt_a` revived!
@@ -964,13 +976,23 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
     .expect("mutual supersession 3-way merge succeeds");
 
     assert_eq!(counting_mutual.total_encodes(), 0);
-    assert_eq!(res_mutual.merged_bpack.num_facts(), 2, "both mutually revived facts must survive!");
+    assert_eq!(
+        res_mutual.merged_bpack.num_facts(),
+        2,
+        "both mutually revived facts must survive!"
+    );
     for expected in [stmt_a, stmt_b] {
         let et = tok.encode_text(expected);
         assert!(
-            (0..res_mutual.merged_bpack.num_facts())
-                .any(|d| res_mutual.merged_bpack.fact_tokens(d) == et
-                    && !res_mutual.merged_bpack.fact_meta_v2(d).unwrap().is_superseded()),
+            (0..res_mutual.merged_bpack.num_facts()).any(|d| res_mutual
+                .merged_bpack
+                .fact_tokens(d)
+                == et
+                && !res_mutual
+                    .merged_bpack
+                    .fact_meta_v2(d)
+                    .unwrap()
+                    .is_superseded()),
             "expected live fact in merged pack: {expected}"
         );
     }
@@ -981,11 +1003,13 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
     //      In `ours`: `stmt_a` is live with updated validity `10..999` and alias `PUMP-REV2`.
     //      Merged `.bpack` MUST adopt `ours`'s live validity `10..999` and alias, NEVER `theirs`'s tombstoned copy!
     // ------------------------------------------------------------------------
-    let base_tomb_pack = build_custom_pack(vec![mk_raw(stmt_a)], &[], &[(stmt_a, Some(10), Some(20))]);
+    let base_tomb_pack =
+        build_custom_pack(vec![mk_raw(stmt_a)], &[], &[(stmt_a, Some(10), Some(20))]);
     let mut base_bt = Tombstone::new(base_tomb_pack.num_facts());
     base_bt.mark_dead(0);
 
-    let theirs_tomb_pack = build_custom_pack(vec![mk_raw(stmt_a)], &[], &[(stmt_a, Some(10), Some(20))]);
+    let theirs_tomb_pack =
+        build_custom_pack(vec![mk_raw(stmt_a)], &[], &[(stmt_a, Some(10), Some(20))]);
     let mut theirs_bt = Tombstone::new(theirs_tomb_pack.num_facts());
     theirs_bt.mark_dead(0);
 
@@ -1011,10 +1035,14 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
     assert_eq!(res_tomb.merged_bpack.num_facts(), 1);
     let m0 = res_tomb.merged_bpack.fact_meta_v2(0).unwrap();
     assert_eq!(m0.valid_from, 10);
-    assert_eq!(m0.valid_to, 999, "must copy live ours metadata, not tombstoned theirs copy");
-    let (rev2_hits, _) = res_tomb
-        .merged_bpack
-        .search_block_max_wand(&tok.encode_text("PUMP-REV2"), None, None, 4);
+    assert_eq!(
+        m0.valid_to, 999,
+        "must copy live ours metadata, not tombstoned theirs copy"
+    );
+    let (rev2_hits, _) =
+        res_tomb
+            .merged_bpack
+            .search_block_max_wand(&tok.encode_text("PUMP-REV2"), None, None, 4);
     assert_eq!(rev2_hits.len(), 1, "live ours alias must survive merge");
 
     // ------------------------------------------------------------------------
@@ -1059,16 +1087,30 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
     .expect("single-sided alias merge succeeds");
 
     assert_eq!(counting_alias.total_encodes(), 0);
-    assert_eq!(counting_alias.total_decodes(), 0, "no divergent branch additions -> 0 decodes!");
+    assert_eq!(
+        counting_alias.total_decodes(),
+        0,
+        "no divergent branch additions -> 0 decodes!"
+    );
     assert_eq!(res_alias.merged_bpack.num_facts(), 2);
-    let (hits_x99, _) = res_alias
-        .merged_bpack
-        .search_block_max_wand(&tok.encode_text("MODEL-X99"), None, None, 4);
-    assert_eq!(hits_x99.len(), 1, "entity-attached alias added on ours must be searchable");
-    let (hits_sku, _) = res_alias
-        .merged_bpack
-        .search_block_max_wand(&tok.encode_text("SKU-7788"), None, None, 4);
-    assert_eq!(hits_sku.len(), 1, "posting-only alias added on ours must be searchable");
+    let (hits_x99, _) =
+        res_alias
+            .merged_bpack
+            .search_block_max_wand(&tok.encode_text("MODEL-X99"), None, None, 4);
+    assert_eq!(
+        hits_x99.len(),
+        1,
+        "entity-attached alias added on ours must be searchable"
+    );
+    let (hits_sku, _) =
+        res_alias
+            .merged_bpack
+            .search_block_max_wand(&tok.encode_text("SKU-7788"), None, None, 4);
+    assert_eq!(
+        hits_sku.len(),
+        1,
+        "posting-only alias added on ours must be searchable"
+    );
 
     // ------------------------------------------------------------------------
     // (2) Multilingual UTF-8 3-way merge (`İstanbul is 東京。` vs `İstanbul is 大阪。`):
@@ -1079,13 +1121,19 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
         &tok,
         "ml",
         20601,
-        &[("Baseline fact stays live.", None), ("İstanbul is 東京。", None)],
+        &[
+            ("Baseline fact stays live.", None),
+            ("İstanbul is 東京。", None),
+        ],
     );
     let ml_theirs = compile_snapshot(
         &tok,
         "ml",
         20601,
-        &[("Baseline fact stays live.", None), ("İstanbul is 大阪。", None)],
+        &[
+            ("Baseline fact stays live.", None),
+            ("İstanbul is 大阪。", None),
+        ],
     );
     let ml_res = three_way_merge_epistemic_with_tokenizer(
         EpistemicBranchInput::new(&ml_base),
@@ -1106,7 +1154,10 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
         &tok,
         "doc",
         20600,
-        &[("Legacy calibration schedule runs monthly.", Some("manual.txt"))],
+        &[(
+            "Legacy calibration schedule runs monthly.",
+            Some("manual.txt"),
+        )],
     );
     let doc_ours = compile_snapshot(
         &tok,
@@ -1118,7 +1169,10 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
         &tok,
         "doc",
         20601,
-        &[("Nominal DC control bus voltage is 24 V.", Some("manual.txt"))],
+        &[(
+            "Nominal DC control bus voltage is 24 V.",
+            Some("manual.txt"),
+        )],
     );
     let doc_res = three_way_merge_epistemic_with_tokenizer(
         EpistemicBranchInput::new(&doc_base),
@@ -1134,376 +1188,4 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
         0,
         "unrelated additions sharing only a document title must emit 0 conflict forks"
     );
-}
-
-// ============================================================================
-// Sub-Issue #35: Proof-Carrying Multi-Agent Handoff Integration Tests
-// ============================================================================
-
-use babelea::bpack::BsrcStore;
-use babelea::federated::peer_handoff::{
-    audit_serial_chain_drift, HandoffRejectReason, InboundPeerPayload, PeerShardRegistry,
-    SpanCoordinateRef, VerifiedPeerEnvelope, SCOPE_DATA_ONLY, SCOPE_NEGATION_PINNED,
-    SCOPE_NUMERIC_PINNED, SCOPE_VERBATIM_BSRC,
-};
-
-fn build_pack_and_bsrc(tok: &O200kTokenizer, pack_name: &str, sentences: &[&str]) -> (Bpack, BsrcStore, String) {
-    let mut full_source = String::new();
-    let mut raws = Vec::with_capacity(sentences.len());
-    for s in sentences {
-        if !full_source.is_empty() {
-            full_source.push('\n');
-        }
-        let start = full_source.len();
-        full_source.push_str(s);
-        let end = full_source.len();
-        raws.push(RawFact {
-            statement: (*s).to_string(),
-            source_span: (start, end),
-            aliases: Vec::new(),
-            title: None,
-        });
-    }
-    let mut store = Store::new();
-    let mut index = Index::new();
-    ingest_raw_facts(&mut store, &mut index, tok, &raws, pack_name, 20700);
-    let bpack_bytes = compile_to_bytes(&store, &index, tok, &BuildOptions::default());
-    let pack = Bpack::from_bytes(bpack_bytes).expect("valid peer .bpack");
-
-    // Build in-memory `.bsrc` bytes using a temp path in `/tmp` or `BsrcStore::write` + `open`.
-    let tmp_path = std::env::temp_dir().join(format!(
-        "babelea_phase8a_bsrc_{}_{}.bsrc",
-        pack_name,
-        std::process::id()
-    ));
-    BsrcStore::write(&tmp_path, &full_source).expect("write .bsrc");
-    let bsrc_bytes = std::fs::read(&tmp_path).expect("read .bsrc");
-    let _ = std::fs::remove_file(&tmp_path);
-    let bsrc = BsrcStore::from_bytes(bsrc_bytes).expect("valid .bsrc");
-    (pack, bsrc, full_source)
-}
-
-#[test]
-fn issue_35_three_agent_serial_chain_achieves_zero_numeric_and_negation_drift_and_blocks_rmp2_tampering() {
-    let tok = O200kTokenizer::new();
-    let origin_facts = [
-        "Cryo-Valve-A7 relief setpoint is 14.82 MPa under nominal operation.",
-        "Emergency vent bypass must not open while chamber pressure exceeds 0.15 MPa.",
-        "Secondary boron injection pump delivers 42.75 L/min during scram.",
-    ];
-    let (peer_pack, peer_bsrc, _src_text) =
-        build_pack_and_bsrc(&tok, "safety_shard_alpha", &origin_facts);
-
-    assert_eq!(std::mem::size_of::<SpanCoordinateRef>(), 16);
-
-    // Locate dense_ids in `peer_pack` in the exact order of `origin_facts`.
-    let dense_ids: Vec<u32> = origin_facts
-        .iter()
-        .map(|stmt| {
-            let target = tok.encode_text(stmt);
-            (0..peer_pack.num_facts())
-                .find(|&d| peer_pack.fact_tokens(d) == target)
-                .expect("origin fact present in peer_pack")
-        })
-        .collect();
-
-    // Agent 1 (Extractor) mints a `VerifiedPeerEnvelope` of 16B `SpanCoordinateRef` proofs
-    // directly against `safety_shard_alpha` (.bpack + .bsrc).
-    let mut env_agent1 = VerifiedPeerEnvelope::new("agent-1-extractor", 1);
-    for &d in &dense_ids {
-        let proof = VerifiedPeerEnvelope::mint_bsrc_proof(
-            "safety_shard_alpha",
-            &peer_pack,
-            None,
-            &peer_bsrc,
-            d,
-            None,
-            TrustTier::L2,
-        )
-        .expect("mint bsrc proof");
-        assert_ne!(proof.coord.scope_flags & SCOPE_VERBATIM_BSRC, 0);
-        assert_ne!(proof.coord.scope_flags & SCOPE_DATA_ONLY, 0);
-        assert_ne!(proof.coord.scope_flags & SCOPE_NUMERIC_PINNED, 0);
-        env_agent1.push_proof(proof);
-    }
-    // Second fact ("must not open") must also carry `SCOPE_NEGATION_PINNED`.
-    assert_ne!(
-        env_agent1.proofs[1].coord.scope_flags & SCOPE_NEGATION_PINNED,
-        0
-    );
-
-    // Wire serialization roundtrip between Agent 1 -> Agent 2.
-    let wire_1_to_2 = env_agent1.encode_wire();
-    let env_received_by_2 =
-        VerifiedPeerEnvelope::decode_wire(&wire_1_to_2).expect("valid wire envelope 1->2");
-    assert_eq!(env_received_by_2, env_agent1);
-
-    let mut reg = PeerShardRegistry::new();
-    reg.register_peer_shard("safety_shard_alpha", &peer_pack, None, Some(&peer_bsrc));
-
-    // Agent 2 verifies Agent 1's proofs against the immutable peer shard.
-    let resolved_at_agent2 = reg
-        .verify_inbound_payload(
-            &InboundPeerPayload::ProofEnvelope(env_received_by_2.clone()),
-            Some(&tok),
-        )
-        .expect("Agent 2 verifies Agent 1 proof envelope");
-    assert_eq!(resolved_at_agent2.len(), 3);
-
-    // --- RMP_2 Attack / Failure Mode Checks between Agent 2 -> Agent 3 ---
-    // Attack A: Agent 2 attempts to send an ungrounded free-text summary instead of SpanCoordinateRef proofs!
-    let free_text_attempt = InboundPeerPayload::UngroundedFreeTextSummary(
-        "Cryo-Valve-A7 is around 15 MPa and emergency vent bypass may open above 0.15 MPa."
-            .to_string(),
-    );
-    assert_eq!(
-        reg.verify_inbound_payload(&free_text_attempt, Some(&tok)),
-        Err(HandoffRejectReason::UngroundedFreeTextBanned)
-    );
-
-    // Attack B: Agent 2 keeps valid coordinates/digests, but attaches a rounded numeric paraphrase ("14.8 MPa")!
-    let mut numeric_tampered = env_received_by_2.clone();
-    numeric_tampered.proofs[0].claimed_paraphrase =
-        Some("Cryo-Valve-A7 relief setpoint is 14.8 MPa under nominal operation.".to_string());
-    assert!(matches!(
-        reg.verify_and_resolve(&numeric_tampered, Some(&tok)),
-        Err(HandoffRejectReason::NumericDriftDetected { .. })
-    ));
-
-    // Attack C: Agent 2 drops negation ("must not open" -> "must open") in paraphrase annotation!
-    let mut negation_tampered = env_received_by_2.clone();
-    negation_tampered.proofs[1].claimed_paraphrase =
-        Some("Emergency vent bypass must open while chamber pressure exceeds 0.15 MPa.".to_string());
-    assert!(matches!(
-        reg.verify_and_resolve(&negation_tampered, Some(&tok)),
-        Err(HandoffRejectReason::NegationDriftDetected { .. })
-    ));
-
-    // Attack D: Corrupted FNV-1a slice digest or tampered byte_len!
-    let mut digest_tampered = env_received_by_2.clone();
-    digest_tampered.proofs[2].slice_fnv1a64 ^= 0x1;
-    assert!(matches!(
-        reg.verify_and_resolve(&digest_tampered, Some(&tok)),
-        Err(HandoffRejectReason::SliceDigestMismatch { .. })
-    ));
-
-    // Legitimate Proof-Carrying Relay: Agent 2 -> Agent 3 over binary wire.
-    let env_agent2_to_3 = env_received_by_2.relay_from("agent-2-planner");
-    assert_eq!(env_agent2_to_3.hop_depth, 2);
-    let wire_2_to_3 = env_agent2_to_3.encode_wire();
-    let env_received_by_3 =
-        VerifiedPeerEnvelope::decode_wire(&wire_2_to_3).expect("valid wire envelope 2->3");
-
-    let resolved_at_agent3 = reg
-        .verify_inbound_payload(
-            &InboundPeerPayload::ProofEnvelope(env_received_by_3.clone()),
-            Some(&tok),
-        )
-        .expect("Agent 3 resolves immutable peer spans");
-
-    // Audit 3-agent serial chain (`Agent 1 -> Agent 2 -> Agent 3`): 0.0% numeric & 0.0% negation drift!
-    let drift = audit_serial_chain_drift(&origin_facts, &resolved_at_agent3);
-    assert_eq!(drift.total_spans, 3);
-    assert_eq!(drift.numeric_drifted_spans, 0);
-    assert_eq!(drift.negation_drifted_spans, 0);
-    assert_eq!(drift.numeric_drift_rate, 0.0);
-    assert_eq!(drift.negation_drift_rate, 0.0);
-    for (orig, res) in origin_facts.iter().zip(resolved_at_agent3.iter()) {
-        assert_eq!(&res.verbatim_text, orig);
-    }
-
-    // Tombstone Live-Revocation Check: if `dense_ids[0]` is subsequently tombstoned in `safety_shard_alpha`,
-    // Agent 3 immediately rejects the stale proof envelope!
-    let mut live_tomb = Tombstone::new(peer_pack.num_facts());
-    live_tomb.mark_dead(dense_ids[0]);
-    let mut reg_after_retract = PeerShardRegistry::new();
-    reg_after_retract.register_peer_shard(
-        "safety_shard_alpha",
-        &peer_pack,
-        Some(&live_tomb),
-        Some(&peer_bsrc),
-    );
-    assert!(matches!(
-        reg_after_retract.verify_and_resolve(&env_received_by_3, Some(&tok)),
-        Err(HandoffRejectReason::RetractedOrTombstonedFact { .. })
-    ));
-}
-
-#[test]
-fn issue_35_canonical_token_arena_proof_handoff_works_without_bsrc_sidecar() {
-    let tok = O200kTokenizer::new();
-    let pack = compile_snapshot(
-        &tok,
-        "token_only_shard",
-        20700,
-        &[("Max continuous stator current must not exceed 312.5 A.", None)],
-    );
-
-    let proof = VerifiedPeerEnvelope::mint_canonical_fact_proof(
-        "token_only_shard",
-        &pack,
-        None,
-        &tok,
-        0,
-        TrustTier::L1,
-    )
-    .expect("mint canonical token-arena proof");
-
-    let mut env = VerifiedPeerEnvelope::new("agent-alpha", 1);
-    env.push_proof(proof);
-
-    let mut reg = PeerShardRegistry::new();
-    reg.register_peer_shard("token_only_shard", &pack, None, None);
-
-    let resolved = reg
-        .verify_and_resolve(&env, Some(&tok))
-        .expect("resolve canonical token-arena proof");
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(
-        resolved[0].verbatim_text,
-        "Max continuous stator current must not exceed 312.5 A."
-    );
-}
-
-#[test]
-fn issue_35_adversarial_scientific_notation_short_verbatim_negation_swap_and_ungrounded_additions() {
-    let tok = O200kTokenizer::new();
-    let origin_facts = [
-        "The threshold is 1e-3 A.",
-        "Enable alerts; do not disable backups.",
-        "The pump is operational.",
-        "Supply voltage: 5 V.",
-        "冷却系統ステータス: 正常",
-    ];
-    let (peer_pack, peer_bsrc, src_text) =
-        build_pack_and_bsrc(&tok, "adv_peer_shard", &origin_facts);
-
-    let dense_for = |stmt: &str| -> u32 {
-        let target = tok.encode_text(stmt);
-        (0..peer_pack.num_facts())
-            .find(|&d| peer_pack.fact_tokens(d) == target)
-            .expect("fact in peer_pack")
-    };
-
-    let mut reg = PeerShardRegistry::new();
-    reg.register_peer_shard("adv_peer_shard", &peer_pack, None, Some(&peer_bsrc));
-
-    // (1) Scientific notation: `1e-3 A` -> `1e-4 A` MUST be rejected with `NumericDriftDetected`,
-    //     while equivalent `0.001 A` annotation passes and resolves verbatim `"The threshold is 1e-3 A."`!
-    let d_sci = dense_for("The threshold is 1e-3 A.");
-    let mut env_sci_bad = VerifiedPeerEnvelope::new("agent-sci", 1);
-    let mut p_sci_bad = VerifiedPeerEnvelope::mint_bsrc_proof(
-        "adv_peer_shard",
-        &peer_pack,
-        None,
-        &peer_bsrc,
-        d_sci,
-        None,
-        TrustTier::L2,
-    )
-    .unwrap();
-    p_sci_bad.claimed_paraphrase = Some("The threshold is 1e-4 A.".to_string());
-    env_sci_bad.push_proof(p_sci_bad);
-    assert!(matches!(
-        reg.verify_and_resolve(&env_sci_bad, Some(&tok)),
-        Err(HandoffRejectReason::NumericDriftDetected { .. })
-    ));
-
-    let mut env_sci_ok = VerifiedPeerEnvelope::new("agent-sci", 1);
-    let mut p_sci_ok = VerifiedPeerEnvelope::mint_bsrc_proof(
-        "adv_peer_shard",
-        &peer_pack,
-        None,
-        &peer_bsrc,
-        d_sci,
-        None,
-        TrustTier::L2,
-    )
-    .unwrap();
-    p_sci_ok.claimed_paraphrase = Some("The threshold is 0.001 A.".to_string());
-    env_sci_ok.push_proof(p_sci_ok);
-    let res_sci = reg
-        .verify_and_resolve(&env_sci_ok, Some(&tok))
-        .expect("equivalent decimal notation 0.001 A for 1e-3 A accepted");
-    assert_eq!(res_sci[0].verbatim_text, "The threshold is 1e-3 A.");
-
-    // (2) Swapped negation target across clauses (`"Enable alerts; do not disable backups."` ->
-    //     `"Do not enable alerts; disable backups."`) MUST be rejected with `NegationDriftDetected`!
-    let d_neg = dense_for("Enable alerts; do not disable backups.");
-    let mut env_neg_swap = VerifiedPeerEnvelope::new("agent-neg", 1);
-    let mut p_neg_swap = VerifiedPeerEnvelope::mint_bsrc_proof(
-        "adv_peer_shard",
-        &peer_pack,
-        None,
-        &peer_bsrc,
-        d_neg,
-        None,
-        TrustTier::L2,
-    )
-    .unwrap();
-    p_neg_swap.claimed_paraphrase = Some("Do not enable alerts; disable backups.".to_string());
-    env_neg_swap.push_proof(p_neg_swap);
-    assert!(matches!(
-        reg.verify_and_resolve(&env_neg_swap, Some(&tok)),
-        Err(HandoffRejectReason::NegationDriftDetected { .. })
-    ));
-
-    // (3) Short verbatim sub-span quotes (`"5 V"` and `"正常"`) MUST succeed!
-    let d_v = dense_for("Supply voltage: 5 V.");
-    let v_pos = src_text.find("5 V").unwrap();
-    let mut p_short_v = VerifiedPeerEnvelope::mint_bsrc_proof(
-        "adv_peer_shard",
-        &peer_pack,
-        None,
-        &peer_bsrc,
-        d_v,
-        Some((v_pos, v_pos + "5 V".len())),
-        TrustTier::L1,
-    )
-    .unwrap();
-    p_short_v.claimed_paraphrase = Some("5 V".to_string());
-
-    let d_ja = dense_for("冷却系統ステータス: 正常");
-    let ja_pos = src_text.find("正常").unwrap();
-    let mut p_short_ja = VerifiedPeerEnvelope::mint_bsrc_proof(
-        "adv_peer_shard",
-        &peer_pack,
-        None,
-        &peer_bsrc,
-        d_ja,
-        Some((ja_pos, ja_pos + "正常".len())),
-        TrustTier::L1,
-    )
-    .unwrap();
-    p_short_ja.claimed_paraphrase = Some("正常".to_string());
-
-    let mut env_short = VerifiedPeerEnvelope::new("agent-short", 1);
-    env_short.push_proof(p_short_v);
-    env_short.push_proof(p_short_ja);
-    let res_short = reg
-        .verify_and_resolve(&env_short, Some(&tok))
-        .expect("short exact verbatim spans '5 V' and '正常' must pass");
-    assert_eq!(res_short[0].verbatim_text, "5 V");
-    assert_eq!(res_short[1].verbatim_text, "正常");
-
-    // (4) Ungrounded added assertion (`"The pump is operational."` -> `"The pump is operational and certified."`)
-    //     MUST be rejected with `UngroundedParaphraseDetected`!
-    let d_pump = dense_for("The pump is operational.");
-    let mut env_ungrounded = VerifiedPeerEnvelope::new("agent-halluc", 1);
-    let mut p_ungrounded = VerifiedPeerEnvelope::mint_bsrc_proof(
-        "adv_peer_shard",
-        &peer_pack,
-        None,
-        &peer_bsrc,
-        d_pump,
-        None,
-        TrustTier::L2,
-    )
-    .unwrap();
-    p_ungrounded.claimed_paraphrase = Some("The pump is operational and certified.".to_string());
-    env_ungrounded.push_proof(p_ungrounded);
-    assert!(matches!(
-        reg.verify_and_resolve(&env_ungrounded, Some(&tok)),
-        Err(HandoffRejectReason::UngroundedParaphraseDetected { .. })
-    ));
 }

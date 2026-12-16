@@ -1,7 +1,7 @@
 //! Phase 7B (Sub-Issue #32): Sub-500µs Text-Mode `SubClaimRepair` Verifier & Repairer.
 //!
 //! Applies the same pre-indexed literal, identifier, and citation tables from
-//! [`GroundedDecodingDfa`] alongside [`EvidenceFrame`] epistemic policies in
+//! [`SpanLexicon`] alongside [`EvidenceFrame`] epistemic policies in
 //! text response verification mode (`arXiv:2609.38222`), executing in `< 500µs` per response:
 //! 1. Splits draft responses into atomic sub-claims + `[#sID]` span bindings.
 //! 2. Checks signed numeric/unit/date fidelity against the cited `.bsrc` verbatim excerpt
@@ -14,12 +14,14 @@
 //! 6. Selectively prunes or replaces ungrounded clauses with exact `.bsrc` verbatim excerpts
 //!    while preserving valid clauses untouched.
 
-use crate::serialize::dfa_mask::{
-    extract_numeric_literals, extract_numeric_literals_with_keys, extract_technical_identifiers,
-    is_technical_identifier, GroundedDecodingDfa,
-};
 use crate::serialize::evidence_frame::{EvidenceEntry, EvidenceFrame, FrameStatus, TrustTier};
+use crate::serialize::span_lexicon::{
+    extract_numeric_literals_with_keys, extract_technical_identifiers, is_technical_identifier,
+    SpanLexicon,
+};
+use crate::text_norm::content_stems;
 use crate::tokenizer::Tokenizer;
+use std::collections::HashSet;
 
 /// Mandatory provenance tag required on any sub-claim backed by `FrameStatus::L0Unverified`.
 pub const L0_UNVERIFIED_PREFIX: &str = "[未検証外部情報]";
@@ -39,6 +41,7 @@ pub enum RepairMode {
 /// Specific grounding violation detected on an atomic sub-claim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubClaimViolation {
+    UnsupportedClaim,
     /// Numeric, percentage, date, or unit expression absent from cited `.bsrc` excerpt.
     UngroundedNumericOrUnit { literal: String },
     /// CamelCase, UPPER, snake_case, or model/version identifier absent from cited `.bsrc` excerpt.
@@ -677,59 +680,55 @@ fn fast_detect_negation(text: &str) -> bool {
     false
 }
 
-fn is_english_stopword(w: &str) -> bool {
-    matches!(
-        w,
-        "the"
-            | "and"
-            | "for"
-            | "with"
-            | "that"
-            | "this"
-            | "from"
-            | "into"
-            | "are"
-            | "was"
-            | "were"
-            | "been"
-            | "being"
-            | "have"
-            | "has"
-            | "had"
-            | "not"
-            | "never"
-            | "cannot"
-            | "without"
-    )
+struct ClaimFeatures {
+    terms: HashSet<String>,
+    numbers: Vec<String>,
+    identifiers: Vec<String>,
 }
 
-fn content_lexical_overlap(a: &str, b: &str) -> usize {
-    let mut score = 0usize;
-    let b_lower = b.to_ascii_lowercase();
-    for raw in a.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if raw.len() >= 3 {
-            let wl = raw.to_ascii_lowercase();
-            if !is_english_stopword(&wl) && b_lower.contains(&wl) {
-                score += 1;
+impl ClaimFeatures {
+    fn new(text: &str) -> Self {
+        // Script-aware stems keep Japanese particles from joining adjacent
+        // phrases. Count each normalized literal or identifier once, without
+        // also scoring its spelling, unit words or CamelCase fragments.
+        let mut terms: HashSet<_> = content_stems(text).into_iter().collect();
+        let mut numbers = Vec::new();
+        for (surface, key) in extract_numeric_literals_with_keys(text) {
+            for term in content_stems(&surface) {
+                terms.remove(&term);
             }
+            if !numbers.contains(&key) {
+                numbers.push(key);
+            }
+        }
+        let identifiers = fast_extract_identifiers(text);
+        for ident in &identifiers {
+            for term in content_stems(ident) {
+                terms.remove(&term);
+            }
+        }
+        Self {
+            terms,
+            numbers,
+            identifiers,
         }
     }
 
-    let a_cjk: Vec<char> = a
-        .chars()
-        .filter(|c| !c.is_ascii() && !c.is_whitespace() && !matches!(c, '。' | '、' | '！' | '？'))
-        .collect();
-    if a_cjk.len() >= 2 {
-        for win in a_cjk.windows(2) {
-            let mut bg = String::with_capacity(8);
-            bg.push(win[0]);
-            bg.push(win[1]);
-            if b.contains(&bg) {
-                score += 1;
-            }
-        }
+    fn shared(&self, span: &PreIndexedSpan<'_>) -> usize {
+        self.terms.intersection(&span.terms).count()
+            + self.numbers.iter().filter(|n| span.has_number(n)).count()
+            + self
+                .identifiers
+                .iter()
+                .filter(|id| span.has_identifier(id))
+                .count()
     }
-    score
+
+    fn supports_claim(&self, span: &PreIndexedSpan<'_>) -> bool {
+        let total = self.terms.len() + self.numbers.len() + self.identifiers.len();
+        let shared = self.shared(span);
+        (total == 1 && shared == 1) || (shared >= 2 && shared * 3 >= total * 2)
+    }
 }
 
 fn attach_citation_to_uncited_clause(trimmed_clause: &str, span_id: &str) -> String {
@@ -756,6 +755,7 @@ fn is_unitless_number_key(norm_num: &str) -> bool {
 #[derive(Clone, Debug)]
 struct PreIndexedSpan<'a> {
     entry: &'a EvidenceEntry,
+    terms: HashSet<String>,
     numbers: Vec<String>,
     raw_numbers: Vec<String>,
     identifiers: Vec<String>,
@@ -777,19 +777,19 @@ impl<'a> PreIndexedSpan<'a> {
 }
 
 /// Text-mode sub-claim verifier & repair engine (`arXiv:2609.38222`), reusing
-/// [`EvidenceFrame`] epistemic statuses and [`GroundedDecodingDfa`] literal/identifier tables.
+/// [`EvidenceFrame`] epistemic statuses and [`SpanLexicon`] literal/identifier tables.
 #[derive(Clone, Debug)]
 pub struct SubClaimRepair<'a> {
     frame: &'a EvidenceFrame,
-    dfa: &'a GroundedDecodingDfa,
+    lexicon: &'a SpanLexicon,
     mode: RepairMode,
     indexed_spans: Vec<PreIndexedSpan<'a>>,
     dense_by_num: Vec<Option<usize>>,
 }
 
 impl<'a> SubClaimRepair<'a> {
-    /// Create a verifier sharing existing [`EvidenceFrame`] and [`GroundedDecodingDfa`] tables.
-    pub fn new(frame: &'a EvidenceFrame, dfa: &'a GroundedDecodingDfa) -> Self {
+    /// Create a verifier sharing existing [`EvidenceFrame`] and [`SpanLexicon`] tables.
+    pub fn new(frame: &'a EvidenceFrame, lexicon: &'a SpanLexicon) -> Self {
         let mut indexed_spans = Vec::with_capacity(frame.entries.len());
         let max_num = frame
             .entries
@@ -805,10 +805,10 @@ impl<'a> SubClaimRepair<'a> {
             let mut raw_numbers = Vec::new();
             let mut identifiers = Vec::new();
 
-            if dfa.contains_span_id(&entry.span_id) {
+            if lexicon.contains_span_id(&entry.span_id) {
                 for (raw_surf, norm_key) in extract_numeric_literals_with_keys(&entry.verbatim_text)
                 {
-                    if dfa.is_number_grounded_in_span(&entry.span_id, &norm_key)
+                    if lexicon.is_number_grounded_in_span(&entry.span_id, &norm_key)
                         && !numbers.contains(&norm_key)
                     {
                         numbers.push(norm_key.clone());
@@ -832,7 +832,7 @@ impl<'a> SubClaimRepair<'a> {
                         } else {
                             digits_part
                         };
-                        if dfa.is_number_grounded_in_span(&entry.span_id, &bare)
+                        if lexicon.is_number_grounded_in_span(&entry.span_id, &bare)
                             && !raw_numbers.contains(&bare)
                         {
                             raw_numbers.push(bare);
@@ -841,7 +841,7 @@ impl<'a> SubClaimRepair<'a> {
                 }
 
                 for ident in extract_technical_identifiers(&entry.verbatim_text) {
-                    if dfa.is_identifier_grounded_in_span(&entry.span_id, &ident)
+                    if lexicon.is_identifier_grounded_in_span(&entry.span_id, &ident)
                         && !identifiers.contains(&ident)
                     {
                         identifiers.push(ident.clone());
@@ -849,7 +849,7 @@ impl<'a> SubClaimRepair<'a> {
                     if ident.contains("::") {
                         for part in ident.split("::") {
                             if is_technical_identifier(part)
-                                && dfa.is_identifier_grounded_in_span(&entry.span_id, part)
+                                && lexicon.is_identifier_grounded_in_span(&entry.span_id, part)
                                 && !identifiers.iter().any(|x| x == part)
                             {
                                 identifiers.push(part.to_string());
@@ -865,6 +865,7 @@ impl<'a> SubClaimRepair<'a> {
             }
             indexed_spans.push(PreIndexedSpan {
                 entry,
+                terms: content_stems(&entry.verbatim_text).into_iter().collect(),
                 numbers,
                 raw_numbers,
                 identifiers,
@@ -873,7 +874,7 @@ impl<'a> SubClaimRepair<'a> {
 
         Self {
             frame,
-            dfa,
+            lexicon,
             mode: RepairMode::ReplaceWithBsrcOrPrune,
             indexed_spans,
             dense_by_num,
@@ -885,12 +886,12 @@ impl<'a> SubClaimRepair<'a> {
         self
     }
 
-    /// Convenience helper building [`GroundedDecodingDfa`] from `frame.to_dfa_spans()`.
-    pub fn build_dfa_for_frame<T: Tokenizer>(
+    /// Convenience helper building [`SpanLexicon`] from `frame.grounded_spans()`.
+    pub fn build_lexicon_for_frame<T: Tokenizer>(
         tokenizer: &T,
         frame: &EvidenceFrame,
-    ) -> GroundedDecodingDfa {
-        GroundedDecodingDfa::build(tokenizer, &frame.to_dfa_spans())
+    ) -> SpanLexicon {
+        SpanLexicon::build(tokenizer, &frame.grounded_spans())
     }
 
     #[inline]
@@ -970,16 +971,7 @@ impl<'a> SubClaimRepair<'a> {
         let cited_span_ids = Vec::new();
         let mut violations: Vec<SubClaimViolation> = Vec::new();
         let claim_negated = fast_detect_negation(proposition);
-        let nums = if proposition.bytes().any(|b| b.is_ascii_digit()) {
-            extract_numeric_literals(proposition)
-        } else {
-            Vec::new()
-        };
-        let idents = if proposition.bytes().any(|b| b.is_ascii_alphabetic()) {
-            fast_extract_identifiers(proposition)
-        } else {
-            Vec::new()
-        };
+        let claim = ClaimFeatures::new(proposition);
 
         let verified_spans: Vec<&PreIndexedSpan<'a>> = self
             .indexed_spans
@@ -1002,7 +994,7 @@ impl<'a> SubClaimRepair<'a> {
         let mut l0_only_idents: Vec<String> = Vec::new();
         let mut verified_polarity_bad: Option<&'a EvidenceEntry> = None;
 
-        for num in &nums {
+        for num in &claim.numbers {
             let mut first_v: Option<&'a EvidenceEntry> = None;
             let mut v_pol_ok = false;
             for &sp in &verified_spans {
@@ -1029,8 +1021,8 @@ impl<'a> SubClaimRepair<'a> {
                 }
             } else if l0_spans.iter().any(|sp| sp.has_number(num)) {
                 l0_only_nums.push(num.clone());
-            } else if self.dfa.is_number_grounded_globally(num) {
-                // Fallback if DFA had spans outside `frame.entries`
+            } else if self.lexicon.is_number_grounded_globally(num) {
+                // Fallback if lexicon had spans outside `frame.entries`
             } else {
                 violations.push(SubClaimViolation::UngroundedNumericOrUnit {
                     literal: num.clone(),
@@ -1038,7 +1030,7 @@ impl<'a> SubClaimRepair<'a> {
             }
         }
 
-        for ident in &idents {
+        for ident in &claim.identifiers {
             let mut first_v: Option<&'a EvidenceEntry> = None;
             let mut v_pol_ok = false;
             for &sp in &verified_spans {
@@ -1065,8 +1057,8 @@ impl<'a> SubClaimRepair<'a> {
                 }
             } else if l0_spans.iter().any(|sp| sp.has_identifier(ident)) {
                 l0_only_idents.push(ident.clone());
-            } else if self.dfa.is_identifier_grounded_globally(ident) {
-                // Fallback if DFA had spans outside `frame.entries`
+            } else if self.lexicon.is_identifier_grounded_globally(ident) {
+                // Fallback if lexicon had spans outside `frame.entries`
             } else {
                 violations.push(SubClaimViolation::UngroundedIdentifier {
                     identifier: ident.clone(),
@@ -1109,44 +1101,24 @@ impl<'a> SubClaimRepair<'a> {
             };
         }
 
-        let mut prose_l0_match: Option<&PreIndexedSpan<'a>> = None;
-        if l0_only_nums.is_empty()
-            && l0_only_idents.is_empty()
-            && nums.is_empty()
-            && idents.is_empty()
-            && !l0_spans.is_empty()
+        // With no citation or literal to bind the claim, infer L0 attribution
+        // only for verbatim prose. Partial overlap alone is ambiguous.
+        let prose_l0_match = if !l0_spans.is_empty()
+            && claim.numbers.is_empty()
+            && claim.identifiers.is_empty()
+            && !verified_spans
+                .iter()
+                .any(|sp| sp.entry.negated == claim_negated && claim.supports_claim(sp))
         {
-            let norm_prop = proposition
-                .trim()
-                .trim_end_matches(['.', '!', '?', '。', '！', '？'])
-                .trim()
-                .to_ascii_lowercase();
-            if norm_prop.len() >= 10 {
-                let matches_verified = verified_spans.iter().any(|sp| {
-                    let nv = sp
-                        .entry
-                        .verbatim_text
-                        .trim()
-                        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
-                        .trim()
-                        .to_ascii_lowercase();
-                    nv == norm_prop
-                        || content_lexical_overlap(proposition, &sp.entry.verbatim_text) >= 3
-                });
-                if !matches_verified {
-                    prose_l0_match = l0_spans.iter().copied().find(|sp| {
-                        let nl = sp
-                            .entry
-                            .verbatim_text
-                            .trim()
-                            .trim_end_matches(['.', '!', '?', '。', '！', '？'])
-                            .trim()
-                            .to_ascii_lowercase();
-                        nl == norm_prop
-                    });
-                }
+            fn prose(text: &str) -> &str {
+                text.trim().trim_end_matches(['.', '!', '?', '。', '！', '？']).trim()
             }
-        }
+            l0_spans.iter().copied().find(|sp| {
+                prose(&sp.entry.verbatim_text).eq_ignore_ascii_case(prose(proposition))
+            })
+        } else {
+            None
+        };
 
         let relies_on_l0 =
             !l0_only_nums.is_empty() || !l0_only_idents.is_empty() || prose_l0_match.is_some();
@@ -1219,11 +1191,21 @@ impl<'a> SubClaimRepair<'a> {
                 };
             }
 
-            let best_l0 = polarity_ok_l0
-                .iter()
-                .max_by_key(|sp| content_lexical_overlap(proposition, &sp.entry.verbatim_text))
-                .unwrap_or(&polarity_ok_l0[0])
-                .entry;
+            let Some(best) = polarity_ok_l0
+                .into_iter()
+                .filter(|sp| claim.supports_claim(sp))
+                .max_by_key(|sp| claim.shared(sp))
+            else {
+                violations.push(SubClaimViolation::UnsupportedClaim);
+                return AuditedSubClaim {
+                    original_text: trimmed.to_string(),
+                    cited_span_ids,
+                    violations,
+                    disposition: ClauseDisposition::Pruned,
+                    emitted_text: None,
+                };
+            };
+            let best_l0 = best.entry;
 
             if has_l0_prefix {
                 return AuditedSubClaim {
@@ -1249,6 +1231,19 @@ impl<'a> SubClaimRepair<'a> {
             };
         }
 
+        if !verified_spans
+            .iter()
+            .any(|sp| sp.entry.negated == claim_negated && claim.supports_claim(sp))
+        {
+            violations.push(SubClaimViolation::UnsupportedClaim);
+            return AuditedSubClaim {
+                original_text: trimmed.to_string(),
+                cited_span_ids,
+                violations,
+                disposition: ClauseDisposition::Pruned,
+                emitted_text: None,
+            };
+        }
         AuditedSubClaim {
             original_text: trimmed.to_string(),
             cited_span_ids,
@@ -1343,39 +1338,19 @@ impl<'a> SubClaimRepair<'a> {
 
         if !valid_spans.is_empty() {
             let claim_negated = fast_detect_negation(&proposition);
-            let mut has_digit = false;
-            let mut has_alpha = false;
-            for &b in proposition.as_bytes() {
-                if b.is_ascii_digit() {
-                    has_digit = true;
-                } else if b.is_ascii_alphabetic() {
-                    has_alpha = true;
-                }
-                if has_digit && has_alpha {
-                    break;
-                }
-            }
-
-            let nums = if has_digit {
-                extract_numeric_literals(&proposition)
-            } else {
-                Vec::new()
-            };
-            let idents = if has_alpha {
-                fast_extract_identifiers(&proposition)
-            } else {
-                Vec::new()
-            };
-            let has_nums_or_idents = !nums.is_empty() || !idents.is_empty();
+            let claim = ClaimFeatures::new(&proposition);
+            let has_nums_or_idents = !claim.numbers.is_empty() || !claim.identifiers.is_empty();
             let mut emitted_polarity_mismatch = false;
 
             // Check (1) + Coupled Polarity:
-            for num in nums {
+            for num in &claim.numbers {
                 let mut first_sup: Option<&'a EvidenceEntry> = None;
                 let mut pol_ok = false;
                 for &sp in &valid_spans {
-                    if sp.has_number(&num)
-                        || self.dfa.is_number_grounded_in_span(&sp.entry.span_id, &num)
+                    if sp.has_number(num)
+                        || self
+                            .lexicon
+                            .is_number_grounded_in_span(&sp.entry.span_id, num)
                     {
                         if first_sup.is_none() {
                             first_sup = Some(sp.entry);
@@ -1388,7 +1363,7 @@ impl<'a> SubClaimRepair<'a> {
                 }
                 match first_sup {
                     None => violations.push(SubClaimViolation::UngroundedNumericOrUnit {
-                        literal: num,
+                        literal: num.clone(),
                     }),
                     Some(bad) if !pol_ok && !emitted_polarity_mismatch => {
                         emitted_polarity_mismatch = true;
@@ -1404,14 +1379,14 @@ impl<'a> SubClaimRepair<'a> {
             }
 
             // Check (2) + Coupled Polarity:
-            for ident in idents {
+            for ident in &claim.identifiers {
                 let mut first_sup: Option<&'a EvidenceEntry> = None;
                 let mut pol_ok = false;
                 for &sp in &valid_spans {
-                    if sp.has_identifier(&ident)
+                    if sp.has_identifier(ident)
                         || self
-                            .dfa
-                            .is_identifier_grounded_in_span(&sp.entry.span_id, &ident)
+                            .lexicon
+                            .is_identifier_grounded_in_span(&sp.entry.span_id, ident)
                     {
                         if first_sup.is_none() {
                             first_sup = Some(sp.entry);
@@ -1424,7 +1399,7 @@ impl<'a> SubClaimRepair<'a> {
                 }
                 match first_sup {
                     None => violations.push(SubClaimViolation::UngroundedIdentifier {
-                        identifier: ident,
+                        identifier: ident.clone(),
                     }),
                     Some(bad) if !pol_ok && !emitted_polarity_mismatch => {
                         emitted_polarity_mismatch = true;
@@ -1452,12 +1427,7 @@ impl<'a> SubClaimRepair<'a> {
                 } else if !has_nums_or_idents && valid_spans.len() >= 2 {
                     let overlaps: Vec<(&'a EvidenceEntry, usize)> = valid_spans
                         .iter()
-                        .map(|&sp| {
-                            (
-                                sp.entry,
-                                content_lexical_overlap(&proposition, &sp.entry.verbatim_text),
-                            )
-                        })
+                        .map(|&sp| (sp.entry, claim.shared(sp)))
                         .collect();
                     let max_ov = overlaps.iter().map(|&(_, ov)| ov).max().unwrap_or(0);
                     if max_ov > 0 {
@@ -1475,8 +1445,19 @@ impl<'a> SubClaimRepair<'a> {
                     }
                 }
             }
-        }
 
+            // A missing provenance tag can be repaired only after the
+            // proposition itself has been grounded in the cited evidence.
+            if violations
+                .iter()
+                .all(|v| matches!(v, SubClaimViolation::MissingL0UnverifiedPrefix { .. }))
+                && !valid_spans
+                    .iter()
+                    .any(|sp| sp.entry.negated == claim_negated && claim.supports_claim(sp))
+            {
+                violations.push(SubClaimViolation::UnsupportedClaim);
+            }
+        }
         if violations.is_empty() {
             return AuditedSubClaim {
                 original_text: trimmed.to_string(),
@@ -1557,6 +1538,70 @@ mod tests {
     use crate::tokenizer::O200kTokenizer;
 
     #[test]
+    fn l0_provenance_never_repairs_an_unsupported_claim() {
+        let tok = crate::tokenizer::NaiveTokenizer;
+        let source = "Ferns grow here.";
+        let frame = EvidenceFrame::resolve(vec![EvidenceCandidate::new(
+            0,
+            tok.encode_text(source),
+            source,
+        )
+        .with_trust(TrustTier::L0Unverified)]);
+        let lexicon = SubClaimRepair::build_lexicon_for_frame(&tok, &frame);
+        for mode in [RepairMode::ReplaceWithBsrcOrPrune, RepairMode::PruneOnly] {
+            let repair = SubClaimRepair::new(&frame, &lexicon).with_mode(mode);
+            for draft in [
+                "Orchids grow on Mars [#s0].",
+                "[未検証外部情報] Orchids grow on Mars [#s0].",
+            ] {
+                let report = repair.verify_and_repair(draft);
+                assert!(report.clauses[0]
+                    .violations
+                    .contains(&SubClaimViolation::UnsupportedClaim));
+                assert_eq!(report.prefixed_l0_count, 0);
+                assert!(!report.repaired_text.contains("Orchids"));
+                if mode == RepairMode::PruneOnly {
+                    assert_eq!(report.pruned_count, 1);
+                } else {
+                    assert_eq!(report.replaced_count, 1);
+                    assert!(report.repaired_text.contains(source));
+                }
+            }
+            let valid = repair.verify_and_repair("Ferns grow here [#s0].");
+            assert_eq!(valid.prefixed_l0_count, 1);
+            assert!(repair.verify_and_repair(&valid.repaired_text).is_clean());
+            assert_eq!(repair.verify_and_repair("Ferns grow on Mars.").pruned_count, 1);
+        }
+    }
+
+    #[test]
+    fn short_normalized_and_reordered_claims_use_grounded_features() {
+        let tok = crate::tokenizer::NaiveTokenizer;
+        for (source, draft) in [
+            (
+                "Verified latency is 15µs.",
+                "Latency is 15 microseconds [#s0].",
+            ),
+            ("Verified latency is 15µs.", "15 microseconds [#s0]."),
+            ("Port is 80 in production.", "The port is 80 [#s0]."),
+            ("Ferns grow here.", "The ferns [#s0]."),
+            ("東京は日本の首都である。", "日本の首都は東京です [#s0]。"),
+            ("Release scheduled on 2026-12-16.", "2026-12-16 [#s0]."),
+            ("SHA-256 is enabled.", "SHA-256 [#s0]."),
+        ] {
+            let frame = EvidenceFrame::resolve(vec![EvidenceCandidate::new(
+                0,
+                tok.encode_text(source),
+                source,
+            )]);
+            let lexicon = SubClaimRepair::build_lexicon_for_frame(&tok, &frame);
+            let report = SubClaimRepair::new(&frame, &lexicon).verify_and_repair(draft);
+            assert_eq!(report.preserved_count, 1, "{draft}: {:?}", report.clauses);
+            assert_eq!(report.repaired_text, draft);
+        }
+    }
+
+    #[test]
     fn catches_all_four_violation_classes_and_preserves_valid_clauses() {
         let tok = O200kTokenizer::new();
         let c0 = EvidenceCandidate::new(
@@ -1566,8 +1611,8 @@ mod tests {
         );
         let c1 = EvidenceCandidate::new(
             1,
-            tok.encode_text("External network access is not allowed in GroundedDecodingDfa."),
-            "External network access is not allowed in GroundedDecodingDfa.",
+            tok.encode_text("External network access is not allowed in SpanLexicon."),
+            "External network access is not allowed in SpanLexicon.",
         )
         .with_negated(true);
         let c2 = EvidenceCandidate::new(
@@ -1578,13 +1623,13 @@ mod tests {
         .with_trust(TrustTier::L0Unverified);
 
         let frame = EvidenceFrame::resolve(vec![c0, c1, c2]);
-        let dfa = SubClaimRepair::build_dfa_for_frame(&tok, &frame);
-        let verifier = SubClaimRepair::new(&frame, &dfa);
+        let lexicon = SubClaimRepair::build_lexicon_for_frame(&tok, &frame);
+        let verifier = SubClaimRepair::new(&frame, &lexicon);
 
         let draft = "Max connections is 4096 on 2026-12-16 [#s0]. \
                      Max connections is 8192 [#s0]. \
-                     QuantumEngine runs inside GroundedDecodingDfa [#s1]. \
-                     External network access is allowed in GroundedDecodingDfa [#s1]. \
+                     QuantumEngine runs inside SpanLexicon [#s1]. \
+                     External network access is allowed in SpanLexicon [#s1]. \
                      Community benchmark reports 2.1x speedup [#s2].";
 
         let report = verifier.verify_and_repair(draft);
@@ -1612,8 +1657,8 @@ mod tests {
             "The timeout is 250ms.",
         );
         let frame = EvidenceFrame::resolve(vec![c0]);
-        let dfa = SubClaimRepair::build_dfa_for_frame(&tok, &frame);
-        let verifier = SubClaimRepair::new(&frame, &dfa);
+        let lexicon = SubClaimRepair::build_lexicon_for_frame(&tok, &frame);
+        let verifier = SubClaimRepair::new(&frame, &lexicon);
 
         let bad_draft = "The timeout (999ms [#s0]) is configurable.";
         let rep = verifier.verify_and_repair(bad_draft);
@@ -1650,8 +1695,8 @@ mod tests {
         );
 
         let frame = EvidenceFrame::resolve(vec![c0, c1, c2]);
-        let dfa = SubClaimRepair::build_dfa_for_frame(&tok, &frame);
-        let verifier = SubClaimRepair::new(&frame, &dfa);
+        let lexicon = SubClaimRepair::build_lexicon_for_frame(&tok, &frame);
+        let verifier = SubClaimRepair::new(&frame, &lexicon);
 
         let sign_rep = verifier.verify_and_repair("The minimum temperature is 20 degrees [#s2].");
         assert!(!sign_rep.is_clean());
@@ -1690,8 +1735,8 @@ mod tests {
         );
 
         let frame = EvidenceFrame::resolve(vec![c0, c1]);
-        let dfa = SubClaimRepair::build_dfa_for_frame(&tok, &frame);
-        let verifier = SubClaimRepair::new(&frame, &dfa);
+        let lexicon = SubClaimRepair::build_lexicon_for_frame(&tok, &frame);
+        let verifier = SubClaimRepair::new(&frame, &lexicon);
 
         let rep = verifier.verify_and_repair(
             "Verified latency is 15µs. The benchmark reports 2.1x speedup.",

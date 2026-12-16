@@ -1,7 +1,7 @@
 //! SHA-256 chained, canonical JSON Lines. An epoch is a record count.
 //! Integrity checks detect corruption, not rollback by a trusted writer.
+use crate::crypto::{hash256, hex_encode_32};
 use crate::overlay::StoreLockGuard;
-use crate::serve::bproof::{hash256, hex_encode_32};
 use crate::serve::{parse_json, JsonVal};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};

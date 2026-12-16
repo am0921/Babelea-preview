@@ -14,18 +14,19 @@ use crate::fact::Day;
 
 /// Days from the civil date (Hinnant's algorithm). 1970-01-01 is 0.
 pub fn days_from_civil(y: i64, m: u32, d: u32) -> Day {
+    let y = i128::from(y);
     let y_adj = if m <= 2 { y - 1 } else { y };
     let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
     let yoe = y_adj - era * 400; // [0, 399]
-    let mp = ((m + 9) % 12) as i64; // [0, 11]
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
+    let mp = (i128::from(m) + 9) % 12; // [0, 11]
+    let doy = (153 * mp + 2) / 5 + i128::from(d) - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe - 719_468
+    (era * 146_097 + doe - 719_468).clamp(i128::from(Day::MIN), i128::from(Day::MAX)) as Day
 }
 
 /// Inverse of [`days_from_civil`]: day number -> (year, month, day).
 pub fn civil_from_days(z: Day) -> (i64, u32, u32) {
-    let z = z + 719_468;
+    let z = i128::from(z) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097; // [0, 146096]
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
@@ -34,7 +35,7 @@ pub fn civil_from_days(z: Day) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
     let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+    ((if m <= 2 { y + 1 } else { y }) as i64, m as u32, d as u32)
 }
 
 fn is_leap(y: i64) -> bool {
@@ -287,11 +288,11 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
     ];
     for (pat, delta) in FIXED {
         if starts_with_at(text, pos, pat) {
-            return Some((base + delta, pos + pat.len()));
+            return Some((base.saturating_add(delta), pos + pat.len()));
         }
     }
     if starts_with_at(text, pos, "先週") {
-        return Some((base - 7, pos + "先週".len()));
+        return Some((base.saturating_sub(7), pos + "先週".len()));
     }
     if starts_with_at(text, pos, "先月") {
         return Some((shift_months(base, -1), pos + "先月".len()));
@@ -308,10 +309,10 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
     if pos == 0 || !text.as_bytes()[pos - 1].is_ascii_digit() {
         if let Some((n, p1)) = parse_uint(text, pos) {
             if starts_with_at(text, p1, "日前") {
-                return Some((base - n, p1 + "日前".len()));
+                return Some((base.saturating_sub(n), p1 + "日前".len()));
             }
             if starts_with_at(text, p1, "日後") {
-                return Some((base + n, p1 + "日後".len()));
+                return Some((base.saturating_add(n), p1 + "日後".len()));
             }
         }
     }
@@ -332,7 +333,7 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
                     .map(|b| !b.is_ascii_alphabetic())
                     .unwrap_or(true);
                 if boundary_ok {
-                    return Some((base + delta, after));
+                    return Some((base.saturating_add(delta), after));
                 }
             }
         }

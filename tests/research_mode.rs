@@ -638,7 +638,7 @@ fn rpc(pack: &str, sigma: bool, messages: &[String]) -> Vec<JsonVal> {
         .collect()
 }
 #[test]
-fn cli_and_sigma_tools_are_bound_and_default_dispatch_is_closed() {
+fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
     let dir = Temp::new();
     let source = dir.0.join("paper.md");
     fs::write(&source, "Assume independence. Entropy decays.").unwrap();
@@ -692,9 +692,10 @@ fn cli_and_sigma_tools_are_bound_and_default_dispatch_is_closed() {
         "record_witness",
         &format!(r#""occ_id":"{oid}","outcome":"env_fail","note":"retry""#),
     );
-    let hidden = rpc(pack, false, &[list.clone(), record.clone()]);
-    assert_eq!(hidden[0].get("tools").unwrap().as_arr().unwrap().len(), 16);
-    assert_eq!(hidden[1].get("isError").unwrap().as_bool(), Some(true));
+    assert_eq!(
+        rpc(pack, false, std::slice::from_ref(&list)),
+        rpc(pack, true, std::slice::from_ref(&list))
+    );
     assert!(!path.with_extension("jsonl").exists());
     #[cfg(unix)]
     std::os::unix::fs::symlink(&ledger, dir.0.join("link.jsonl")).unwrap();

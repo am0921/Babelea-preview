@@ -1,18 +1,14 @@
 //! Federated multi-`.bpack` mount with deterministic query-surface routing,
-//! persistent reusable Condvar worker thread pool (PR #3 port), conflict-safe
+//! scoped parallel search, conflict-safe
 //! near-duplicate filtering, and unified exact-budget packing (E2).
 
-use crate::fact::{FactId, TokenBlock, TokenId};
+use crate::fact::{FactId, TokenId};
 use crate::overlay::{OverlayEngine, OverlayHit};
 use crate::text_norm::{DedupSignature, DEFAULT_DEDUP_THRESHOLD};
 use crate::tokenizer::Tokenizer;
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackDomain {
     Code,
@@ -148,289 +144,26 @@ pub fn fact_resonates_with_blackboard_symbol(fact_text: &str, sym: &str) -> bool
     is_structured && sym.len() >= 4 && low.contains(&sym_low)
 }
 
-#[derive(Clone, Copy)]
-struct ErasedTokenizer(*const (dyn Tokenizer + Sync));
-
-unsafe impl Send for ErasedTokenizer {}
-unsafe impl Sync for ErasedTokenizer {}
-
-impl Tokenizer for ErasedTokenizer {
-    fn id(&self) -> &str {
-        unsafe { (&*self.0).id() }
-    }
-
-    fn encode_fact(&self, text: &str) -> TokenBlock {
-        unsafe { (&*self.0).encode_fact(text) }
-    }
-
-    fn encode_text(&self, text: &str) -> Vec<TokenId> {
-        unsafe { (&*self.0).encode_text(text) }
-    }
-
-    fn decode(&self, tokens: &[TokenId]) -> String {
-        unsafe { (&*self.0).decode(tokens) }
-    }
-
-    fn delimiter(&self) -> TokenId {
-        unsafe { (&*self.0).delimiter() }
+// A one-document shard has zero IDF. One matching unit supports a
+// bare lookup, but cannot on its own answer a multi-unit question.
+pub(crate) fn singleton_gate(units: usize, hits: usize) -> f64 {
+    if units > 1 && hits < 2 {
+        0.0
+    } else {
+        hits as f64 * 1.5
     }
 }
 
-#[derive(Clone, Copy)]
-struct ScopedShardJob {
-    mounts_ptr: *const MountedPack,
-    mounts_len: usize,
-    tok: ErasedTokenizer,
-    query_ptr: *const u8,
-    query_len: usize,
-    anchors_ptr: *const String,
-    anchors_len: usize,
-    per_mount_k: usize,
-    out_slots_ptr: *mut Vec<FederatedHit>,
-}
-
-impl Default for ScopedShardJob {
-    fn default() -> Self {
-        Self {
-            mounts_ptr: std::ptr::null(),
-            mounts_len: 0,
-            tok: ErasedTokenizer(std::ptr::null::<crate::tokenizer::NaiveTokenizer>()),
-            query_ptr: std::ptr::null(),
-            query_len: 0,
-            anchors_ptr: std::ptr::null(),
-            anchors_len: 0,
-            per_mount_k: 0,
-            out_slots_ptr: std::ptr::null_mut(),
-        }
-    }
-}
-
-unsafe impl Send for ScopedShardJob {}
-unsafe impl Sync for ScopedShardJob {}
-
-struct PoolState {
-    generation: u64,
-    active_workers: usize,
-    shutdown: bool,
-    panicked: bool,
-    job: ScopedShardJob,
-}
-
-struct SharedPoolControl {
-    state: Mutex<PoolState>,
-    start_cv: Condvar,
-    done_cv: Condvar,
-}
-
-struct ShardWorkerPool {
-    num_workers: usize,
-    ctrl: Arc<SharedPoolControl>,
-    worker_slots: Vec<Vec<FederatedHit>>,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl ShardWorkerPool {
-    fn try_new(num_workers: usize) -> Option<Self> {
-        Self::try_new_with_spawner(num_workers, |worker_id, f| {
-            std::thread::Builder::new()
-                .name(format!("babelea-fed-{worker_id}"))
-                .spawn(f)
-        })
-    }
-
-    fn try_new_with_spawner<F>(num_workers: usize, mut spawner: F) -> Option<Self>
-    where
-        F: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
-    {
-        if num_workers == 0 {
-            return None;
-        }
-        let ctrl = Arc::new(SharedPoolControl {
-            state: Mutex::new(PoolState {
-                generation: 0,
-                active_workers: 0,
-                shutdown: false,
-                panicked: false,
-                job: ScopedShardJob::default(),
-            }),
-            start_cv: Condvar::new(),
-            done_cv: Condvar::new(),
-        });
-        let mut handles = Vec::with_capacity(num_workers);
-        for worker_id in 0..num_workers {
-            let c = Arc::clone(&ctrl);
-            let worker_fn: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-                let mut local_scratch: Vec<FederatedHit> = Vec::with_capacity(32);
-                let mut seen_gen = 0u64;
-                loop {
-                    let job = {
-                        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.shutdown && st.generation == seen_gen {
-                            st = c.start_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if st.shutdown {
-                            break;
-                        }
-                        seen_gen = st.generation;
-                        st.job
-                    };
-
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        local_scratch.clear();
-                        let mounts = unsafe {
-                            std::slice::from_raw_parts(job.mounts_ptr, job.mounts_len)
-                        };
-                        let query = unsafe {
-                            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
-                                job.query_ptr,
-                                job.query_len,
-                            ))
-                        };
-                        let anchors = unsafe {
-                            std::slice::from_raw_parts(job.anchors_ptr, job.anchors_len)
-                        };
-
-                        let mut idx = worker_id;
-                        while idx < mounts.len() {
-                            let m = &mounts[idx];
-                            let mult = FederatedMount::domain_multiplier(query, m.domain);
-                            let (hits, _) = m.engine.search(
-                                &job.tok,
-                                query,
-                                anchors,
-                                None,
-                                job.per_mount_k,
-                            );
-                            for h in hits {
-                                let toks = m.engine.hit_tokens(&h);
-                                let routed_score = h.score * mult;
-                                local_scratch.push(FederatedHit {
-                                    mount_name: m.name.clone(),
-                                    domain: m.domain,
-                                    hit: h,
-                                    routed_score,
-                                    tokens: toks,
-                                });
-                            }
-                            idx += num_workers;
-                        }
-
-                        let out_slot = unsafe { &mut *job.out_slots_ptr.add(worker_id) };
-                        out_slot.clear();
-                        out_slot.append(&mut local_scratch);
-                    }));
-
-                    let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if res.is_err() {
-                        st.panicked = true;
-                    }
-                    st.active_workers -= 1;
-                    if st.active_workers == 0 {
-                        c.done_cv.notify_one();
-                    }
-                }
-            });
-            match spawner(worker_id, worker_fn) {
-                Ok(h) => handles.push(h),
-                Err(_) => {
-                    // Partial spawn failure: wake already-spawned workers and join them
-                    // cleanly so no threads deadlock or leak.
-                    {
-                        let mut st = ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.shutdown = true;
-                        ctrl.start_cv.notify_all();
-                    }
-                    for h in handles {
-                        let _ = h.join();
-                    }
-                    return None;
-                }
-            }
-        }
-
-        Some(Self {
-            num_workers,
-            ctrl,
-            worker_slots: (0..num_workers).map(|_| Vec::with_capacity(32)).collect(),
-            handles,
-        })
-    }
-
-    fn execute<T: Tokenizer + Sync>(
-        &mut self,
-        mounts: &[MountedPack],
-        tokenizer: &T,
-        query: &str,
-        anchors: &[String],
-        per_mount_k: usize,
-    ) -> Result<Vec<FederatedHit>, ()> {
-        let dyn_tok: &(dyn Tokenizer + Sync) = tokenizer;
-        // SAFETY: `raw_tok` is only dereferenced while `active_workers > 0`, during which
-        // `tokenizer` remains borrowed by this stack frame, and `st.job` is cleared to null
-        // immediately once `active_workers == 0`.
-        let raw_tok: *const (dyn Tokenizer + Sync + 'static) = unsafe {
-            std::mem::transmute::<*const (dyn Tokenizer + Sync + '_), *const (dyn Tokenizer + Sync + 'static)>(
-                dyn_tok as *const (dyn Tokenizer + Sync + '_),
-            )
-        };
-
-        let panicked = {
-            let mut st = self.ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.panicked = false;
-            st.active_workers = self.num_workers;
-            st.job = ScopedShardJob {
-                mounts_ptr: mounts.as_ptr(),
-                mounts_len: mounts.len(),
-                tok: ErasedTokenizer(raw_tok),
-                query_ptr: query.as_ptr(),
-                query_len: query.len(),
-                anchors_ptr: anchors.as_ptr(),
-                anchors_len: anchors.len(),
-                per_mount_k,
-                out_slots_ptr: self.worker_slots.as_mut_ptr(),
-            };
-            st.generation = st.generation.wrapping_add(1);
-            self.ctrl.start_cv.notify_all();
-            while st.active_workers > 0 {
-                st = self.ctrl.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-            st.job = ScopedShardJob::default();
-            st.panicked
-        };
-
-        if panicked {
-            for slot in &mut self.worker_slots {
-                slot.clear();
-            }
-            return Err(());
-        }
-
-        let total: usize = self.worker_slots.iter().map(Vec::len).sum();
-        let mut merged = Vec::with_capacity(total);
-        for slot in &mut self.worker_slots {
-            merged.append(slot);
-        }
-        Ok(merged)
-    }
-}
-
-impl Drop for ShardWorkerPool {
-    fn drop(&mut self) {
-        {
-            let mut st = self.ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.shutdown = true;
-            self.ctrl.start_cv.notify_all();
-        }
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
-    }
+/// Scale positive relay scores monotonically into the wave's decayed range.
+/// The bounded transform preserves ordering even for very strong hits.
+pub(crate) fn relay_score(raw: f64, root: f64, wave: usize, cross: bool) -> f64 {
+    let scale = root.max(f64::EPSILON);
+    let strength = raw.max(0.0) * if cross { 1.05 } else { 1.0 };
+    scale * 0.88_f64.powi((wave - 1) as i32) * strength / (scale + strength)
 }
 
 pub struct FederatedMount {
     mounts: Vec<MountedPack>,
-    pool: Mutex<Option<ShardWorkerPool>>,
-    pool_dispatches: AtomicUsize,
 }
 
 impl Default for FederatedMount {
@@ -443,18 +176,10 @@ impl FederatedMount {
     pub fn new() -> Self {
         Self {
             mounts: Vec::new(),
-            pool: Mutex::new(None),
-            pool_dispatches: AtomicUsize::new(0),
         }
     }
 
-    fn invalidate_pool(&mut self) {
-        let mut guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-    }
-
     pub fn mount(&mut self, name: impl Into<String>, domain: PackDomain, engine: OverlayEngine) {
-        self.invalidate_pool();
         self.mounts.push(MountedPack {
             name: name.into(),
             domain,
@@ -488,10 +213,6 @@ impl FederatedMount {
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut MountedPack> {
         self.mounts.iter_mut().find(|m| m.name == name)
-    }
-
-    pub fn pool_dispatch_count(&self) -> usize {
-        self.pool_dispatches.load(Ordering::Relaxed)
     }
 
     fn contains_code_extension(query: &str, ext: &str) -> bool {
@@ -585,15 +306,15 @@ impl FederatedMount {
         self.mounts.len().min(hw).min(32)
     }
 
-    fn search_scoped_fallback<T: Tokenizer + Sync>(
-        &self,
+    fn search_group<T: Tokenizer + Sync>(
+        mounts: &[MountedPack],
         tokenizer: &T,
         query: &str,
         anchors: &[String],
         per_mount_k: usize,
     ) -> Vec<FederatedHit> {
         let mut out = Vec::new();
-        for m in &self.mounts {
+        for m in mounts {
             let mult = Self::domain_multiplier(query, m.domain);
             let (hits, _) = m.engine.search(tokenizer, query, anchors, None, per_mount_k);
             for h in hits {
@@ -624,40 +345,25 @@ impl FederatedMount {
         let per_mount_k = top_k.max(16);
         let workers = self.desired_workers();
 
-        let mut all_hits: Vec<FederatedHit> = if self.mounts.len() <= 1 || workers <= 1 {
-            self.search_scoped_fallback(tokenizer, query, anchors, per_mount_k)
+        let search = |mounts: &[MountedPack]| {
+            Self::search_group(mounts, tokenizer, query, anchors, per_mount_k)
+        };
+        let mut all_hits = if workers <= 1 {
+            search(&self.mounts)
         } else {
-            let pool_res = match self.pool.try_lock() {
-                Ok(mut guard) => {
-                    let needs_init = guard.as_ref().is_none_or(|p| p.num_workers != workers);
-                    if needs_init {
-                        *guard = ShardWorkerPool::try_new(workers);
-                    }
-                    if let Some(pool) = guard.as_mut() {
-                        self.pool_dispatches.fetch_add(1, Ordering::Relaxed);
-                        Some(pool.execute(&self.mounts, tokenizer, query, anchors, per_mount_k))
-                    } else {
-                        None
-                    }
-                }
-                Err(std::sync::TryLockError::WouldBlock) => None,
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    let mut guard = poisoned.into_inner();
-                    *guard = ShardWorkerPool::try_new(workers);
-                    if let Some(pool) = guard.as_mut() {
-                        self.pool_dispatches.fetch_add(1, Ordering::Relaxed);
-                        Some(pool.execute(&self.mounts, tokenizer, query, anchors, per_mount_k))
-                    } else {
-                        None
-                    }
-                }
-            };
-            // Guard is dropped BEFORE any panic so `self.pool` is never poisoned.
-            match pool_res {
-                Some(Ok(hits)) => hits,
-                Some(Err(())) => panic!("federated shard worker panicked during search"),
-                None => self.search_scoped_fallback(tokenizer, query, anchors, per_mount_k),
-            }
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .mounts
+                    .chunks(self.mounts.len().div_ceil(workers))
+                    .map(|group| scope.spawn(move || search(group)))
+                    .collect();
+                // Join every worker before propagating a panic, even if multiple fail.
+                let results: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+                results
+                    .into_iter()
+                    .flat_map(|r| r.unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                    .collect()
+            })
         };
 
         all_hits.sort_by(|a, b| {
@@ -852,7 +558,7 @@ impl FederatedMount {
                 .iter()
                 .filter(|u| dec.contains(u.as_str()) || dec_low.contains(&u.to_ascii_lowercase()))
                 .count();
-            (u_hits as f64) * 1.5
+            crate::federated::singleton_gate(q_units.len(), u_hits)
         } else {
             top1_fh.hit.score
         };
@@ -919,7 +625,6 @@ impl FederatedMount {
                 .first()
                 .map(|(f, _)| f.mount_name.as_str())
                 .unwrap_or("");
-            let wave_decay = 0.88_f64.powi((wave - 1) as i32);
 
             let mut wave_seen: HashSet<(String, FactId)> = HashSet::new();
             let mut next_frontier: Vec<(FederatedHit, String)> = Vec::new();
@@ -935,15 +640,12 @@ impl FederatedMount {
                 if !resonates {
                     continue;
                 }
-                let cross_bonus = if fh.mount_name != primary_mount {
-                    1.05
-                } else {
-                    1.00
-                };
-                let wave_cap = top_w1 * (0.95_f64.powi((wave - 1) as i32));
-                fh.routed_score = (top_w1 * wave_decay * cross_bonus)
-                    .max(fh.routed_score * 0.80)
-                    .min(wave_cap);
+                fh.routed_score = relay_score(
+                    fh.routed_score,
+                    top_w1,
+                    wave,
+                    fh.mount_name != primary_mount,
+                );
                 next_frontier.push((fh, decoded));
             }
 
@@ -1140,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_worker_pool_reuses_threads_and_preserves_conflicts_in_pack_dedup() {
+    fn scoped_parallel_search_preserves_conflicts_under_concurrent_callers() {
         let tok = O200kTokenizer::new();
         let mut fed = FederatedMount::new();
         fed.mount(
@@ -1163,14 +865,6 @@ mod tests {
             let p = fed.pack_dedup_default(&tok, "subscription tier costs dollars month", &[], 128, 8);
             assert_eq!(p.hits.len(), 2);
         }
-        if std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            >= 2
-        {
-            assert_eq!(fed.pool_dispatch_count(), 16);
-        }
-
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
@@ -1250,27 +944,44 @@ mod tests {
     }
 
     #[test]
-    fn worker_pool_partial_spawn_failure_exits_cleanly_without_deadlock() {
-        let exited = Arc::new(AtomicUsize::new(0));
-        let exited_clone = Arc::clone(&exited);
-        let pool = ShardWorkerPool::try_new_with_spawner(4, move |worker_id, f| {
-            if worker_id == 2 {
-                return Err(io::Error::other("simulated thread spawn failure"));
+    fn scoped_workers_propagate_panics_and_remain_usable() {
+        struct Failing;
+        impl Tokenizer for Failing {
+            fn id(&self) -> &str {
+                panic!("tokenizer failure")
             }
-            let counter = Arc::clone(&exited_clone);
-            std::thread::Builder::new()
-                .name(format!("babelea-fed-test-{worker_id}"))
-                .spawn(move || {
-                    f();
-                    counter.fetch_add(1, Ordering::SeqCst);
-                })
-        });
-        assert!(pool.is_none());
-        assert_eq!(
-            exited.load(Ordering::SeqCst),
-            2,
-            "all already-spawned workers must exit cleanly on partial spawn failure"
+            fn encode_text(&self, _: &str) -> Vec<u32> {
+                panic!("tokenizer failure")
+            }
+            fn encode_fact(&self, _: &str) -> crate::fact::TokenBlock {
+                panic!("tokenizer failure")
+            }
+            fn decode(&self, _: &[u32]) -> String {
+                panic!("tokenizer failure")
+            }
+            fn delimiter(&self) -> u32 {
+                panic!("tokenizer failure")
+            }
+        }
+        let tok = O200kTokenizer::new();
+        let mut fed = FederatedMount::new();
+        for n in ["a", "b"] {
+            fed.mount(
+                n,
+                PackDomain::General,
+                make_engine(&tok, n, &["Routing target."]),
+            );
+        }
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fed.search(
+                &Failing,
+                "Routing",
+                &[],
+                2
+            )))
+            .is_err()
         );
+        assert_eq!(fed.search(&tok, "Routing", &[], 2).len(), 2);
     }
 
     #[test]
@@ -1289,9 +1000,18 @@ mod tests {
             );
         }
 
-        let fallback_hits = fed.search_scoped_fallback(&tok, "routing_target_2 traffic", &[], 8);
+        let fallback_hits =
+            FederatedMount::search_group(&fed.mounts, &tok, "routing_target_2 traffic", &[], 8);
         assert!(!fallback_hits.is_empty());
         assert!(fallback_hits.iter().any(|h| h.mount_name == "shard_2"));
+    }
+
+    #[test]
+    fn relay_retains_strong_matches_above_cross_mount_boilerplate() {
+        assert!(relay_score(12.0, 5.0, 2, false) > relay_score(0.01, 5.0, 2, true));
+        assert!(relay_score(12.0, 5.0, 2, true) > relay_score(11.0, 5.0, 2, true));
+        assert!(relay_score(12.0, 5.0, 2, false) < 5.0);
+        assert_eq!(relay_score(0.0, 5.0, 2, true), 0.0);
     }
 
     #[test]
@@ -1497,4 +1217,3 @@ mod tests {
 
 pub mod epistemic_diff;
 pub mod epistemic_merge;
-pub mod peer_handoff;

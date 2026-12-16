@@ -6,10 +6,10 @@ use super::ir::{
 };
 use super::math_rel::{extract_relations, MathRelIndex, MathRelOp, MathRelation};
 use super::packer::terms;
+use crate::crypto::hash256;
 use crate::bpack::{compile_to_bytes_with_source, write_atomic_bytes, BsrcStore, BuildOptions};
 use crate::fact::{word_hashes, Fact, FactKind, SourceRef};
 use crate::index::Index;
-use crate::serve::bproof::hash256;
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -116,7 +116,7 @@ impl ResearchIndex {
         }
         // Logical identity is identical before and after a save/open cycle.
         // The BRES trailer separately authenticates the exact file generation.
-        let mut h = crate::serve::bproof::Hasher256::new();
+        let mut h = crate::crypto::Hasher256::new();
         h.update(MAGIC);
         for d in &idx.docs {
             h.update(&super::digest(&[

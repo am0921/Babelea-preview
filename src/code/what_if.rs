@@ -1,10 +1,9 @@
-//! Phase 7A (#28): Ephemeral `< 150µs` Code AST × Spec × Decision Memory
-//! Counterfactual What-If Blast-Radius Calculator (`analyze_counterfactual_what_if`).
+//! Analyze proposed specification and signature changes against indexed facts.
 //!
 //! Unifies:
 //! 1. [`crate::code`] symbol definitions (`Symbol`), call edges (`CallEdge`), and
-//!    `atomize_rust` `CodeFacts` into 512-symbol `[u64; 8]` bit-parallel caller/callee
-//!    adjacency matrices ([`SymbolMask512`]).
+//!    `atomize_rust` `CodeFacts` into sparse caller/callee
+//!    adjacency sets ([`SymbolMask`]).
 //! 2. [`TypedConstraintAtom`] and [`DifferenceConstraint`] spec invariants into ephemeral
 //!    connected-neighborhood Minimal Unsatisfiable Core (MUC) clash checks.
 //! 3. Conversational architectural [`DecisionMemoryRecord`] turns linked by subject hash
@@ -28,9 +27,6 @@ use crate::tokenizer::{O200kTokenizer, Tokenizer};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
-
-/// Bitset capacity (`8 * 64 = 512` code symbols evaluated bit-parallel on stack).
-pub const MAX_BITSET_SYMBOLS: usize = 512;
 
 /// Minimum token budget for [`BlastRadiusReport::packed_impact_summary`].
 pub const MIN_WHAT_IF_BUDGET_TOKENS: usize = 100;
@@ -71,92 +67,39 @@ fn count_default_o200k_exact(text: &str) -> usize {
     exact
 }
 
-/// Stack-resident 512-bit (`[u64; 8]`) bitset for sub-microsecond transitive reachability.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SymbolMask512(pub [u64; 8]);
+/// Sparse, ordered symbol indices. Space is proportional to actual edges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SymbolMask(std::collections::BTreeSet<usize>);
 
-impl SymbolMask512 {
-    #[inline]
+/// Compatibility name for callers using the original fixed-size mask.
+pub type SymbolMask512 = SymbolMask;
+impl SymbolMask {
     pub const fn empty() -> Self {
-        Self([0u64; 8])
+        Self(std::collections::BTreeSet::new())
     }
-
-    #[inline]
     pub fn set(&mut self, idx: usize) {
-        if idx < MAX_BITSET_SYMBOLS {
-            self.0[idx >> 6] |= 1u64 << (idx & 63);
-        }
+        self.0.insert(idx);
     }
-
-    #[inline]
     pub fn contains(&self, idx: usize) -> bool {
-        if idx < MAX_BITSET_SYMBOLS {
-            (self.0[idx >> 6] & (1u64 << (idx & 63))) != 0
-        } else {
-            false
-        }
+        self.0.contains(&idx)
     }
-
-    #[inline]
     pub fn union_assign(&mut self, other: &Self) {
-        let mut w = 0usize;
-        while w < 8 {
-            self.0[w] |= other.0[w];
-            w += 1;
-        }
+        self.0.extend(&other.0);
     }
-
-    #[inline]
     pub fn and_not(&self, mask: &Self) -> Self {
-        let mut out = [0u64; 8];
-        let mut w = 0usize;
-        while w < 8 {
-            out[w] = self.0[w] & !mask.0[w];
-            w += 1;
-        }
-        Self(out)
+        Self(self.0.difference(&mask.0).copied().collect())
     }
-
-    #[inline]
     pub fn intersects(&self, other: &Self) -> bool {
-        let mut w = 0usize;
-        while w < 8 {
-            if (self.0[w] & other.0[w]) != 0 {
-                return true;
-            }
-            w += 1;
-        }
-        false
+        !self.0.is_disjoint(&other.0)
     }
-
-    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0 == [0u64; 8]
+        self.0.is_empty()
     }
-
-    #[inline]
     pub fn count_ones(&self) -> u32 {
-        let mut total = 0u32;
-        let mut w = 0usize;
-        while w < 8 {
-            total += self.0[w].count_ones();
-            w += 1;
-        }
-        total
+        self.0.len() as u32
     }
-
-    /// Visit every set bit index in ascending order using `trailing_zeros()` word jumps.
-    #[inline]
-    pub fn for_each_one(&self, mut f: impl FnMut(usize)) {
-        for (word_idx, &word_val) in self.0.iter().enumerate() {
-            let mut w = word_val;
-            let base = word_idx << 6;
-            while w != 0 {
-                let tz = w.trailing_zeros() as usize;
-                f(base + tz);
-                w &= w - 1;
-            }
-        }
+    pub fn for_each_one(&self, f: impl FnMut(usize)) {
+        self.0.iter().copied().for_each(f)
     }
 }
 
@@ -355,28 +298,28 @@ pub struct BlastRadiusReport {
 struct IndexedDecision {
     record: DecisionMemoryRecord,
     subject_hashes: Vec<u32>,
-    symbol_mask: SymbolMask512,
+    symbol_mask: SymbolMask,
 }
 
 #[derive(Clone, Debug)]
 struct IndexedSpec {
     record: SpecConstraintRecord,
     subject_hashes: Vec<u32>,
-    symbol_mask: SymbolMask512,
+    symbol_mask: SymbolMask,
 }
 
-/// Pre-indexed Code AST × Spec × Decision Memory workspace supporting `< 150µs` ephemeral queries.
+/// Indexed symbol graph, specification constraints and decision records.
 #[derive(Clone, Debug)]
 pub struct CounterfactualWorkspace {
     symbols: Vec<Symbol>,
     by_qualified: HashMap<String, usize>,
     by_bare_name: HashMap<String, Vec<usize>>,
     /// `callers_adj[v]` has bit `u` set iff `u` calls / depends on / covers `v`.
-    callers_adj: Vec<SymbolMask512>,
+    callers_adj: Vec<SymbolMask>,
     /// `callees_adj[u]` has bit `v` set iff `u` calls / depends on / covers `v`.
-    callees_adj: Vec<SymbolMask512>,
+    callees_adj: Vec<SymbolMask>,
     /// Subject hash -> bitmask of symbols mentioning or owning that subject identifier.
-    subject_to_symbols: HashMap<u32, SymbolMask512>,
+    subject_to_symbols: HashMap<u32, SymbolMask>,
     specs: Vec<IndexedSpec>,
     dense_id_to_spec_idx: HashMap<u32, usize>,
     all_atoms: Vec<TypedConstraintAtom>,
@@ -414,13 +357,10 @@ impl CounterfactualWorkspace {
         self.symbols.len()
     }
 
-    /// Register one [`Symbol`] into the `[u64; 8]` bit-parallel graph (capped at 512 symbols).
+    /// Register one [`Symbol`] into the caller graph.
     pub fn add_symbol(&mut self, sym: Symbol) -> Option<usize> {
         if let Some(&existing) = self.by_qualified.get(&sym.qualified) {
             return Some(existing);
-        }
-        if self.symbols.len() >= MAX_BITSET_SYMBOLS {
-            return None;
         }
         let idx = self.symbols.len();
         self.by_qualified.insert(sym.qualified.clone(), idx);
@@ -428,8 +368,8 @@ impl CounterfactualWorkspace {
             .entry(sym.name.clone())
             .or_default()
             .push(idx);
-        self.callers_adj.push(SymbolMask512::empty());
-        self.callees_adj.push(SymbolMask512::empty());
+        self.callers_adj.push(SymbolMask::empty());
+        self.callees_adj.push(SymbolMask::empty());
 
         // Index symbol name and snake_case / path parts for zero-config Spec <-> Code linking.
         self.bind_subject_hash_to_symbol(canonical_subject_hash32(&sym.qualified), idx);
@@ -507,27 +447,31 @@ impl CounterfactualWorkspace {
             } else if let Some((test_fn, target)) = stmt.split_once(" covers ") {
                 self.add_call_edge_names(test_fn.trim(), target.trim());
             } else if let Some((sym_name, mentioned)) = stmt.split_once(" mentions ") {
-                let indices = self.resolve_symbol_indices(sym_name.trim());
-                let words: Vec<&str> = mentioned.split_whitespace().collect();
-                for &idx in &indices {
-                    for &w in &words {
-                        if w.len() >= 3 {
-                            self.bind_subject_hash_to_symbol(canonical_subject_hash32(w), idx);
-                        }
-                    }
-                    // Also index adjacent 2-word snake pairs (e.g. `max pressure` -> `max_pressure`).
-                    for pair in words.windows(2) {
-                        let joined = format!("{}_{}", pair[0], pair[1]);
-                        self.bind_subject_hash_to_symbol(canonical_subject_hash32(&joined), idx);
-                    }
+                self.add_mentions(sym_name.trim(), mentioned);
+            }
+        }
+    }
+
+    pub(crate) fn add_mentions(&mut self, sym_name: &str, mentioned: &str) {
+        let indices = self.resolve_symbol_indices(sym_name);
+        let words: Vec<&str> = mentioned.split_whitespace().collect();
+        for &idx in &indices {
+            for &w in &words {
+                if w.len() >= 3 {
+                    self.bind_subject_hash_to_symbol(canonical_subject_hash32(w), idx);
                 }
+            }
+            // Also index adjacent word pairs as snake_case subject names.
+            for pair in words.windows(2) {
+                let joined = format!("{}_{}", pair[0], pair[1]);
+                self.bind_subject_hash_to_symbol(canonical_subject_hash32(&joined), idx);
             }
         }
     }
 
     /// Register a [`SpecConstraintRecord`] and index its subject hashes and linked symbols.
     pub fn add_spec_record(&mut self, record: SpecConstraintRecord) {
-        let mut sym_mask = SymbolMask512::empty();
+        let mut sym_mask = SymbolMask::empty();
         for sym_name in &record.linked_symbols {
             for idx in self.resolve_symbol_indices(sym_name) {
                 sym_mask.set(idx);
@@ -573,7 +517,7 @@ impl CounterfactualWorkspace {
 
     /// Register a [`DecisionMemoryRecord`] and index its referenced subjects and symbols.
     pub fn add_decision_record(&mut self, record: DecisionMemoryRecord) {
-        let mut sym_mask = SymbolMask512::empty();
+        let mut sym_mask = SymbolMask::empty();
         for sym_name in &record.linked_symbols {
             for idx in self.resolve_symbol_indices(sym_name) {
                 sym_mask.set(idx);
@@ -611,26 +555,28 @@ impl CounterfactualWorkspace {
         });
     }
 
-    /// Bit-parallel `[u64; 8]` transitive caller reachability recording exact hop distance
-    /// `0..=max_caller_hops` per symbol on stack.
+    /// Transitive caller reachability recording exact hop distance
+    /// `0..=max_caller_hops` per symbol.
     pub fn transitive_reachability(
         &self,
-        seeds: SymbolMask512,
+        seeds: SymbolMask,
         max_caller_hops: usize,
         include_direct_callees: bool,
-    ) -> (SymbolMask512, [u8; MAX_BITSET_SYMBOLS]) {
-        let mut hop_dist = [u8::MAX; MAX_BITSET_SYMBOLS];
+    ) -> (SymbolMask, Vec<u8>) {
+        let mut hop_dist = vec![u8::MAX; self.symbols.len()];
         seeds.for_each_one(|idx| {
-            hop_dist[idx] = 0;
+            if let Some(d) = hop_dist.get_mut(idx) {
+                *d = 0;
+            }
         });
 
-        let mut visited = seeds;
-        let mut frontier = seeds;
+        let mut visited = seeds.clone();
+        let mut frontier = seeds.clone();
         let mut hop = 0usize;
 
         while !frontier.is_empty() && hop < max_caller_hops {
             let next_hop_u8 = (hop + 1).min(254) as u8;
-            let mut next_frontier = SymbolMask512::empty();
+            let mut next_frontier = SymbolMask::empty();
             frontier.for_each_one(|u| {
                 if u < self.callers_adj.len() {
                     next_frontier.union_assign(&self.callers_adj[u]);
@@ -646,7 +592,7 @@ impl CounterfactualWorkspace {
         }
 
         if include_direct_callees {
-            let mut direct_callees = SymbolMask512::empty();
+            let mut direct_callees = SymbolMask::empty();
             seeds.for_each_one(|u| {
                 if u < self.callees_adj.len() {
                     direct_callees.union_assign(&self.callees_adj[u]);
@@ -1212,7 +1158,7 @@ fn harvest_muc_conflicts(
     violated_mucs: &[MinimalUnsatCore],
     excluded_hyp_id: u32,
     propagate_spec_symbols: bool,
-    seed_symbols: &mut SymbolMask512,
+    seed_symbols: &mut SymbolMask,
     active_subjects: &mut Vec<u32>,
     violated_spec_spans: &mut Vec<ImpactedSpecSpan>,
 ) {
@@ -1277,7 +1223,7 @@ where
     let t0 = Instant::now();
     let budget = cfg.effective_budget();
 
-    let mut seed_symbols = SymbolMask512::empty();
+    let mut seed_symbols = SymbolMask::empty();
     let mut active_subjects: Vec<u32> = Vec::new();
     let mut violated_mucs: Vec<MinimalUnsatCore> = Vec::new();
     let mut violated_spec_spans: Vec<ImpactedSpecSpan> = Vec::new();
@@ -1385,9 +1331,9 @@ where
         }
     }
 
-    // Bit-parallel `[u64; 8]` transitive closure across call graph.
+    // Transitive closure across call graph.
     let (reached_mask, hop_dist) = workspace.transitive_reachability(
-        seed_symbols,
+        seed_symbols.clone(),
         cfg.max_caller_hops,
         cfg.include_direct_callees
             && matches!(change, HypotheticalChange::MutateSymbolSignature { .. }),

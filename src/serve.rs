@@ -615,10 +615,23 @@ fn tool_schema(
             ("description", JsonVal::Str(pdesc.to_string())),
         ];
         if ptype == "array" {
-            fields.push((
-                "items",
-                obj(vec![("type", JsonVal::Str("string".to_string()))]),
-            ));
+            let items = if (name, pname) == ("babelea_issue_proof", "spans") {
+                let field = |kind: &str| obj(vec![("type", JsonVal::Str(kind.to_owned()))]);
+                obj(vec![
+                    ("type", JsonVal::Str("object".into())),
+                    ("properties", obj(vec![
+                        ("fact_id", field("string")),
+                        ("byte_start", field("integer")),
+                        ("byte_len", field("integer")),
+                        ("trust_tier", field("integer")),
+                    ])),
+                    ("required", JsonVal::Arr(["fact_id", "byte_start", "byte_len"]
+                        .into_iter().map(|s| JsonVal::Str(s.into())).collect())),
+                ])
+            } else {
+                obj(vec![("type", JsonVal::Str("string".to_string()))])
+            };
+            fields.push(("items", items));
         }
         prop_map.insert(pname.to_string(), obj(fields));
     }
@@ -639,8 +652,9 @@ fn tool_schema(
     ])
 }
 
-fn tools_list_result() -> JsonVal {
-    let tools = {
+fn tool_registry() -> &'static [JsonVal] {
+    static REGISTRY: std::sync::OnceLock<Vec<JsonVal>> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
         let mut tools = vec![
             tool_schema(
                 "babelea_query",
@@ -833,11 +847,27 @@ fn tools_list_result() -> JsonVal {
                 &[],
             ),
         ];
-        if sigma_rpc::expose_sigma_mcp_tools() {
-            tools.extend(sigma_rpc::sigma_tool_schemas());
-        }
+        tools.extend(sigma_rpc::sigma_tool_schemas());
         tools
-    };
+    })
+}
+
+fn tool_enabled(tool: &JsonVal, t: &sigma_rpc::SigmaFeatureToggles) -> bool {
+    match tool.get("name").and_then(JsonVal::as_str) {
+        Some("babelea_issue_proof" | "babelea_verify_proof") => t.bproof_verifier,
+        Some("babelea_what_if") => t.unsat_gate,
+        Some("babelea_epistemic_diff") => t.epistemic_git,
+        _ => true,
+    }
+}
+
+fn tools_list_result() -> JsonVal {
+    let t = sigma_rpc::SigmaFeatureToggles::from_env();
+    let tools = tool_registry()
+        .iter()
+        .filter(|s| tool_enabled(s, &t))
+        .cloned()
+        .collect();
     obj(vec![("tools", JsonVal::Arr(tools))])
 }
 
@@ -883,9 +913,33 @@ fn dispatch_tool<T: Tokenizer>(
     tool_name: &str,
     args: &JsonVal,
 ) -> Result<JsonVal, DispatchError> {
-    let _ = engine.sync_external_changes(tokenizer);
+    if args.as_obj().is_none() {
+        return Err(DispatchError::InvalidParams(
+            "expected object arguments".into(),
+        ));
+    }
+    let normalized = tool_name.replacen("babelea/", "babelea_", 1);
+    let tool_name = match normalized.as_str() {
+        "babelea_mem_ingest" => "babelea_neveremem_ingest",
+        "babelea_mem_inject" => "babelea_neveremem_inject",
+        "babelea_mem_decay" => "babelea_neveremem_decay",
+        "babela_preconscious" | "babela/preconscious" => "babelea_preconscious",
+        name => name,
+    };
+    let toggles =
+        sigma_rpc::SigmaFeatureToggles::from_env().with_json_overrides(args.get("toggles"))?;
+    if !tool_registry().iter().any(|s| {
+        s.get("name").and_then(JsonVal::as_str) == Some(tool_name) && tool_enabled(s, &toggles)
+    }) {
+        return Err(DispatchError::UnknownTool(format!(
+            "unknown or disabled tool {tool_name}"
+        )));
+    }
+    engine
+        .sync_external_changes(tokenizer)
+        .map_err(|e| e.to_string())?;
     match tool_name {
-        "babelea_query" | "babelea/query" => {
+        "babelea_query" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1051,7 +1105,7 @@ fn dispatch_tool<T: Tokenizer>(
             }
             Ok(obj(fields))
         }
-        "babelea_reason" | "babelea/reason" => {
+        "babelea_reason" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1258,7 +1312,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(packed.stats.elapsed_us as f64)),
             ]))
         }
-        "babelea_repack" | "babelea/repack" => {
+        "babelea_repack" => {
             let original_request = args
                 .get("original_request")
                 .and_then(JsonVal::as_str)
@@ -1306,7 +1360,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(packed.stats.elapsed_us as f64)),
             ]))
         }
-        "babelea_upsert" | "babelea/upsert" => {
+        "babelea_upsert" => {
             let text = args
                 .get("text")
                 .and_then(JsonVal::as_str)
@@ -1352,7 +1406,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("delta_facts", JsonVal::Num(engine.stats().delta_facts as f64)),
             ]))
         }
-        "babelea_tombstone" | "babelea/tombstone" => {
+        "babelea_tombstone" => {
             let fact_id = match args.get("fact_id") {
                 Some(v) => parse_fact_id_val(v, "fact_id")?,
                 None => return Err(DispatchError::InvalidParams("missing required integer/string 'fact_id'".to_string())),
@@ -1366,7 +1420,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("base_dead", JsonVal::Num(engine.stats().base_dead as f64)),
             ]))
         }
-        "babelea_compact" | "babelea/compact" => {
+        "babelea_compact" => {
             let target_path = resolve_compact_out_path(engine, args)?;
             let st = engine
                 .compact_to_path(tokenizer, &target_path)
@@ -1381,7 +1435,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("base_dead", JsonVal::Num(st.base_dead as f64)),
             ]))
         }
-        "babelea_memory_append" | "babelea/memory_append" => {
+        "babelea_memory_append" => {
             let session_id = args
                 .get("session_id")
                 .and_then(JsonVal::as_str)
@@ -1403,7 +1457,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("memory_turns", JsonVal::Num(engine.stats().memory_turns as f64)),
             ]))
         }
-        "babelea_memory_pack" | "babelea/memory_pack" => {
+        "babelea_memory_pack" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1434,7 +1488,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("hits", JsonVal::Arr(hits_json)),
             ]))
         }
-        "babelea_hybrid_pack" | "babelea/hybrid_pack" => {
+        "babelea_hybrid_pack" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1488,10 +1542,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("dedup", JsonVal::Bool(dedup)),
             ]))
         }
-        "babelea_neveremem_ingest"
-        | "babelea/neveremem_ingest"
-        | "babelea_mem_ingest"
-        | "babelea/mem_ingest" => {
+        "babelea_neveremem_ingest" => {
             let text = args
                 .get("text")
                 .and_then(JsonVal::as_str)
@@ -1540,10 +1591,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("total_active", JsonVal::Num(rep.total_active as f64)),
             ]))
         }
-        "babelea_neveremem_inject"
-        | "babelea/neveremem_inject"
-        | "babelea_mem_inject"
-        | "babelea/mem_inject" => {
+        "babelea_neveremem_inject" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1611,10 +1659,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ),
             ]))
         }
-        "babelea_neveremem_decay"
-        | "babelea/neveremem_decay"
-        | "babelea_mem_decay"
-        | "babelea/mem_decay" => {
+        "babelea_neveremem_decay" => {
             let repo_path = resolve_mem_repo_arg(engine, args)?;
             let today_iso = args
                 .get("today")
@@ -1638,7 +1683,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("total_active", JsonVal::Num(total_active as f64)),
             ]))
         }
-        "babelea_session_turn" | "babelea/session_turn" => {
+        "babelea_session_turn" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1716,10 +1761,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
             ]))
         }
-        "babelea_preconscious"
-        | "babelea/preconscious"
-        | "babela_preconscious"
-        | "babela/preconscious" => {
+        "babelea_preconscious" => {
             let stream_text = args
                 .get("stream_text")
                 .or_else(|| args.get("text"))
@@ -1770,7 +1812,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
             ]))
         }
-        "babelea_stigmergy" | "babelea/stigmergy" => {
+        "babelea_stigmergy" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1826,7 +1868,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
             ]))
         }
-        "babelea_stats" | "babelea/stats" => {
+        "babelea_stats" => {
             let st = engine.stats();
             Ok(obj(vec![
                 ("base_facts", JsonVal::Num(st.base_facts as f64)),
@@ -1839,13 +1881,8 @@ fn dispatch_tool<T: Tokenizer>(
                 ("memory_shards", JsonVal::Num(engine.num_memory_shards() as f64)),
             ]))
         }
-        other => match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
-            Some(Ok(val)) => Ok(val),
-            Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
-            None => Err(DispatchError::UnknownTool(format!(
-                "unknown tool '{other}'"
-            ))),
-        },
+        other => sigma_rpc::handle_sigma_rpc_method(engine, tokenizer, other, args)
+            .map_err(DispatchError::InvalidParams),
     }
 }
 
@@ -1998,6 +2035,12 @@ pub fn handle_rpc_line<T: Tokenizer>(
     }
 
     let id = req.get("id").cloned();
+    if matches!(
+        id,
+        Some(JsonVal::Obj(_) | JsonVal::Arr(_) | JsonVal::Bool(_))
+    ) {
+        return Some(err_response(JsonVal::Null, -32600, "invalid request id").to_json_string());
+    }
     let Some(method) = req.get("method").and_then(JsonVal::as_str) else {
         return Some(
             err_response(
@@ -2015,6 +2058,15 @@ pub fn handle_rpc_line<T: Tokenizer>(
 
     // Notifications (no `id`) produce no response.
     let id_val = id?;
+    if params.as_obj().is_none()
+        || params
+            .get("arguments")
+            .is_some_and(|v| v.as_obj().is_none())
+    {
+        return Some(
+            err_response(id_val, -32602, "params and arguments must be objects").to_json_string(),
+        );
+    }
 
     let resp = match method {
         "initialize" => ok_response(
@@ -2072,7 +2124,7 @@ pub fn handle_rpc_line<T: Tokenizer>(
                 ),
             }
         }
-        m if m.starts_with("babelea/") || sigma_rpc::is_sigma_rpc_method(m) => {
+        m if m.starts_with("babelea/") || m.starts_with("babelea_") => {
             match dispatch_tool(engine, tokenizer, m, &params) {
                 Ok(payload) => ok_response(id_val, payload),
                 Err(DispatchError::UnknownTool(msg)) => err_response(id_val, -32601, &msg),
@@ -2085,7 +2137,7 @@ pub fn handle_rpc_line<T: Tokenizer>(
     Some(resp.to_json_string())
 }
 
-fn read_bounded_rpc_line<R: BufRead>(
+pub fn read_bounded_rpc_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
 ) -> io::Result<Option<Result<String, (i64, String)>>> {
@@ -2397,4 +2449,3 @@ mod tests {
 
 pub mod bproof;
 pub mod sigma_rpc;
-pub mod sigma_bench;

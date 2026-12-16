@@ -6,6 +6,16 @@
 //! accounted in exact tokens (block length + 1 delimiter token), never
 //! estimated.
 
+// Each literal has its own process-lifetime cache. Defaults depending
+// on the request's PackConfig are applied after the lookup.
+macro_rules! pack_env {
+    ($key:literal) => {{
+        static VALUE: std::sync::OnceLock<Result<String, std::env::VarError>> =
+            std::sync::OnceLock::new();
+        VALUE.get_or_init(|| std::env::var($key)).as_deref()
+    }};
+}
+
 use crate::fact::{Day, Fact, FactId, RelationKind, TokenId};
 
 /// Whether a derived fact is an emergence-algebra conclusion
@@ -181,7 +191,7 @@ fn prose_saturation(store_len: usize) -> f64 {
     use std::sync::OnceLock;
     static SAT: OnceLock<Option<f64>> = OnceLock::new();
     let fixed = *SAT.get_or_init(|| {
-        std::env::var("BABELEA_PROSE_SATURATION")
+        pack_env!("BABELEA_PROSE_SATURATION")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
     });
@@ -568,12 +578,10 @@ pub fn pack<T: Tokenizer>(
         // whole alias, only an alias fragment. Candidates without
         // registered predicate structure, and non-CJK queries,
         // keep the token-evidence rule above unchanged.
-        let query_has_cjk = content_query.iter().any(|t| {
-            tokenizer
-                .decode(&[*t])
-                .chars()
-                .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c) || ('\u{4E00}'..='\u{9FFF}').contains(&c))
-        });
+        let query_has_cjk = tokenizer
+            .decode(query_tokens)
+            .chars()
+            .any(crate::text_norm::is_cjk);
         let passes = scored
             .iter()
             .filter(|(_, s)| s.is_finite() && *s >= 0.0)
@@ -631,7 +639,7 @@ pub fn pack<T: Tokenizer>(
     // prefix test misses exactly the Java defining facts this
     // form targets (measured cycle 81: prefix form identical
     // on every Java set, active on C/C++).
-    let purpose_boost: f64 = std::env::var("BABELEA_PURPOSE_SCORE_BOOST")
+    let purpose_boost: f64 = pack_env!("BABELEA_PURPOSE_SCORE_BOOST")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
@@ -657,7 +665,7 @@ pub fn pack<T: Tokenizer>(
     // Prose-regime floor (cycle 16, see
     // DEFAULT_PROSE_FLOOR_MEDIAN_LEN): the effective floor
     // ratios for this pack.
-    let regime_len: usize = std::env::var("BABELEA_FLOOR_REGIME_LEN")
+    let regime_len: usize = pack_env!("BABELEA_FLOOR_REGIME_LEN")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(cfg.prose_floor_median_len);
@@ -711,14 +719,20 @@ pub fn pack<T: Tokenizer>(
     // bounded form that scales only outside the prose regime
     // (priced on sealed fresh cpp15: identical to the
     // unbounded form, so no bounded form separates here).
-    let env_scale = |name: &str| -> Option<f64> {
-        std::env::var(name).ok().and_then(|v| v.parse().ok())
-    };
     let floor_scale: f64 = if prose_regime {
-        env_scale("BABELEA_FLOOR_SCALE").unwrap_or(1.0)
+        pack_env!("BABELEA_FLOOR_SCALE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0)
     } else {
-        env_scale("BABELEA_FLOOR_SCALE_TYPED")
-            .or_else(|| env_scale("BABELEA_FLOOR_SCALE"))
+        pack_env!("BABELEA_FLOOR_SCALE_TYPED")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                pack_env!("BABELEA_FLOOR_SCALE")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+            })
             .unwrap_or(1.0)
     };
     let (eff_relative, eff_marginal) = (
@@ -740,8 +754,7 @@ pub fn pack<T: Tokenizer>(
             // about the asked entity; the greedy volume rules
             // still decide whether it packs.
             // `BABELEA_DERIVED_FLOOR_EXEMPT=0` disables it.
-            let exempt_enabled = !std::env::var("BABELEA_DERIVED_FLOOR_EXEMPT")
-                .is_ok_and(|v| v == "0");
+            let exempt_enabled = !pack_env!("BABELEA_DERIVED_FLOOR_EXEMPT").is_ok_and(|v| v == "0");
             let query_text = tokenizer.decode(query_tokens).to_lowercase();
             // Cycle 80 owner-companion floor exemption (see
             // BABELEA_PACK_OWNER_COMPANION below): the gain-only
@@ -757,27 +770,22 @@ pub fn pack<T: Tokenizer>(
             // capitalised title stem (class-file convention):
             // the unbounded form cost C fresh26 precision
             // 0.346 -> 0.276 at flat reach.
-            let companion_factor: f64 =
-                std::env::var("BABELEA_PACK_OWNER_COMPANION")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(1.0);
-            let companion_titles: std::collections::HashSet<String> =
-                if companion_factor != 1.0
-                    && crate::retrieve::code_shaped_seeds(
-                        store,
-                        &candidates,
-                    )
-                {
-                    candidates
-                        .iter()
-                        .filter(|(_, s)| *s >= floor)
-                        .filter_map(|(id, _)| store.get(*id))
-                        .filter_map(|f| f.source.title.clone())
-                        .collect()
-                } else {
-                    std::collections::HashSet::new()
-                };
+            let companion_factor: f64 = pack_env!("BABELEA_PACK_OWNER_COMPANION")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1.0);
+            let companion_titles: std::collections::HashSet<String> = if companion_factor != 1.0
+                && crate::retrieve::code_shaped_seeds(store, &candidates)
+            {
+                candidates
+                    .iter()
+                    .filter(|(_, s)| *s >= floor)
+                    .filter_map(|(id, _)| store.get(*id))
+                    .filter_map(|f| f.source.title.clone())
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
             candidates.retain(|(id, s)| {
                 *s >= floor
                     || (!companion_titles.is_empty()
@@ -914,6 +922,7 @@ pub fn pack<T: Tokenizer>(
         if cfg.predicate_evidence_exempt
             && (cfg.entity_saturation < 1.0 || cfg.min_marginal_gain_ratio > 0.0)
         {
+            let query_set: std::collections::HashSet<_> = query_tokens.iter().copied().collect();
             let content_query = content_query_tokens(tokenizer, query_tokens);
             let query_words: Vec<String> = tokenizer
                 .decode(query_tokens)
@@ -923,7 +932,7 @@ pub fn pack<T: Tokenizer>(
                 .map(|w| w.to_string())
                 .collect();
             let query_text = tokenizer.decode(query_tokens).to_lowercase();
-            let derived_evidence = !std::env::var("BABELEA_DERIVED_EVIDENCE")
+            let derived_evidence = !pack_env!("BABELEA_DERIVED_EVIDENCE")
                 .is_ok_and(|v| v == "0");
             candidates
                 .iter()
@@ -970,9 +979,8 @@ pub fn pack<T: Tokenizer>(
                                             (contains_sequence(query_tokens, seq)
                                                 && tokenizer.decode(seq).chars().count() >= 2)
                                                 || (seq.len() >= 3
-                                                    && query_tokens.contains(&seq[0])
-                                                    && query_tokens
-                                                        .contains(&seq[seq.len() - 1]))
+                                                    && query_set.contains(&seq[0])
+                                                    && query_set.contains(&seq[seq.len() - 1]))
                                         })
                             }
                             None => false,
@@ -1022,6 +1030,7 @@ pub fn pack<T: Tokenizer>(
         };
 
     let mut selected: Vec<(FactId, f64)> = Vec::new();
+    let mut selected_ids = std::collections::HashSet::new();
     let mut used = 0usize;
     // Cycle 73 purpose-saturation keying, adopted (SPEC §12.73):
     // a purpose fact's predicate signature is "purpose" plus its
@@ -1036,18 +1045,16 @@ pub fn pack<T: Tokenizer>(
     // reproduces the pre-cycle-73 keying; `=subject` is the
     // priced per-subject form (alone 170, full-mix 150, not
     // adopted).
-    let purpose_sat =
-        std::env::var("BABELEA_PURPOSE_SAT").unwrap_or_else(|_| "full".into());
+    let purpose_sat = pack_env!("BABELEA_PURPOSE_SAT").unwrap_or("full");
     // Saturation counts per predicate signature (see PackConfig).
     let saturation_key = |fact: &Fact| -> String {
         if purpose_sat != "class" {
             if let Some(p) = &fact.predicate {
                 if p.split_whitespace().any(|w| w == "purpose") {
-                    return match purpose_sat.as_str() {
-                        "subject" => format!(
-                            "purpose-subj:{}",
-                            fact.subject.as_deref().unwrap_or("")
-                        ),
+                    return match purpose_sat {
+                        "subject" => {
+                            format!("purpose-subj:{}", fact.subject.as_deref().unwrap_or(""))
+                        }
                         _ => format!("pred:{p}"),
                     };
                 }
@@ -1108,7 +1115,7 @@ pub fn pack<T: Tokenizer>(
     // fell at 0.9 (coding-mix 150 -> 144, full-mix 152 -> 145,
     // production identical) — the gold patch's own repeated
     // evidence is discounted along with the foreign band.
-    let pack_sat: f64 = std::env::var("BABELEA_PACK_SAT")
+    let pack_sat: f64 = pack_env!("BABELEA_PACK_SAT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
@@ -1142,14 +1149,14 @@ pub fn pack<T: Tokenizer>(
     // rules, leaving production/prose unchanged by
     // construction. Default 0 = off (byte-identical to
     // cycle 77). Facts without a subject/title are uncapped.
-    let env_cap = |name: &str| -> usize {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0)
-    };
-    let pack_subject_cap = env_cap("BABELEA_PACK_SUBJECT_CAP");
-    let pack_title_cap = env_cap("BABELEA_PACK_TITLE_CAP");
+    let pack_subject_cap = pack_env!("BABELEA_PACK_SUBJECT_CAP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0usize);
+    let pack_title_cap = pack_env!("BABELEA_PACK_TITLE_CAP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0usize);
     // Cycle 79 sibling-band saturation pricing toggles
     // (SPEC §12.79): the cycle-78 diagnosis put the
     // SimpleDateFormat/Collator band in sibling subjects of
@@ -1176,14 +1183,14 @@ pub fn pack<T: Tokenizer>(
     // c24/cpp20 precision up, reach flat), default 1.0 =
     // off. `BABELEA_PACK_SUBJECT_SAT=1` reproduces the
     // pre-cycle-79 packing.
-    let env_sat = |name: &str, default: f64| -> f64 {
-        std::env::var(name)
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(default)
-    };
-    let pack_subject_sat = env_sat("BABELEA_PACK_SUBJECT_SAT", 0.7);
-    let pack_pkg_sat = env_sat("BABELEA_PACK_PKG_SAT", 1.0);
+    let pack_subject_sat = pack_env!("BABELEA_PACK_SUBJECT_SAT")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.7);
+    let pack_pkg_sat = pack_env!("BABELEA_PACK_PKG_SAT")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(1.0);
     // Cycle 80 owner-companion pricing toggle (SPEC §12.80):
     // diagnosis of the glossed-family misses (cycle-80 diag on
     // the cycle-77 fresh32 set) shows the gold class purpose
@@ -1199,8 +1206,10 @@ pub fn pack<T: Tokenizer>(
     // title is already selected and no fact of the
     // candidate's subject is. Code-shaped gated like the
     // caps/saturations. Default 1.0 = off.
-    let pack_owner_companion =
-        env_sat("BABELEA_PACK_OWNER_COMPANION", 1.0);
+    let pack_owner_companion = pack_env!("BABELEA_PACK_OWNER_COMPANION")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(1.0);
     let pack_caps_on = (pack_subject_cap > 0
         || pack_title_cap > 0
         || pack_subject_sat < 1.0
@@ -1227,7 +1236,7 @@ pub fn pack<T: Tokenizer>(
         std::collections::HashMap::new();
     let top_score = candidates.first().map(|(_, s)| *s).unwrap_or(0.0);
     // Same-binary sweep override (see DEFAULT_GAIN_LENGTH_EXPONENT).
-    let gain_alpha = std::env::var("BABELEA_GAIN_ALPHA")
+    let gain_alpha = pack_env!("BABELEA_GAIN_ALPHA")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(cfg.gain_length_exponent);
@@ -1265,7 +1274,7 @@ pub fn pack<T: Tokenizer>(
         // Pick the remaining candidate with the best saturated gain/token.
         let mut best: Option<(usize, f64)> = None;
         for (i, (id, s)) in candidates.iter().enumerate() {
-            if selected.iter().any(|(sid, _)| sid == id) {
+            if selected_ids.contains(id) {
                 continue;
             }
             if !allow_shadowed && shadowed.contains(id) {
@@ -1454,6 +1463,7 @@ pub fn pack<T: Tokenizer>(
                 *entity_counts.entry(e.surface.clone()).or_insert(0) += 1;
             }
         }
+        selected_ids.insert(id);
         selected.push((id, s));
     }
 

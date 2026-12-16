@@ -397,6 +397,9 @@ fn parse_clause_date(text: &str) -> Option<(Day, Day)> {
     // Full date, in normalize's canonical form "YYYY, Mon D".
     if let Some((year_s, rest)) = t.split_once(", ") {
         let year: i64 = year_s.parse().ok()?;
+        if !(1..=9999).contains(&year) {
+            return None;
+        }
         let (mon_s, day_s) = rest.split_once(' ')?;
         let month = crate::resolve::month_from_name(mon_s)?;
         let day: u32 = day_s.parse().ok()?;
@@ -963,7 +966,7 @@ pub fn ingest_raw_facts<T: Tokenizer>(
             valid_to,
             validity_explicit,
             recorded_at,
-            supersedes: None,
+            supersedes: store.get(id).and_then(|f| f.supersedes),
             superseded_by: None,
             subject,
             predicate,
@@ -1003,6 +1006,23 @@ pub fn ingest_raw_facts<T: Tokenizer>(
                     .collect();
                 old_ids.sort_unstable();
             }
+        }
+        // A direct premise replaces the derived copy and its dependent
+        // paths. derive_from below will rebuild paths using the direct ID.
+        let derived_id = crate::fact::fact_id_for(&fact.block);
+        if superseder_id.is_none()
+            && store
+                .get(derived_id)
+                .is_some_and(|d| !d.derived_from.is_empty() && d.block == fact.block)
+        {
+            if let Some(d) = store.remove(derived_id) {
+                index.remove(&d);
+            }
+            crate::derive::retract_derived(
+                store,
+                index,
+                &std::collections::HashSet::from([derived_id]),
+            );
         }
         if let Some(existing) = store.get(id).cloned() {
             index.remove(&existing);
@@ -2033,5 +2053,4 @@ mod tests {
 }
 
 pub mod biba_manifest;
-pub mod ingest_gate;
-pub mod corroborate;
+pub mod html_clean;

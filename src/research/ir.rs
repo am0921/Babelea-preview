@@ -2,8 +2,8 @@
 //! extracted document, including any original line breaks within a claim.
 use super::short_hash;
 use crate::atomize::{find_inline_math_end_on_line, is_non_terminal_period};
-use crate::ingest::ingest_gate::extract_clean_body_from_html;
-use crate::serve::bproof::hash256;
+use crate::crypto::hash256;
+use crate::ingest::html_clean::extract_clean_body_from_html;
 use std::collections::HashMap;
 
 pub const OCR_AMBIGUOUS: u16 = 1;

@@ -152,25 +152,26 @@ pub fn resolve_relative_date_additive(line: &str, base_day: Day) -> String {
     let half = to_halfwidth(line);
     let lower = half.to_ascii_lowercase();
     let target_day = if half.contains("一昨日") {
-        Some(base_day - 2)
-    } else if half.contains("明後日") || contains_ascii_word_phrase(&lower, "day after tomorrow") {
-        Some(base_day + 2)
+        Some(base_day.saturating_sub(2))
+    } else if half.contains("明後日") || contains_ascii_word_phrase(&lower, "day after tomorrow")
+    {
+        Some(base_day.saturating_add(2))
     } else if half.contains("昨日") || contains_ascii_word_phrase(&lower, "yesterday") {
-        Some(base_day - 1)
+        Some(base_day.saturating_sub(1))
     } else if half.contains("明日")
         || half.contains("翌日")
         || contains_ascii_word_phrase(&lower, "tomorrow")
     {
-        Some(base_day + 1)
+        Some(base_day.saturating_add(1))
     } else if half.contains("今日")
         || half.contains("本日")
         || contains_ascii_word_phrase(&lower, "today")
     {
         Some(base_day)
     } else if half.contains("来週") || contains_ascii_word_phrase(&lower, "next week") {
-        Some(base_day + 7)
+        Some(base_day.saturating_add(7))
     } else if half.contains("先週") || contains_ascii_word_phrase(&lower, "last week") {
-        Some(base_day - 7)
+        Some(base_day.saturating_sub(7))
     } else if half.contains("来月") || contains_ascii_word_phrase(&lower, "next month") {
         Some(shift_months(base_day, 1))
     } else if half.contains("先月") || contains_ascii_word_phrase(&lower, "last month") {

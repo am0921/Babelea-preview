@@ -213,10 +213,19 @@ pub fn split_camel_case(s: &str) -> Vec<&str> {
 }
 
 #[inline]
+pub fn is_cjk(c: char) -> bool {
+    is_hiragana(c)
+        || is_katakana(c)
+        || is_kanji(c)
+        || matches!(c as u32,0x31f0..=0x31ff|0xac00..=0xd7af)
+}
+
+#[inline]
 pub fn is_kanji(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
         || ('\u{3400}'..='\u{4dbf}').contains(&c)
         || ('\u{f900}'..='\u{faff}').contains(&c)
+        || matches!(c as u32,0x20000..=0x2a6df|0x2a700..=0x2ee5f|0x2f800..=0x2fa1f|0x30000..=0x3347f)
         || c == '々'
 }
 

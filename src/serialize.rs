@@ -732,7 +732,6 @@ mod tests {
     }
 }
 
-pub mod draft_tree;
-pub mod dfa_mask;
 pub mod evidence_frame;
+pub mod span_lexicon;
 pub mod subclaim_repair;

@@ -200,7 +200,13 @@ fn mcp_jsonrpc_serve_stdio_end_to_end() {
         .and_then(|r| r.get("tools"))
         .and_then(|t| t.as_arr())
         .unwrap();
-    assert_eq!(tools.len(), 16);
+    let names: std::collections::BTreeSet<_> = tools
+        .iter()
+        .map(|t| t.get("name").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), tools.len());
+    assert!(names.contains("babelea_query") && names.contains("babelea_research_query"));
+    assert!(!names.contains("babelea_sigma_bench"));
 
     let r3 = parse_json(lines[2]).unwrap();
     let q_text = r3

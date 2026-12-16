@@ -102,7 +102,7 @@ fn is_html_file_path(path: &str) -> bool {
 
 fn maybe_extract_html_for_path(path: &str, raw: String) -> String {
     if is_html_file_path(path) {
-        babelea::ingest::ingest_gate::extract_clean_body_from_html(&raw)
+        babelea::ingest::html_clean::extract_clean_body_from_html(&raw)
     } else {
         raw
     }
@@ -362,7 +362,7 @@ fn query_pack<T: Tokenizer>(
         (out.hit_count, slot_cnt, out.tokens, None)
     } else {
         let need_phon = !extract_phonetic_tokens(query).is_empty() || multihop || reason;
-        let phon_idx = if need_phon {
+        let phon_idx = if need_phon && !pack.has_phonetic_index() {
             Some(PhoneticBpackIndex::build(&pack, tok))
         } else {
             None
@@ -715,7 +715,7 @@ fn pipe_pack<T: Tokenizer>(
     emit_slots: bool,
     profile_path: Option<&str>,
 ) {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let pack = Bpack::open(Path::new(pack_path)).unwrap_or_else(|e| {
         eprintln!("cannot open {pack_path}: {e}");
         std::process::exit(1);
@@ -732,14 +732,23 @@ fn pipe_pack<T: Tokenizer>(
             std::process::exit(1);
         })
     });
-    let phon_idx = PhoneticBpackIndex::build(&pack, tok);
+    let phon_idx = (!pack.has_phonetic_index()).then(|| PhoneticBpackIndex::build(&pack, tok));
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
 
-    for (line_idx, line_res) in stdin.lock().lines().enumerate() {
-        let Ok(line) = line_res else { break };
+    let mut input = stdin.lock();
+    let mut buf = Vec::new();
+    for line_idx in 0usize.. {
+        let Ok(Some(line_res)) = babelea::serve::read_bounded_rpc_line(&mut input, &mut buf) else {
+            break;
+        };
+        let Ok(line) = line_res else {
+            let _ = writeln!(out, r#"{{"error":"invalid or oversized input line"}}"#);
+            let _ = out.flush();
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -812,12 +821,15 @@ fn pipe_pack<T: Tokenizer>(
 
         let t0 = Instant::now();
 
+        let budget = budget.min(131_072);
+        let top_k = top_k.min(4096);
         let (packed_tokens, final_text, hits_len, conf_str, coverage, gated) =
             if let Some(prof) = &profile {
                 let mut eff_prof = prof.clone();
                 if top_k != default_top_k {
                     eff_prof.top_k = top_k;
                 }
+                eff_prof.top_k = eff_prof.top_k.min(4096);
                 let res = pack_bpack_with_profile(
                     &pack,
                     tok,
@@ -843,7 +855,7 @@ fn pipe_pack<T: Tokenizer>(
                 let (hits, _stats) = search_bpack_extended(
                     &pack,
                     tok,
-                    Some(&phon_idx),
+                    phon_idx.as_ref(),
                     &query,
                     facet_mask,
                     None,
@@ -998,7 +1010,7 @@ fn build_synced_file_raw_facts(
     known: &std::collections::HashSet<String>,
 ) -> Vec<RawFact> {
     if is_html_file_path(rel) {
-        let cleaned = babelea::ingest::ingest_gate::extract_clean_body_from_html(content);
+        let cleaned = babelea::ingest::html_clean::extract_clean_body_from_html(content);
         let mut html_raws = SentenceAtomizer.atomize(&cleaned);
         for raw in &mut html_raws {
             if raw.title.is_none() {
@@ -1322,12 +1334,105 @@ fn extract_text_from_json_content(val: &babelea::serve::JsonVal) -> Option<Strin
     None
 }
 
+const MAX_TRANSCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_stdin_text() -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = String::new();
+    std::io::stdin()
+        .take(MAX_TRANSCRIPT_BYTES + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        return Err("input exceeds 16 MiB".into());
+    }
+    Ok(buf)
+}
+
+fn checked_transcript_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+
+    let absolute = std::path::absolute(path).ok()?;
+    let mut parent = PathBuf::new();
+    for component in absolute.parent()?.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                parent.pop();
+                continue;
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                parent.push(component);
+                continue;
+            }
+            Component::Normal(_) => parent.push(component),
+        }
+        let meta = parent.symlink_metadata().ok()?;
+        // Allow only the standard system aliases, with their exact targets.
+        #[cfg(target_os = "macos")]
+        if meta.is_symlink() && (parent == Path::new("/tmp") || parent == Path::new("/var")) {
+            let expected = Path::new("/private").join(parent.file_name()?);
+            if parent.canonicalize().ok()? != expected {
+                return None;
+            }
+            parent = expected;
+            continue;
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return None; // FILE_ATTRIBUTE_REPARSE_POINT, including junctions
+            }
+        }
+    }
+    let canonical = parent.canonicalize().ok()?;
+    #[cfg(unix)]
+    if canonical != parent {
+        return None;
+    }
+    Some(canonical.join(absolute.file_name()?))
+}
+
 fn extract_from_transcript_jsonl(path: &str) -> Option<String> {
+    use std::io::Read;
     let expanded = expand_tilde_path(path);
-    let raw = std::fs::read_to_string(&expanded).ok()?;
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let path = Path::new(&expanded);
+    if !matches!(path.extension()?.to_str()?, "json" | "jsonl") {
+        return None;
+    }
+    let path = checked_transcript_path(path)?;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_TRANSCRIPT_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > MAX_TRANSCRIPT_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return None;
+        }
+    }
+    let mut raw = String::new();
+    file.take(MAX_TRANSCRIPT_BYTES)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let lines: Vec<&str> = raw
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(16)
+        .collect();
     let mut parts = Vec::new();
-    for line in lines.iter().rev().take(16).rev() {
+    for line in lines.iter().rev() {
         let Ok(v) = parse_json(line) else { continue };
         let msg = v.get("message").unwrap_or(&v);
         if let Some(content) = msg.get("content").and_then(extract_text_from_json_content) {
@@ -1422,12 +1527,10 @@ fn run_hook_prefetch<T: Tokenizer>(
     session_id_opt: Option<&str>,
     budget: usize,
 ) {
-    use std::io::Read;
     let (query, stdin_sid) = if let Some(q) = explicit_query {
         (q.trim().to_string(), None)
     } else {
-        let mut buf = String::new();
-        let _ = std::io::stdin().read_to_string(&mut buf);
+        let Ok(buf) = read_stdin_text() else { return };
         extract_hook_payload(&buf)
     };
     if query.is_empty() || budget == 0 {
@@ -1525,14 +1628,10 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     pack_name: &str,
     auto_compact: Option<usize>,
 ) -> Result<(), String> {
-    use std::io::Read;
     let (raw_text, stdin_sid) = if let Some(t) = explicit_text {
         (t.trim().to_string(), None)
     } else {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("cannot read stdin: {e}"))?;
+        let buf = read_stdin_text()?;
         extract_hook_payload(&buf)
     };
     if raw_text.is_empty() {
@@ -1632,11 +1731,10 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea export <input.bfacts|input.txt> <out.bpack> [--pack NAME]\n  \
      babelea inspect <file.bpack>\n  \
      babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]\n  \
-     babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--sigma] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
+     babelea serve <file.bpack> [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]\n  \
      babelea research-query <file.bpack> <query> [--ledger FILE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
      babelea research-witness <ledger_file> --occ <DECIMAL_OR_0x_ID[,ID...]> --outcome <formal|reproduced|counterexample|env_fail|inconclusive|revoke> [--scope TEXT] [--artifact HASH] [--verifier ID] [--note TEXT]\n  \
-     babelea sigma-bench [--seed N] [--json]\n  \
      babelea diff <old.bpack> <new.bpack>\n  \
      babelea merge <base.bpack> <ours.bpack> <theirs.bpack> <out.bpack>\n  \
      babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]\n  \
@@ -1775,18 +1873,29 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             ],
         ),
     };
-    if args.len() < start || args[1..start].iter().any(|s| s.starts_with("--")) {
+    let literal = cmd == "research-query" && args.get(2).is_some_and(|q| q == "--");
+    let mut cursor = start + usize::from(literal);
+    if args.len() < cursor
+        || args[1].starts_with("--")
+        || (!literal && start == 3 && args[2].starts_with("--"))
+    {
         return Err(format!("missing positional argument for {cmd}"));
     }
     let mut flags = BTreeMap::new();
-    for pair in args[start..].chunks(2) {
-        let key = pair[0].as_str();
-        if !allowed.contains(&key)
-            || pair.len() != 2
-            || flags.insert(key, pair[1].as_str()).is_some()
-        {
-            return Err(format!("unexpected, duplicate or incomplete option {key}"));
+    while cursor < args.len() {
+        let key = args[cursor].as_str();
+        if !allowed.contains(&key) {
+            return Err(format!("unknown option {key}"));
         }
+        cursor += 1;
+        let value = args
+            .get(cursor)
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("missing value for {key}"))?;
+        if flags.insert(key, value.as_str()).is_some() {
+            return Err(format!("duplicate option {key}"));
+        }
+        cursor += 1;
     }
     let first = expand_tilde_path(&args[1]);
     let path = Path::new(&first);
@@ -1825,7 +1934,12 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             // No unmeasured newline after the packed string.
             print!(
                 "{}",
-                idx.query(&args[2], &ledger, options, &O200kTokenizer::new())
+                idx.query(
+                    &args[2 + usize::from(literal)],
+                    &ledger,
+                    options,
+                    &O200kTokenizer::new()
+                )
             );
         }
         _ => {
@@ -1845,6 +1959,13 @@ fn research_cli(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn load_tombstone(path: &str, pack: &Bpack) -> Option<babelea::bpack::Tombstone> {
+    babelea::bpack::Tombstone::for_pack(Path::new(path), pack).unwrap_or_else(|e| {
+        eprintln!("cannot open tombstones for {path}: {e}");
+        std::process::exit(1)
+    })
 }
 
 fn main() {
@@ -1945,6 +2066,7 @@ fn main() {
                         used_budget = true;
                         i += 2;
                     }
+                    "--sigma" => i += 1, // accepted for compatibility
                     "--auto-compact" => {
                         auto_compact = Some(
                             require_flag_value(&args, i)
@@ -2066,7 +2188,12 @@ fn main() {
                 usage();
             }
             let pack_path = expand_tilde_path(require_positional(&args, 1));
-            let query = require_positional(&args, 2).to_string();
+            let qi = if args[2] == "--" { 3 } else { 2 };
+            let query = args
+                .get(qi)
+                .filter(|q| !q.is_empty() && (qi == 3 || !q.starts_with("--")))
+                .unwrap_or_else(|| usage())
+                .clone();
             let mut top_k = 32usize;
             let mut top_k_explicit = false;
             let mut budget = 500usize;
@@ -2077,7 +2204,7 @@ fn main() {
             let mut reason = false;
             let mut profile: Option<String> = None;
             let mut show_pack = false;
-            let mut i = 3;
+            let mut i = qi + 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--top-k" => {
@@ -2240,6 +2367,7 @@ fn main() {
                         wal = Some(expand_tilde_path(require_flag_value(&args, i)));
                         i += 2;
                     }
+                    "--sigma" => i += 1, // accepted for compatibility
                     "--auto-compact" => {
                         auto_compact = Some(
                             require_flag_value(&args, i)
@@ -2255,10 +2383,6 @@ fn main() {
                     "--mount" => {
                         peer_mounts.push(require_flag_value(&args, i).to_string());
                         i += 2;
-                    }
-                    "--sigma" => {
-                        babelea::serve::sigma_rpc::set_expose_sigma_mcp_tools(true);
-                        i += 1;
                     }
                     "--no-phonetic" => {
                         babelea::reasoning::set_runtime_phonetic_disabled(true);
@@ -2599,12 +2723,10 @@ fn main() {
                         a
                     }
                 }
-                None => {
-                    use std::io::Read;
-                    let mut buf = String::new();
-                    std::io::stdin().read_to_string(&mut buf).unwrap_or_default();
-                    buf
-                }
+                None => read_stdin_text().unwrap_or_else(|e| {
+                    eprintln!("mem-ingest: {e}");
+                    std::process::exit(1)
+                }),
             };
             let rep = ingest_raw_text_to_repo(Path::new(&repo_dir), &raw_text, &opts)
                 .unwrap_or_else(|e| {
@@ -2660,35 +2782,6 @@ fn main() {
             });
             println!("mem-index complete: active_entries={count}");
         }
-        "sigma-bench" => {
-            let mut seed = babelea::serve::sigma_rpc::DEFAULT_SIGMA_BENCH_SEED;
-            let mut as_json = false;
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--seed" => {
-                        seed = require_flag_value(&args, i)
-                            .parse()
-                            .unwrap_or_else(|_| usage());
-                        i += 2;
-                    }
-                    "--json" => {
-                        as_json = true;
-                        i += 1;
-                    }
-                    _ => usage(),
-                }
-            }
-            let rep = babelea::serve::sigma_bench::run_sigma_benchmark_suite(seed);
-            if as_json {
-                println!("{}", rep.to_json().to_json_string());
-            } else {
-                print!("{}", rep.to_markdown_table());
-            }
-            if !rep.all_passed {
-                std::process::exit(1);
-            }
-        }
         "diff" => {
             if args.len() != 3 {
                 usage();
@@ -2703,15 +2796,21 @@ fn main() {
                 eprintln!("cannot open {new_p}: {e}");
                 std::process::exit(1);
             });
+            let old_tomb = load_tombstone(&old_p, &old_bp);
+            let new_tomb = load_tombstone(&new_p, &new_bp);
             let rep = match O200kTokenizer::try_new() {
                 Some(tok) => babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer(
-                    &old_bp, None, &new_bp, None, &tok,
+                    &old_bp,
+                    old_tomb.as_ref(),
+                    &new_bp,
+                    new_tomb.as_ref(),
+                    &tok,
                 ),
                 None => babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer(
                     &old_bp,
-                    None,
+                    old_tomb.as_ref(),
                     &new_bp,
-                    None,
+                    new_tomb.as_ref(),
                     &NaiveTokenizer,
                 ),
             };
@@ -2763,10 +2862,16 @@ fn main() {
                 eprintln!("cannot open {theirs_p}: {e}");
                 std::process::exit(1);
             });
-            let base_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&base_bp);
-            let ours_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&ours_bp);
+            let base_tomb = load_tombstone(&base_p, &base_bp);
+            let base_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&base_bp)
+                .with_tombstone(base_tomb.as_ref());
+            let ours_tomb = load_tombstone(&ours_p, &ours_bp);
+            let ours_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&ours_bp)
+                .with_tombstone(ours_tomb.as_ref());
+            let theirs_tomb = load_tombstone(&theirs_p, &theirs_bp);
             let theirs_in =
-                babelea::federated::epistemic_merge::EpistemicBranchInput::new(&theirs_bp);
+                babelea::federated::epistemic_merge::EpistemicBranchInput::new(&theirs_bp)
+                    .with_tombstone(theirs_tomb.as_ref());
             let res = match O200kTokenizer::try_new() {
                 Some(tok) => {
                     babelea::federated::epistemic_merge::three_way_merge_epistemic_with_tokenizer(
@@ -2788,7 +2893,7 @@ fn main() {
                 eprintln!("merge error: {e}");
                 std::process::exit(1);
             });
-            babelea::bpack::write_atomic_bytes(Path::new(&out_p), &res.merged_bpack_bytes)
+            babelea::bpack::write_atomic_bytes(Path::new(&out_p), res.merged_bpack.as_bytes())
                 .unwrap_or_else(|e| {
                     eprintln!("cannot write {out_p}: {e}");
                     std::process::exit(1);
@@ -2805,10 +2910,15 @@ fn main() {
                 usage();
             }
             let path = expand_tilde_path(require_positional(&args, 1));
-            let query = require_positional(&args, 2).to_string();
+            let qi = if args[2] == "--" { 3 } else { 2 };
+            let query = args
+                .get(qi)
+                .filter(|q| !q.is_empty() && (qi == 3 || !q.starts_with("--")))
+                .unwrap_or_else(|| usage())
+                .clone();
             let mut budget = 500usize;
             let mut show_pack = false;
-            let mut i = 3;
+            let mut i = qi + 1;
             while i < args.len() {
                 if args[i] == "--budget" {
                     budget = require_flag_value(&args, i)
@@ -2955,6 +3065,65 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn hook_reads_only_bounded_regular_transcript_files() {
+        let dir = temp_test_dir("bounded_hook");
+        let read = |name: &str| extract_from_transcript_jsonl(dir.join(name).to_str().unwrap());
+        let raw = r#"{"message":{"content":"permitted"}}"#;
+        for name in ["log.json", "log.jsonl", "secret.txt"] {
+            std::fs::write(dir.join(name), raw).unwrap();
+        }
+        assert_eq!(read("log.json").as_deref(), Some("permitted"));
+        assert_eq!(read("log.jsonl").as_deref(), Some("permitted"));
+        assert_eq!(read("secret.txt"), None);
+        std::fs::create_dir(dir.join("dir.json")).unwrap();
+        assert_eq!(read("dir.json"), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(dir.join("log.json"), dir.join("link.json")).unwrap();
+            assert_eq!(read("link.json"), None);
+            std::fs::create_dir_all(dir.join("real/nested")).unwrap();
+            std::fs::write(dir.join("real/nested/log.jsonl"), raw).unwrap();
+            symlink(dir.join("real"), dir.join("alias")).unwrap();
+            assert_eq!(read("real/nested/log.jsonl").as_deref(), Some("permitted"));
+            assert_eq!(read("alias/nested/log.jsonl"), None);
+            assert_eq!(read("alias/../log.json"), None);
+            let transcript = dir.join("alias/nested/log.jsonl");
+            let envelope = format!(r#"{{"transcript_path":"{}"}}"#, transcript.display());
+            assert_eq!(extract_hook_payload(&envelope), (String::new(), None));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("log.json"))
+            .unwrap()
+            .set_len(MAX_TRANSCRIPT_BYTES + 1)
+            .unwrap();
+        assert_eq!(read("log.json"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn research_rejects_dangling_and_unknown_flags_before_open() {
+        let run = |args: &[&str]| {
+            research_cli(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap_err()
+        };
+        let basic = ["research-query", "nonexistent.bpack", "-274"];
+        assert!(run(&[&basic[..], &["--budget"]].concat()).contains("missing value"));
+        assert!(
+            run(&[&basic[..], &["--budget", "--mode", "proof"]].concat()).contains("missing value")
+        );
+        assert!(run(&[&basic[..], &["--unknown"]].concat()).contains("unknown option"));
+        assert!(run(&[
+            "research-query",
+            "nonexistent.bpack",
+            "--",
+            "--budget",
+            "--mode"
+        ])
+        .contains("missing value"));
     }
 
     #[test]

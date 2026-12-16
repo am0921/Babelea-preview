@@ -1,0 +1,907 @@
+#[path = "common/pbt.rs"]
+mod pbt;
+use babelea::{
+    atomize::SentenceAtomizer,
+    bpack::{
+        compile_to_bytes, search_multi_shard_block_max_wand, Bpack, BsrcStore, BuildOptions,
+        Tombstone,
+    },
+    crypto::{hash256, Hasher256},
+    fact::fnv1a,
+    federated::{
+        epistemic_diff::diff_bpacks,
+        epistemic_merge::{three_way_merge_epistemic, EpistemicBranchInput as Branch},
+    },
+    index::Index,
+    ingest::{
+        biba_manifest::{BmanifestV3, TrustTier},
+        ingest, ingest_raw_facts, RawFact,
+    },
+    memory::{retrieve_and_pack_multi_shard, MappedMemoryPack, MemoryConfig, MemoryIndex},
+    overlay::{Bmanifest, BmanifestEntry, OverlayEngine},
+    serve::{
+        bproof::{BproofCertificate, BproofIssueParams, BproofSpanInput, BsrcMerkleTree},
+        handle_rpc_line, parse_json,
+        sigma_rpc::handle_sigma_rpc_method,
+    },
+    store::Store,
+    tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer},
+};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
+
+fn tok() -> &'static O200kTokenizer {
+    static TOKENIZER: OnceLock<O200kTokenizer> = OnceLock::new();
+    TOKENIZER.get_or_init(O200kTokenizer::new)
+}
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "babelea-pbt-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build(lines: &[&str]) -> (Bpack, Vec<u64>) {
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let mut start = 0;
+    let mut ids = Vec::new();
+    for line in lines {
+        ids.extend(ingest_raw_facts(
+            &mut store,
+            &mut index,
+            tok(),
+            &[RawFact {
+                statement: line.to_string(),
+                source_span: (start, start + line.len()),
+                title: None,
+                aliases: vec![],
+            }],
+            "test",
+            20_000,
+        ));
+        start += line.len() + 1;
+    }
+    (
+        Bpack::from_bytes(compile_to_bytes(
+            &store,
+            &index,
+            tok(),
+            &BuildOptions::default(),
+        ))
+        .unwrap(),
+        ids,
+    )
+}
+
+#[test]
+fn streaming_hash_and_merkle_tampering() {
+    pbt::check(
+        "streaming SHA-256 vs one-shot + changed source",
+        172,
+        10000,
+        512,
+        |b| {
+            let mut h = Hasher256::new();
+            for c in b.chunks(b.first().map_or(1, |v| *v as usize + 1)) {
+                h.update(c);
+                h.update(&[])
+            }
+            let expected = hash256(b);
+            if h.finalize() != expected {
+                return Err("segmentation");
+            }
+            let mut b = b.to_vec();
+            b.push(0);
+            if hash256(&b) == expected {
+                return Err("changed bytes");
+            }
+            Ok(())
+        },
+    );
+    pbt::check(
+        "Merkle touched bytes, extra sibling and full root",
+        227,
+        4000,
+        24,
+        |b| {
+            let mut rng = pbt::Gen(
+                b.iter()
+                    .fold(7723u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64)),
+            );
+            let mut byte = || rng.next() as usize;
+            let n = [1, 4095, 4096, 4097][byte() % 4] + 4096 * (byte() % 7);
+            let mut data: Vec<u8> = (0..n)
+                .map(|i| b.get(i % b.len().max(1)).copied().unwrap_or(0))
+                .collect();
+            let start = byte() % n;
+            let length = 1 + byte() % (n - start);
+            let tree = BsrcMerkleTree::build(&data);
+            let mut proof = tree.prove_span(start, length).unwrap();
+            let root = tree.root();
+            if !proof.verify_against_source(&data, &root) {
+                return Err("valid span");
+            }
+            let pos = start + byte() % length;
+            data[pos] ^= 1;
+            if proof.verify_against_source(&data, &root)
+                || BsrcMerkleTree::build(&data).root() == root
+            {
+                return Err("tamper");
+            }
+            data[pos] ^= 1;
+            proof.sibling_hashes.push(root);
+            if proof.verify_against_source(&data, &root) {
+                return Err("extra sibling");
+            }
+            if tree.prove_span(start, n - start + 1).is_ok() {
+                return Err("bounds");
+            }
+            Ok(())
+        },
+    );
+}
+
+fn seal(bytes: &mut [u8], dir_end: usize, pack: bool) {
+    let mut header = bytes[..48].to_vec();
+    if pack {
+        header.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    }
+    header.extend_from_slice(&bytes[64..dir_end]);
+    let payload = fnv1a(&bytes[dir_end..]);
+    bytes[48..56].copy_from_slice(&fnv1a(&header).to_le_bytes());
+    bytes[56..64].copy_from_slice(&payload.to_le_bytes());
+}
+
+#[test]
+fn tiny_valid_checksum_cannot_claim_billions_of_facts() {
+    let dir = Temp::new();
+    let path = dir.0.join("tiny.bpack");
+    let mut bytes = vec![0; 128];
+    bytes[..8].copy_from_slice(&babelea::bpack::BPACK_MAGIC);
+    bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bytes[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    seal(&mut bytes, 64, true);
+    std::fs::write(&path, &bytes).unwrap();
+    for result in [Bpack::open(&path), Bpack::from_bytes(bytes)] {
+        assert_eq!(
+            result.err().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    let (bp, _) = build(&["Valid stored fact."]);
+    for count in [0, 2, u32::MAX] {
+        let mut bytes = bp.as_bytes().to_vec();
+        bytes[24..28].copy_from_slice(&count.to_le_bytes());
+        seal(
+            &mut bytes,
+            64 + 24 * bp.header().num_sections as usize,
+            true,
+        );
+        assert!(Bpack::from_bytes(bytes).is_err());
+    }
+}
+
+#[test]
+fn bounded_binary_decoders() {
+    let (bp, ids) = build(&["Blue sky above Kyoto.", "Rainfall in Tokyo."]);
+    let mut mem = MemoryIndex::new();
+    mem.add_turn(tok(), "s", "1", 20000, "Budget is 200 yen.");
+    let manifest = Bmanifest {
+        entries: vec![BmanifestEntry {
+            shard_id: 1,
+            level: 2,
+            bpack_rel: "local.bpack".into(),
+            btomb_rel: "local.btomb".into(),
+        }],
+        ..Default::default()
+    };
+    let cert = BproofCertificate::issue(
+        &BsrcMerkleTree::build(b"sky"),
+        BproofIssueParams::default(),
+        &[BproofSpanInput {
+            fact_id: ids[0],
+            byte_start: 0,
+            byte_len: 3,
+            trust_tier: 3,
+        }],
+    )
+    .unwrap();
+    let inputs = [
+        bp.as_bytes().to_vec(),
+        mem.to_bytes_with_tokenizer(tok()),
+        BmanifestV3::from(&manifest).encode().unwrap(),
+        cert.to_bytes(),
+    ];
+    pbt::check("mutated checksummed wire records", 892, 4096, 40, |b| {
+        let Some(&tag) = b.first() else { return Ok(()) };
+        let kind = tag as usize % 4;
+        let mut bytes = inputs[kind].clone();
+        for chunk in b[1..].chunks_exact(3) {
+            let offset = u16::from_le_bytes([chunk[0], chunk[1]]) as usize % bytes.len();
+            bytes[offset] ^= chunk[2];
+        }
+        match tag / 4 % 4 {
+            0 => bytes.truncate(b.get(1).copied().unwrap_or(0) as usize),
+            1 => bytes = b.to_vec(),
+            _ => match kind {
+                0 => seal(
+                    &mut bytes,
+                    64 + 24 * bp.header().num_sections as usize,
+                    true,
+                ),
+                1 => seal(&mut bytes, 192, false),
+                2 => {
+                    let n = bytes.len() - 8;
+                    let sum = fnv1a(&bytes[..n]);
+                    bytes[n..].copy_from_slice(&sum.to_le_bytes());
+                }
+                _ => {}
+            },
+        }
+        match kind {
+            0 => {
+                if let Ok(pack) = Bpack::from_bytes(bytes) {
+                    for i in 0..pack.num_facts() {
+                        let _ = pack.fact_tokens(i);
+                    }
+                }
+            }
+            1 => {
+                let _ = MemoryIndex::from_bytes(&bytes, &NaiveTokenizer);
+                let _ = MappedMemoryPack::from_bytes(bytes);
+            }
+            2 => {
+                let _ = Bmanifest::decode(&bytes);
+                let _ = BmanifestV3::decode(&bytes);
+            }
+            _ => {
+                if let Ok(c) = BproofCertificate::from_bytes(&bytes) {
+                    if c.to_bytes() != bytes {
+                        return Err("noncanonical proof");
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn ingest_permutations_and_direct_replacement() {
+    let statements = [
+        "Alice Smith was born in Kyoto.",
+        "Kyoto is located in Japan.",
+        "Japan is located in Asia.",
+        "Alice Smith was born in Japan.",
+        "Bob Lee works in Osaka since 2020-01-01.",
+        "Bob Lee works in London since 2023-01-01.",
+        "Bob Lee works in Tokyo since 2025-01-01.",
+    ];
+    let run = |order: &[usize]| {
+        let (mut store, mut index) = (Store::new(), Index::new());
+        for &i in order {
+            ingest(
+                &mut store,
+                &mut index,
+                &SentenceAtomizer,
+                tok(),
+                statements[i],
+                "facts",
+                20900,
+            );
+        }
+        store
+            .active_facts()
+            .map(|f| {
+                (
+                    tok().decode(&f.block.tokens),
+                    f.derived_from.is_empty(),
+                    f.id,
+                )
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let expected = run(&[3, 0, 1, 2, 4, 5, 6]);
+    assert!(expected
+        .iter()
+        .any(|(s, d, _)| s.contains("born in Asia") && !*d));
+    assert_eq!(
+        expected
+            .iter()
+            .filter(|(s, _, _)| s.contains("works in"))
+            .count(),
+        1
+    );
+    pbt::check("SPEC 9.5", 73, 128, 24, |input| {
+        let mut order: Vec<_> = (0..statements.len()).collect();
+        for (i, b) in input.iter().enumerate() {
+            order.swap(i % 7, *b as usize % 7);
+        }
+        order.extend_from_within(..2);
+        if run(&order) != expected {
+            return Err("active facts");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn session_neighbors_across_shards_and_live() {
+    let cfg = MemoryConfig {
+        session_weight: 0.0,
+        bridge_weight: 0.0,
+        concept_weight: 0.0,
+        coverage_weight: 0.0,
+        budget_tokens: 512,
+        ..Default::default()
+    };
+    pbt::check("session neighbors", 297, 128, 12, |b| {
+        let seed = usize::from(b.first().copied().unwrap_or(0)) % 7;
+        let mut full = MemoryIndex::new();
+        let mut live = MemoryIndex::new();
+        let mut packs = Vec::new();
+        for i in 0..7 {
+            let text = if i == seed {
+                "zephyr target"
+            } else {
+                "nearby note"
+            };
+            for m in [&mut full, &mut live] {
+                m.add_turn(tok(), "a", i.to_string(), 20000, text);
+                m.add_turn(tok(), "b", i.to_string(), 20000, "unrelated noise");
+            }
+            if i == 2 || (i < 6 && b.get(i).is_some_and(|v| v % 2 == 1)) {
+                packs.push(
+                    MappedMemoryPack::from_bytes(live.to_bytes_with_tokenizer(tok())).unwrap(),
+                );
+                live = MemoryIndex::new();
+            }
+        }
+        let single = full.retrieve_and_pack_at(tok(), "zephyr", None, &cfg);
+        let multi = retrieve_and_pack_multi_shard(
+            &packs.iter().collect::<Vec<_>>(),
+            &live,
+            tok(),
+            "zephyr",
+            None,
+            &cfg,
+        )
+        .0;
+        let keys = |hits: &[babelea::memory::MemoryPackHit]| {
+            hits.iter()
+                .map(|h| (h.session_id.clone(), h.turn_id.clone()))
+                .collect::<BTreeSet<_>>()
+        };
+        let want = (0usize..7)
+            .filter(|&i| i.abs_diff(seed) <= 2)
+            .map(|i| ("a".to_owned(), i.to_string()))
+            .collect::<BTreeSet<_>>();
+        if keys(&single.hits) != want {
+            return Err("single session neighbors");
+        }
+        if keys(&multi.hits) != want {
+            return Err("cross-shard session neighbors");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn overlay_replay_compact_reopen_and_trust() {
+    let (bp, _) = build(&["Ancient river under the bridge."]);
+    pbt::check("overlay lifecycle", 981, 12, 8, |b| {
+        let temp = Temp::new();
+        let path = temp.0.join("base.bpack");
+        let wal = temp.0.join("base.bwal");
+        std::fs::write(&path, bp.as_bytes()).unwrap();
+        let open = || OverlayEngine::open_with_wal(&path, None, Some(&wal), tok()).unwrap();
+        let mut eng = open();
+        let mut expected = BTreeSet::new();
+        for (i, &x) in b.iter().chain([&7]).enumerate() {
+            let id = eng
+                .upsert_fact(
+                    tok(),
+                    &format!("Orchid marker {i} is {x}."),
+                    "live",
+                    None,
+                    vec![],
+                    None,
+                )
+                .unwrap()[0];
+            if x % 3 == 0 {
+                eng.tombstone_fact(id).unwrap();
+            } else {
+                expected.insert(id);
+            }
+        }
+        let valid = |eng: &OverlayEngine| {
+            let query = |tier: TrustTier| {
+                eng.search_with_trust_mask(tok(), "Orchid", &[], None, tier.bit_mask(), 64)
+                    .0
+                    .into_iter()
+                    .map(|h| h.fact_id)
+                    .collect::<BTreeSet<_>>()
+            };
+            query(TrustTier::L2Verified) == expected && query(TrustTier::L0Staging).is_empty()
+        };
+        if !valid(&eng) {
+            return Err("delta");
+        }
+        drop(eng);
+        let mut eng = open();
+        if !valid(&eng) {
+            return Err("wal");
+        }
+        eng.flush_delta_shard(tok()).unwrap();
+        if !valid(&eng) {
+            return Err("flushed");
+        }
+        eng.compact_to_path(tok(), &path).unwrap();
+        if !valid(&eng) || !valid(&open()) {
+            return Err("compact/reopen");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn merge_and_diff_laws() {
+    let lines: Vec<_> = (0..12)
+        .map(|i| format!("Marker {i} assigned to team {}.", i + 1))
+        .collect();
+    let (pack, _) = build(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+    let branch = || Branch::new(&pack);
+    pbt::check("three-way tombstones", 481, 150, 18, |b| {
+        let mut tomb = Tombstone::new(pack.num_facts());
+        for &v in b {
+            tomb.mark_dead(u32::from(v) % pack.num_facts());
+        }
+        if !diff_bpacks(&pack, Some(&tomb), &pack, Some(&tomb)).is_empty() {
+            return Err("diff identity");
+        }
+        let masked = || branch().with_tombstone(Some(&tomb));
+        let merged =
+            three_way_merge_epistemic(branch(), masked(), branch(), &BuildOptions::default())
+                .unwrap()
+                .merged_bpack;
+        if !diff_bpacks(&pack, Some(&tomb), &merged, None).is_empty() {
+            return Err("unilateral tombstones");
+        }
+        let twice = three_way_merge_epistemic(
+            branch(),
+            masked(),
+            Branch::new(&merged),
+            &BuildOptions::default(),
+        )
+        .unwrap()
+        .merged_bpack;
+        if !diff_bpacks(&merged, None, &twice, None).is_empty() {
+            return Err("idempotence");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn bilingual_rendered_budget() {
+    let phrases = [
+        "Atlas cargo moves through Osaka.",
+        "東京の輸送量は毎秒１２３件です。",
+        "Atlas 検証 🦀 𠮷野家",
+        "Atlas cost $x^2 + y^2 = r^2$.",
+        "AtlasModel has latency 3ms.",
+    ];
+    pbt::check("rendered context", 88, 100, 12, |b| {
+        let lines: Vec<_> = b
+            .iter()
+            .map(|v| phrases[*v as usize % phrases.len()])
+            .chain([phrases[0]])
+            .collect();
+        let mut engine = OverlayEngine::from_bpack(build(&lines).0);
+        let budget = usize::from(b.first().copied().unwrap_or(0)) % 90;
+        let req = parse_json(&format!(
+            r#"{{"query":"Atlas 輸送量","budget_tokens":{budget}}}"#
+        ))
+        .unwrap();
+        let result =
+            handle_sigma_rpc_method(&mut engine, tok(), "babelea_codex_locate", &req).unwrap();
+        let actual: usize = ["stigmergy_premise", "evidence_frame"]
+            .iter()
+            .map(|k| {
+                tok()
+                    .encode_text(result.get(k).unwrap().as_str().unwrap())
+                    .len()
+            })
+            .sum();
+        if actual > budget || result.get("total_tokens").unwrap().as_usize() != Some(actual) {
+            return Err("exceeded budget");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn standalone_math_utf8_and_extreme_days() {
+    use babelea::{
+        ingest::html_clean::extract_clean_body_from_html,
+        resolve::{civil_from_days, days_from_civil},
+    };
+    let math = extract_clean_body_from_html(r#"<math alttext="x=1"></math>"#);
+    assert!(math.contains("x=1"), "{math:?}");
+    for standalone in [r#"<math alttext="x=1">"#, r#"<math alttext="x=1"/>"#] {
+        assert!(extract_clean_body_from_html(standalone).contains("x=1"));
+    }
+    let ids = tok().encode_text("𠮷");
+    assert!(ids.len() > 1);
+    let content = babelea::retrieve::content_query_tokens(tok(), &ids);
+    assert!(ids.iter().all(|id| content.contains(id)));
+    for day in [i64::MIN, i64::MAX, 0, -1] {
+        let (y, m, d) = civil_from_days(day);
+        assert_eq!(days_from_civil(y, m, d), day);
+    }
+    let dir = Temp::new();
+    let src = dir.0.join("source.bsrc");
+    BsrcStore::write(&src, "村").unwrap();
+    let mut bytes = std::fs::read(&src).unwrap();
+    *bytes.last_mut().unwrap() = 255;
+    let sum = fnv1a(&bytes[24..]);
+    bytes[16..24].copy_from_slice(&sum.to_le_bytes());
+    assert!(BsrcStore::from_bytes(bytes).is_err());
+}
+
+#[test]
+#[cfg(unix)]
+fn atomic_writer_and_repository_reject_link_traversal() {
+    use std::{fs, os::unix::fs::symlink};
+    let dir = Temp::new();
+    let victim = dir.0.join("victim");
+    fs::write(&victim, "original").unwrap();
+    for i in 0..512 {
+        symlink(
+            &victim,
+            dir.0.join(format!("out.tmp.{}.{i}", std::process::id())),
+        )
+        .unwrap();
+    }
+    babelea::bpack::write_atomic_bytes(&dir.0.join("out"), b"published").unwrap();
+    assert_eq!(fs::read(&victim).unwrap(), b"original");
+    assert_eq!(fs::read(dir.0.join("out")).unwrap(), b"published");
+    let repo = dir.0.join("repo");
+    let other = dir.0.join("other");
+    fs::create_dir(&other).unwrap();
+    symlink(&other, &repo).unwrap();
+    assert!(babelea::neveremem::load_memory_repo(&repo).is_err());
+    fs::remove_file(&repo).unwrap();
+    fs::create_dir(&repo).unwrap();
+    for item in ["entries", "archive", "index"] {
+        symlink(&other, repo.join(item)).unwrap();
+        assert!(babelea::neveremem::load_memory_repo(&repo).is_err());
+        fs::remove_file(repo.join(item)).unwrap();
+    }
+}
+
+#[test]
+fn wand_zero_ties_and_missing_attributes() {
+    let mut shards = [
+        build(&["atlas ships every crate from Turin."]),
+        build(&["atlas sells lemons."]),
+    ];
+    shards.sort_by_key(|s| s.1[0]);
+    let q = tok().encode_text("atlas");
+    let low = shards[0].1[0];
+    for (a, b) in [(0, 1), (1, 0)] {
+        let hits = search_multi_shard_block_max_wand(
+            &[(&shards[a].0, None), (&shards[b].0, None)],
+            &q,
+            None,
+            1,
+        )
+        .0;
+        assert_eq!(hits[0].fact_id, low);
+    }
+    let (both, _) = build(&["atlas sells lemons.", "atlas ships every crate from Turin."]);
+    assert_eq!(
+        both.search_block_max_wand(&q, None, None, 1).0[0].fact_id,
+        low
+    );
+    let e = OverlayEngine::from_bpack(build(&["atlas ships every crate from Turin."]).0);
+    for (query, expect) in [
+        ("atlas", true),
+        ("Where does atlas ship every crate from?", true),
+        ("atlas rainfall", false),
+        ("atlas orbital velocity", false),
+    ] {
+        assert_eq!(
+            !e.stigmergic_pack(tok(), query, &[], 128, 8, 3).passthrough,
+            expect
+        );
+    }
+}
+
+#[test]
+fn dropping_compaction_cleans_staged_files_and_corrupt_tombs_fail_closed() {
+    let (pack, _) = build(&["atlas ships every crate from Turin."]);
+    let dir = Temp::new();
+    let path = dir.0.join("base.bpack");
+    std::fs::write(&path, pack.as_bytes()).unwrap();
+    let mut eng = OverlayEngine::open(&path, None).unwrap();
+    eng.upsert_fact(
+        tok(),
+        "extra data at the delta.",
+        "local",
+        None,
+        vec![],
+        None,
+    )
+    .unwrap();
+    assert!(eng
+        .start_async_compaction(Arc::new(O200kTokenizer::new()), dir.0.join("other.bpack"))
+        .unwrap());
+    drop(eng);
+    for f in std::fs::read_dir(&dir.0).unwrap() {
+        assert!(!f.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
+    }
+    std::fs::write(path.with_extension("btomb"), b"corrupt").unwrap();
+    assert!(Tombstone::for_pack(&path, &pack).is_err());
+}
+
+#[test]
+fn malformed_rpc_cannot_trigger_mutations_or_restore_privileges() {
+    use babelea::serve::sigma_rpc::SigmaFeatureToggles;
+    let mut eng = OverlayEngine::from_bpack(build(&["atlas ships every crate from Turin."]).0);
+    for bad in ["[]", "12", "null", "false", r#""x""#] {
+        for tool in ["babelea_compact", "babelea_neveremem_decay"] {
+            for request in [
+                format!(
+                    r#"{{"jsonrpc":"2.0","method":"tools/call","id":3,"params":{{"name":"{tool}","arguments":{bad}}}}}"#
+                ),
+                format!(r#"{{"jsonrpc":"2.0","method":"{tool}","id":3,"params":{bad}}}"#),
+            ] {
+                assert!(handle_rpc_line(&mut eng, tok(), &request)
+                    .unwrap()
+                    .contains("-32602"));
+            }
+        }
+    }
+    for id in ["[]", "{}", "true"] {
+        let line = format!(r#"{{"id":{id},"method":"babelea_compact"}}"#);
+        assert!(handle_rpc_line(&mut eng, tok(), &line)
+            .unwrap()
+            .contains("-32600"));
+    }
+    let t = SigmaFeatureToggles::from_env_pairs([("BABELEA_SIGMA_BPROOF", "0")]);
+    let overrides = parse_json(r#"{"bproof_verifier":true,"unsat_gate":false}"#).unwrap();
+    let effective = t.with_json_overrides(Some(&overrides)).unwrap();
+    assert!(!effective.bproof_verifier && !effective.unsat_gate);
+}
+
+#[test]
+fn engine_proofs_check_constraints_trust_and_replaced_source() {
+    let statements = [
+        "Reactor.max_pressure <= 5 MPa",
+        "Reactor.max_pressure >= 7 MPa",
+        "Nothing measurable here.",
+    ];
+
+    let (bp, ids) = build(&statements);
+    let dir = Temp::new();
+    let path = dir.0.join("reactor.bpack");
+    let src = path.with_extension("bsrc");
+    std::fs::write(&path, bp.as_bytes()).unwrap();
+    BsrcStore::write(&src, &statements.join("\n")).unwrap();
+    let mut eng = OverlayEngine::open(&path, None).unwrap();
+    let mut issue = |ids: &[u64], options: &str| {
+        let args = parse_json(&format!(
+            r#"{{"fact_ids":{ids:?},"as_of_day":20804,"default_span_trust_tier":4{options}}}"#
+        ))
+        .unwrap();
+        handle_sigma_rpc_method(&mut eng, tok(), "babelea_issue_proof", &args)
+    };
+    let check = r#","unsat_checked":true"#;
+    assert!(!issue(&ids, "")
+        .unwrap()
+        .get("unsat_checked")
+        .unwrap()
+        .as_bool()
+        .unwrap());
+    for sample in [&ids[..2], &ids[2..]] {
+        assert!(!issue(sample, check)
+            .unwrap()
+            .get("unsat_checked")
+            .unwrap()
+            .as_bool()
+            .unwrap());
+    }
+    let issued = issue(&ids[..1], check).unwrap();
+    assert_eq!(issued.get("unsat_checked").unwrap().as_bool(), Some(true));
+    let hex = issued.get("certificate_hex").unwrap().as_str().unwrap();
+    let cert = BproofCertificate::from_bytes(&babelea::crypto::hex_decode(hex).unwrap()).unwrap();
+    assert_eq!(cert.spans[0].trust_tier, TrustTier::L2Verified.as_u8());
+    let args = parse_json(&format!(
+        r#"{{"certificate_hex":"{hex}","require_unsat_checked":true}}"#
+    ))
+    .unwrap();
+    let mut verify = || {
+        handle_sigma_rpc_method(&mut eng, tok(), "babelea_verify_proof", &args)
+            .unwrap()
+            .get("valid")
+            .unwrap()
+            .as_bool()
+            .unwrap()
+    };
+    assert!(verify());
+    BsrcStore::write(&src, &statements.join(" ")).unwrap();
+    assert!(!verify());
+}
+
+#[test]
+fn dynamic_graph_and_scanner_definitions_and_unsupported_claims() {
+    use babelea::code::{
+        what_if::{CounterfactualWorkspace, SymbolMask},
+        Symbol,
+    };
+    let mut workspace = CounterfactualWorkspace::new();
+    for i in 0..650 {
+        let name = format!("node_{i}");
+        assert_eq!(
+            workspace.add_symbol(Symbol {
+                qualified: name.clone(),
+                name,
+                kind: "function",
+                file: "src/main.rs".into(),
+                line: i + 1,
+                signature: String::new(),
+                doc: None,
+                is_test: false
+            }),
+            Some(i)
+        );
+    }
+    workspace.add_call_edge_names("node_649", "node_590");
+    let mut seed = SymbolMask::default();
+    seed.set(590);
+    assert!(workspace
+        .transitive_reachability(seed, 1, false)
+        .0
+        .contains(649));
+    let (bp, ids) = build(&["node_590 is defined in src/main.rs at line 591 as a function."]);
+    let mut eng = OverlayEngine::from_bpack(bp);
+    for req in [
+        r#"{"symbol":"node_590"}"#.to_string(),
+        format!(r#"{{"fact_id":"{}"}}"#, ids[0]),
+    ] {
+        let result = handle_sigma_rpc_method(
+            &mut eng,
+            tok(),
+            "babelea_codex_locate",
+            &parse_json(&req).unwrap(),
+        )
+        .unwrap();
+        let loc = &result.get("file_locations").unwrap().as_arr().unwrap()[0];
+        assert_eq!(loc.get("file").unwrap().as_str(), Some("src/main.rs"));
+        assert_eq!(loc.get("line").unwrap().as_usize(), Some(591));
+    }
+    let args =
+        parse_json(r#"{"draft_response":"Orchids grow on Mars.","spans":["Ferns grow here."]}"#)
+            .unwrap();
+    let result = handle_sigma_rpc_method(&mut eng, tok(), "babelea_verify_claims", &args).unwrap();
+    assert_eq!(result.get("valid").unwrap().as_bool(), Some(false));
+}
+
+#[test]
+fn single_domain_bloom_cannot_corroborate_itself() {
+    use babelea::{
+        federated::epistemic_diff::TrustTier as Tier, ingest::biba_manifest::domain_bloom64_mask,
+    };
+    for h in 1..4096 {
+        let bloom = domain_bloom64_mask(h);
+        assert_eq!(Tier::L0.effective_with_domain_bloom(bloom), Tier::L0);
+    }
+}
+
+#[test]
+fn hybrid_pack_returns_unused_knowledge_tokens_to_memory() {
+    let mut e = OverlayEngine::from_bpack(build(&["An unrelated river."]).0);
+    for i in 0..16 {
+        e.memory_mut().add_turn(
+            tok(),
+            "s",
+            i.to_string(),
+            20001,
+            "Zephyr supplies advance notice for all customers.",
+        );
+    }
+    let full = e.hybrid_pack(tok(), "zephyr", None, &[], Some(0), 48, 1.0);
+    assert!(full.memory_pack.total_tokens > 12);
+    for ratio in [0.0, 0.1, 0.25] {
+        let split = e.hybrid_pack(tok(), "zephyr", None, &[], Some(0), 48, ratio);
+        assert_eq!(split.knowledge_pack.total_tokens, 0);
+        assert_eq!(split.tokens, full.tokens);
+    }
+}
+
+#[test]
+fn cli_and_rpc_diff_and_merge_respect_sidecars() {
+    use std::{fs, process::Command};
+    let dir = Temp::new();
+    let (pack, _) = build(&["Atlas is owned by Kai.", "Oranges grow in Spain."]);
+    for name in ["old.bpack", "new.bpack"] {
+        fs::write(dir.0.join(name), pack.as_bytes()).unwrap();
+    }
+    let mut eng = OverlayEngine::open(&dir.0.join("old.bpack"), None).unwrap();
+    let request =
+        parse_json(r#"{"old_bpack_path":"old.bpack","new_bpack_path":"new.bpack"}"#).unwrap();
+    let mut rpc = || handle_sigma_rpc_method(&mut eng, tok(), "babelea_epistemic_diff", &request);
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .current_dir(&dir.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut mask = Tombstone::new(pack.num_facts());
+    mask.mark_dead(0);
+    let side = dir.0.join("new.btomb");
+    mask.save_to_path(&side).unwrap();
+    let diff = ["diff", "old.bpack", "new.bpack"];
+    let merge = ["merge", "old.bpack", "new.bpack", "old.bpack", "out.bpack"];
+    assert_eq!(
+        rpc().unwrap().get("retracted_count").unwrap().as_usize(),
+        Some(1)
+    );
+    let out = cli(&diff);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("retracted=1"));
+    assert!(cli(&merge).status.success());
+    let merged = Bpack::open(&dir.0.join("out.bpack")).unwrap();
+    assert!(diff_bpacks(&pack, Some(&mask), &merged, None).is_empty());
+    fs::write(&side, "bad").unwrap();
+    assert!(rpc().is_err());
+    for args in [&diff[..], &merge[..]] {
+        assert!(!cli(args).status.success());
+    }
+}
+
+#[test]
+fn inline_proofs_are_detached_and_cannot_validate_as_engine_evidence() {
+    let (pack, ids) = build(&["Real document."]);
+    let mut engine = OverlayEngine::from_bpack(pack);
+    engine.bind_proof_source(b"Real document.").unwrap();
+    let args = |bound| {
+        parse_json(&format!(r#"{{"check_engine_liveness":{bound},"bsrc_text":"Fake document.","spans":[{{"fact_id":"{}","byte_start":0,"byte_len":14,"trust_tier":3}}]}}"#,ids[0])).unwrap()
+    };
+    assert!(
+        handle_sigma_rpc_method(&mut engine, tok(), "babelea_issue_proof", &args(true)).is_err()
+    );
+    let detached =
+        handle_sigma_rpc_method(&mut engine, tok(), "babelea_issue_proof", &args(false)).unwrap();
+    assert_eq!(
+        detached.get("proof_mode").unwrap().as_str(),
+        Some("detached")
+    );
+    let hex = detached.get("certificate_hex").unwrap().as_str().unwrap();
+    let verify = parse_json(&format!(r#"{{"certificate_hex":"{hex}"}}"#)).unwrap();
+    let report =
+        handle_sigma_rpc_method(&mut engine, tok(), "babelea_verify_proof", &verify).unwrap();
+    assert_eq!(report.get("valid").unwrap().as_bool(), Some(false));
+}

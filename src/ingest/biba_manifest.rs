@@ -205,6 +205,10 @@ impl BmanifestV3 {
     /// Encode this manifest in `BMAN v3` wire format (`BMAN\x00\x03\x00\x00`) with trailing
     /// 64-bit FNV-1a integrity verification.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
+        self.encode_version(true)
+    }
+
+    pub(crate) fn encode_version(&self, v3: bool) -> io::Result<Vec<u8>> {
         if self.entries.is_empty()
             || self.entries.len() > MAX_MANIFEST_SHARDS
             || self.mem_entries.len() > MAX_MANIFEST_SHARDS
@@ -216,7 +220,7 @@ impl BmanifestV3 {
         }
 
         let mut buf = Vec::with_capacity(64 + (self.entries.len() + self.mem_entries.len()) * 72);
-        buf.extend_from_slice(&BMAN_V3_MAGIC);
+        buf.extend_from_slice(if v3 { &BMAN_V3_MAGIC } else { &BMAN_V2_MAGIC });
         buf.extend_from_slice(&self.generation.to_le_bytes());
         buf.extend_from_slice(&self.next_shard_id.to_le_bytes());
         buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
@@ -232,9 +236,11 @@ impl BmanifestV3 {
                 ));
             }
             buf.extend_from_slice(&e.shard_id.to_le_bytes());
-            buf.push(e.level);
-            buf.push(e.trust_tier.as_u8());
-            buf.extend_from_slice(&e.origin_domain_bloom.to_le_bytes());
+            buf.push(e.level.max(1));
+            if v3 {
+                buf.push(e.trust_tier.as_u8());
+                buf.extend_from_slice(&e.origin_domain_bloom.to_le_bytes());
+            }
             write_str(&mut buf, &e.bpack_rel);
             write_str(&mut buf, &e.btomb_rel);
         }
@@ -248,7 +254,7 @@ impl BmanifestV3 {
                 ));
             }
             buf.extend_from_slice(&me.mem_shard_id.to_le_bytes());
-            buf.push(me.level);
+            buf.push(me.level.max(1));
             write_str(&mut buf, &me.bmem_rel);
         }
 
@@ -342,7 +348,7 @@ impl BmanifestV3 {
                         "truncated .bmanifest origin_domain_bloom",
                     )
                 })?;
-                (raw_level, tier, bloom)
+                (raw_level.max(1), tier, bloom)
             } else {
                 (raw_level.max(1), TrustTier::L2Verified, 0u64)
             };

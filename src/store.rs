@@ -293,9 +293,8 @@ impl Store {
     /// set it: `apply_supersession` writes exactly the superseder's
     /// `valid_from`, and only into an empty `valid_to`, so an end
     /// equal to the removed superseder's start is the supersession's
-    /// own. An explicit interval end stated by the source (see
-    /// `Fact::validity_explicit`) differs from it — except in the
-    /// degenerate case where the two coincide — and survives.
+    /// own. An explicit source interval always survives, even if
+    /// the end happens to equal the removed superseder's start.
     pub fn clear_dangling_links(
         &mut self,
         removed: &std::collections::HashMap<FactId, Option<crate::fact::Day>>,
@@ -313,7 +312,7 @@ impl Store {
             if let Some(sup) = f.superseded_by {
                 if let Some(sup_from) = removed.get(&sup) {
                     f.superseded_by = None;
-                    if f.valid_to.is_some() && f.valid_to == *sup_from {
+                    if !f.validity_explicit && f.valid_to.is_some() && f.valid_to == *sup_from {
                         f.valid_to = None;
                     }
                     reactivated.push(f.id);

@@ -10,7 +10,7 @@ pub use ledger::{ClaimRevision, EvidenceLedger, Outcome};
 pub use packer::{QueryOptions, ResearchMode};
 pub use storage::{ingest, ResearchIndex};
 
-use crate::serve::bproof::Hasher256;
+use crate::crypto::Hasher256;
 
 /// Parse a decimal or `0x`/`0X` hexadecimal occurrence ID without signs or separators.
 pub fn parse_occ_id(id: &str) -> Option<u64> {

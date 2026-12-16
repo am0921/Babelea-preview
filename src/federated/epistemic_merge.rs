@@ -1,25 +1,13 @@
-//! Phase 8A (#34): Zero-Retokenize 3-Way Epistemic `.bpack` Merge (`babelea merge`).
+//! Three-way merge of a common ancestor and two independently edited packs.
 //!
-//! Merges a common ancestor snapshot (`base`) with two independently evolved branch snapshots
-//! (`ours`, `theirs`) directly in token/postings binary space:
-//! - **Zero BPE Re-Tokenization**: Surviving base facts and branch additions are copied directly
-//!   from `.bpack` `TokenArena` slices via [`crate::bpack::merge_bpacks_to_bytes`] (`0` BPE
-//!   `encode_fact` / `encode_text` calls, and `0` BPE `decode` calls on surviving base facts).
-//! - **Exact Per-Fact Source Isolation**: Each surviving `FactId` is assigned deterministically to
-//!   its winning live source shard (`Ours` or `Theirs` — honoring single-sided search-alias,
-//!   posting, or validity updates relative to `base`), compacted into disjoint intermediate `.bpack`
-//!   shards so mutual `FLAG_SUPERSEDED` records or tombstoned copies can never shadow live facts.
-//! - **Distributed Multi-Node Corroboration (`L0 -> L1`)**: Unions `origin_domain_bloom` bitmasks
-//!   across branches; facts reaching `origin_domain_bloom.count_ones() >= 2` auto-promote
-//!   [`TrustTier::L0`] to [`TrustTier::L1`].
-//! - **Lossless `DISPUTED_BY` Conflict Forking**: When `ours` and `theirs` make divergent,
-//!   genuinely contradicting single-valued updates to the same `base` subject+relation (or
-//!   introduce conflicting single-valued assertions), **both** branch facts are preserved
-//!   losslessly in the merged `.bpack` while emitting an explicit [`MergeConflictFork`].
+//! Per-fact posting and alias fingerprints choose a live source for each ID.
+//! Selection masks identify disjoint winners for a single binary merge, so
+//! a rejected copy cannot shadow the chosen one. Divergent updates to a
+//! single-valued slot produce a conflict fork and retain both alternatives.
 
 use crate::bpack::{
-    merge_bpacks_to_bytes, merge_bpacks_to_bytes_with_tokenizer, Bpack, BuildOptions, FactMetaV2,
-    Tombstone, BLOCK_SIZE, FLAG_SUPERSEDED,
+    merge_bpacks_to_bytes, merge_selected, Bpack, BuildOptions, FactMetaV2, Tombstone, BLOCK_SIZE,
+    FLAG_SUPERSEDED,
 };
 use crate::fact::{fnv1a, Day, FactId, TokenId};
 use crate::federated::epistemic_diff::{
@@ -137,7 +125,6 @@ pub struct MergeExecutionStats {
 
 /// Complete output of a 3-way epistemic `.bpack` merge.
 pub struct EpistemicMergeResult {
-    pub merged_bpack_bytes: Vec<u8>,
     pub merged_bpack: Bpack,
     pub merged_sidecars: EpistemicSidecarMap,
     pub trust_promotions: Vec<TrustPromotion>,
@@ -193,9 +180,8 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
     let n_ours = ours.pack.num_facts();
     let n_theirs = theirs.pack.num_facts();
 
-    // Start all branch selection masks with every dense_id marked dead, then revive ONLY the
-    // exact live dense_ids assigned to `Ours` vs `Theirs`. Compacting each branch independently
-    // guarantees 100% disjoint `fact_id_hash` sets with zero `FLAG_SUPERSEDED` or tombstone shadowing!
+    // Revive only the selected source for each ID. Include the masked
+    // ancestor for index and facet metadata without copying retired facts.
     let base_all_dead_tomb = new_all_dead_tombstone(n_base);
     let mut ours_select_tomb = new_all_dead_tombstone(n_ours);
     let mut theirs_select_tomb = new_all_dead_tombstone(n_theirs);
@@ -550,33 +536,14 @@ pub fn three_way_merge_epistemic_with_tokenizer<T: Tokenizer>(
     trust_promotions.sort_by_key(|p| (p.old_fact_id, p.new_fact_id));
     stats.conflict_forks = conflict_forks.len();
 
-    let all_v2 =
-        base.pack.version() >= 2 && ours.pack.version() >= 2 && theirs.pack.version() >= 2;
-
-    // Compact `base` (0 selected facts, preserving facet table & tokenizer hash), `ours` (strictly
-    // `Ours`-assigned live facts), and `theirs` (strictly `Theirs`-assigned live facts) into
-    // disjoint intermediate `.bpack`s, then merge them losslessly with 0 BPE re-tokenizations!
-    let base_filtered = compact_single_shard(base.pack, &base_all_dead_tomb, tokenizer, all_v2, opts)?;
-    let ours_filtered = compact_single_shard(ours.pack, &ours_select_tomb, tokenizer, all_v2, opts)?;
-    let theirs_filtered =
-        compact_single_shard(theirs.pack, &theirs_select_tomb, tokenizer, all_v2, opts)?;
-
-    let disjoint_inputs: [(&Bpack, Option<&Tombstone>); 3] = [
-        (&base_filtered, None),
-        (&ours_filtered, None),
-        (&theirs_filtered, None),
+    let selected = [
+        (base.pack, Some(&base_all_dead_tomb)),
+        (ours.pack, Some(&ours_select_tomb)),
+        (theirs.pack, Some(&theirs_select_tomb)),
     ];
-
-    let merged_bpack_bytes = if all_v2 {
-        // Guaranteed 0 tokenizer calls on `.bpack` v2 shards!
-        merge_bpacks_to_bytes(&disjoint_inputs, opts)?
-    } else {
-        merge_bpacks_to_bytes_with_tokenizer(&disjoint_inputs, tokenizer, opts)?
-    };
-    let merged_bpack = Bpack::from_bytes(merged_bpack_bytes.clone())?;
+    let merged_bpack = Bpack::from_bytes(merge_selected(&selected, tokenizer, opts)?)?;
 
     Ok(EpistemicMergeResult {
-        merged_bpack_bytes,
         merged_bpack,
         merged_sidecars,
         trust_promotions,
@@ -591,22 +558,6 @@ fn new_all_dead_tombstone(num_facts: u32) -> Tombstone {
         t.mark_dead(d);
     }
     t
-}
-
-fn compact_single_shard<T: Tokenizer>(
-    pack: &Bpack,
-    tomb: &Tombstone,
-    tokenizer: Option<&T>,
-    all_v2: bool,
-    opts: &BuildOptions,
-) -> io::Result<Bpack> {
-    let input = [(pack, Some(tomb))];
-    let bytes = if all_v2 {
-        merge_bpacks_to_bytes(&input, opts)?
-    } else {
-        merge_bpacks_to_bytes_with_tokenizer(&input, tokenizer, opts)?
-    };
-    Bpack::from_bytes(bytes)
 }
 
 #[inline]
@@ -661,40 +612,18 @@ fn read_varint_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
 fn compute_branch_posting_fingerprints(
     branch: &EpistemicBranchInput<'_>,
 ) -> io::Result<HashMap<FactId, (u64, u32)>> {
-    let v2_bytes = merge_bpacks_to_bytes(
-        &[(branch.pack, branch.tombstone)],
-        &BuildOptions::default(),
-    )?;
-    if v2_bytes.len() < 64 {
-        return Ok(HashMap::new());
-    }
-    let num_facts = read_u32_le(&v2_bytes, 24) as usize;
-    if num_facts == 0 {
-        return Ok(HashMap::new());
-    }
-    let num_sections = read_u32_le(&v2_bytes, 32) as usize;
-    let dir_end = 64usize.saturating_add(num_sections.saturating_mul(24));
-    if dir_end > v2_bytes.len() {
-        return Ok(HashMap::new());
-    }
-
-    let mut sec_map: HashMap<u32, &[u8]> = HashMap::with_capacity(num_sections);
-    for i in 0..num_sections {
-        let base = 64 + i * 24;
-        let tag = read_u32_le(&v2_bytes, base);
-        let Ok(off) = usize::try_from(read_u64_le(&v2_bytes, base + 8)) else {
-            continue;
-        };
-        let Ok(len) = usize::try_from(read_u64_le(&v2_bytes, base + 16)) else {
-            continue;
-        };
-        if let Some(end) = off.checked_add(len) {
-            if end <= v2_bytes.len() {
-                sec_map.insert(tag, &v2_bytes[off..end]);
-            }
-        }
-    }
-
+    // Read existing v2 sections directly. Only legacy input needs upgrading.
+    let upgraded;
+    let pack = if branch.pack.version() < 2 {
+        upgraded = Bpack::from_bytes(merge_bpacks_to_bytes(
+            &[(branch.pack, branch.tombstone)],
+            &BuildOptions::default(),
+        )?)?;
+        &upgraded
+    } else {
+        branch.pack
+    };
+    let num_facts = pack.num_facts() as usize;
     let mut hashes = vec![0u64; num_facts];
     let mut counts = vec![0u32; num_facts];
 
@@ -703,9 +632,8 @@ fn compute_branch_posting_fingerprints(
         (V2_TAG_WORD_DICT, V2_TAG_WORD_POSTINGS),
         (V2_TAG_ENTITY_DICT, V2_TAG_ENTITY_POSTINGS),
     ] {
-        let (Some(&dict), Some(&post)) = (sec_map.get(&dict_tag), sec_map.get(&post_tag)) else {
-            continue;
-        };
+        let dict = pack.section_slice(dict_tag);
+        let post = pack.section_slice(post_tag);
         let n_entries = dict.len() / 40;
         let ch_seed = (dict_tag as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
         for e in 0..n_entries {
@@ -778,7 +706,8 @@ fn compute_branch_posting_fingerprints(
         }
     }
 
-    if let Some(&rel_sec) = sec_map.get(&V2_TAG_RELATION_CSR) {
+    {
+        let rel_sec = pack.section_slice(V2_TAG_RELATION_CSR);
         let n_rel = rel_sec.len() / 24;
         for r in 0..n_rel {
             let rb = r * 24;
@@ -796,7 +725,8 @@ fn compute_branch_posting_fingerprints(
     }
 
     let mut out = HashMap::with_capacity(num_facts);
-    if let Some(&meta_sec) = sec_map.get(&V2_TAG_FACT_META) {
+    {
+        let meta_sec = pack.section_slice(V2_TAG_FACT_META);
         for d in 0..num_facts {
             let mb = d * 64;
             if mb + 8 <= meta_sec.len() {

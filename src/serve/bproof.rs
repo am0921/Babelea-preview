@@ -1,17 +1,16 @@
-//! Phase 9 (`#39`): `.bsrc` 4,096-byte Page Hash Tree, 64-byte `BproofCertificate`,
-//! and sub-100µs zero-LLM offline cryptographic knowledge verifier.
+//! Merkle inclusion proofs for verbatim source spans.
 //!
-//! Provides:
-//! - Pure-`std` Rust 256-bit FIPS 180-4 compression & streaming hasher (zero external crates).
-//! - Domain-separated 4,096-byte page binary Merkle tree ([`BsrcMerkleTree`]) with contiguous multi-page span inclusion proofs ([`MerkleInclusionProof`]) and zero-allocation streaming full-source root computation ([`compute_bsrc_merkle_root`]).
-//! - Fixed 64-byte [`BproofHeader`] (`BPRF\x00\x01\x00\x00`), 16-byte [`BproofSpanDescriptor`], and 32-byte Merkle sibling hashes packaged in [`BproofCertificate`], plus domain-separated 256-bit envelope and `(fact_id, span_start, span_end)` commitment digests.
-//! - Sub-100µs [`verify_bproof_offline`] (with whole-source `.bsrc` audit via [`verify_bproof_full_source`]) and $O(k \log N)$ light-client [`verify_bproof_excerpt_pages`] detecting 1-byte `.bsrc` tampering, fact-to-span substitution, `.btomb` / delta fact revocation, unauthenticated policy metadata, trust-tier mismatches, and bitemporal or generation drift with 100% accuracy.
+//! Each certificate contains a 64-byte header, span descriptors and sibling
+//! hashes. Engine verification binds these records to the live manifest,
+//! provenance, trust tiers and source root. Offline callers can pin a root
+//! or envelope digest and request a full-source audit.
 
 use crate::bpack::BsrcStore;
 use crate::fact::FactId;
 use crate::overlay::OverlayEngine;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Magic bytes at offset `0..8` of every 64-byte [`BproofHeader`].
@@ -45,529 +44,13 @@ const BPROOF_SPAN_BIND_DOMAIN: &[u8] = b"BPRF-SPAN-BIND-V1\0";
 /// Domain-separation tag for cryptographic full-envelope commitment (`header + spans + siblings`).
 const BPROOF_ENVELOPE_DOMAIN: &[u8] = b"BPRF-ENVELOPE-V1\0";
 
-// ---------------------------------------------------------------------------
-// Pure-Rust 256-bit FIPS 180-4 cryptographic hash (zero external crates)
-// ---------------------------------------------------------------------------
-
-const H256_INIT: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
-
-macro_rules! r256 {
-    ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr, $t1:ident) => {
-        $t1 = (($h as u64)
-            + ((($e >> 6 | $e << 26) ^ ($e >> 11 | $e << 21) ^ ($e >> 25 | $e << 7)) as u64)
-            + ((($e & $f) ^ ((!$e) & $g)) as u64)
-            + ($k as u64)
-            + ($w as u64)) as u32;
-        $d = (($d as u64) + ($t1 as u64)) as u32;
-        $h = (($t1 as u64)
-            + ((($a >> 2 | $a << 30) ^ ($a >> 13 | $a << 19) ^ ($a >> 22 | $a << 10)) as u64)
-            + ((($a & $b) ^ ($a & $c) ^ ($b & $c)) as u64)) as u32;
-    };
-}
-
-macro_rules! s256 {
-    ($w0:ident, $w1:ident, $w9:ident, $w14:ident) => {{
-        $w0 = (($w0 as u64)
-            + ((($w1 >> 7 | $w1 << 25) ^ ($w1 >> 18 | $w1 << 14) ^ ($w1 >> 3)) as u64)
-            + ($w9 as u64)
-            + ((($w14 >> 17 | $w14 << 15) ^ ($w14 >> 19 | $w14 << 13) ^ ($w14 >> 10)) as u64))
-            as u32;
-        $w0
-    }};
-}
-
-macro_rules! be32 {
-    ($b:ident, $o:expr) => {
-        (($b[$o] as u32) << 24)
-            | (($b[$o + 1] as u32) << 16)
-            | (($b[$o + 2] as u32) << 8)
-            | ($b[$o + 3] as u32)
-    };
-}
-
-#[allow(clippy::manual_rotate, clippy::identity_op)]
-#[inline(always)]
-fn compress256_scalar(state: &mut [u32; 8], b: &[u8; 64]) {
-    let mut w0 = be32!(b, 0);
-    let mut w1 = be32!(b, 4);
-    let mut w2 = be32!(b, 8);
-    let mut w3 = be32!(b, 12);
-    let mut w4 = be32!(b, 16);
-    let mut w5 = be32!(b, 20);
-    let mut w6 = be32!(b, 24);
-    let mut w7 = be32!(b, 28);
-    let mut w8 = be32!(b, 32);
-    let mut w9 = be32!(b, 36);
-    let mut w10 = be32!(b, 40);
-    let mut w11 = be32!(b, 44);
-    let mut w12 = be32!(b, 48);
-    let mut w13 = be32!(b, 52);
-    let mut w14 = be32!(b, 56);
-    let mut w15 = be32!(b, 60);
-
-    let [mut a, mut b0, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    let mut t1: u32;
-
-    r256!(a, b0, c, d, e, f, g, h, 0x428a2f98, w0, t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x71374491, w1, t1);
-    r256!(g, h, a, b0, c, d, e, f, 0xb5c0fbcf, w2, t1);
-    r256!(f, g, h, a, b0, c, d, e, 0xe9b5dba5, w3, t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x3956c25b, w4, t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x59f111f1, w5, t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x923f82a4, w6, t1);
-    r256!(b0, c, d, e, f, g, h, a, 0xab1c5ed5, w7, t1);
-    r256!(a, b0, c, d, e, f, g, h, 0xd807aa98, w8, t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x12835b01, w9, t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x243185be, w10, t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x550c7dc3, w11, t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x72be5d74, w12, t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x80deb1fe, w13, t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x9bdc06a7, w14, t1);
-    r256!(b0, c, d, e, f, g, h, a, 0xc19bf174, w15, t1);
-
-    r256!(a, b0, c, d, e, f, g, h, 0xe49b69c1, s256!(w0, w1, w9, w14), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0xefbe4786, s256!(w1, w2, w10, w15), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x0fc19dc6, s256!(w2, w3, w11, w0), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x240ca1cc, s256!(w3, w4, w12, w1), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x2de92c6f, s256!(w4, w5, w13, w2), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x4a7484aa, s256!(w5, w6, w14, w3), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x5cb0a9dc, s256!(w6, w7, w15, w4), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x76f988da, s256!(w7, w8, w0, w5), t1);
-    r256!(a, b0, c, d, e, f, g, h, 0x983e5152, s256!(w8, w9, w1, w6), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0xa831c66d, s256!(w9, w10, w2, w7), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0xb00327c8, s256!(w10, w11, w3, w8), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0xbf597fc7, s256!(w11, w12, w4, w9), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0xc6e00bf3, s256!(w12, w13, w5, w10), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0xd5a79147, s256!(w13, w14, w6, w11), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x06ca6351, s256!(w14, w15, w7, w12), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x14292967, s256!(w15, w0, w8, w13), t1);
-
-    r256!(a, b0, c, d, e, f, g, h, 0x27b70a85, s256!(w0, w1, w9, w14), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x2e1b2138, s256!(w1, w2, w10, w15), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x4d2c6dfc, s256!(w2, w3, w11, w0), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x53380d13, s256!(w3, w4, w12, w1), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x650a7354, s256!(w4, w5, w13, w2), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x766a0abb, s256!(w5, w6, w14, w3), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x81c2c92e, s256!(w6, w7, w15, w4), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x92722c85, s256!(w7, w8, w0, w5), t1);
-    r256!(a, b0, c, d, e, f, g, h, 0xa2bfe8a1, s256!(w8, w9, w1, w6), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0xa81a664b, s256!(w9, w10, w2, w7), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0xc24b8b70, s256!(w10, w11, w3, w8), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0xc76c51a3, s256!(w11, w12, w4, w9), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0xd192e819, s256!(w12, w13, w5, w10), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0xd6990624, s256!(w13, w14, w6, w11), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0xf40e3585, s256!(w14, w15, w7, w12), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x106aa070, s256!(w15, w0, w8, w13), t1);
-
-    r256!(a, b0, c, d, e, f, g, h, 0x19a4c116, s256!(w0, w1, w9, w14), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x1e376c08, s256!(w1, w2, w10, w15), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x2748774c, s256!(w2, w3, w11, w0), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x34b0bcb5, s256!(w3, w4, w12, w1), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x391c0cb3, s256!(w4, w5, w13, w2), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0x4ed8aa4a, s256!(w5, w6, w14, w3), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0x5b9cca4f, s256!(w6, w7, w15, w4), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0x682e6ff3, s256!(w7, w8, w0, w5), t1);
-    r256!(a, b0, c, d, e, f, g, h, 0x748f82ee, s256!(w8, w9, w1, w6), t1);
-    r256!(h, a, b0, c, d, e, f, g, 0x78a5636f, s256!(w9, w10, w2, w7), t1);
-    r256!(g, h, a, b0, c, d, e, f, 0x84c87814, s256!(w10, w11, w3, w8), t1);
-    r256!(f, g, h, a, b0, c, d, e, 0x8cc70208, s256!(w11, w12, w4, w9), t1);
-    r256!(e, f, g, h, a, b0, c, d, 0x90befffa, s256!(w12, w13, w5, w10), t1);
-    r256!(d, e, f, g, h, a, b0, c, 0xa4506ceb, s256!(w13, w14, w6, w11), t1);
-    r256!(c, d, e, f, g, h, a, b0, 0xbef9a3f7, s256!(w14, w15, w7, w12), t1);
-    r256!(b0, c, d, e, f, g, h, a, 0xc67178f2, s256!(w15, w0, w8, w13), t1);
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b0);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sha,sse4.1,ssse3")]
-unsafe fn compress256_blocks_shani(state: &mut [u32; 8], mut blocks: &[u8]) {
-    use std::arch::x86_64::*;
-    // Byte-swap mask for big-endian 32-bit words inside 128-bit XMM registers.
-    let shuf_mask = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0bu64 as i64, 0x0405_0607_0001_0203u64 as i64);
-
-    // Load current state: state = [A, B, C, D, E, F, G, H]
-    // abef = [A, B, E, F] in lanes [3, 2, 1, 0], cdgh = [C, D, G, H] in lanes [3, 2, 1, 0]
-    let tmp0 = _mm_loadu_si128(state.as_ptr() as *const __m128i); // [D, C, B, A] in lanes [3..0] -> lane0=A, lane1=B, lane2=C, lane3=D
-    let tmp1 = _mm_loadu_si128(state.as_ptr().add(4) as *const __m128i); // lane0=E, lane1=F, lane2=G, lane3=H
-    let dcba = _mm_shuffle_epi32(tmp0, 0xB1); // [C, D, A, B]
-    let hgfe = _mm_shuffle_epi32(tmp1, 0x1B); // [E, F, G, H]
-    let mut abef = _mm_alignr_epi8(dcba, hgfe, 8); // [A, B, E, F]
-    let mut cdgh = _mm_blend_epi16(hgfe, dcba, 0xF0); // [C, D, G, H]
-
-    while blocks.len() >= 64 {
-        let ptr = blocks.as_ptr();
-        let abef_save = abef;
-        let cdgh_save = cdgh;
-
-        macro_rules! rnd4 {
-            ($msg:ident, $k0:expr, $k1:expr, $k2:expr, $k3:expr) => {{
-                let wk = _mm_add_epi32($msg, _mm_set_epi32($k3 as i32, $k2 as i32, $k1 as i32, $k0 as i32));
-                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
-                let wk_hi = _mm_shuffle_epi32(wk, 0x0E);
-                abef = _mm_sha256rnds2_epu32(abef, cdgh, wk_hi);
-            }};
-        }
-
-        let mut m0 = _mm_shuffle_epi8(_mm_loadu_si128(ptr as *const __m128i), shuf_mask);
-        let mut m1 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(16) as *const __m128i), shuf_mask);
-        let mut m2 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(32) as *const __m128i), shuf_mask);
-        let mut m3 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(48) as *const __m128i), shuf_mask);
-
-        rnd4!(m0, 0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32);
-        rnd4!(m1, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32);
-        m0 = _mm_sha256msg1_epu32(m0, m1);
-        rnd4!(m2, 0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32);
-        m1 = _mm_sha256msg1_epu32(m1, m2);
-        rnd4!(m3, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32);
-        m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
-        m0 = _mm_sha256msg2_epu32(m0, m3);
-        m2 = _mm_sha256msg1_epu32(m2, m3);
-
-        rnd4!(m0, 0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32);
-        m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
-        m1 = _mm_sha256msg2_epu32(m1, m0);
-        m3 = _mm_sha256msg1_epu32(m3, m0);
-
-        rnd4!(m1, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32);
-        m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
-        m2 = _mm_sha256msg2_epu32(m2, m1);
-        m0 = _mm_sha256msg1_epu32(m0, m1);
-
-        rnd4!(m2, 0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32);
-        m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
-        m3 = _mm_sha256msg2_epu32(m3, m2);
-        m1 = _mm_sha256msg1_epu32(m1, m2);
-
-        rnd4!(m3, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32);
-        m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
-        m0 = _mm_sha256msg2_epu32(m0, m3);
-        m2 = _mm_sha256msg1_epu32(m2, m3);
-
-        rnd4!(m0, 0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32);
-        m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
-        m1 = _mm_sha256msg2_epu32(m1, m0);
-        m3 = _mm_sha256msg1_epu32(m3, m0);
-
-        rnd4!(m1, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32);
-        m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
-        m2 = _mm_sha256msg2_epu32(m2, m1);
-        m0 = _mm_sha256msg1_epu32(m0, m1);
-
-        rnd4!(m2, 0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32);
-        m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
-        m3 = _mm_sha256msg2_epu32(m3, m2);
-        m1 = _mm_sha256msg1_epu32(m1, m2);
-
-        rnd4!(m3, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32);
-        m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
-        m0 = _mm_sha256msg2_epu32(m0, m3);
-        m2 = _mm_sha256msg1_epu32(m2, m3);
-
-        rnd4!(m0, 0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32);
-        m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
-        m1 = _mm_sha256msg2_epu32(m1, m0);
-        m3 = _mm_sha256msg1_epu32(m3, m0);
-
-        rnd4!(m1, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32);
-        m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
-        m2 = _mm_sha256msg2_epu32(m2, m1);
-
-        rnd4!(m2, 0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32);
-        m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
-        m3 = _mm_sha256msg2_epu32(m3, m2);
-
-        rnd4!(m3, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32);
-
-        abef = _mm_add_epi32(abef, abef_save);
-        cdgh = _mm_add_epi32(cdgh, cdgh_save);
-        blocks = &blocks[64..];
-    }
-
-    // Store back [A, B, C, D, E, F, G, H]
-    let feba = _mm_shuffle_epi32(abef, 0x1B); // [F, E, B, A]
-    let dchg = _mm_shuffle_epi32(cdgh, 0xB1); // [D, C, H, G]
-    let dcba_out = _mm_blend_epi16(feba, dchg, 0xF0); // [D, C, B, A]
-    let hgfe_out = _mm_alignr_epi8(dchg, feba, 8); // [H, G, F, E]
-    _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, dcba_out);
-    _mm_storeu_si128(state.as_mut_ptr().add(4) as *mut __m128i, hgfe_out);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_shani() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHED: AtomicU8 = AtomicU8::new(0);
-    match CACHED.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            let ok = std::arch::is_x86_feature_detected!("sha")
-                && std::arch::is_x86_feature_detected!("sse4.1")
-                && std::arch::is_x86_feature_detected!("ssse3");
-            CACHED.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-            ok
-        }
+use crate::crypto::{compress256, H256_INIT};
+pub use crate::crypto::{hash256, hex_decode, hex_decode_32, hex_encode, hex_encode_32, Hasher256};
+impl From<crate::crypto::HexError> for BproofError {
+    fn from(e: crate::crypto::HexError) -> Self {
+        Self::InvalidHex(e.0)
     }
 }
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sha2,neon")]
-unsafe fn compress256_blocks_arm_sha2(state: &mut [u32; 8], mut blocks: &[u8]) {
-    use std::arch::aarch64::*;
-    const K256: [[u32; 4]; 16] = [
-        [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5],
-        [0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5],
-        [0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3],
-        [0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174],
-        [0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc],
-        [0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da],
-        [0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7],
-        [0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967],
-        [0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13],
-        [0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85],
-        [0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3],
-        [0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070],
-        [0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5],
-        [0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3],
-        [0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208],
-        [0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2],
-    ];
-
-    let mut abcd = vld1q_u32(state.as_ptr());
-    let mut efgh = vld1q_u32(state.as_ptr().add(4));
-
-    while blocks.len() >= 64 {
-        let ptr = blocks.as_ptr();
-        let abcd_save = abcd;
-        let efgh_save = efgh;
-
-        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr)));
-        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16))));
-        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32))));
-        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48))));
-
-        macro_rules! arm_rnd4 {
-            ($msg:ident, $idx:expr) => {{
-                let wk = vaddq_u32($msg, vld1q_u32(K256[$idx].as_ptr()));
-                let prev_abcd = abcd;
-                abcd = vsha256hq_u32(abcd, efgh, wk);
-                efgh = vsha256h2q_u32(efgh, prev_abcd, wk);
-            }};
-        }
-
-        macro_rules! arm_sched_rnd4 {
-            ($w0:ident, $w1:ident, $w2:ident, $w3:ident, $idx:expr) => {{
-                arm_rnd4!($w0, $idx);
-                $w0 = vsha256su0q_u32($w0, $w1);
-                $w0 = vsha256su1q_u32($w0, $w2, $w3);
-            }};
-        }
-
-        arm_sched_rnd4!(m0, m1, m2, m3, 0);
-        arm_sched_rnd4!(m1, m2, m3, m0, 1);
-        arm_sched_rnd4!(m2, m3, m0, m1, 2);
-        arm_sched_rnd4!(m3, m0, m1, m2, 3);
-
-        arm_sched_rnd4!(m0, m1, m2, m3, 4);
-        arm_sched_rnd4!(m1, m2, m3, m0, 5);
-        arm_sched_rnd4!(m2, m3, m0, m1, 6);
-        arm_sched_rnd4!(m3, m0, m1, m2, 7);
-
-        arm_sched_rnd4!(m0, m1, m2, m3, 8);
-        arm_sched_rnd4!(m1, m2, m3, m0, 9);
-        arm_sched_rnd4!(m2, m3, m0, m1, 10);
-        arm_sched_rnd4!(m3, m0, m1, m2, 11);
-
-        arm_rnd4!(m0, 12);
-        arm_rnd4!(m1, 13);
-        arm_rnd4!(m2, 14);
-        arm_rnd4!(m3, 15);
-
-        abcd = vaddq_u32(abcd, abcd_save);
-        efgh = vaddq_u32(efgh, efgh_save);
-        blocks = &blocks[64..];
-    }
-
-    vst1q_u32(state.as_mut_ptr(), abcd);
-    vst1q_u32(state.as_mut_ptr().add(4), efgh);
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn has_arm_sha2() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHED: AtomicU8 = AtomicU8::new(0);
-    match CACHED.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            let ok = std::arch::is_aarch64_feature_detected!("sha2")
-                && std::arch::is_aarch64_feature_detected!("neon");
-            CACHED.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-            ok
-        }
-    }
-}
-
-#[inline]
-fn compress256(state: &mut [u32; 8], b: &[u8; 64]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_shani() {
-            // SAFETY: runtime feature check confirmed `sha`, `sse4.1`, and `ssse3`.
-            unsafe { compress256_blocks_shani(state, b) };
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if has_arm_sha2() {
-            // SAFETY: runtime feature check confirmed `sha2` and `neon`.
-            unsafe { compress256_blocks_arm_sha2(state, b) };
-            return;
-        }
-    }
-    compress256_scalar(state, b);
-}
-
-#[inline]
-fn compress256_blocks(state: &mut [u32; 8], blocks: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_shani() {
-            let aligned_len = blocks.len() & !63;
-            if aligned_len > 0 {
-                // SAFETY: runtime feature check confirmed `sha`, `sse4.1`, and `ssse3`.
-                unsafe { compress256_blocks_shani(state, &blocks[..aligned_len]) };
-            }
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if has_arm_sha2() {
-            let aligned_len = blocks.len() & !63;
-            if aligned_len > 0 {
-                // SAFETY: runtime feature check confirmed `sha2` and `neon`.
-                unsafe { compress256_blocks_arm_sha2(state, &blocks[..aligned_len]) };
-            }
-            return;
-        }
-    }
-    let mut pos = 0usize;
-    while pos + 64 <= blocks.len() {
-        let block: &[u8; 64] = blocks[pos..pos + 64].try_into().unwrap();
-        compress256_scalar(state, block);
-        pos += 64;
-    }
-}
-
-/// Zero-allocation streaming 256-bit FIPS 180-4 hasher.
-#[derive(Clone)]
-pub struct Hasher256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl Default for Hasher256 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Hasher256 {
-    #[inline]
-    pub fn new() -> Self {
-        Self {
-            state: H256_INIT,
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    #[inline]
-    pub fn update(&mut self, mut data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            if data.len() < need {
-                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
-                self.buf_len += data.len();
-                return;
-            }
-            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
-            let block = self.buf;
-            compress256(&mut self.state, &block);
-            self.buf_len = 0;
-            data = &data[need..];
-        }
-
-        let aligned_len = data.len() & !63;
-        if aligned_len > 0 {
-            compress256_blocks(&mut self.state, &data[..aligned_len]);
-            data = &data[aligned_len..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    #[inline]
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            compress256(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let final_block = self.buf;
-        compress256(&mut self.state, &final_block);
-
-        let mut out = [0u8; 32];
-        out[0..4].copy_from_slice(&self.state[0].to_be_bytes());
-        out[4..8].copy_from_slice(&self.state[1].to_be_bytes());
-        out[8..12].copy_from_slice(&self.state[2].to_be_bytes());
-        out[12..16].copy_from_slice(&self.state[3].to_be_bytes());
-        out[16..20].copy_from_slice(&self.state[4].to_be_bytes());
-        out[20..24].copy_from_slice(&self.state[5].to_be_bytes());
-        out[24..28].copy_from_slice(&self.state[6].to_be_bytes());
-        out[28..32].copy_from_slice(&self.state[7].to_be_bytes());
-        out
-    }
-}
-
-/// Compute the 256-bit FIPS 180-4 digest of `data` in pure `std` Rust.
-#[inline]
-pub fn hash256(data: &[u8]) -> [u8; 32] {
-    let mut h = Hasher256::new();
-    h.update(data);
-    h.finalize()
-}
-
 /// Domain-separated leaf hash for a 4,096-byte `.bsrc` page (`bytes || len_le16 || page_idx_le32 || 0x00`).
 /// Keeping `bytes` 64-byte block-aligned at offset 0 avoids intermediate block copies over 4 KiB pages.
 #[inline]
@@ -673,60 +156,6 @@ pub fn compute_bsrc_merkle_root(source_bytes: &[u8]) -> [u8; 32] {
     acc
 }
 
-// ---------------------------------------------------------------------------
-// Hex encoding / decoding helpers
-// ---------------------------------------------------------------------------
-
-pub fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub fn hex_encode_32(hash: &[u8; 32]) -> String {
-    hex_encode(hash)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub fn hex_decode(hex: &str) -> Result<Vec<u8>, BproofError> {
-    let trimmed = hex.trim();
-    if trimmed.len() % 2 != 0 {
-        return Err(BproofError::InvalidHex("odd hex string length"));
-    }
-    let mut out = Vec::with_capacity(trimmed.len() / 2);
-    let bytes = trimmed.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let hi = hex_nibble(bytes[i]).ok_or(BproofError::InvalidHex("invalid hex character"))?;
-        let lo =
-            hex_nibble(bytes[i + 1]).ok_or(BproofError::InvalidHex("invalid hex character"))?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Ok(out)
-}
-
-pub fn hex_decode_32(hex: &str) -> Result<[u8; 32], BproofError> {
-    let raw = hex_decode(hex)?;
-    if raw.len() != 32 {
-        return Err(BproofError::InvalidHex("expected 64 hex chars (32 bytes)"));
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&raw);
-    Ok(arr)
-}
 
 // ---------------------------------------------------------------------------
 // Error & audit types
@@ -763,6 +192,7 @@ pub enum BproofError {
     NonZeroReserved(u16),
     FactNotFound(FactId),
     InvalidHex(&'static str),
+    SourceMismatch,
 }
 
 impl fmt::Display for BproofError {
@@ -827,6 +257,9 @@ impl fmt::Display for BproofError {
             }
             BproofError::FactNotFound(fid) => {
                 write!(f, "fact_id {fid} not found or already revoked in engine")
+            }
+            BproofError::SourceMismatch => {
+                write!(f, "missing or mismatched engine .bsrc source or generation")
             }
             BproofError::InvalidHex(msg) => write!(f, "invalid hex encoding: {msg}"),
         }
@@ -1149,9 +582,112 @@ fn verify_page_range_siblings_cached(
     fold_multi_page_siblings(active, total_pages, siblings, expected_root)
 }
 
+enum SourceBytes {
+    Inline(Vec<u8>),
+    Mapped(BsrcStore),
+}
+impl SourceBytes {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(v) => v,
+            Self::Mapped(store) => store.as_str().as_bytes(),
+        }
+    }
+}
+impl fmt::Debug for SourceBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} source bytes", self.bytes().len())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceVersion {
+    path: std::path::PathBuf,
+    generation: u64,
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl SourceVersion {
+    fn read(engine: &OverlayEngine) -> Result<Self, BproofError> {
+        let path = engine
+            .bpack_path()
+            .ok_or(BproofError::SourceMismatch)?
+            .with_extension("bsrc");
+        let meta = path
+            .symlink_metadata()
+            .map_err(|_| BproofError::SourceMismatch)?;
+        if !meta.is_file() {
+            return Err(BproofError::SourceMismatch);
+        }
+        Ok(Self {
+            path,
+            generation: engine.manifest_generation(),
+            len: meta.len(),
+            modified: meta.modified().map_err(|_| BproofError::SourceMismatch)?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
+pub(crate) struct CachedSource {
+    version: Option<SourceVersion>,
+    tree: Arc<BsrcMerkleTree>,
+}
+
+impl OverlayEngine {
+    /// Pin trusted source bytes for an in-memory engine. File-backed engines
+    /// always derive their source from the adjacent, checksummed .bsrc.
+    pub fn bind_proof_source(&mut self, bytes: &[u8]) -> Result<(), BproofError> {
+        if self.bpack_path().is_some() {
+            return Err(BproofError::SourceMismatch);
+        }
+        *self
+            .proof_cache
+            .get_mut()
+            .map_err(|_| BproofError::SourceMismatch)? = Some(CachedSource {
+            version: None,
+            tree: Arc::new(BsrcMerkleTree::build(bytes)),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn proof_tree(&self) -> Result<Arc<BsrcMerkleTree>, BproofError> {
+        let mut cache = self
+            .proof_cache
+            .lock()
+            .map_err(|_| BproofError::SourceMismatch)?;
+        let version = self
+            .bpack_path()
+            .map(|_| SourceVersion::read(self))
+            .transpose()?;
+        if let Some(hit) = cache.as_ref().filter(|c| c.version == version) {
+            return Ok(Arc::clone(&hit.tree));
+        }
+        let ver = version.ok_or(BproofError::SourceMismatch)?;
+        let store = BsrcStore::open(&ver.path).map_err(|_| BproofError::SourceMismatch)?;
+        let tree = Arc::new(BsrcMerkleTree::from_source(SourceBytes::Mapped(store)));
+        if SourceVersion::read(self)? != ver {
+            return Err(BproofError::SourceMismatch);
+        }
+        *cache = Some(CachedSource {
+            version: Some(ver),
+            tree: Arc::clone(&tree),
+        });
+        Ok(tree)
+    }
+}
+
 /// 4,096-byte page binary Merkle tree over a `.bsrc` verbatim source payload.
 #[derive(Clone, Debug)]
 pub struct BsrcMerkleTree {
+    source: Arc<SourceBytes>,
     levels: Vec<Vec<[u8; 32]>>,
     source_len: usize,
     num_pages: u32,
@@ -1160,6 +696,15 @@ pub struct BsrcMerkleTree {
 impl BsrcMerkleTree {
     /// Build a 4,096-byte page binary Merkle tree over `source_bytes`.
     pub fn build(source_bytes: &[u8]) -> Self {
+        Self::from_source(SourceBytes::Inline(source_bytes.to_vec()))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.source.bytes()
+    }
+
+    fn from_source(source: SourceBytes) -> Self {
+        let source_bytes = source.bytes();
         let source_len = source_bytes.len();
         let mut leaves = Vec::new();
         if source_bytes.is_empty() {
@@ -1189,6 +734,7 @@ impl BsrcMerkleTree {
         }
 
         Self {
+            source: Arc::new(source),
             levels,
             source_len,
             num_pages,
@@ -1469,7 +1015,7 @@ impl Default for BproofIssueParams {
             modality: 0,
             conformal_alpha_q8: 13, // ~0.05 in Q0.8
             min_trust_tier: TRUST_TIER_L1_CORROBORATED,
-            unsat_checked: true,
+            unsat_checked: false,
         }
     }
 }
@@ -1539,7 +1085,9 @@ impl BproofCertificate {
             modality: params.modality,
             conformal_alpha_q8: params.conformal_alpha_q8,
             min_trust_tier: params.min_trust_tier,
-            unsat_checked: u8::from(params.unsat_checked),
+            unsat_checked: u8::from(
+                params.unsat_checked && check_constraints(tree.bytes(), &spans),
+            ),
             num_spans,
             reserved: 0,
             bsrc_num_pages: tree.num_pages(),
@@ -1564,11 +1112,14 @@ impl BproofCertificate {
         if fact_tiers.is_empty() {
             return Err(BproofError::EmptySpanBatch);
         }
-        if params.manifest_gen == 0 {
-            params.manifest_gen = engine.manifest_generation();
-        }
+        params.manifest_gen = engine.manifest_generation();
         let mut inputs = Vec::with_capacity(fact_tiers.len());
-        for &(fact_id, trust_tier) in fact_tiers {
+        for &(fact_id, _) in fact_tiers {
+            let trust_tier =
+                engine_tier(engine, fact_id).ok_or(BproofError::FactNotFound(fact_id))?;
+            if trust_tier < params.min_trust_tier {
+                return Err(BproofError::InvalidTrustTier(trust_tier));
+            }
             if !engine.is_fact_alive(fact_id) {
                 return Err(BproofError::FactNotFound(fact_id));
             }
@@ -1590,14 +1141,11 @@ impl BproofCertificate {
                 trust_tier,
             });
         }
-        let mut cert = Self::issue(tree, params, &inputs)?;
-        // Ensure engine-backed certificates never claim unsat_checked=1 when sealed facts contradict,
-        // nor under-report conformal risk below the engine's empirical risk floor for the sealed tiers.
-        if cert.header.unsat_checked != 0
-            && !recompute_engine_unsat_check(engine, &cert.spans, cert.header.as_of_day)
-        {
-            cert.header.unsat_checked = 0;
+        let authoritative = engine.proof_tree()?;
+        if authoritative.root() != tree.root() {
+            return Err(BproofError::SourceMismatch);
         }
+        let mut cert = Self::issue(&authoritative, params, &inputs)?;
         let floor_q8 = recompute_engine_conformal_floor_q8(engine, &cert.spans, &[]);
         if cert.header.conformal_alpha_q8 < floor_q8 {
             cert.header.conformal_alpha_q8 = floor_q8;
@@ -1976,176 +1524,37 @@ fn recompute_engine_conformal_floor_q8(
     worst_q8
 }
 
-#[derive(Clone, Copy)]
-enum EngineFactRef<'a> {
-    Delta(&'a crate::fact::Fact),
-    Shard {
-        bpack: &'a crate::bpack::Bpack,
-        dense_id: u32,
-    },
+fn engine_tier(engine: &OverlayEngine, id: FactId) -> Option<u8> {
+    if let Some(f) = engine.delta_store().get(id) {
+        return f
+            .superseded_by
+            .is_none()
+            .then_some(crate::overlay::LOCAL_WRITE_TIER.as_u8());
+    }
+    let (shard, _) = engine.find_shard_location(id)?;
+    Some(engine.shards()[shard].trust_tier.as_u8())
 }
 
-impl<'a> EngineFactRef<'a> {
-    #[inline]
-    fn resolve(engine: &'a OverlayEngine, fact_id: FactId) -> Option<Self> {
-        if let Some(f) = engine.delta_store().get(fact_id) {
-            if f.superseded_by.is_some() {
-                return None;
-            }
-            return Some(Self::Delta(f));
-        }
-        let (shard_idx, dense_id) = engine.find_shard_location(fact_id)?;
-        let shard = engine.shards().get(shard_idx)?;
-        if shard.tombstone.is_dead(dense_id) {
-            return None;
-        }
-        Some(Self::Shard {
-            bpack: &shard.bpack,
-            dense_id,
-        })
-    }
-
-    #[inline]
-    fn bitemporal_ok(&self, as_of_day: i32) -> bool {
-        let day = as_of_day as i64;
-        match *self {
-            Self::Delta(f) => {
-                if f.recorded_at > day {
-                    return false;
-                }
-                if let (Some(vf), Some(vt)) = (f.valid_from, f.valid_to) {
-                    if vf > vt {
-                        return false;
-                    }
-                }
-                if f.valid_from.is_some_and(|vf| day < vf) {
-                    return false;
-                }
-                if f.valid_to.is_some_and(|vt| day > vt) {
-                    return false;
-                }
-                true
-            }
-            Self::Shard { bpack, dense_id } => {
-                if let Some(meta) = bpack.fact_meta(dense_id) {
-                    if bpack.fact_recorded_day(dense_id).is_some_and(|rec| rec > day) {
-                        return false;
-                    }
-                    if let (Some(vf), Some(vt)) = (meta.valid_from_day(), meta.valid_to_day()) {
-                        if vf > vt {
-                            return false;
-                        }
-                    }
-                    if meta.valid_from_day().is_some_and(|vf| day < vf) {
-                        return false;
-                    }
-                    if meta.valid_to_day().is_some_and(|vt| day > vt) {
-                        return false;
-                    }
-                }
-                true
-            }
-        }
-    }
-
-    #[inline]
-    fn pack_name(&self) -> &'a str {
-        match *self {
-            Self::Delta(f) => f.source.pack.as_str(),
-            Self::Shard { bpack, dense_id } => bpack.fact_pack_name(dense_id).unwrap_or(""),
-        }
-    }
-
-    #[inline]
-    fn token_len(&self) -> usize {
-        match *self {
-            Self::Delta(f) => f.block.tokens.len(),
-            Self::Shard { bpack, dense_id } => {
-                bpack.fact_meta(dense_id).map_or(0, |m| m.block_len as usize)
-            }
-        }
-    }
-
-    #[inline]
-    fn tokens_vec(&self) -> Vec<u32> {
-        match *self {
-            Self::Delta(f) => f.block.tokens.clone(),
-            Self::Shard { bpack, dense_id } => bpack.fact_tokens(dense_id),
-        }
-    }
-}
-
-/// Recompute UNSAT / temporal / same-pack contradiction consistency across sealed spans in `engine`
-/// using zero heap allocations unless two distinct facts share both `pack_name` and identical `token_len >= 5`.
-fn recompute_engine_unsat_check(
-    engine: &OverlayEngine,
-    spans: &[BproofSpanDescriptor],
-    as_of_day: i32,
-) -> bool {
-    let mut stack_refs: [Option<(FactId, EngineFactRef<'_>)>; 8] = [None; 8];
-    let mut spill_refs: Vec<(FactId, EngineFactRef<'_>)> = Vec::new();
-    let use_stack = spans.len() <= 8;
-    if !use_stack && spans.len() <= 64 {
-        spill_refs.reserve(spans.len());
-    }
-
-    for (i, sp) in spans.iter().enumerate() {
-        let Some(fref) = EngineFactRef::resolve(engine, sp.fact_id) else {
+fn check_constraints(source: &[u8], spans: &[BproofSpanDescriptor]) -> bool {
+    use crate::code::{
+        constraint_atoms::compile_constraint_atoms,
+        unsat_engine::{check_neighborhood_satisfiability, MAX_NEIGHBORHOOD_ATOMS},
+    };
+    let mut atoms = Vec::new();
+    for (i, span) in spans.iter().enumerate() {
+        let Some(text) = source
+            .get(span.byte_start as usize..)
+            .and_then(|tail| tail.get(..usize::from(span.byte_len)))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
             return false;
         };
-        if !fref.bitemporal_ok(as_of_day) {
+        atoms.extend(compile_constraint_atoms(i as u32, text));
+        if atoms.len() > MAX_NEIGHBORHOOD_ATOMS {
             return false;
         }
-        for prev in &spans[..i] {
-            if prev.fact_id == sp.fact_id
-                && (prev.byte_start != sp.byte_start
-                    || prev.byte_len != sp.byte_len
-                    || prev.trust_tier != sp.trust_tier)
-            {
-                return false;
-            }
-        }
-        if use_stack {
-            stack_refs[i] = Some((sp.fact_id, fref));
-        } else if spans.len() <= 64 {
-            spill_refs.push((sp.fact_id, fref));
-        }
     }
-
-    if spans.len() >= 2 && spans.len() <= 64 {
-        let n = spans.len();
-        let get_ref = |idx: usize| -> (FactId, EngineFactRef<'_>) {
-            if use_stack {
-                stack_refs[idx].unwrap()
-            } else {
-                spill_refs[idx]
-            }
-        };
-        for i in 0..n {
-            let (id_i, ref_i) = get_ref(i);
-            let len_i = ref_i.token_len();
-            if len_i < 5 {
-                continue;
-            }
-            let pack_i = ref_i.pack_name();
-            for j in (i + 1)..n {
-                let (id_j, ref_j) = get_ref(j);
-                if id_i == id_j || ref_j.token_len() != len_i || ref_j.pack_name() != pack_i {
-                    continue;
-                }
-                let a = ref_i.tokens_vec();
-                let b = ref_j.tokens_vec();
-                if a.len() >= 5 && a.len() == b.len() {
-                    let same = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
-                    let diff = a.len() - same;
-                    if (1..=2).contains(&diff) && same * 4 >= a.len() * 3 {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
+    !atoms.is_empty() && check_neighborhood_satisfiability(&atoms, &[]).is_sat()
 }
 
 fn validate_common_header_and_policy(
@@ -2222,6 +1631,39 @@ fn validate_common_header_and_policy(
             ));
         }
     }
+    if let Some(eng) = ctx.engine {
+        let Ok(tree) = eng.proof_tree() else {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::RootMismatch,
+            ));
+        };
+        if hdr.bsrc_merkle_root != tree.root() || hdr.bsrc_num_pages != tree.num_pages() {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::RootMismatch,
+            ));
+        }
+        if hdr.manifest_gen != eng.manifest_generation() {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::ManifestGenMismatch {
+                    expected: eng.manifest_generation(),
+                    actual: hdr.manifest_gen,
+                },
+            ));
+        }
+        if hdr.unsat_checked != 0 && !check_constraints(tree.bytes(), &cert.spans) {
+            return Err(BproofVerifyReport::fail(
+                start,
+                0,
+                BproofRejectReason::UnsatNotChecked,
+            ));
+        }
+    }
     if let Some(exp_gen) = ctx.expected_manifest_gen {
         if hdr.manifest_gen != exp_gen {
             return Err(BproofVerifyReport::fail(
@@ -2261,23 +1703,12 @@ fn validate_common_header_and_policy(
         ));
     }
 
-    if ctx.require_unsat_checked {
-        if hdr.unsat_checked == 0 {
-            return Err(BproofVerifyReport::fail(
-                start,
-                0,
-                BproofRejectReason::UnsatNotChecked,
-            ));
-        }
-        if let Some(eng) = ctx.engine {
-            if !recompute_engine_unsat_check(eng, &cert.spans, hdr.as_of_day) {
-                return Err(BproofVerifyReport::fail(
-                    start,
-                    0,
-                    BproofRejectReason::UnsatNotChecked,
-                ));
-            }
-        }
+    if ctx.require_unsat_checked && hdr.unsat_checked == 0 {
+        return Err(BproofVerifyReport::fail(
+            start,
+            0,
+            BproofRejectReason::UnsatNotChecked,
+        ));
     }
     if let Some(max_q8) = ctx.max_conformal_alpha_q8 {
         if hdr.conformal_alpha_q8 > max_q8 {
@@ -2485,6 +1916,20 @@ fn validate_span_metadata(
                 ));
             }
         }
+        let tier = engine_tier(eng, sp.fact_id);
+        if tier != Some(sp.trust_tier) {
+            return Err(BproofVerifyReport::fail(
+                start,
+                span_idx,
+                BproofRejectReason::TrustTierMismatch {
+                    fact_id: sp.fact_id,
+                    required_min: effective_min_tier,
+                    cert_min: hdr.min_trust_tier,
+                    span_tier: sp.trust_tier,
+                    live_tier: tier,
+                },
+            ));
+        }
         if ctx.enforce_bitemporal_window
             && !check_fact_bitemporal_window(eng, sp.fact_id, hdr.as_of_day)
         {
@@ -2611,6 +2056,14 @@ pub fn verify_bproof_offline(
         }
     }
 
+    // The common policy check verifies engine-backed spans against the same
+    // Merkle root. For detached proofs, check the authenticated source spans here.
+    if ctx.engine.is_none()
+        && hdr.unsat_checked != 0
+        && !check_constraints(source_bytes, &cert.spans)
+    {
+        return BproofVerifyReport::fail(start, 0, BproofRejectReason::UnsatNotChecked);
+    }
     BproofVerifyReport::ok(start, cert.spans.len())
 }
 
@@ -2844,37 +2297,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shani_matches_scalar_across_multi_block_payloads() {
-        let mut payload = vec![0u8; 4096];
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b = (i.wrapping_mul(131).wrapping_add(17) & 0xFF) as u8;
+    fn detached_verifier_rechecks_claimed_constraint_consistency() {
+        let first = "timer.delay <= 20 ms";
+        for (second, consistent) in [
+            ("timer.delay >= 10 ms", true),
+            ("timer.delay >= 30 ms", false),
+        ] {
+            let source = format!("{first}\n{second}");
+            let tree = BsrcMerkleTree::build(source.as_bytes());
+            let mut cert = BproofCertificate::issue(
+                &tree,
+                BproofIssueParams {
+                    unsat_checked: true,
+                    ..Default::default()
+                },
+                &[
+                    BproofSpanInput {
+                        fact_id: 1,
+                        byte_start: 0,
+                        byte_len: first.len(),
+                        trust_tier: TRUST_TIER_L2_VERIFIED,
+                    },
+                    BproofSpanInput {
+                        fact_id: 2,
+                        byte_start: first.len() + 1,
+                        byte_len: second.len(),
+                        trust_tier: TRUST_TIER_L2_VERIFIED,
+                    },
+                ],
+            )
+            .unwrap();
+            assert_eq!(cert.header.unsat_checked, u8::from(consistent));
+            let ctx = BproofVerifyContext::default();
+            assert!(verify_bproof_offline(&cert, source.as_bytes(), &ctx).valid);
+            cert.header.unsat_checked = 1;
+            let report = verify_bproof_offline(&cert, source.as_bytes(), &ctx);
+            assert_eq!(report.valid, consistent);
+            if !consistent {
+                assert_eq!(
+                    report.reject_reason,
+                    Some(BproofRejectReason::UnsatNotChecked)
+                );
+            }
         }
-        let mut st_scalar = H256_INIT;
-        for chunk in payload.chunks_exact(64) {
-            let blk: &[u8; 64] = chunk.try_into().unwrap();
-            compress256_scalar(&mut st_scalar, blk);
-        }
-        let mut st_dispatch = H256_INIT;
-        compress256_blocks(&mut st_dispatch, &payload);
-        assert_eq!(st_dispatch, st_scalar, "SHA-NI multi-block state must match scalar bit-for-bit");
-    }
-
-    #[test]
-    fn fips_180_4_nist_test_vectors() {
-        assert_eq!(
-            hex_encode_32(&hash256(b"")),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            hex_encode_32(&hash256(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            hex_encode_32(&hash256(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
     }
 
     #[test]

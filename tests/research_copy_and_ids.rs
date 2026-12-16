@@ -147,9 +147,7 @@ fn sentence_case_and_report_boundaries_do_not_mask_scientific_edits() {
 
 #[test]
 fn research_schemas_advertise_the_same_id_types_for_singles_and_lists() {
-    sigma_rpc::set_expose_sigma_mcp_tools(true);
     let schemas = sigma_rpc::sigma_tool_schemas();
-    sigma_rpc::set_expose_sigma_mcp_tools(false);
     let props = |name| {
         schemas
             .iter()

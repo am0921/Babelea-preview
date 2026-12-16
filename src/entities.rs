@@ -98,13 +98,7 @@ const MONTH_WORDS: [&str; 23] = [
     "Dec", "December",
 ];
 
-fn is_cjk(c: char) -> bool {
-    matches!(c,
-        '\u{3040}'..='\u{30FF}'   // hiragana + katakana
-        | '\u{4E00}'..='\u{9FFF}' // kanji
-        | '\u{FF66}'..='\u{FF9D}' // halfwidth katakana
-    )
-}
+use crate::text_norm::is_cjk;
 
 struct Candidate {
     start: usize,

@@ -33,6 +33,7 @@ use crate::retrieve::kind_weight;
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
 use std::collections::{BinaryHeap, HashMap};
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -497,6 +498,30 @@ impl Tombstone {
         write_atomic_bytes(path, &out)
     }
 
+    /// A missing sidecar means no deletions. A malformed sidecar must
+    /// never turn a revoked fact back into a live one.
+    pub fn for_pack(path: &Path, pack: &Bpack) -> io::Result<Option<Self>> {
+        let side = path.with_extension("btomb");
+        let meta = match side.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        if !meta.is_file() || meta.len() != 12 + u64::from(pack.num_facts()).div_ceil(64) * 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid .btomb sidecar",
+            ));
+        }
+        let tomb = Self::load_from_path(&side)?;
+        if tomb.num_facts != pack.num_facts() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                ".btomb count mismatch",
+            ));
+        }
+        Ok(Some(tomb))
+    }
+
     pub fn load_from_path(path: &Path) -> io::Result<Self> {
         let bytes = std::fs::read(path)?;
         if bytes.len() < 12 || bytes[0..8] != BTOMB_MAGIC {
@@ -536,7 +561,7 @@ impl Tombstone {
 
 /// Backing buffer for `Bpack`: read-only POSIX `mmap` on Unix, or owned bytes.
 pub(crate) enum Backing {
-    #[cfg(unix)]
+    #[cfg(all(unix, target_pointer_width = "64"))]
     Mmap {
         ptr: *mut u8,
         len: usize,
@@ -545,15 +570,15 @@ pub(crate) enum Backing {
 }
 
 // Safety: Mmap is read-only (`PROT_READ | MAP_PRIVATE`) and immutable for its lifetime.
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 unsafe impl Send for Backing {}
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 unsafe impl Sync for Backing {}
 
 impl Backing {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
-            #[cfg(unix)]
+            #[cfg(all(unix, target_pointer_width = "64"))]
             Backing::Mmap { ptr, len } => {
                 if *len == 0 {
                     &[]
@@ -571,7 +596,7 @@ impl Backing {
 
 impl Drop for Backing {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(all(unix, target_pointer_width = "64"))]
         if let Backing::Mmap { ptr, len } = self {
             if *len > 0 {
                 extern "C" {
@@ -598,17 +623,27 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::path::PathBuf::from(format!(
-        "{}.tmp.{}.{}",
-        path.display(),
-        std::process::id(),
-        seq
-    ));
+    let (tmp_path, mut f) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+        let tmp = std::path::PathBuf::from(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        // Move the handle into this closure so even an early error closes it
+        // before cleanup or publication on filesystems with sharing locks.
+        drop(f);
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -619,6 +654,13 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+    #[cfg(unix)]
+    File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
     Ok(())
 }
 
@@ -635,7 +677,6 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
     &s.as_bytes()[..end]
 }
 
-#[cfg(any(unix, test))]
 fn validate_mmap_len(raw_len: u64) -> io::Result<usize> {
     let len = usize::try_from(raw_len).map_err(|_| {
         io::Error::new(
@@ -658,7 +699,7 @@ fn validate_mmap_len(raw_len: u64) -> io::Result<usize> {
     Ok(len)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     use core::ffi::{c_int, c_void};
     use std::os::unix::io::AsRawFd;
@@ -669,40 +710,6 @@ pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     let raw_len = file.metadata()?.len();
     let len = validate_mmap_len(raw_len)?;
 
-    // Use the exact target ABI 64-bit `off_t` (`i64`) for `mmap`:
-    // - 32-bit Linux (non-musl, e.g. glibc) and 32-bit Android expose `mmap64(..., i64)`.
-    // - 64-bit Unix, 32-bit BSD/Darwin, and 32-bit musl all use 64-bit `off_t` (`i64`) in `mmap`.
-    #[cfg(all(
-        target_pointer_width = "32",
-        any(all(target_os = "linux", not(target_env = "musl")), target_os = "android")
-    ))]
-    let ptr: *mut u8 = {
-        extern "C" {
-            fn mmap64(
-                addr: *mut c_void,
-                length: usize,
-                prot: c_int,
-                flags: c_int,
-                fd: c_int,
-                offset: i64,
-            ) -> *mut c_void;
-        }
-        unsafe {
-            mmap64(
-                std::ptr::null_mut(),
-                len,
-                PROT_READ,
-                MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            ) as *mut u8
-        }
-    };
-
-    #[cfg(not(all(
-        target_pointer_width = "32",
-        any(all(target_os = "linux", not(target_env = "musl")), target_os = "android")
-    )))]
     let ptr: *mut u8 = {
         extern "C" {
             fn mmap(
@@ -753,8 +760,9 @@ pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
     Ok(Backing::Mmap { ptr, len })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(all(unix, target_pointer_width = "64")))]
 pub(crate) fn mmap_readonly(path: &Path) -> io::Result<Backing> {
+    validate_mmap_len(std::fs::metadata(path)?.len())?;
     Ok(Backing::Owned(std::fs::read(path)?))
 }
 
@@ -2136,7 +2144,62 @@ impl Bpack {
                     format!("section {tag} out of bounds"),
                 ));
             }
-            sections.insert(tag, (off, len));
+            if off < dir_end || sections.insert(tag, (off, len)).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "overlapping header or duplicate section",
+                ));
+            }
+        }
+
+        // v1/v2 embed block offsets in fixed-size fact records. Alias CSR
+        // has a separate offset per fact plus a sentinel.
+        let n = u64::from(header.num_facts);
+        let stride = if header.version == BPACK_VERSION_V1 {
+            56
+        } else {
+            64
+        };
+        let section_len = |tag| sections.get(&tag).map_or(0, |&(_, len)| len as u64);
+        let alias_width = if header.flags & BPACK_FLAG_ALIAS_U64 != 0 {
+            8
+        } else {
+            4
+        };
+        if n.checked_mul(stride) != Some(section_len(TAG_FACT_META))
+            || (n > 0
+                && (section_len(TAG_ALIAS_CSR) < (n + 1) * alias_width
+                    || !sections.contains_key(&TAG_TOKEN_ARENA)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid fact metadata or arena directory",
+            ));
+        }
+        // Check the terminal block extent without scanning the mmap.
+        if n > 0 {
+            let (off, len) = sections[&TAG_FACT_META];
+            let last = &buf[off + len - stride as usize..off + len];
+            let (start, count) = if header.version == BPACK_VERSION_V1 {
+                let m = decode_fact_meta_v1(last);
+                (u64::from(m.block_off), m.block_len)
+            } else {
+                let m = decode_fact_meta_v2(last);
+                (m.block_offset(), m.block_len)
+            };
+            let width = if header.flags & BPACK_FLAG_ARENA_U24 != 0 {
+                3
+            } else {
+                4
+            };
+            // Empty blocks consume no arena space. The fixed-stride metadata
+            // above already bounds the fact count independently of token count.
+            if (start + u64::from(count)) * width > section_len(TAG_TOKEN_ARENA) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated token arena",
+                ));
+            }
         }
 
         if let Some(&(_off, len)) = sections.get(&TAG_SPAN_SCOPE) {
@@ -2389,7 +2452,11 @@ impl Bpack {
     }
 
     #[inline]
-    fn section_slice(&self, tag: u32) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
+        self.backing.as_slice()
+    }
+
+    pub(crate) fn section_slice(&self, tag: u32) -> &[u8] {
         match self.sections.get(&tag) {
             Some(&(off, len)) => &self.backing.as_slice()[off..off + len],
             None => &[],
@@ -3209,7 +3276,15 @@ impl Bpack {
             let mut pivot_idx = None;
             for (i, c) in cursors.iter().enumerate() {
                 ub_sum += c.global_max as f64;
-                if heap.len() < top_k || (ub_sum > 0.0 && ub_sum + eps >= theta) {
+                // Zero-score ties can only improve the heap while this
+                // sorted shard still has smaller FactIds.
+                let tie_can_win = theta == 0.0
+                    && ub_sum == 0.0
+                    && heap.peek().is_some_and(|worst| {
+                        self.fact_meta_v2(cursors[0].cur_doc())
+                            .is_some_and(|m| m.fact_id_hash < worst.fact_id)
+                    });
+                if heap.len() < top_k || tie_can_win || (ub_sum > 0.0 && ub_sum + eps >= theta) {
                     pivot_idx = Some(i);
                     break;
                 }
@@ -3579,7 +3654,11 @@ impl<'a> BlockCursor<'a> {
             self.cur_block_last = self.v2_skip_last_doc(self.block_idx);
             self.cur_block_max = self.v2_skip_max_score(self.block_idx);
         } else {
-            if self.block_offset + 12 > self.data.len() {
+            if self
+                .block_offset
+                .checked_add(12)
+                .is_none_or(|e| e > self.data.len())
+            {
                 self.exhausted = true;
                 return;
             }
@@ -3587,7 +3666,15 @@ impl<'a> BlockCursor<'a> {
             self.cur_block_last = read_u32_le(self.data, off);
             self.cur_block_max = self.scale_block_max(f32::from_bits(read_u32_le(self.data, off + 4)));
             let payload_len = read_u16_le(self.data, off + 10) as usize;
-            self.cur_block_next_off = off + 12 + payload_len;
+            let Some(next) = off
+                .checked_add(12)
+                .and_then(|p| p.checked_add(payload_len))
+                .filter(|&e| e <= self.data.len())
+            else {
+                self.exhausted = true;
+                return;
+            };
+            self.cur_block_next_off = next;
         }
     }
 
@@ -3685,14 +3772,14 @@ impl<'a> BlockCursor<'a> {
         }
         let mut b_idx = self.block_idx;
         let mut off = self.block_offset;
-        while b_idx < self.num_blocks && off + 12 <= self.data.len() {
+        while b_idx < self.num_blocks && off.checked_add(12)? <= self.data.len() {
             let last_doc = read_u32_le(self.data, off);
             let b_max = self.scale_block_max(f32::from_bits(read_u32_le(self.data, off + 4)));
             let payload_len = read_u16_le(self.data, off + 10) as usize;
             if last_doc >= target_doc {
                 return Some((b_max, last_doc));
             }
-            off += 12 + payload_len;
+            off = off.checked_add(12)?.checked_add(payload_len)?;
             b_idx += 1;
         }
         None
@@ -4122,9 +4209,23 @@ fn remap_phonetic_subtable_into(
 
 type V1DecodeFn<'a> = &'a dyn Fn(&[TokenId]) -> String;
 
+// In a resolved three-way merge each mask excludes unselected rows.
+// Unlike LSM tombstones, excluded rows must not shadow a selected peer.
+pub(crate) fn merge_selected<T: Tokenizer>(
+    inputs: &[(&Bpack, Option<&Tombstone>)],
+    tokenizer: Option<&T>,
+    opts: &BuildOptions,
+) -> io::Result<Vec<u8>> {
+    match tokenizer {
+        Some(tok) => merge_bpacks_core(inputs, Some(&|ids| tok.decode(ids)), true, opts),
+        None => merge_bpacks_core(inputs, None, true, opts),
+    }
+}
+
 fn merge_bpacks_core(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     v1_decode_fn: Option<V1DecodeFn<'_>>,
+    selection_only: bool,
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
     if inputs.is_empty() {
@@ -4232,6 +4333,13 @@ fn merge_bpacks_core(
         }
     }
 
+    let next_input = |pack: &Bpack, tomb: Option<&Tombstone>, mut from: u32| loop {
+        let row = next_shard_fact(pack, tomb, from)?;
+        if !selection_only || row.2 {
+            return Some(row);
+        }
+        from = row.0 + 1;
+    };
     // 3. Pass 1: K-way merge over sorted `FactMeta` streams (0 BPE decodes on .bpack v2 shards).
     // Include tombstoned/superseded entries in the heap so a newer shard's tombstone or
     // supersession properly shadows older shards with the same `fact_id_hash`.
@@ -4241,7 +4349,7 @@ fn merge_bpacks_core(
         .collect();
     let mut heap: BinaryHeap<FactMergeHead> = BinaryHeap::with_capacity(inputs.len());
     for (s, &(pack, tomb)) in inputs.iter().enumerate() {
-        if let Some((d, meta, is_live)) = next_shard_fact(pack, tomb, 0) {
+        if let Some((d, meta, is_live)) = next_input(pack, tomb, 0) {
             heap.push(FactMergeHead {
                 fact_id_hash: meta.fact_id_hash,
                 shard_idx: s,
@@ -4267,9 +4375,11 @@ fn merge_bpacks_core(
     let mut next_new_dense: u32 = 0;
 
     while let Some(winner) = heap.pop() {
-        if let Some((nd, nmeta, nlive)) =
-            next_shard_fact(inputs[winner.shard_idx].0, inputs[winner.shard_idx].1, winner.dense_id + 1)
-        {
+        if let Some((nd, nmeta, nlive)) = next_input(
+            inputs[winner.shard_idx].0,
+            inputs[winner.shard_idx].1,
+            winner.dense_id + 1,
+        ) {
             heap.push(FactMergeHead {
                 fact_id_hash: nmeta.fact_id_hash,
                 shard_idx: winner.shard_idx,
@@ -4284,9 +4394,11 @@ fn merge_bpacks_core(
                 break;
             }
             heap.pop();
-            if let Some((nd, nmeta, nlive)) =
-                next_shard_fact(inputs[dup.shard_idx].0, inputs[dup.shard_idx].1, dup.dense_id + 1)
-            {
+            if let Some((nd, nmeta, nlive)) = next_input(
+                inputs[dup.shard_idx].0,
+                inputs[dup.shard_idx].1,
+                dup.dense_id + 1,
+            ) {
                 heap.push(FactMergeHead {
                     fact_id_hash: nmeta.fact_id_hash,
                     shard_idx: dup.shard_idx,
@@ -4713,7 +4825,7 @@ pub fn merge_bpacks_to_bytes(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
-    merge_bpacks_core(inputs, None, opts)
+    merge_bpacks_core(inputs, None, false, opts)
 }
 
 /// Zero-retokenize K-way binary merge of `inputs` written atomically to `out_path` (no `Tokenizer` required).
@@ -4722,7 +4834,7 @@ pub fn merge_bpacks(
     out_path: &Path,
     opts: &BuildOptions,
 ) -> io::Result<usize> {
-    let bytes = merge_bpacks_core(inputs, None, opts)?;
+    let bytes = merge_bpacks_core(inputs, None, false, opts)?;
     write_atomic_bytes(out_path, &bytes)?;
     Ok(bytes.len())
 }
@@ -4738,9 +4850,9 @@ pub fn merge_bpacks_to_bytes_with_tokenizer<T: Tokenizer>(
     match tokenizer {
         Some(tok) => {
             let dec = |toks: &[TokenId]| tok.decode(toks);
-            merge_bpacks_core(inputs, Some(&dec), opts)
+            merge_bpacks_core(inputs, Some(&dec), false, opts)
         }
-        None => merge_bpacks_core(inputs, None, opts),
+        None => merge_bpacks_core(inputs, None, false, opts),
     }
 }
 
@@ -4983,7 +5095,15 @@ pub fn search_multi_shard_block_max_wand(
             let mut pivot_idx = None;
             for (i, c) in cursors.iter().enumerate() {
                 ub_sum += c.global_max as f64;
-                if heap.len() < top_k || (ub_sum > 0.0 && ub_sum + eps >= theta) {
+                // Zero-score ties can only improve the heap while this
+                // sorted shard still has smaller FactIds.
+                let tie_can_win = theta == 0.0
+                    && ub_sum == 0.0
+                    && heap.peek().is_some_and(|worst| {
+                        pack.fact_meta_v2(cursors[0].cur_doc())
+                            .is_some_and(|m| m.fact_id_hash < worst.fact_id)
+                    });
+                if heap.len() < top_k || tie_can_win || (ub_sum > 0.0 && ub_sum + eps >= theta) {
                     pivot_idx = Some(i);
                     break;
                 }
@@ -5366,16 +5486,12 @@ impl BsrcStore {
         Ok(Self { backing, text_len })
     }
 
-    /// Borrow the entire verbatim source text safely (returns `""` if externally corrupted).
+    /// Borrow the immutable payload validated at construction.
     pub fn as_str(&self) -> &str {
-        let slice = self.backing.as_slice();
-        let Some(end) = BSRC_HEADER_LEN.checked_add(self.text_len) else {
-            return "";
-        };
-        let Some(payload) = slice.get(BSRC_HEADER_LEN..end) else {
-            return "";
-        };
-        std::str::from_utf8(payload).unwrap_or("")
+        let bytes = &self.backing.as_slice()[BSRC_HEADER_LEN..][..self.text_len];
+        // SAFETY: from_backing checked these exact bytes. As with Bpack,
+        // writers replace the inode atomically and never mutate a mapping.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 
     /// Slice a bounds- and char-boundary-checked verbatim excerpt.
@@ -5456,6 +5572,56 @@ mod u3_tests {
     use crate::index::Index;
     use crate::store::Store;
     use crate::tokenizer::O200kTokenizer;
+
+    #[test]
+    fn empty_token_block_roundtrips_in_both_pack_versions() {
+        let tok = crate::tokenizer::NaiveTokenizer;
+        let mut store = Store::new();
+        let mut index = Index::new();
+        let ids = crate::ingest::ingest_raw_facts(
+            &mut store,
+            &mut index,
+            &tok,
+            &[crate::ingest::RawFact {
+                statement: "Stub".into(),
+                source_span: (0, 4),
+                aliases: vec![],
+                title: None,
+            }],
+            "spec",
+            20000,
+        );
+        let mut fact = store.remove(ids[0]).unwrap();
+        fact.block.tokens.clear();
+        store.insert(fact);
+
+        let opts = BuildOptions::default();
+        for bytes in [
+            compile_to_bytes_v1(&store, &index, &tok, &opts),
+            compile_to_bytes(&store, &index, &tok, &opts),
+        ] {
+            let pack = Bpack::from_bytes(bytes).unwrap();
+            assert_eq!(pack.num_facts(), 1);
+            assert!(pack.contains_fact_id(ids[0]));
+            assert_eq!(pack.token_arena_byte_len(), 0);
+            assert!(pack.fact_tokens(0).is_empty());
+        }
+    }
+
+    #[test]
+    fn atomic_writer_replaces_files_and_cleans_up_after_failed_rename() {
+        let dir = std::env::temp_dir().join(format!("babelea_atomic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pack");
+        write_atomic_bytes(&path, b"old").unwrap();
+        write_atomic_bytes(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let existing_dir = dir.join("directory");
+        std::fs::create_dir(&existing_dir).unwrap();
+        assert!(write_atomic_bytes(&existing_dir, b"cannot publish").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn u3_bsrc_sidecar_roundtrip_and_verbatim_promotion() {

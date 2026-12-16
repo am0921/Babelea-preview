@@ -1259,7 +1259,4 @@ mod tests {
     }
 }
 
-pub mod reflex;
-pub mod chase_dp;
-pub mod modal_packer;
-pub mod kv_delta;
+pub mod modality;

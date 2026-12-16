@@ -191,7 +191,13 @@ fn strip_source(src: &str) -> (String, HashMap<usize, String>, Option<String>) {
             }
             blank(&mut out, start, i);
         } else if b == b'"'
-            || (b == b'r' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#'))
+            || (b == b'r'
+                && {
+                    let prefix = src[..i].strip_suffix(['b', 'c']).unwrap_or(&src[..i]);
+                    !prefix.ends_with(|c: char| c == '_' || c.is_alphanumeric())
+                }
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b'"' || bytes[i + 1] == b'#'))
         {
             // String or raw string. Raw: r#*"..."#* with matching hashes.
             let start = i;
@@ -225,6 +231,9 @@ fn strip_source(src: &str) -> (String, HashMap<usize, String>, Option<String>) {
             i += 1;
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        line += 1;
+                    }
                     i += 1;
                 } else if bytes[i] == b'\n' {
                     line += 1;
@@ -243,8 +252,8 @@ fn strip_source(src: &str) -> (String, HashMap<usize, String>, Option<String>) {
                 while j < bytes.len() && bytes[j] != b'\'' && j < i + 12 {
                     j += 1;
                 }
-            } else {
-                j += 1;
+            } else if let Some(ch) = src[j..].chars().next() {
+                j += ch.len_utf8();
             }
             if j < bytes.len() && bytes[j] == b'\'' && j > i + 1 {
                 blank(&mut out, i, j + 1);
@@ -349,7 +358,7 @@ fn module_of(file: &str) -> String {
 
 /// Scan one Rust file. `file` is the repo-relative path used in
 /// defined-in facts and titles.
-fn scan_file(file: &str, src: &str) -> FileScan {
+fn scan_file(file: &str, src: &str) -> (String, FileScan) {
     let (code, docs, module_doc) = strip_source(src);
     let bytes = code.as_bytes();
     let module = module_of(file);
@@ -652,12 +661,16 @@ fn scan_file(file: &str, src: &str) -> FileScan {
                 };
                 if let Some(t) = trait_name {
                     if !ty.is_empty() && !t.is_empty() {
-                        scan.implements
-                            .push((format!("{module}::{ty}"), t.to_string()));
+                        scan.implements.push((qualify(&ty), t.to_string()));
                     }
                 }
                 if has_body {
                     depth += 1;
+                    let ty = if mod_prefix.is_empty() {
+                        ty
+                    } else {
+                        format!("{module}::{mod_prefix}::{ty}")
+                    };
                     stack.push(Ctx::Impl { ty, depth });
                     i = header_end + 1;
                     pending_test = false;
@@ -752,7 +765,11 @@ fn scan_file(file: &str, src: &str) -> FileScan {
                     if kw == "trait" && has_body {
                         depth += 1;
                         stack.push(Ctx::Trait {
-                            name: name.to_string(),
+                            name: if mod_prefix.is_empty() {
+                                name.to_string()
+                            } else {
+                                qualify(name)
+                            },
                             depth,
                         });
                         i = header_end + 1;
@@ -779,7 +796,7 @@ fn scan_file(file: &str, src: &str) -> FileScan {
         pending_test = false;
         pending_cfg_test = false;
     }
-    scan
+    (code, scan)
 }
 
 fn last_segment(path: &str) -> &str {
@@ -1340,8 +1357,7 @@ pub fn pin_candidates(
 pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFacts {
     let mut scans: Vec<(String, String, FileScan)> = Vec::new(); // file, stripped code, scan
     for (file, src) in files {
-        let scan = scan_file(file, src);
-        let (code, _, _) = strip_source(src);
+        let (code, scan) = scan_file(file, src);
         scans.push((file.clone(), code, scan));
     }
 
@@ -1707,7 +1723,14 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
         // Appended last: a pure addition, existing fact order is
         // unchanged (same convention as the Python atomizer).
         // Units and symbols are both in scan order, 1:1.
-        let texts: Vec<&str> = units.iter().map(|u| u.text.as_str()).collect();
+        let texts: Vec<&str> = scans
+            .iter()
+            .flat_map(|(_, code, scan)| {
+                scan.items
+                    .iter()
+                    .map(move |item| &code[item.span.0..item.span.1])
+            })
+            .collect();
         for (sym, top) in symbols.iter().zip(mentions_top(&texts)) {
             if !top.is_empty() {
                 let stmt = format!("{} mentions {}.", sym.qualified, top.join(" "));
@@ -2451,7 +2474,7 @@ impl SyncManifest {
         for (rel, h) in &self.files {
             out.push_str(&format!("{h:016x}\t{rel}\n"));
         }
-        std::fs::write(path, out)
+        crate::bpack::write_atomic_bytes(path, out.as_bytes())
     }
 
     /// Scan `root` recursively for supported source/text files (`.rs`, `.py`, `.ts`, `.tsx`,
@@ -2608,6 +2631,49 @@ mod tests {
             .find(|r| r.statement.starts_with("pack::pack is defined"))
             .unwrap();
         assert_eq!(def.title.as_deref(), Some("src/pack.rs"));
+    }
+
+    #[test]
+    fn stripping_preserves_offsets_docs_and_nested_impl_qualification() {
+        let src = r##"mod nested {
+    struct Store;
+    impl Store {
+        fn read() {
+            let _ = ('あ', '🦀', "ignored\
+word", r#"invisible"#);
+            // imaginary_call();
+            real_helper();
+        }
+        /// Keep this documentation.
+        fn next() {}
+    }
+}"##;
+        let (stripped, docs, _) = strip_source(src);
+        assert_eq!(src.len(), stripped.len());
+        assert_eq!(
+            docs.get(&10).map(String::as_str),
+            Some("Keep this documentation.")
+        );
+        assert!(!stripped.contains(['あ', '🦀']));
+        assert_eq!(strip_source("identifier#\"str\"#").0, "identifier#     #");
+        let facts = atomize_rust(
+            &[("src/sample.rs".into(), src.into())],
+            CodeFactOptions::default(),
+        );
+        let method = facts.symbols.iter().find(|s| s.name == "read").unwrap();
+        assert_eq!(method.qualified, "sample::nested::Store::read");
+        let mentions = facts
+            .raws
+            .iter()
+            .find(|r| {
+                r.statement
+                    .starts_with("sample::nested::Store::read mentions ")
+            })
+            .unwrap();
+        assert!(mentions.statement.contains("helper"));
+        for hidden in ["invisible", "ignored", "imaginary"] {
+            assert!(!mentions.statement.contains(hidden));
+        }
     }
 
     #[test]

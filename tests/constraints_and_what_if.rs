@@ -1,10 +1,10 @@
-//! Integration tests for Babelea Σ Phase 7A (Parent Epic #5: Sub-Issues #25..#28).
+//! Compiled constraints, conflict traces, and counterfactual impact.
 
 use babelea::code::constraint_atoms::{
     compile_batch_constraint_atoms, compile_constraint_atoms, decode_constraint_atoms_section,
     encode_constraint_atoms_section, merge_remap_constraint_atoms, AtomCodecError, ConstraintOp,
-    TypedConstraintAtom, UnitDimension, CONSTRAINT_ATOM_BYTES, TAG_CONSTRAINT_ATOMS,
-    VALID_DAY_MAX, VALID_DAY_MIN,
+    TypedConstraintAtom, UnitDimension, CONSTRAINT_ATOM_BYTES, TAG_CONSTRAINT_ATOMS, VALID_DAY_MAX,
+    VALID_DAY_MIN,
 };
 
 #[test]
@@ -14,7 +14,10 @@ fn issue25_typed_constraint_atom_layout_and_codec_validation() {
     assert_eq!(CONSTRAINT_ATOM_BYTES, 24);
 
     let records = [
-        (0, "Reactor.max_pressure <= 14.82 MPa (from 2026-01 to 2026-06)"),
+        (
+            0,
+            "Reactor.max_pressure <= 14.82 MPa (from 2026-01 to 2026-06)",
+        ),
         (1, "Reactor.max_pressure >= 12_000 kPa (in 2026)"),
         (2, "Buffer.capacity between 512 MiB and 2.5 GiB"),
         (3, "SLA.latency < 1500 ms"),
@@ -82,10 +85,8 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
         (0, "Alpha.limit <= 100 MiB"),
         (1, "Alpha.limit >= 10 MiB"),
     ]);
-    let s1 = compile_batch_constraint_atoms(&[
-        (0, "Beta.timeout <= 50 ms"),
-        (1, "Gamma.temp <= 80 °C"),
-    ]);
+    let s1 =
+        compile_batch_constraint_atoms(&[(0, "Beta.timeout <= 50 ms"), (1, "Gamma.temp <= 80 °C")]);
 
     let remap0 = [None, Some(10u32)];
     let remap1 = [Some(3u32), Some(7u32)];
@@ -137,7 +138,10 @@ use babelea::code::unsat_engine::{
 #[test]
 fn issue26_allen_interval_disjoint_values_ne_squeeze_and_temporal_isolation() {
     let atoms = compile_batch_constraint_atoms(&[
-        (10, "Pump.flow_rate between 20 and 30 (from 2026-01 to 2026-06)"),
+        (
+            10,
+            "Pump.flow_rate between 20 and 30 (from 2026-01 to 2026-06)",
+        ),
         (11, "Pump.flow_rate >= 35 (from 2026-06 to 2026-09)"),
     ]);
     let res = check_neighborhood_satisfiability(&atoms, &[]);
@@ -323,7 +327,10 @@ fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_
 
     let staged = gate.ingest_record(53, &a53, &[]);
     assert_eq!(staged.route, WriteTierRoute::L0Staging);
-    assert_eq!(staged.trace.as_deref(), Some("[UNSAT #s51 vs #s52 vs #s53]"));
+    assert_eq!(
+        staged.trace.as_deref(),
+        Some("[UNSAT #s51 vs #s52 vs #s53]")
+    );
     assert!(staged.muc.as_ref().unwrap().verified_minimal);
     assert_eq!(gate.staged_records.len(), 1);
     assert_eq!(gate.staged_records[0].staged_atoms, a53);

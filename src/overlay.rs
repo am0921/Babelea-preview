@@ -14,8 +14,7 @@ use crate::fact::{fnv1a, Day, FactId, TokenId};
 use crate::index::Index;
 use crate::ingest::biba_manifest::{
     evaluate_biba_write, search_trusted_shards_block_max_wand, shard_matches_trust_mask,
-    BibaResolution, BmanifestV3, BmanifestV3Entry, TrustTier, BMAN_V3_MAGIC,
-    TRUST_MASK_VERIFIED_DEFAULT,
+    BibaResolution, BmanifestV3, BmanifestV3Entry, TrustTier, TRUST_MASK_VERIFIED_DEFAULT,
 };
 use crate::ingest::{ingest_raw_facts, RawFact};
 use crate::memory::{
@@ -37,9 +36,8 @@ const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_TOMBSTONE: u8 = 2;
 const WAL_TAG_MEMORY_TURN: u8 = 3;
 
-const BMAN_V1_MAGIC: [u8; 8] = *b"BMAN\x00\x01\x00\x00";
-const BMAN_V2_MAGIC: [u8; 8] = *b"BMAN\x00\x02\x00\x00";
-const MAX_MANIFEST_SHARDS: usize = 4096;
+// Local upserts (including legacy WAL frames) are verified local writes.
+pub(crate) const LOCAL_WRITE_TIER: TrustTier = TrustTier::L2Verified;
 
 /// Origin of a hit returned by [`OverlayEngine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,184 +211,11 @@ fn mem_shard_rel(anchor_path: &Path, mem_shard_id: u64) -> io::Result<String> {
 
 impl Bmanifest {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
-        if self.entries.is_empty()
-            || self.entries.len() > MAX_MANIFEST_SHARDS
-            || self.mem_entries.len() > MAX_MANIFEST_SHARDS
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid shard count in .bmanifest",
-            ));
-        }
-        let mut buf =
-            Vec::with_capacity(64 + (self.entries.len() + self.mem_entries.len()) * 64);
-        buf.extend_from_slice(&BMAN_V2_MAGIC);
-        buf.extend_from_slice(&self.generation.to_le_bytes());
-        buf.extend_from_slice(&self.next_shard_id.to_le_bytes());
-        buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.mem_entries.len() as u32).to_le_bytes());
-        for e in &self.entries {
-            if !is_safe_manifest_filename(&e.bpack_rel)
-                || (!e.btomb_rel.is_empty() && !is_safe_manifest_filename(&e.btomb_rel))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "unsafe shard filename in .bmanifest",
-                ));
-            }
-            buf.extend_from_slice(&e.shard_id.to_le_bytes());
-            buf.push(e.level);
-            write_str(&mut buf, &e.bpack_rel);
-            write_str(&mut buf, &e.btomb_rel);
-        }
-        buf.extend_from_slice(&self.next_mem_shard_id.to_le_bytes());
-        for me in &self.mem_entries {
-            if !is_safe_manifest_filename(&me.bmem_rel) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "unsafe .bmem filename in .bmanifest",
-                ));
-            }
-            buf.extend_from_slice(&me.mem_shard_id.to_le_bytes());
-            buf.push(me.level);
-            write_str(&mut buf, &me.bmem_rel);
-        }
-        let crc = fnv1a(&buf);
-        buf.extend_from_slice(&crc.to_le_bytes());
-        Ok(buf)
+        BmanifestV3::from(self).encode_version(false)
     }
 
     pub fn decode(buf: &[u8]) -> io::Result<Self> {
-        if buf.len() >= 48 && buf[..8] == BMAN_V3_MAGIC {
-            return BmanifestV3::decode(buf).map(|v3| v3.to_legacy_bmanifest());
-        }
-        let is_v1 = buf.len() >= 40 && buf[..8] == BMAN_V1_MAGIC;
-        let is_v2 = buf.len() >= 48 && buf[..8] == BMAN_V2_MAGIC;
-        if !is_v1 && !is_v2 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid .bmanifest magic or truncated header",
-            ));
-        }
-        let payload_end = buf.len() - 8;
-        let expected_crc = u64::from_le_bytes(buf[payload_end..].try_into().unwrap());
-        if fnv1a(&buf[..payload_end]) != expected_crc {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                ".bmanifest checksum mismatch",
-            ));
-        }
-        let mut pos = 8usize;
-        let generation = read_u64(buf, &mut pos).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest generation")
-        })?;
-        let next_shard_id = read_u64(buf, &mut pos).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest next_shard_id")
-        })?;
-        let num_shards = read_u32(buf, &mut pos).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest num_shards")
-        })? as usize;
-        let num_mem_or_res = read_u32(buf, &mut pos).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest header field")
-        })? as usize;
-        let num_mem_shards = if is_v2 { num_mem_or_res } else { 0 };
-        if num_shards == 0
-            || num_shards > MAX_MANIFEST_SHARDS
-            || num_mem_shards > MAX_MANIFEST_SHARDS
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "out-of-range shard count in .bmanifest",
-            ));
-        }
-        let mut entries = Vec::with_capacity(num_shards);
-        for _ in 0..num_shards {
-            let shard_id = read_u64(buf, &mut pos).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest shard_id")
-            })?;
-            let level = read_u8(buf, &mut pos).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest level")
-            })?;
-            let bpack_rel = read_str(buf, &mut pos).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest bpack_rel")
-            })?;
-            let btomb_rel = read_str(buf, &mut pos).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest btomb_rel")
-            })?;
-            if pos > payload_end {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "corrupt .bmanifest entry bounds",
-                ));
-            }
-            if !is_safe_manifest_filename(&bpack_rel)
-                || (!btomb_rel.is_empty() && !is_safe_manifest_filename(&btomb_rel))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsafe shard path in .bmanifest",
-                ));
-            }
-            entries.push(BmanifestEntry {
-                shard_id,
-                level: level.max(1),
-                bpack_rel,
-                btomb_rel,
-            });
-        }
-
-        let mut next_mem_shard_id = 1u64;
-        let mut mem_entries = Vec::with_capacity(num_mem_shards);
-        if is_v2 {
-            next_mem_shard_id = read_u64(buf, &mut pos).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "truncated .bmanifest next_mem_shard_id",
-                )
-            })?;
-            for _ in 0..num_mem_shards {
-                let mem_shard_id = read_u64(buf, &mut pos).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest mem_shard_id")
-                })?;
-                let level = read_u8(buf, &mut pos).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest mem level")
-                })?;
-                let bmem_rel = read_str(buf, &mut pos).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "truncated .bmanifest bmem_rel")
-                })?;
-                if pos > payload_end {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "corrupt .bmanifest mem_entry bounds",
-                    ));
-                }
-                if !is_safe_manifest_filename(&bmem_rel) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unsafe .bmem path in .bmanifest",
-                    ));
-                }
-                mem_entries.push(BmemManifestEntry {
-                    mem_shard_id,
-                    level: level.max(1),
-                    bmem_rel,
-                });
-            }
-        }
-
-        if pos != payload_end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "trailing bytes in .bmanifest payload",
-            ));
-        }
-        Ok(Self {
-            generation,
-            next_shard_id,
-            entries,
-            next_mem_shard_id,
-            mem_entries,
-        })
+        BmanifestV3::decode(buf).map(|m| m.to_legacy_bmanifest())
     }
 
     pub fn load_from_path(path: &Path) -> io::Result<Self> {
@@ -438,8 +263,8 @@ fn merged_shard_trust_and_bloom(shards: &[OverlayShard], has_delta: bool) -> (Tr
             min_tier = sh.trust_tier;
         }
     }
-    if has_delta && TrustTier::L2Verified < min_tier {
-        min_tier = TrustTier::L2Verified;
+    if has_delta && LOCAL_WRITE_TIER < min_tier {
+        min_tier = LOCAL_WRITE_TIER;
     }
     (min_tier, bloom)
 }
@@ -613,6 +438,59 @@ pub(crate) struct StoreLockGuard {
 }
 
 impl StoreLockGuard {
+    fn lock_path(anchor: &Path) -> io::Result<PathBuf> {
+        let mut name = anchor.as_os_str().to_owned();
+        name.push(".lock");
+        let path = PathBuf::from(name);
+        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        Ok(path)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn open_lock(anchor: &Path) -> io::Result<File> {
+        let path = Self::lock_path(anchor)?;
+        match path.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid lock file"));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            let entry = path.symlink_metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 || (meta.dev(),meta.ino()) != (entry.dev(),entry.ino()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "ambiguous lock file"));
+            }
+        }
+        Ok(file)
+    }
+
+    fn acquire_pair(anchor: Option<PathBuf>, out: &Path) -> io::Result<Vec<Self>> {
+        let mut paths = Vec::new();
+        for path in anchor.as_deref().into_iter().chain([out]) {
+            let dir = anchor_parent_dir(path);
+            std::fs::create_dir_all(&dir)?;
+            let name = path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid compaction target")
+            })?;
+            paths.push(dir.canonicalize()?.join(name));
+        }
+        paths.sort();
+        paths.dedup();
+        paths.iter().map(|p| Self::acquire(Some(p))).collect()
+    }
+
     pub(crate) fn acquire(anchor: Option<&Path>) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -622,18 +500,7 @@ impl StoreLockGuard {
                 fn flock(fd: i32, operation: i32) -> i32;
             }
             if let Some(p) = anchor {
-                let lock_path = PathBuf::from(format!("{}.lock", p.display()));
-                if let Some(parent) = lock_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                let f = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&lock_path)?;
+                let f = Self::open_lock(p)?;
                 loop {
                     let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
                     if rc == 0 {
@@ -671,18 +538,7 @@ impl StoreLockGuard {
                 ) -> i32;
             }
             if let Some(p) = anchor {
-                let lock_path = PathBuf::from(format!("{}.lock", p.display()));
-                if let Some(parent) = lock_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-                let f = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&lock_path)?;
+                let f = Self::open_lock(p)?;
                 let mut ov = Overlapped {
                     internal: 0,
                     internal_high: 0,
@@ -709,14 +565,8 @@ impl StoreLockGuard {
         }
         #[cfg(all(not(unix), not(windows)))]
         {
-            const STALE_LOCK_TTL: std::time::Duration = std::time::Duration::from_secs(60);
             if let Some(p) = anchor {
-                let lock_path = PathBuf::from(format!("{}.lock", p.display()));
-                if let Some(parent) = lock_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
+                let lock_path = Self::lock_path(p)?;
                 let deadline = Instant::now() + std::time::Duration::from_secs(30);
                 loop {
                     match OpenOptions::new()
@@ -731,15 +581,7 @@ impl StoreLockGuard {
                             });
                         }
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                            let is_stale = std::fs::metadata(&lock_path)
-                                .and_then(|m| m.modified())
-                                .ok()
-                                .and_then(|mt| SystemTime::now().duration_since(mt).ok())
-                                .is_some_and(|age| age >= STALE_LOCK_TTL);
-                            if is_stale {
-                                let _ = std::fs::remove_file(&lock_path);
-                                continue;
-                            }
+                            // Age cannot prove ownership or distinguish a replacement.
                             if Instant::now() >= deadline {
                                 return Err(io::Error::new(
                                     io::ErrorKind::TimedOut,
@@ -854,6 +696,8 @@ pub struct OverlayEngine {
     next_delta_salt: u64,
     pending_compaction: Option<PendingCompaction>,
     sessions: HashMap<String, OverlaySessionState>,
+    pub(crate) proof_cache: std::sync::Mutex<Option<crate::serve::bproof::CachedSource>>,
+    pub(crate) workspace_cache: Option<crate::serve::sigma_rpc::WorkspaceCache>,
     peer_mounts: Vec<(String, crate::federated::PackDomain, OverlayEngine)>,
 }
 
@@ -947,6 +791,20 @@ struct PendingCompaction {
     retired_shard_files: Vec<PathBuf>,
     baseline: CompactionDiskBaseline,
     external_conflict: bool,
+}
+
+impl Drop for OverlayEngine {
+    fn drop(&mut self) {
+        match self.pending_compaction.take().and_then(|p| p.job) {
+            Some(CompactionJob::Running(handle)) => {
+                if let Ok(Ok(out)) = handle.join() {
+                    out.cleanup_staged()
+                }
+            }
+            Some(CompactionJob::Ready(out)) => out.cleanup_staged(),
+            None => {}
+        }
+    }
 }
 
 struct LoadedAnchorState {
@@ -1293,6 +1151,8 @@ impl OverlayEngine {
             next_delta_salt: 1,
             pending_compaction: None,
             sessions: HashMap::new(),
+            proof_cache: Default::default(),
+            workspace_cache: None,
             peer_mounts: Vec::new(),
         })
     }
@@ -1508,6 +1368,8 @@ impl OverlayEngine {
             next_delta_salt: 1,
             pending_compaction: None,
             sessions: HashMap::new(),
+            proof_cache: Default::default(),
+            workspace_cache: None,
             peer_mounts: Vec::new(),
         }
     }
@@ -1517,6 +1379,7 @@ impl OverlayEngine {
     }
 
     pub fn memory_mut(&mut self) -> &mut MemoryIndex {
+        self.workspace_cache = None;
         &mut self.memory
     }
 
@@ -1610,6 +1473,7 @@ impl OverlayEngine {
         if self.pending_compaction.is_some() || !self.needs_external_sync() {
             return Ok(false);
         }
+        self.workspace_cache = None;
         let manifest_changed = self
             .manifest_path
             .as_deref()
@@ -1862,6 +1726,16 @@ impl OverlayEngine {
         supersede_base_fact_id: Option<FactId>,
     ) -> io::Result<Vec<FactId>> {
         if let Some(old_id) = supersede_base_fact_id {
+            if let Some((i, _)) = self.find_shard_location(old_id) {
+                if evaluate_biba_write(LOCAL_WRITE_TIER, self.shards[i].trust_tier)
+                    != BibaResolution::Supersede
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "cannot supersede a higher trust tier",
+                    ));
+                }
+            }
             self.tombstone_fact_locked(old_id)?;
         }
         let day = today_day();
@@ -2041,7 +1915,7 @@ impl OverlayEngine {
                 let shared_pred = pred_stems.intersection(&base_stems).count();
                 if shared_pred >= 1
                     && (shared_pred * 2 >= pred_stems.len().min(4))
-                    && evaluate_biba_write(TrustTier::L2Verified, self.shards[s_idx].trust_tier)
+                    && evaluate_biba_write(LOCAL_WRITE_TIER, self.shards[s_idx].trust_tier)
                         == BibaResolution::Supersede
                 {
                     self.tombstone_fact_locked(fact_id)?;
@@ -2170,49 +2044,16 @@ impl OverlayEngine {
         budget_tokens: usize,
         memory_ratio: f64,
     ) -> HybridPack {
-        let ratio = memory_ratio.clamp(0.0, 1.0);
-        let mem_budget = if self.total_memory_turns() == 0 {
-            0
-        } else {
-            ((budget_tokens as f64) * ratio).round() as usize
-        };
-        let mem_cfg = MemoryConfig {
-            budget_tokens: mem_budget,
-            ..MemoryConfig::default()
-        };
-        let memory_pack = if mem_budget > 0 {
-            self.memory_pack(tokenizer, query, query_day, &mem_cfg)
-        } else {
-            MemoryPack {
-                hits: Vec::new(),
-                tokens: Vec::new(),
-                total_tokens: 0,
-            }
-        };
-
-        let delim_cost = if memory_pack.total_tokens > 0 { 1 } else { 0 };
-        let know_budget = budget_tokens.saturating_sub(memory_pack.total_tokens + delim_cost);
-        let (hits, stats) = self.search(tokenizer, query, anchors, facet_filter, 32);
-        let knowledge_pack = self.pack_hits(tokenizer, &hits, know_budget, 0.0, stats);
-
-        let mut tokens = Vec::with_capacity(budget_tokens.min(4096));
-        tokens.extend_from_slice(&knowledge_pack.tokens);
-        if !tokens.is_empty() && !memory_pack.tokens.is_empty() {
-            tokens.push(tokenizer.delimiter());
-        }
-        tokens.extend_from_slice(&memory_pack.tokens);
-        if tokens.len() > budget_tokens {
-            tokens.truncate(budget_tokens);
-        }
-        let text = tokenizer.decode(&tokens);
-        let total_tokens = tokens.len();
-        HybridPack {
-            knowledge_pack,
-            memory_pack,
-            tokens,
-            text,
-            total_tokens,
-        }
+        self.hybrid_pack_dedup(
+            tokenizer,
+            query,
+            query_day,
+            anchors,
+            facet_filter,
+            budget_tokens,
+            memory_ratio,
+            crate::text_norm::DEFAULT_DEDUP_THRESHOLD,
+        )
     }
 
     /// Unified semantic + episodic pack with conflict-safe [`crate::text_norm::DedupSignature`]
@@ -2239,7 +2080,7 @@ impl OverlayEngine {
             budget_tokens: mem_budget,
             ..MemoryConfig::default()
         };
-        let memory_pack = if mem_budget > 0 {
+        let mut memory_pack = if mem_budget > 0 {
             self.memory_pack(tokenizer, query, query_day, &mem_cfg)
         } else {
             MemoryPack {
@@ -2254,6 +2095,20 @@ impl OverlayEngine {
         let (hits, stats) = self.search(tokenizer, query, anchors, facet_filter, 32);
         let knowledge_pack =
             self.pack_hits_dedup(tokenizer, &hits, know_budget, 0.0, dedup_threshold, stats);
+        let remaining = budget_tokens.saturating_sub(
+            knowledge_pack.total_tokens + usize::from(!knowledge_pack.tokens.is_empty()),
+        );
+        if remaining > mem_budget && self.total_memory_turns() > 0 {
+            memory_pack = self.memory_pack(
+                tokenizer,
+                query,
+                query_day,
+                &MemoryConfig {
+                    budget_tokens: remaining,
+                    ..mem_cfg
+                },
+            );
+        }
 
         let mut tokens = Vec::with_capacity(budget_tokens.min(4096));
         tokens.extend_from_slice(&knowledge_pack.tokens);
@@ -2724,9 +2579,9 @@ impl OverlayEngine {
             }
             OverlaySource::Delta => {
                 if let Some(f) = self.delta_store.get(hit.fact_id) {
-                    (f.source.title.clone(), f.source.span, TrustTier::L0Staging)
+                    (f.source.title.clone(), f.source.span, LOCAL_WRITE_TIER)
                 } else {
-                    (None, (0, 0), TrustTier::L0Staging)
+                    (None, (0, 0), LOCAL_WRITE_TIER)
                 }
             }
         }
@@ -2839,8 +2694,7 @@ impl OverlayEngine {
                     .saturating_sub(s.tombstone.dead_count() as u64)
             })
             .sum();
-        let include_live_delta = shard_matches_trust_mask(TrustTier::L2Verified, allowed_trust_mask)
-            || shard_matches_trust_mask(TrustTier::L0Staging, allowed_trust_mask);
+        let include_live_delta = shard_matches_trust_mask(LOCAL_WRITE_TIER, allowed_trust_mask);
 
         if include_live_delta && !self.delta_store.is_empty() {
             let mut uniq_q = query_tokens.clone();
@@ -4004,7 +3858,7 @@ impl OverlayEngine {
             for d in 0..new_bpack.num_facts() {
                 if let Some(meta) = new_bpack.fact_meta_v2(d) {
                     for (s_idx, sh) in self.shards.iter_mut().enumerate() {
-                        if evaluate_biba_write(TrustTier::L2Verified, sh.trust_tier)
+                        if evaluate_biba_write(LOCAL_WRITE_TIER, sh.trust_tier)
                             != BibaResolution::Supersede
                         {
                             continue;
@@ -4035,7 +3889,7 @@ impl OverlayEngine {
             self.shards.push(OverlayShard {
                 shard_id: sid,
                 level: 1,
-                trust_tier: TrustTier::L2Verified,
+                trust_tier: LOCAL_WRITE_TIER,
                 origin_domain_bloom: 0,
                 bpack: new_bpack,
                 bpack_path: Some(s_bp),
@@ -4389,7 +4243,7 @@ impl OverlayEngine {
         if self.pending_compaction.is_some() {
             let _ = self.finish_compaction()?;
         }
-        let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
+        let _locks = StoreLockGuard::acquire_pair(self.lock_anchor_path(), out_path)?;
         let _ = self.sync_external_changes_locked(tokenizer)?;
         self.compact_to_path_locked(tokenizer, out_path)
     }
@@ -4869,10 +4723,7 @@ impl OverlayEngine {
             return Ok(false);
         }
 
-        let lock_target = self
-            .lock_anchor_path()
-            .unwrap_or_else(|| out_path.clone());
-        let _lock = StoreLockGuard::acquire(Some(lock_target.as_path()))?;
+        let _locks = StoreLockGuard::acquire_pair(self.lock_anchor_path(), &out_path)?;
         let _ = self.sync_external_changes_locked(tokenizer.as_ref())?;
 
         let (shard_snaps, delta_bpack, opts, frozen_delta_ids) =
@@ -4969,16 +4820,11 @@ impl OverlayEngine {
         }
 
         let pid = std::process::id();
-        let seq0 = self.next_delta_salt;
-        self.next_delta_salt = self.next_delta_salt.wrapping_add(1);
-        let staged_anchor_path = PathBuf::from(format!(
-            "{}.async.{}.{}.tmp",
-            out_path.display(),
-            pid,
-            seq0
-        ));
-        let bmem_seq = self.next_delta_salt;
-        self.next_delta_salt = self.next_delta_salt.wrapping_add(1);
+        static STAGE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq0 = STAGE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let staged_anchor_path =
+            PathBuf::from(format!("{}.async.{}.{}.tmp", out_path.display(), pid, seq0));
+        let bmem_seq = seq0;
 
         let handle = std::thread::spawn(move || -> io::Result<AsyncCompactionOutput> {
             let mut created_staged: Vec<PathBuf> = Vec::new();
@@ -5207,13 +5053,14 @@ impl OverlayEngine {
             }
         }
 
-        let lock_target = self.lock_anchor_path().unwrap_or_else(|| {
-            match self.pending_compaction.as_ref().and_then(|p| p.job.as_ref()) {
-                Some(CompactionJob::Ready(out)) => out.staged_anchor.1.clone(),
-                _ => PathBuf::new(),
-            }
-        });
-        let _lock = StoreLockGuard::acquire(Some(lock_target.as_path()))?;
+        let Some(CompactionJob::Ready(out)) = self
+            .pending_compaction
+            .as_ref()
+            .and_then(|p| p.job.as_ref())
+        else {
+            return Ok(None);
+        };
+        let _locks = StoreLockGuard::acquire_pair(self.lock_anchor_path(), &out.staged_anchor.1)?;
 
         // Re-verify baseline disk signatures under lock before touching any live files.
         let external_conflict = {
@@ -6042,7 +5889,7 @@ impl OverlayEngine {
                 };
                 let boosted = raw_sc * scale_norm * mult + (u_hits as f64) * 2.5 + (p_hits as f64) * 0.75;
                 let gate_sc = if live_docs <= 1 && raw_sc <= 0.0 {
-                    (u_hits as f64) * 1.5
+                    crate::federated::singleton_gate(q_units.len(), u_hits)
                 } else {
                     raw_sc
                 };
@@ -6152,7 +5999,7 @@ impl OverlayEngine {
             let relay_q = wave_syms.join(" ");
             let cands = search_all_shards(&relay_q, &wave_syms, top_k.max(16));
             let root_shard = frontier.first().map(|(s, _)| s.as_str()).unwrap_or("");
-            let decay = 0.88_f64.powi((wave - 1) as i32);
+            let mut wave_seen = HashSet::new();
             let mut next_frontier = Vec::new();
 
             for (sh, mut h, _, toks) in cands {
@@ -6166,10 +6013,10 @@ impl OverlayEngine {
                 if !resonates {
                     continue;
                 }
-                seen_keys.insert((sh.clone(), h.fact_id));
-                let cross_bonus = if sh != root_shard { 1.05 } else { 1.00 };
-                let wave_cap = top_w1 * (0.95_f64.powi((wave - 1) as i32));
-                h.score = (top_w1 * decay * cross_bonus).max(h.score * 0.80).min(wave_cap);
+                if !wave_seen.insert((sh.clone(), h.fact_id)) {
+                    continue;
+                }
+                h.score = crate::federated::relay_score(h.score, top_w1, wave, sh != root_shard);
                 next_frontier.push((sh, h, toks, dec));
             }
 
@@ -6186,6 +6033,7 @@ impl OverlayEngine {
 
             let mut nf_pairs = Vec::new();
             for (sh, h, toks, dec) in next_frontier {
+                seen_keys.insert((sh.clone(), h.fact_id));
                 if !activated_shards
                     .iter()
                     .any(|(n, w, _)| n == &sh && *w == wave)

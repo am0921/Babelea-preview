@@ -303,8 +303,9 @@ const NEVEREMEM_FRONTMATTER_KEYS: &[&str] = &[
 
 /// Returns `true` iff `repo_dir` has an initialized `entries/` subdirectory (or is itself named `entries`).
 pub fn is_initialized_memory_repo(repo_dir: &Path) -> bool {
-    repo_dir.join("entries").is_dir()
-        || (repo_dir.is_dir() && repo_dir.file_name().and_then(|s| s.to_str()) == Some("entries"))
+    checked_repo_root(repo_dir, false)
+        .and_then(|root| inspect_repo_path(&root, &root.join("entries")))
+        .is_ok_and(|meta| meta.is_some_and(|m| m.is_dir()))
 }
 
 /// Returns `true` iff `raw` carries an explicit Neveremem frontmatter block (`id` + valid `type`
@@ -361,15 +362,8 @@ fn sanitize_frontmatter_scalar(s: &str) -> String {
     out.trim().to_string()
 }
 
-fn write_neveremem_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write through symlink {}",
-                path.display()
-            ));
-        }
-    }
+fn write_neveremem_atomic(root: &Path, path: &Path, content: &str) -> Result<(), String> {
+    walk_repo_path(root, path, PathMode::CreateParents)?;
     crate::bpack::write_atomic_bytes(path, content.as_bytes()).map_err(|e| e.to_string())
 }
 
@@ -449,38 +443,45 @@ pub fn serialize_entry_markdown(e: &MemoryEntry) -> String {
     out
 }
 
-fn serialize_entry_preserving_disk_body(e: &MemoryEntry) -> String {
-    if let Ok(existing_raw) = fs::read_to_string(&e.path) {
-        if let Some(raw_body) = extract_raw_markdown_body(&existing_raw) {
-            let trimmed = raw_body.trim();
-            if !trimmed.is_empty() {
-                let mut out = serialize_entry_frontmatter(e);
-                out.push_str(trimmed);
-                out.push('\n');
-                return out;
-            }
+fn serialize_entry_preserving_disk_body(root: &Path, e: &MemoryEntry) -> Result<String, String> {
+    let existing_raw = read_repo_file(root, &e.path)?;
+    if let Some(raw_body) = extract_raw_markdown_body(&existing_raw) {
+        let trimmed = raw_body.trim();
+        if !trimmed.is_empty() {
+            let mut out = serialize_entry_frontmatter(e);
+            out.push_str(trimmed);
+            out.push('\n');
+            return Ok(out);
         }
     }
-    serialize_entry_markdown(e)
+    Ok(serialize_entry_markdown(e))
+}
+
+fn update_entry(root: &Path, e: &MemoryEntry) -> Result<(), String> {
+    let rendered = serialize_entry_preserving_disk_body(root, e)?;
+    write_neveremem_atomic(root, &e.path, &rendered)
 }
 
 pub fn load_memory_repo(repo_dir: &Path) -> Result<Vec<MemoryEntry>, String> {
-    let entries_dir = if repo_dir.join("entries").is_dir() {
-        repo_dir.join("entries")
-    } else if repo_dir.is_dir() {
-        repo_dir.to_path_buf()
+    let root = checked_repo_root(repo_dir, false)?;
+    load_entries(&root, repo_dir == repo_root_dir(repo_dir))
+}
+
+fn load_entries(root: &Path, allow_flat: bool) -> Result<Vec<MemoryEntry>, String> {
+    let entries_dir = root.join("entries");
+    let entries_dir = if inspect_repo_path(root, &entries_dir)?.is_some_and(|m| m.is_dir()) {
+        entries_dir
+    } else if allow_flat && inspect_repo_path(root, root)?.is_some_and(|m| m.is_dir()) {
+        root.to_path_buf()
     } else {
         return Ok(Vec::new());
     };
     let rd = fs::read_dir(&entries_dir)
         .map_err(|e| format!("cannot read entries dir {}: {e}", entries_dir.display()))?;
     let mut paths: Vec<PathBuf> = rd
-        .filter_map(|r| r.ok().map(|e| e.path()))
-        .filter(|p| {
-            fs::symlink_metadata(p)
-                .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-                .unwrap_or(false)
-        })
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
         .filter(|p| p.file_name().and_then(|s| s.to_str()) != Some("INDEX.md"))
         .collect();
@@ -488,8 +489,7 @@ pub fn load_memory_repo(repo_dir: &Path) -> Result<Vec<MemoryEntry>, String> {
 
     let mut entries = Vec::with_capacity(paths.len());
     for p in paths {
-        let raw =
-            fs::read_to_string(&p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let raw = read_repo_file(root, &p)?;
         if is_neveremem_entry_markdown(&raw) {
             entries.push(parse_entry_markdown(&raw, &p)?);
         }
@@ -826,13 +826,12 @@ pub fn apply_deterministic_decay(
 ) -> Result<(usize, usize), String> {
     let now_days = parse_iso_day(today_iso)
         .ok_or_else(|| format!("invalid ISO date '{today_iso}' (expected YYYY-MM-DD)"))?;
-    if !is_initialized_memory_repo(repo_dir) {
+    let root_dir = &checked_repo_root(repo_dir, false)?;
+    if !inspect_repo_path(root_dir, &root_dir.join("entries"))?.is_some_and(|m| m.is_dir()) {
         return Ok((0, 0));
     }
-    let root_dir = repo_root_dir(repo_dir);
-    let _lock = NeverememLockGuard::acquire(root_dir)?;
-    let archive_dir = root_dir.join("archive");
-    let entries = load_memory_repo(root_dir)?;
+    let _lock = lock_repository(root_dir)?;
+    let entries = load_entries(root_dir, false)?;
 
     let mut updated_count = 0usize;
     let mut archived_count = 0usize;
@@ -847,10 +846,10 @@ pub fn apply_deterministic_decay(
             &e.updated
         };
         let elapsed_since_upd = parse_iso_day(&e.updated)
-            .map(|d| now_days - d)
+            .map(|d| now_days.saturating_sub(d))
             .unwrap_or(0);
         let ref_day_opt = parse_iso_day(ref_date);
-        let elapsed_since_dec = ref_day_opt.map(|d| now_days - d).unwrap_or(0);
+        let elapsed_since_dec = ref_day_opt.map(|d| now_days.saturating_sub(d)).unwrap_or(0);
 
         let mut should_archive = false;
         if e.etype == EntryType::Intention && matches!(e.status.as_str(), "done" | "dropped") {
@@ -873,10 +872,10 @@ pub fn apply_deterministic_decay(
             }
             match e.etype {
                 EntryType::Episode if elapsed_since_dec >= 30 => {
-                    let steps = (elapsed_since_dec / 30) as i32;
-                    e.salience = (e.salience - steps).max(0);
+                    let steps = (elapsed_since_dec / 30).min(i64::from(i32::MAX)) as i32;
+                    e.salience = e.salience.saturating_sub(steps).max(0);
                     let next_dec_day = ref_day_opt
-                        .map(|d| d + (steps as i64) * 30)
+                        .map(|d| d.saturating_add(i64::from(steps) * 30))
                         .unwrap_or(now_days);
                     e.decayed = canonical_iso_date(next_dec_day);
                     changed = true;
@@ -885,10 +884,10 @@ pub fn apply_deterministic_decay(
                     }
                 }
                 EntryType::Fact if elapsed_since_dec >= 90 => {
-                    let steps = (elapsed_since_dec / 90) as i32;
-                    e.salience = (e.salience - steps).max(1);
+                    let steps = (elapsed_since_dec / 90).min(i64::from(i32::MAX)) as i32;
+                    e.salience = e.salience.saturating_sub(steps).max(1);
                     let next_dec_day = ref_day_opt
-                        .map(|d| d + (steps as i64) * 90)
+                        .map(|d| d.saturating_add(i64::from(steps) * 90))
                         .unwrap_or(now_days);
                     e.decayed = canonical_iso_date(next_dec_day);
                     changed = true;
@@ -898,7 +897,6 @@ pub fn apply_deterministic_decay(
         }
 
         if should_archive {
-            fs::create_dir_all(&archive_dir).map_err(|err| err.to_string())?;
             let fname = e
                 .path
                 .file_name()
@@ -908,13 +906,12 @@ pub fn apply_deterministic_decay(
                 .and_then(|s| s.to_str())
                 .unwrap_or("entry");
             let ext = Path::new(fname).extension().and_then(|s| s.to_str());
-            let rendered = serialize_entry_preserving_disk_body(&e);
-            write_archive_entry_exclusive(&archive_dir, fname, stem, ext, &rendered)?;
-            fs::remove_file(&e.path).map_err(|err| err.to_string())?;
+            let rendered = serialize_entry_preserving_disk_body(root_dir, &e)?;
+            write_archive_entry_exclusive(root_dir, fname, stem, ext, &rendered)?;
+            remove_repo_file(root_dir, &e.path)?;
             archived_count += 1;
         } else if changed {
-            let rendered = serialize_entry_preserving_disk_body(&e);
-            write_neveremem_atomic(&e.path, &rendered)?;
+            update_entry(root_dir, &e)?;
             updated_count += 1;
         }
     }
@@ -922,79 +919,125 @@ pub fn apply_deterministic_decay(
     Ok((updated_count, archived_count))
 }
 
-struct NeverememLockGuard {
-    #[cfg(unix)]
-    _file: fs::File,
-    #[cfg(not(unix))]
-    lock_path: PathBuf,
+// Resolve workspace and OS aliases above the repository, leaving the root
+// itself unresolved so even a dangling root symlink is rejected.
+fn checked_repo_root(repo_dir: &Path, create: bool) -> Result<PathBuf, String> {
+    let root = std::path::absolute(repo_root_dir(repo_dir)).map_err(|e| e.to_string())?;
+    let root = if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
+        if create {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        match parent.canonicalize() {
+            Ok(base) => base.join(name),
+            Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => root,
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        root.canonicalize().map_err(|e| e.to_string())?
+    };
+    if create {
+        walk_repo_path(&root, &root, PathMode::CreateDir)?;
+    }
+    verify_repository_layout(&root)?;
+    Ok(root)
 }
 
-impl NeverememLockGuard {
-    fn acquire(root_dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(root_dir)
-            .map_err(|e| format!("failed to create {}: {e}", root_dir.display()))?;
-        let lock_path = root_dir.join(".neveremem.lock");
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            const LOCK_EX: i32 = 2;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            let f = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .map_err(|e| format!("failed to open {}: {e}", lock_path.display()))?;
-            loop {
-                let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
-                if rc == 0 {
-                    break;
+fn verify_repository_layout(root: &Path) -> Result<(), String> {
+    for child in ["entries", "archive", "index", ".neveremem.lock"] {
+        inspect_repo_path(root, &root.join(child))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathMode {
+    Inspect,
+    CreateParents,
+    CreateDir,
+}
+
+// Walk outwards from the root, creating and inspecting one level at a time.
+fn walk_repo_path(
+    root: &Path,
+    path: &Path,
+    mode: PathMode,
+) -> Result<Option<fs::Metadata>, String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| "path outside repository")?;
+    let mut components = relative.components().peekable();
+    let mut current = root.to_path_buf();
+    loop {
+        let directory = components.peek().is_some() || mode == PathMode::CreateDir;
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !directory || mode == PathMode::Inspect {
+                    return Ok(None);
                 }
-                let err = std::io::Error::last_os_error();
-                if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(format!("failed to lock {}: {err}", lock_path.display()));
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.to_string()),
                 }
+                fs::symlink_metadata(&current).map_err(|e| e.to_string())?
             }
-            Ok(Self { _file: f })
+            Err(e) => return Err(e.to_string()),
+        };
+        if meta.is_symlink() {
+            return Err(format!("refusing symlink {}", current.display()));
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            for _ in 0..200 {
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&lock_path)
-                {
-                    Ok(_) => return Ok(Self { lock_path }),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(e) => return Err(format!("failed to lock {}: {e}", lock_path.display())),
-                }
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(format!("refusing reparse point {}", current.display()));
             }
-            Err(format!("timed out waiting for lock {}", lock_path.display()))
+        }
+        if directory && !meta.is_dir() {
+            return Err(format!("not a directory: {}", current.display()));
+        }
+        match components.next() {
+            Some(std::path::Component::Normal(name)) => current.push(name),
+            Some(_) => return Err(format!("invalid repository path {}", path.display())),
+            None => return Ok(Some(meta)),
         }
     }
 }
 
-#[cfg(not(unix))]
-impl Drop for NeverememLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+fn inspect_repo_path(root: &Path, path: &Path) -> Result<Option<fs::Metadata>, String> {
+    walk_repo_path(root, path, PathMode::Inspect)
+}
+
+fn read_repo_file(root: &Path, path: &Path) -> Result<String, String> {
+    if !inspect_repo_path(root, path)?.is_some_and(|m| m.is_file()) {
+        return Err(format!("expected regular file {}", path.display()));
     }
+    fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+fn remove_repo_file(root: &Path, path: &Path) -> Result<(), String> {
+    inspect_repo_path(root, path)?;
+    fs::remove_file(path).map_err(|e| e.to_string())
+}
+
+fn lock_repository(root: &Path) -> Result<crate::overlay::StoreLockGuard, String> {
+    verify_repository_layout(root)?;
+    let guard = crate::overlay::StoreLockGuard::acquire(Some(&root.join(".neveremem")))
+        .map_err(|e| e.to_string())?;
+    verify_repository_layout(root)?;
+    Ok(guard)
 }
 
 fn write_archive_entry_exclusive(
-    archive_dir: &Path,
+    root: &Path,
     fname: &std::ffi::OsStr,
     stem: &str,
     ext: Option<&str>,
     content: &str,
 ) -> Result<PathBuf, String> {
     use std::io::Write as _;
+    let archive_dir = root.join("archive");
     let mut suffix = 1usize;
     loop {
         let dst = if suffix == 1 {
@@ -1006,11 +1049,16 @@ fn write_archive_entry_exclusive(
             };
             archive_dir.join(cand_name)
         };
-        match fs::OpenOptions::new().write(true).create_new(true).open(&dst) {
+        walk_repo_path(root, &dst, PathMode::CreateParents)?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+        {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
                     drop(f);
-                    let _ = fs::remove_file(&dst);
+                    let _ = remove_repo_file(root, &dst);
                     return Err(format!("failed to write archive {}: {e}", dst.display()));
                 }
                 return Ok(dst);
@@ -1027,7 +1075,10 @@ fn write_archive_entry_exclusive(
 
 fn repo_root_dir(repo_dir: &Path) -> &Path {
     if repo_dir.file_name().and_then(|s| s.to_str()) == Some("entries") {
-        repo_dir.parent().unwrap_or(repo_dir)
+        repo_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
     } else {
         repo_dir
     }
@@ -1079,104 +1130,50 @@ fn is_babelea_owned_index_json(raw: &str) -> bool {
     true
 }
 
-fn ensure_index_destinations_safe(root_dir: &Path) -> Result<(), String> {
-    if !root_dir.is_dir() {
-        return Ok(());
+/// Validate every existing index destination and report whether we found one.
+fn ensure_index_destinations_safe(root: &Path) -> Result<bool, String> {
+    if !inspect_repo_path(root, root)?.is_some_and(|m| m.is_dir()) {
+        return Ok(false);
     }
-    let rd = fs::read_dir(root_dir)
-        .map_err(|e| format!("cannot inspect repo dir {}: {e}", root_dir.display()))?;
-    for item in rd.flatten() {
-        let fname_os = item.file_name();
-        let fname = fname_os.to_string_lossy();
-        let p = item.path();
-        if fname.eq_ignore_ascii_case("index.md") {
-            let meta = fs::symlink_metadata(&p)
-                .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
-            if fname != "INDEX.md" || meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "refusing to overwrite non-Babelea index file {}",
-                    p.display()
-                ));
-            }
-            let raw = fs::read_to_string(&p)
-                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-            if !is_babelea_owned_index_md(&raw) {
-                return Err(format!(
-                    "refusing to overwrite non-Babelea INDEX.md at {}",
-                    p.display()
-                ));
-            }
-        } else if fname.eq_ignore_ascii_case("index.json") {
-            let meta = fs::symlink_metadata(&p)
-                .map_err(|e| format!("cannot inspect {}: {e}", p.display()))?;
-            if fname != "index.json" || meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "refusing to overwrite non-Babelea index file {}",
-                    p.display()
-                ));
-            }
-            let raw = fs::read_to_string(&p)
-                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-            if !is_babelea_owned_index_json(&raw) {
-                return Err(format!(
-                    "refusing to overwrite non-Babelea index.json at {}",
-                    p.display()
-                ));
-            }
+    let rd = fs::read_dir(root)
+        .map_err(|e| format!("cannot inspect repo dir {}: {e}", root.display()))?;
+    let mut found = false;
+    for item in rd {
+        let item = item.map_err(|e| e.to_string())?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if !name.eq_ignore_ascii_case("index.md") && !name.eq_ignore_ascii_case("index.json") {
+            continue;
         }
+        let path = item.path();
+        let owned = match name.as_ref() {
+            "INDEX.md" => is_babelea_owned_index_md(&read_repo_file(root, &path)?),
+            "index.json" => is_babelea_owned_index_json(&read_repo_file(root, &path)?),
+            _ => false,
+        };
+        if !owned {
+            return Err(format!(
+                "refusing to overwrite non-Babelea index file {}",
+                path.display()
+            ));
+        }
+        found = true;
     }
-    Ok(())
+    Ok(found)
 }
 
-fn dir_contains_neveremem_entry(dir: &Path) -> bool {
+fn dir_contains_neveremem_entry(root: &Path, dir: &Path) -> bool {
+    if !matches!(inspect_repo_path(root, dir), Ok(Some(meta)) if meta.is_dir()) {
+        return false;
+    }
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
     };
-    for item in rd.flatten() {
-        let p = item.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        if p.extension().and_then(|s| s.to_str()) == Some("md") {
-            if let Ok(raw) = fs::read_to_string(&p) {
-                if is_neveremem_entry_markdown(&raw) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn has_babelea_owned_index_pair(root_dir: &Path) -> bool {
-    if ensure_index_destinations_safe(root_dir).is_err() {
-        return false;
-    }
-    let Ok(rd) = fs::read_dir(root_dir) else {
-        return false;
-    };
-    let mut saw_md = false;
-    let mut saw_json = false;
-    for item in rd.flatten() {
-        let fname = item.file_name();
-        let s = fname.to_string_lossy();
-        let p = item.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        if s == "INDEX.md" {
-            saw_md = true;
-        } else if s == "index.json" {
-            saw_json = true;
-        }
-    }
-    saw_md || saw_json
+    rd.flatten().any(|item| {
+        let path = item.path();
+        path.extension().is_some_and(|ext| ext == "md")
+            && read_repo_file(root, &path).is_ok_and(|raw| is_neveremem_entry_markdown(&raw))
+    })
 }
 
 /// Safely refresh `INDEX.md` and `index.json` after `apply_deterministic_decay`:
@@ -1188,31 +1185,29 @@ pub fn refresh_repository_index_after_decay(
     updated_count: usize,
     archived_count: usize,
 ) -> Result<usize, String> {
-    if !is_initialized_memory_repo(repo_dir) {
+    let root = &checked_repo_root(repo_dir, false)?;
+    let entries_dir = root.join("entries");
+    if !inspect_repo_path(root, &entries_dir)?.is_some_and(|m| m.is_dir()) {
         return Ok(0);
     }
-    let root = repo_root_dir(repo_dir);
-    let entries_dir = if root.join("entries").is_dir() {
-        root.join("entries")
-    } else {
-        repo_dir.to_path_buf()
-    };
     let has_store_evidence = updated_count > 0
         || archived_count > 0
-        || dir_contains_neveremem_entry(&entries_dir)
-        || dir_contains_neveremem_entry(&root.join("archive"))
-        || has_babelea_owned_index_pair(root);
+        || dir_contains_neveremem_entry(root, &entries_dir)
+        || dir_contains_neveremem_entry(root, &root.join("archive"))
+        || ensure_index_destinations_safe(root).unwrap_or(false);
     if !has_store_evidence {
         return Ok(0);
     }
-    ensure_index_destinations_safe(root)?;
-    build_repository_index(root)
+    build_index_at_root(root)
 }
 
 pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
-    let root_dir = repo_root_dir(repo_dir);
+    build_index_at_root(&checked_repo_root(repo_dir, true)?)
+}
+
+fn build_index_at_root(root_dir: &Path) -> Result<usize, String> {
     ensure_index_destinations_safe(root_dir)?;
-    let mut entries = load_memory_repo(root_dir)?;
+    let mut entries = load_entries(root_dir, true)?;
     entries.sort_by(|a, b| b.salience.cmp(&a.salience).then_with(|| a.id.cmp(&b.id)));
 
     let mut index_md = String::from("# INDEX\n\n");
@@ -1257,29 +1252,27 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
         ));
     }
 
-    write_neveremem_atomic(&root_dir.join("INDEX.md"), &index_md)?;
-    let index_json = format!("[\n{}\n]\n", json_rows.join(",\n"));
-    write_neveremem_atomic(&root_dir.join("index.json"), &index_json)?;
+    let sub_root = root_dir.join("index");
+    let sub_indexes: Vec<_> = by_subject
+        .into_iter()
+        .map(|(subject, lines)| (format!("subject-{}", sanitize_rel_path(&subject)), lines))
+        .chain(
+            by_parent
+                .into_iter()
+                .map(|(parent, lines)| (sanitize_rel_path(&parent), lines)),
+        )
+        .map(|(name, lines)| (sub_root.join(format!("{name}.md")), lines))
+        .collect();
+    // Reject a pre-existing nested link before publishing even the top-level indexes.
+    for (path, _) in &sub_indexes {
+        inspect_repo_path(root_dir, path)?;
+    }
 
-    if !by_subject.is_empty() || !by_parent.is_empty() {
-        let sub_root = root_dir.join("index");
-        fs::create_dir_all(&sub_root).map_err(|e| e.to_string())?;
-        for (subj, lines) in by_subject {
-            let safe = sanitize_rel_path(&subj);
-            let p = sub_root.join(format!("subject-{safe}.md"));
-            if let Some(parent_dir) = p.parent() {
-                fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
-            }
-            write_neveremem_atomic(&p, &lines.concat())?;
-        }
-        for (par, lines) in by_parent {
-            let rel = sanitize_rel_path(&par);
-            let p = sub_root.join(format!("{rel}.md"));
-            if let Some(parent_dir) = p.parent() {
-                fs::create_dir_all(parent_dir).map_err(|e| e.to_string())?;
-            }
-            write_neveremem_atomic(&p, &lines.concat())?;
-        }
+    write_neveremem_atomic(root_dir, &root_dir.join("INDEX.md"), &index_md)?;
+    let index_json = format!("[\n{}\n]\n", json_rows.join(",\n"));
+    write_neveremem_atomic(root_dir, &root_dir.join("index.json"), &index_json)?;
+    for (path, lines) in sub_indexes {
+        write_neveremem_atomic(root_dir, &path, &lines.concat())?;
     }
 
     Ok(entries.len())
@@ -1321,13 +1314,12 @@ pub fn ingest_raw_text_to_repo(
     raw_text: &str,
     opts: &IngestOptions,
 ) -> Result<IngestReport, String> {
-    let root_dir = repo_root_dir(repo_dir);
-    let _lock = NeverememLockGuard::acquire(root_dir)?;
+    let root_dir = &checked_repo_root(repo_dir, true)?;
+    let _lock = lock_repository(root_dir)?;
     let entries_dir = root_dir.join("entries");
-    fs::create_dir_all(&entries_dir)
-        .map_err(|e| format!("failed to create {}: {e}", entries_dir.display()))?;
+    walk_repo_path(root_dir, &entries_dir, PathMode::CreateDir)?;
 
-    let mut existing = load_memory_repo(root_dir)?;
+    let mut existing = load_entries(root_dir, false)?;
     let mut report = IngestReport::default();
     let base_day = parse_iso_day(&opts.today_iso);
 
@@ -1376,7 +1368,7 @@ pub fn ingest_raw_text_to_repo(
             if opts.pin {
                 old.pin = true;
             }
-            write_neveremem_atomic(&old.path, &serialize_entry_preserving_disk_body(old))?;
+            update_entry(root_dir, old)?;
             if !report.updated_ids.contains(&old.id) {
                 report.updated_ids.push(old.id.clone());
             }
@@ -1403,7 +1395,7 @@ pub fn ingest_raw_text_to_repo(
                     if !old.related.contains(&new_id) && old.related.len() < MAX_RELATED {
                         old.related.push(new_id.clone());
                     }
-                    write_neveremem_atomic(&old.path, &serialize_entry_preserving_disk_body(old))?;
+                    update_entry(root_dir, old)?;
                     if !report.superseded_ids.contains(&old.id) {
                         report.superseded_ids.push(old.id.clone());
                     }
@@ -1414,7 +1406,7 @@ pub fn ingest_raw_text_to_repo(
             if !linked && shares_strong_keyword_bridge(&keywords, &old.keywords, &old.body) {
                 if !old.related.contains(&new_id) && old.related.len() < MAX_RELATED {
                     old.related.push(new_id.clone());
-                    write_neveremem_atomic(&old.path, &serialize_entry_preserving_disk_body(old))?;
+                    update_entry(root_dir, old)?;
                 }
                 linked = true;
             }
@@ -1449,12 +1441,12 @@ pub fn ingest_raw_text_to_repo(
             locked: depth == Depth::Core,
             body: grounded_preview,
         };
-        write_neveremem_atomic(&path, &serialize_entry_markdown(&entry))?;
+        write_neveremem_atomic(root_dir, &path, &serialize_entry_markdown(&entry))?;
         report.created_ids.push(new_id);
         existing.push(entry);
     }
 
-    report.total_active = build_repository_index(root_dir)?;
+    report.total_active = build_index_at_root(root_dir)?;
     Ok(report)
 }
 
@@ -2283,6 +2275,53 @@ related: []
         assert_eq!(sanitize_rel_path("/tmp/escaped"), "tmp/escaped");
         assert_eq!(sanitize_rel_path("///../etc//passwd"), "etc/passwd");
         assert_eq!(sanitize_rel_path("...///"), "unnamed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_accepts_external_alias_but_rejects_nested_index_links() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("babelea_paths_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&workspace, base.join("alias")).unwrap();
+        let repo = base.join("alias/repo");
+        let report = ingest_raw_text_to_repo(
+            &repo,
+            "The operations team maintains the production servers.",
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.created_ids.len(), 1);
+        let mut entry = load_memory_repo(&repo.join("entries")).unwrap().remove(0);
+        entry.parent = "group/team/ops".into();
+        fs::write(&entry.path, serialize_entry_markdown(&entry)).unwrap();
+
+        let group = repo.join("index/group");
+        fs::create_dir_all(&group).unwrap();
+        symlink(&outside, group.join("team")).unwrap();
+        assert!(build_repository_index(&repo).is_err());
+        assert!(!outside.join("ops.md").exists());
+        fs::remove_file(group.join("team")).unwrap();
+        assert_eq!(build_repository_index(&repo).unwrap(), 1);
+        assert!(workspace.join("repo/index/group/team/ops.md").is_file());
+
+        let root = checked_repo_root(&repo, false).unwrap();
+        let target = root.join("index/group/redirect/secret.md");
+        symlink(&outside, group.join("redirect")).unwrap();
+        fs::write(outside.join("secret.md"), "untouched").unwrap();
+        assert!(read_repo_file(&root, &target).is_err());
+        assert!(write_neveremem_atomic(&root, &target, "overwritten").is_err());
+        assert!(remove_repo_file(&root, &target).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.md")).unwrap(),
+            "untouched"
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

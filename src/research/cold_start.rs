@@ -2,9 +2,9 @@
 //! this index. Only representatives enter the bounded LSH buckets.
 use super::ir::{inline_condition, Occurrence, OccurrenceRole};
 use super::math_rel::{extract_relations, MathRelation};
+use crate::crypto::Hasher256;
 use crate::atomize::find_inline_math_end_on_line;
 use crate::fact::fnv1a;
-use crate::serve::bproof::Hasher256;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]

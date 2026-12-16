@@ -354,7 +354,7 @@ fn json_parser_and_mcp_hardening_checks() {
         Some(-32601.0)
     );
 
-    // tools/list: every array property must have items.type == "string".
+    // Validate string arrays and the typed occurrence ID union.
     let list_resp = parse_json(
         &handle_rpc_line(&mut eng, &tok, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .unwrap(),
@@ -372,9 +372,21 @@ fn json_parser_and_mcp_hardening_checks() {
             .and_then(|s| s.get("properties"))
             .and_then(|p| p.as_obj())
         {
-            for schema in props.values() {
+            for (key, schema) in props {
                 if schema.get("type").and_then(|t| t.as_str()) == Some("array") {
                     saw_array_prop = true;
+                    if key == "spans" && tool.get("name").and_then(|v| v.as_str()) == Some("babelea_issue_proof") {
+                        let items = schema.get("items").unwrap();
+                        assert_eq!(items.get("type").unwrap().as_str(), Some("object"));
+                        for name in ["fact_id", "byte_start", "byte_len"] {
+                            assert!(items.get("properties").unwrap().get(name).is_some());
+                        }
+                        continue;
+                    }
+                    if key == "occ_ids" {
+                        assert_eq!(schema.get("items").unwrap(), props.get("occ_id").unwrap());
+                        continue;
+                    }
                     assert_eq!(
                         schema
                             .get("items")
