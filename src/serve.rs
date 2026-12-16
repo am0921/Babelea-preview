@@ -2384,3 +2384,5 @@ mod tests {
         assert!(bad_type_resp.contains(r#""isError":true"#), "non-string facet must fail: {bad_type_resp}");
     }
 }
+
+pub mod bproof;
