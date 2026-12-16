@@ -253,13 +253,49 @@ impl Ord for ChaseCandidate {
     }
 }
 
+/// Computes the exact finite-sample Split-Conformal order-statistic rank
+/// $\lceil (n + 1)(1 - \alpha) \rceil = (n + 1) - \lfloor (n + 1)\alpha \rfloor$
+/// for an IEEE-754 `f64` miscoverage rate $\alpha \in (0, 1)$ using exact `u128`
+/// dyadic mantissa-and-exponent integer arithmetic (zero floating-point rounding
+/// or fixed-epsilon drift).
+#[inline]
+fn exact_split_conformal_rank(n: usize, alpha: f64) -> u128 {
+    let total = (n as u128) + 1;
+    let bits = alpha.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+
+    let (mantissa, shift_right): (u128, u32) = if biased_exp == 0 {
+        // Subnormal positive float: alpha = frac * 2^-1074
+        (frac as u128, 1074)
+    } else {
+        // Normal float in (0, 1) => 1 <= biased_exp <= 1022:
+        // alpha = ((1 << 52) | frac) * 2^(biased_exp - 1075), so shift_right in 53..=1074.
+        (((1u64 << 52) | frac) as u128, (1075 - biased_exp) as u32)
+    };
+
+    // Since total <= 2^64 and mantissa < 2^53, total * mantissa < 2^117 < u128::MAX.
+    let floor_prod = if shift_right >= 128 {
+        0u128
+    } else {
+        (total * mantissa) >> shift_right
+    };
+    total.saturating_sub(floor_prod)
+}
+
 /// Computes the finite-sample Split-Conformal Prediction quantile
 /// $\hat{q}_{1-\alpha} = s_{(\lceil (n + 1)(1 - \alpha) \rceil)}$ over calibration
 /// nonconformity scores `scores` at miscoverage level `alpha` ($\alpha \in (0, 1)$).
 ///
-/// Returns `f64::INFINITY` when `scores` is empty or $\lceil (n + 1)(1 - \alpha) \rceil > n$,
-/// preserving finite-sample marginal coverage $\mathbb{P}(Z_{n+1} \le \hat{q}_{1-\alpha}) \ge 1 - \alpha$.
+/// Treats `alpha` as its exact IEEE-754 `f64` dyadic value via
+/// $(n + 1) - \lfloor (n + 1)\alpha \rfloor$ in `u128` integer arithmetic, and returns
+/// `f64::INFINITY` when `scores` is empty, `alpha` is `NaN` or $\le 0$, or
+/// $\lceil (n + 1)(1 - \alpha) \rceil > n$, preserving exact finite-sample marginal
+/// coverage $\mathbb{P}(Z_{n+1} \le \hat{q}_{1-\alpha}) \ge 1 - \alpha$.
 pub fn calibrate_split_conformal_quantile(scores: &[f64], alpha: f64) -> f64 {
+    if alpha.is_nan() || alpha <= 0.0 {
+        return f64::INFINITY;
+    }
     let mut clean: Vec<f64> = scores
         .iter()
         .copied()
@@ -270,23 +306,20 @@ pub fn calibrate_split_conformal_quantile(scores: &[f64], alpha: f64) -> f64 {
     if n == 0 {
         return f64::INFINITY;
     }
-    let clamped_alpha = alpha.clamp(0.0, 1.0);
-    if clamped_alpha <= 0.0 {
-        return f64::INFINITY;
-    }
-    clean.sort_unstable_by(f64::total_cmp);
-    if clamped_alpha >= 1.0 {
+    if alpha >= 1.0 {
         return 0.0;
     }
-    let raw_rank = ((n + 1) as f64) * (1.0 - clamped_alpha);
-    // Guard tiny floating-point overshoot on exact integers (e.g. 20 * 0.9 = 18.000000000000004).
-    let rank = (raw_rank - 1e-12).ceil() as usize;
+
+    let rank = exact_split_conformal_rank(n, alpha);
     if rank == 0 {
-        clean[0]
-    } else if rank > n {
+        let (_, &mut min_val, _) = clean.select_nth_unstable_by(0, f64::total_cmp);
+        min_val
+    } else if rank > (n as u128) {
         f64::INFINITY
     } else {
-        clean[rank - 1]
+        let idx = (rank - 1) as usize;
+        let (_, &mut q_val, _) = clean.select_nth_unstable_by(idx, f64::total_cmp);
+        q_val
     }
 }
 
@@ -572,21 +605,77 @@ mod tests {
     #[test]
     fn split_conformal_quantile_matches_finite_sample_rank() {
         let scores: Vec<f64> = (1..=19).map(|i| i as f64 * 0.05).collect();
-        // n = 19, alpha = 0.10 -> ceil(20 * 0.90) = 18 -> 18 * 0.05 = 0.90
+        // n = 19, alpha = 0.10 -> ceil(20 * (1 - 0.10f64)) = 20 - floor(20 * 0.10f64) = 18 -> 0.90
         let q = calibrate_split_conformal_quantile(&scores, 0.10);
         assert!((q - 0.90).abs() < 1e-12);
 
         // Too small sample for alpha = 0.01 -> ceil(20 * 0.99) = 20 > 19 -> +inf
         assert!(calibrate_split_conformal_quantile(&scores, 0.01).is_infinite());
+
+        // NaN or non-positive alpha must conservatively return +inf (never clean[0]).
+        assert!(calibrate_split_conformal_quantile(&scores, f64::NAN).is_infinite());
+        assert!(calibrate_split_conformal_quantile(&scores, 0.0).is_infinite());
+        assert_eq!(calibrate_split_conformal_quantile(&scores, 1.0), 0.0);
+    }
+
+    #[test]
+    fn split_conformal_quantile_exact_dyadic_rank_at_49999_and_ulp_boundaries() {
+        // Regression test for Devin #46-1: n = 49_999, alpha = 0.45f64.
+        // Floating-point `50_000.0 * (1.0 - 0.45)` rounds to `27500.0000000000036...`, which
+        // exceeded `1e-12` and wrongly picked rank 27,501 instead of 27,500.
+        let mut cal = vec![0.40f64; 27_500];
+        cal.resize(49_999, 0.60f64);
+        let q_hat = calibrate_split_conformal_quantile(&cal, 0.45);
+        assert_eq!(q_hat, 0.40);
+
+        let graph = ChaseCsrGraph::from_edges(
+            3,
+            &[
+                ChaseEdgeInput {
+                    src: 0,
+                    dst: 1,
+                    fact_dense_id: 1,
+                    psi: 0.40,
+                    kind: ChaseEdgeKind::Relation { rel_kind: 1 },
+                },
+                ChaseEdgeInput {
+                    src: 0,
+                    dst: 2,
+                    fact_dense_id: 2,
+                    psi: 0.50,
+                    kind: ChaseEdgeKind::AssociativePpmi,
+                },
+            ],
+        );
+        let pruned = conformal_pruned_dp(&[ChaseSeed::exact(0)], &graph, q_hat);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].fact_dense_id, 1);
+
+        // Exact dyadic boundary n = 7 (total = 8) around alpha = 0.25 (rank = 6):
+        // - 1 ULP below 0.25 => 8 * (1 - alpha) = 6 + 2^-52 > 6 => rank MUST be 7!
+        // - exact 0.25       => 8 * (1 - alpha) = 6             => rank MUST be 6!
+        // - 1 ULP above 0.25 => 8 * (1 - alpha) = 6 - 2^-51 < 6 => rank MUST be 6!
+        let small = [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70];
+        let alpha_exact = 0.25f64;
+        let alpha_below = f64::from_bits(alpha_exact.to_bits() - 1);
+        let alpha_above = f64::from_bits(alpha_exact.to_bits() + 1);
+
+        assert_eq!(
+            calibrate_split_conformal_quantile(&small, alpha_below),
+            0.70
+        );
+        assert_eq!(
+            calibrate_split_conformal_quantile(&small, alpha_exact),
+            0.60
+        );
+        assert_eq!(
+            calibrate_split_conformal_quantile(&small, alpha_above),
+            0.60
+        );
     }
 
     #[test]
     fn pareto_dp_resolves_bottleneck_vs_sum_crossover_identically() {
-        // Path A to node 2: 0 -> 1 (0.3) -> 2 (0.3) => (0.3, 0.6)
-        // Path B to node 2: 0 -> 2 (0.4)            => (0.4, 0.4)
-        // Edge 2 -> 3 has psi = 0.5:
-        //   via Path A: (0.5, 1.1)
-        //   via Path B: (0.5, 0.9) <-- globally optimal for fact 30!
         let graph = ChaseCsrGraph::from_edges(
             4,
             &[
