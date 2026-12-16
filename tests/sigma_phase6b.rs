@@ -601,3 +601,288 @@ fn issue_23_128_candidate_submodular_pack_latency_under_100_microseconds() {
         "128-candidate modal submodular packer exceeded 100us budget: avg {avg_us:.2}us"
     );
 }
+
+// ============================================================================
+// Sub-Issue #24: KV-Monotonic Prefix Pinning & 10-Turn Tail Δ-Frame Tests
+// + Full End-to-End Phase 6B Pipeline (#21 -> #22 -> #23 -> #24)
+// ============================================================================
+
+use babelea::repack::kv_delta::{
+    KvDeltaCandidate, KvDeltaConfig, KvMonotonicSessionLedger,
+};
+
+fn make_kv_candidate(
+    fact_id: u64,
+    serial: u64,
+    slot: (&str, &str, &str),
+    bloom40: u64,
+    tokens: usize,
+    supersedes: Option<u64>,
+) -> KvDeltaCandidate {
+    let (subject, attr, val) = slot;
+    KvDeltaCandidate {
+        fact_id,
+        version_serial: serial,
+        relevance: 6.8,
+        bloom40: bloom40 & BLOOM40_MASK,
+        verbatim_tokens: tokens,
+        skeleton_tokens: None,
+        tier: 3,
+        source_id: (fact_id as u32) % 10,
+        subject: subject.to_string(),
+        attribute_key: attr.to_string(),
+        value: val.to_string(),
+        verbatim_span: format!("{subject} configures {attr} = {val}."),
+        year_month: "2026-12".to_string(),
+        valid_from_year: Some(2026),
+        valid_to_year: None,
+        is_superseded: false,
+        supersedes_fact_id: supersedes,
+    }
+}
+
+#[test]
+fn issue_24_10_turn_session_100_percent_prefix_invariance_and_30_to_80_tok_deltas() {
+    let mut ledger = KvMonotonicSessionLedger::new();
+    let cfg = KvDeltaConfig {
+        turn1_prefix_budget: 180,
+        delta_budget: 64, // Within [30, 80] token target window
+        ..KvDeltaConfig::default()
+    };
+
+    // Initial knowledge pool for Turn 1
+    let mut pool = vec![
+        make_kv_candidate(12, 1, ("RouterCore", "port", "8080"), 0x0000_000f, 22, None),
+        make_kv_candidate(13, 1, ("RouterCore", "workers", "16"), 0x0000_00f0, 20, None),
+        make_kv_candidate(14, 1, ("AuthGuard", "mode", "strict"), 0x0000_0f00, 24, None),
+        make_kv_candidate(15, 1, ("WalEngine", "sync", "fsync"), 0x0000_f000, 22, None),
+    ];
+
+    let t1 = ledger.advance_turn(
+        "Summarize RouterCore, AuthGuard, and WalEngine configuration.",
+        &pool,
+        &cfg,
+    );
+    assert_eq!(t1.turn, 1);
+    assert!(t1.prefix_byte_identical);
+    assert!(t1.prefix_tokens <= 180);
+    assert_eq!(t1.delta_tokens, 0);
+
+    let frozen_prefix_snapshot = ledger.pinned_prefix_bytes.clone();
+    let frozen_prefix_ids = ledger.frozen_prefix_fact_ids().to_vec();
+    assert!(!frozen_prefix_snapshot.is_empty());
+    assert_eq!(frozen_prefix_ids.len(), 4);
+
+    let mut turn2_plus_delta_tokens = Vec::with_capacity(9);
+
+    // Turns 2..=10 (9 follow-up turns = 10 turns total):
+    // - Even turns introduce either a state-transition patch (e.g. #s12 -> #s42) or genuinely new
+    //   uncovered facts, bounded strictly by `delta_budget` (<= 64 <= 80 tokens).
+    // - Turn 3 & Turn 7 re-query already-pinned topics and must emit a 0-token empty delta!
+    for turn in 2..=10u32 {
+        let query = match turn {
+            2 => {
+                // State transition: #s12 superseded by #s42!
+                pool[0].is_superseded = true;
+                pool.push(make_kv_candidate(42, 2, ("RouterCore", "port", "9443"),
+                    0x0001_0001,
+                    18,
+                    Some(12),
+                ));
+                "Did RouterCore port change?"
+            }
+            3 => "Re-verify AuthGuard mode and WalEngine sync.",
+            4 => {
+                pool.push(make_kv_candidate(60, 1, ("IndexShard", "replicas", "3"),
+                    0x000e_0000,
+                    20,
+                    None,
+                ));
+                pool.push(make_kv_candidate(61, 1, ("IndexShard", "compression", "zstd"),
+                    0x0070_0000,
+                    19,
+                    None,
+                ));
+                "What are IndexShard replicas and compression?"
+            }
+            5 => {
+                // Implicit slot version serial bump on WalEngine.sync (#s15 -> #s75)
+                pool[3].is_superseded = true;
+                pool.push(make_kv_candidate(75, 2, ("WalEngine", "sync", "fdatasync"),
+                    0x0180_0000,
+                    18,
+                    None,
+                ));
+                "Check latest WalEngine sync policy."
+            }
+            6 => {
+                pool.push(make_kv_candidate(80, 1, ("Telemetry", "interval", "5s"),
+                    0x0600_0000,
+                    18,
+                    None,
+                ));
+                "What is Telemetry interval?"
+            }
+            7 => "Confirm IndexShard replicas and RouterCore workers.",
+            8 => {
+                pool.push(make_kv_candidate(90, 1, ("Compactor", "threads", "4"),
+                    0x1800_0000,
+                    20,
+                    None,
+                ));
+                "How many Compactor threads run?"
+            }
+            9 => {
+                pool.push(make_kv_candidate(95, 1, ("QuotaGate", "max_ burst", "1024"),
+                    0x6000_0000,
+                    21,
+                    None,
+                ));
+                "What is QuotaGate burst limit?"
+            }
+            10 => {
+                pool.push(make_kv_candidate(99, 1, ("AuditLog", "retention", "90d"),
+                    0x80_0000_0000,
+                    19,
+                    None,
+                ));
+                "What is AuditLog retention?"
+            }
+            _ => unreachable!(),
+        };
+
+        let frame = ledger.advance_turn(query, &pool, &cfg);
+        assert_eq!(frame.turn, turn);
+        // 100% prefix byte identity across all 10 turns = 0 KV-cache invalidations!
+        assert!(frame.prefix_byte_identical);
+        assert_eq!(
+            ledger.pinned_prefix_bytes, frozen_prefix_snapshot,
+            "prefix bytes mutated on turn {turn}!"
+        );
+        assert_eq!(
+            ledger.frozen_prefix_fact_ids(),
+            frozen_prefix_ids.as_slice(),
+            "frozen prefix fact order changed on turn {turn}!"
+        );
+        assert_eq!(ledger.prefix_kv_invalidations, 0);
+        assert!(
+            frame.delta_tokens <= cfg.delta_budget,
+            "turn {turn} exceeded delta_budget {}: got {}",
+            cfg.delta_budget,
+            frame.delta_tokens
+        );
+
+        if turn == 2 {
+            assert!(
+                frame.tail_delta_payload.contains("[PATCH #s12->#s42]"),
+                "expected [PATCH #s12->#s42] on turn 2, got: {}",
+                frame.tail_delta_payload
+            );
+        }
+        if turn == 5 {
+            assert!(
+                frame.tail_delta_payload.contains("[PATCH #s15->#s75]"),
+                "expected [PATCH #s15->#s75] on turn 5, got: {}",
+                frame.tail_delta_payload
+            );
+        }
+        if turn == 3 || turn == 7 {
+            assert_eq!(
+                frame.delta_tokens, 0,
+                "already-covered turn {turn} must emit 0-token empty delta"
+            );
+            assert!(frame.tail_delta_payload.is_empty());
+        }
+
+        turn2_plus_delta_tokens.push(frame.delta_tokens);
+    }
+
+    let avg_delta: f64 = (turn2_plus_delta_tokens.iter().sum::<usize>() as f64)
+        / (turn2_plus_delta_tokens.len() as f64);
+    assert!(
+        avg_delta <= 80.0,
+        "average Turn 2..10 delta tokens exceeded 80: {avg_delta:.2}"
+    );
+}
+
+#[test]
+fn phase6b_end_to_end_pipeline_reflex_chase_modal_and_kv_delta() {
+    // 1. Unambiguous verified L3 query short-circuits in 0 tokens via #21 Reflex.
+    let reflex_cands = [make_l3_candidate(
+        777,
+        10.5,
+        "BabeleaSigma",
+        "license",
+        ReflexAttributeKind::EntityOrScalar,
+        "BabeleaSigma is distributed under the MIT License.",
+        "MIT",
+    )];
+    let reflex_out = try_reflex_short_circuit(
+        "What is the license of BabeleaSigma?",
+        &reflex_cands,
+        &ReflexConfig::default(),
+    );
+    assert!(matches!(reflex_out, ReflexDecision::ShortCircuit(_)));
+
+    // 2. Compositional query falls back from Reflex -> expands 3-hop CHASE Conformal DP (#22)
+    //    -> packs 1-pass frame via 40-bit Bloom Modal Packer (#23) -> pins Turn-1 KV prefix (#24)!
+    let (dec, _) = try_reflex_short_circuit_detailed(
+        "Compare RouterCore and WalEngine settings across the cluster",
+        &reflex_cands,
+        &ReflexConfig::default(),
+    );
+    assert_eq!(dec, ReflexDecision::FallbackToFrame);
+
+    let csr = ChaseCsrGraph::from_edges(
+        4,
+        &[
+            ChaseEdgeInput {
+                src: 0,
+                dst: 1,
+                fact_dense_id: 1,
+                psi: 0.12,
+                kind: ChaseEdgeKind::Relation { rel_kind: 1 },
+            },
+            ChaseEdgeInput {
+                src: 1,
+                dst: 2,
+                fact_dense_id: 2,
+                psi: 0.18,
+                kind: ChaseEdgeKind::AssociativePpmi,
+            },
+            ChaseEdgeInput {
+                src: 2,
+                dst: 3,
+                fact_dense_id: 3,
+                psi: 0.91, // Pruned by split-conformal quantile!
+                kind: ChaseEdgeKind::AssociativePpmi,
+            },
+        ],
+    );
+    let cal = [0.08, 0.11, 0.14, 0.19, 0.22, 0.25, 0.88, 0.94, 0.97];
+    let q_hat = calibrate_split_conformal_quantile(&cal, 0.30);
+    let chase_hits = conformal_pruned_dp(&[ChaseSeed::exact(0)], &csr, q_hat);
+    assert_eq!(chase_hits.len(), 2);
+
+    let kv_cands: Vec<KvDeltaCandidate> = chase_hits
+        .iter()
+        .map(|h| {
+            make_kv_candidate(h.fact_dense_id as u64, 1, (&format!("Node{}", h.target_node), "latency", "12ms"),
+                1u64 << h.fact_dense_id,
+                20,
+                None,
+            )
+        })
+        .collect();
+
+    let mut ledger = KvMonotonicSessionLedger::new();
+    let cfg = KvDeltaConfig::default();
+    let turn1 = ledger.advance_turn("Summarize Node1 and Node2 latency.", &kv_cands, &cfg);
+    assert_eq!(turn1.turn, 1);
+    assert!(turn1.prefix_tokens > 0 && turn1.prefix_tokens <= cfg.turn1_prefix_budget);
+
+    let turn2 = ledger.advance_turn("Repeat Node1 latency.", &kv_cands, &cfg);
+    assert_eq!(turn2.turn, 2);
+    assert_eq!(turn2.delta_tokens, 0);
+    assert!(turn2.prefix_byte_identical);
+}
