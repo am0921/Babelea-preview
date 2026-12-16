@@ -33,6 +33,7 @@ pub mod store;
 pub mod text_norm;
 pub mod tokenizer;
 pub mod tune;
+pub mod web;
 
 use fact::TokenId;
 use index::Index;
