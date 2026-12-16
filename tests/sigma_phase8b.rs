@@ -1,5 +1,6 @@
 //! Integration tests for Babelea Sigma Phase 8B:
 //! - Sub-Issue #36: Pure-Rust zero-dependency `no_std + alloc`-compatible `.bvocab` BPE codec (`BvocabCodec` & `BvocabView<'a>`)
+//! - Sub-Issue #37: Hardware-adaptive AVX2 / NEON / WASM128 bit-parallel SIMD kernels (`simd_kernels`)
 
 use babelea::atomize::SentenceAtomizer;
 use babelea::bpack::{compile_to_bytes, Bpack, BuildOptions};
@@ -219,9 +220,6 @@ fn bvocab_cl100k_mode_parity_and_sparse_high_ranks_and_corruption_guards() {
 
 #[test]
 fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_guards() {
-    // 1. Devin Finding #1: Custom vocabularies with swapped ranks ('a' <-> 'b'), different
-    //    delimiters, or different PreTokenizerMode MUST produce distinct tokenizer IDs that fail
-    //    `Bpack::verify_tokenizer`.
     let base_entries: Vec<(Vec<u8>, u32)> = (0u32..=255u32).map(|b| (vec![b as u8], b)).collect();
     let mut swapped_entries = base_entries.clone();
     swapped_entries[b'a' as usize].1 = b'b' as u32;
@@ -246,16 +244,12 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
     assert!(!pack_a.verify_tokenizer(&codec_cl100k));
     assert!(!pack_a.verify_tokenizer(&codec_raw));
 
-    // Reloading via .bvocab and then changing PreTokenizerMode must also update auto-derived ID
     let reloaded_a = BvocabCodec::from_bvocab_bytes(&codec_a.to_bvocab_bytes()).unwrap();
     assert_eq!(reloaded_a.id(), codec_a.id());
     let reloaded_raw = reloaded_a.with_pre_tokenizer(PreTokenizerMode::RawBytes);
     assert_eq!(reloaded_raw.id(), codec_raw.id());
     assert!(!pack_a.verify_tokenizer(&reloaded_raw));
 
-    // 2. Devin Finding #2: Missing single-byte fallback tokens (e.g. ASCII-only missing 'é' bytes
-    //    0xC3, 0xA9) MUST be rejected by BvocabCodec / BvocabView constructors implementing
-    //    Tokenizer, while PartialBvocabCodec reports UnencodableByte explicitly.
     let ascii_entries: Vec<(Vec<u8>, u32)> =
         (0u32..=127u32).map(|b| (vec![b as u8], b)).collect();
     assert_eq!(
@@ -283,9 +277,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
         BvocabError::UnencodableByte(0xC3)
     );
 
-    // 3. Devin Finding #3: Crafted checksum-valid .bvocab images with out-of-bounds, mismatched,
-    //    or unsorted/duplicate decode-table entries MUST fail in `BvocabView::from_bytes` and
-    //    `BvocabCodec::from_bvocab_bytes` with `MalformedSection` (never panicking in `token_bytes`).
     let valid_dense_bin = codec_a.to_bvocab_bytes();
     let id_len = u16::from_le_bytes([valid_dense_bin[28], valid_dense_bin[29]]) as usize;
     let delim_len = u16::from_le_bytes([valid_dense_bin[30], valid_dense_bin[31]]) as usize;
@@ -295,7 +286,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
     let dense_decode_off =
         64 + meta_padded + 257 * 4 + (num_pieces + 1) * 4 + num_pieces * 4 + blob_padded;
 
-    // 3a. Dense decode table out-of-bounds sorted_idx (`9999 >= 256`)
     {
         let mut crafted = valid_dense_bin.clone();
         crafted[dense_decode_off..dense_decode_off + 4].copy_from_slice(&9999u32.to_le_bytes());
@@ -310,7 +300,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
         ));
     }
 
-    // 3b. Dense decode table rank mismatch (`dense[0] = 1` while `sorted_ranks[1] == 1 != 0`)
     {
         let mut crafted = valid_dense_bin.clone();
         crafted[dense_decode_off..dense_decode_off + 4].copy_from_slice(&1u32.to_le_bytes());
@@ -321,7 +310,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
         ));
     }
 
-    // 3c. Dense decode table omitting an active piece (`dense[42] = u32::MAX`)
     {
         let mut crafted = valid_dense_bin.clone();
         let off = dense_decode_off + 42 * 4;
@@ -333,7 +321,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
         ));
     }
 
-    // 3d. Sparse decode table out-of-bounds, rank-mismatch, and unsorted/duplicate rank attacks
     let mut sparse_entries: Vec<(Vec<u8>, u32)> =
         (0u32..=255u32).map(|b| (vec![b as u8], b * 10_000 + 3)).collect();
     sparse_entries.push((b"ab".to_vec(), 4_000_000));
@@ -352,7 +339,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
         + s_num_pieces * 4
         + s_blob_padded;
 
-    // Sparse out-of-bounds sorted_idx (`500 >= 257`)
     {
         let mut crafted = valid_sparse_bin.clone();
         crafted[sparse_decode_off + 4..sparse_decode_off + 8]
@@ -364,7 +350,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
         ));
     }
 
-    // Sparse unsorted/swapped pairs (pair 0 and pair 1 swapped -> descending ranks)
     {
         let mut crafted = valid_sparse_bin.clone();
         let mut p0 = [0u8; 8];
@@ -380,7 +365,6 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
         ));
     }
 
-    // Unsupported upper flag bits (`0x10`) must return UnsupportedFlags instead of masking `flags & 0x0f`
     {
         let mut crafted = valid_dense_bin;
         crafted[12..16].copy_from_slice(&0x10u32.to_le_bytes());
@@ -389,5 +373,276 @@ fn bvocab_adversarial_content_bound_tokenizer_id_byte_coverage_and_decode_table_
             BvocabView::from_bytes(&crafted).unwrap_err(),
             BvocabError::UnsupportedFlags(0x10)
         );
+    }
+}
+
+// ============================================================================
+// Sub-Issue #37: Exhaustive SIMD == Scalar Bit-Exact Equivalence Tests (1,000+ Cases)
+// ============================================================================
+
+use babelea::tokenizer::simd_kernels::{
+    active_simd_backend, batch_bloom40_marginal_gains, batch_bloom40_marginal_gains_scalar,
+    batch_rank_popcnt_64b, batch_rank_popcnt_64b_scalar, gallop_skip_u32, gallop_skip_u32_scalar,
+    rank_bit_512, rank_bit_512_scalar, rank_popcnt_64b, rank_popcnt_64b_scalar, BLOOM40_MASK,
+};
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+#[test]
+fn simd_rank_popcnt_64b_and_batch_wavelet_bitplane_equivalence_over_1500_cases() {
+    let _backend = active_simd_backend();
+    let mut rng = SplitMix64(0x2026_1216_0037_0001);
+
+    let mut patterns: Vec<[u8; 64]> = Vec::with_capacity(32);
+    patterns.push([0x00; 64]);
+    patterns.push([0xFF; 64]);
+    patterns.push([0xAA; 64]);
+    patterns.push([0x55; 64]);
+    patterns.push([0x80; 64]);
+    patterns.push([0x01; 64]);
+    for _ in 0..26 {
+        let mut blk = [0u8; 64];
+        for chunk in blk.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+        }
+        patterns.push(blk);
+    }
+
+    let mut cases_checked = 0usize;
+    for blk in &patterns {
+        for byte_limit in 0..=80 {
+            let got = rank_popcnt_64b(blk, byte_limit);
+            let exp = rank_popcnt_64b_scalar(blk, byte_limit);
+            assert_eq!(
+                got, exp,
+                "rank_popcnt_64b mismatch at byte_limit={byte_limit}"
+            );
+            cases_checked += 1;
+        }
+        for bit_limit in (0..=528).step_by(3) {
+            assert_eq!(
+                rank_bit_512(blk, bit_limit),
+                rank_bit_512_scalar(blk, bit_limit),
+                "rank_bit_512 mismatch at bit_limit={bit_limit}"
+            );
+            cases_checked += 1;
+        }
+    }
+
+    let limits: Vec<usize> = (0..patterns.len()).map(|i| (i * 7) % 70).collect();
+    for len in 0..=patterns.len() {
+        let mut got = vec![0u32; len];
+        let mut exp = vec![0u32; len];
+        batch_rank_popcnt_64b(&patterns[..len], &limits[..len], &mut got);
+        batch_rank_popcnt_64b_scalar(&patterns[..len], &limits[..len], &mut exp);
+        assert_eq!(got, exp, "batch_rank_popcnt_64b mismatch at batch len={len}");
+        cases_checked += 1;
+    }
+    assert!(cases_checked >= 5_000);
+}
+
+#[test]
+fn simd_batch_bloom40_marginal_gains_equivalence_across_lengths_and_alignments() {
+    let mut rng = SplitMix64(0x2026_1216_0037_0002);
+    let mut arena = vec![0u64; 320];
+    for slot in &mut arena {
+        *slot = rng.next_u64();
+    }
+
+    let masks: &[u64] = &[
+        0,
+        1,
+        1u64 << 39,
+        BLOOM40_MASK,
+        u64::MAX,
+        0xDEAD_BEEF_CAFE_BABE,
+        0x0000_00AA_55AA_55AA,
+        0xFFFF_FF80_0000_0001,
+    ];
+
+    let mut total_cases = 0usize;
+    let mut got_buf = [0xEEu8; 320];
+    let mut exp_buf = [0xEEu8; 320];
+
+    for &mask in masks {
+        for align in 0..8usize {
+            for len in 0..=137usize {
+                let cands = &arena[align..align + len];
+                let got = &mut got_buf[align..align + len];
+                let exp = &mut exp_buf[align..align + len];
+                got.fill(0xCC);
+                exp.fill(0xCC);
+
+                batch_bloom40_marginal_gains(mask, cands, got);
+                batch_bloom40_marginal_gains_scalar(mask, cands, exp);
+
+                assert_eq!(
+                    got, exp,
+                    "bloom40 mismatch at mask=0x{mask:016x}, align={align}, len={len}"
+                );
+                assert!(got.iter().all(|&v| v <= 40));
+                total_cases += 1;
+            }
+        }
+    }
+    assert!(total_cases >= 8_000);
+}
+
+#[test]
+fn simd_gallop_skip_u32_equivalence_across_1000_plus_lengths_alignments_and_unsigned_edges() {
+    let mut rng = SplitMix64(0x2026_1216_0037_0003);
+
+    let boundary_docs: &[u32] = &[
+        0,
+        0,
+        1,
+        2,
+        15,
+        16,
+        17,
+        255,
+        0x7FFF_FFFE,
+        0x7FFF_FFFF,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x8000_0000,
+        0x8000_0001,
+        0xFFFF_FFFE,
+        u32::MAX,
+    ];
+    let probe_targets: &[u32] = &[
+        0,
+        1,
+        2,
+        3,
+        15,
+        16,
+        17,
+        18,
+        0x7FFF_FFFE,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x8000_0001,
+        0x8000_0002,
+        0xFFFF_FFFE,
+        u32::MAX,
+    ];
+    for start in 0..=boundary_docs.len() {
+        for end in start..=boundary_docs.len() {
+            let sub = &boundary_docs[start..end];
+            for &t in probe_targets {
+                let got = gallop_skip_u32(sub, t);
+                let exp = gallop_skip_u32_scalar(sub, t);
+                let std_pp = sub.partition_point(|&d| d < t);
+                assert_eq!(got, exp, "boundary mismatch on sub={sub:?}, target=0x{t:08x}");
+                assert_eq!(got, std_pp);
+            }
+        }
+    }
+
+    let mut arena = vec![0u32; 600];
+    let mut acc = 0u64;
+    for slot in &mut arena {
+        let delta = match rng.next_u64() & 7 {
+            0 => 0,
+            1..=4 => (rng.next_u64() % 37) + 1,
+            _ => (rng.next_u64() % 14_000_000) + 1,
+        };
+        acc = (acc + delta).min(u32::MAX as u64);
+        *slot = acc as u32;
+    }
+
+    let mut total_queries = 0usize;
+    for align in 0..8usize {
+        for len in [
+            0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 63, 64, 65, 95,
+            127, 128, 129, 191, 255, 256, 257, 384, 511, 512, 513,
+        ] {
+            let slice = &arena[align..align + len];
+            for k in 0..16usize {
+                let target = if len == 0 {
+                    (k as u32) * 100
+                } else if k == 0 {
+                    slice[0].saturating_sub(1)
+                } else if k == 15 {
+                    slice[len - 1].saturating_add(1)
+                } else {
+                    let idx = ((rng.next_u64() as usize) % len).min(len - 1);
+                    match k & 3 {
+                        0 => slice[idx],
+                        1 => slice[idx].saturating_sub(1),
+                        2 => slice[idx].saturating_add(1),
+                        _ => rng.next_u64() as u32,
+                    }
+                };
+                let got = gallop_skip_u32(slice, target);
+                let exp = gallop_skip_u32_scalar(slice, target);
+                assert_eq!(
+                    got, exp,
+                    "gallop_skip_u32 mismatch at align={align}, len={len}, target={target}"
+                );
+                total_queries += 1;
+            }
+        }
+    }
+    assert!(total_queries >= 4_000);
+}
+
+#[test]
+fn simd_adversarial_mismatched_buffers_usize_max_limits_and_uniform_duplicate_runs() {
+    // 1. usize::MAX byte_limit / bit_limit clamping without overflow
+    let ones = [0xFFu8; 64];
+    assert_eq!(rank_popcnt_64b(&ones, usize::MAX), 512);
+    assert_eq!(rank_bit_512(&ones, usize::MAX), 512);
+    assert_eq!(rank_popcnt_64b(&ones, 0), 0);
+    assert_eq!(rank_bit_512(&ones, 0), 0);
+
+    // 2. Mismatched input/output slice lengths in batch_rank_popcnt_64b & batch_bloom40_marginal_gains
+    //    must clamp safely to `min(len)` and NEVER overwrite trailing sentinel slots!
+    let blocks = [[0xAAu8; 64]; 9];
+    let short_limits = [8usize, 16, 64];
+    let mut rank_out = [0xDEAD_BEEFu32; 7];
+    let mut rank_exp = [0xDEAD_BEEFu32; 7];
+    batch_rank_popcnt_64b(&blocks, &short_limits, &mut rank_out);
+    batch_rank_popcnt_64b_scalar(&blocks, &short_limits, &mut rank_exp);
+    assert_eq!(rank_out, rank_exp);
+    assert_eq!(&rank_out[3..], &[0xDEAD_BEEF; 4]);
+
+    let cands = [u64::MAX; 19];
+    let mut bloom_out = [0x7Eu8; 25];
+    let mut bloom_exp = [0x7Eu8; 25];
+    batch_bloom40_marginal_gains(u64::MAX, &cands, &mut bloom_out);
+    batch_bloom40_marginal_gains_scalar(u64::MAX, &cands, &mut bloom_exp);
+    assert_eq!(bloom_out, bloom_exp);
+    assert!(bloom_out[..19].iter().all(|&c| c == 40));
+    assert!(bloom_out[19..].iter().all(|&c| c == 0x7E));
+
+    // Shorter out_counts than candidates (exercises exact AVX2 8-wide + 4-wide + 3-tail cutoff)
+    let mut short_out = [0x5Au8; 15];
+    batch_bloom40_marginal_gains(0, &cands, &mut short_out);
+    assert!(short_out.iter().all(|&c| c == 0));
+
+    // 3. Uniform duplicate runs at unsigned boundaries in gallop_skip_u32
+    for &val in &[0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 73] {
+            let run = vec![val; len];
+            for &t in &[0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+                assert_eq!(
+                    gallop_skip_u32(&run, t),
+                    run.partition_point(|&x| x < t),
+                    "uniform run failed for val={val}, len={len}, target={t}"
+                );
+            }
+        }
     }
 }
