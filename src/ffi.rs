@@ -186,6 +186,11 @@ fn decode_dfa_state(raw: u32) -> Option<DfaState> {
     }
 }
 
+#[inline]
+fn exceeds_max_slice_len<T>(len: usize) -> bool {
+    len > (isize::MAX as usize) / std::mem::size_of::<T>()
+}
+
 /// Allocate a new empty [`BabeleaDraftHandle`].
 ///
 /// The caller owns the returned pointer and must release it with [`babelea_draft_handle_free`].
@@ -252,7 +257,7 @@ pub unsafe extern "C" fn babelea_draft_handle_push_fact(
     if handle.is_null() || tokens.is_null() {
         return BABELEA_ERR_NULL_PTR;
     }
-    if len == 0 {
+    if len == 0 || exceeds_max_slice_len::<u32>(len) {
         return BABELEA_ERR_INVALID_LEN;
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -303,7 +308,11 @@ pub unsafe extern "C" fn babelea_draft_propose(
     if handle.is_null() || prefix_tokens.is_null() || out_nodes.is_null() {
         return BABELEA_ERR_NULL_PTR;
     }
-    if prefix_len == 0 || out_capacity == 0 {
+    if prefix_len == 0
+        || out_capacity == 0
+        || exceeds_max_slice_len::<u32>(prefix_len)
+        || exceeds_max_slice_len::<BabeleaDraftNode>(out_capacity)
+    {
         return BABELEA_ERR_INVALID_LEN;
     }
 
@@ -325,9 +334,8 @@ pub unsafe extern "C" fn babelea_draft_propose(
             return BABELEA_ERR_BUFFER_TOO_SMALL;
         }
 
-        let out_slice = unsafe { slice::from_raw_parts_mut(out_nodes, out_capacity) };
-        for (dst, src) in out_slice.iter_mut().zip(tree.nodes().iter()) {
-            *dst = BabeleaDraftNode {
+        for (i, src) in tree.nodes().iter().enumerate() {
+            let node = BabeleaDraftNode {
                 token: src.token,
                 parent: src.parent,
                 depth: src.depth,
@@ -335,6 +343,12 @@ pub unsafe extern "C" fn babelea_draft_propose(
                 support_count: src.support_count,
                 source_fact_ord: src.source_fact_ord,
             };
+            // SAFETY: `i < count <= out_capacity` and `out_nodes` points to writable storage
+            // for `out_capacity` elements. Writing via raw pointer avoids creating a `&mut`
+            // slice over uninitialized caller memory.
+            unsafe {
+                out_nodes.add(i).write_unaligned(node);
+            }
         }
         unsafe {
             *out_written = count;
@@ -359,7 +373,7 @@ pub unsafe extern "C" fn babelea_dfa_handle_new(
     spans: *const BabeleaSpanInput,
     spans_len: usize,
 ) -> *mut BabeleaDfaHandle {
-    if spans.is_null() || spans_len == 0 {
+    if spans.is_null() || spans_len == 0 || exceeds_max_slice_len::<BabeleaSpanInput>(spans_len) {
         return std::ptr::null_mut();
     }
     catch_unwind(AssertUnwindSafe(|| {
@@ -376,6 +390,9 @@ pub unsafe extern "C" fn babelea_dfa_handle_new(
                 || s.span_id_len == 0
                 || s.tokens_len == 0
                 || s.verbatim_len == 0
+                || exceeds_max_slice_len::<u8>(s.span_id_len)
+                || exceeds_max_slice_len::<u32>(s.tokens_len)
+                || exceeds_max_slice_len::<u8>(s.verbatim_len)
             {
                 return std::ptr::null_mut();
             }
@@ -445,6 +462,9 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
     if recent_len > 0 && recent_tokens.is_null() {
         return BABELEA_ERR_NULL_PTR;
     }
+    if exceeds_max_slice_len::<u32>(recent_len) || exceeds_max_slice_len::<u64>(out_words_len) {
+        return BABELEA_ERR_INVALID_LEN;
+    }
     if out_words_len < VOCAB_200K_WORDS {
         return BABELEA_ERR_BUFFER_TOO_SMALL;
     }
@@ -464,20 +484,26 @@ pub unsafe extern "C" fn babelea_dfa_vocab_mask(
         // Zero-copy, zero-allocation fast path when `out_mask_words` is 8-byte aligned.
         if (out_mask_words as usize) % std::mem::align_of::<VocabBitmask200k>() == 0 {
             // SAFETY: `VocabBitmask200k` is `#[repr(C)]` containing solely `[u64; 3125]`,
-            // `out_words_len >= 3125`, and alignment was verified above.
-            let out_mask = unsafe { &mut *(out_mask_words as *mut VocabBitmask200k) };
-            h.dfa
-                .compute_allowed_vocab_bitmask(dfa_state, recent, out_mask);
+            // `out_words_len >= 3125`, and alignment was verified above. Zero-initializing via
+            // `write_bytes` before forming `&mut VocabBitmask200k` ensures no Rust reference
+            // ever observes uninitialized caller memory.
+            unsafe {
+                std::ptr::write_bytes(out_mask_words, 0, VOCAB_200K_WORDS);
+                let out_mask = &mut *(out_mask_words as *mut VocabBitmask200k);
+                h.dfa
+                    .compute_allowed_vocab_bitmask(dfa_state, recent, out_mask);
+            }
         } else {
             let mut stack_mask = VocabBitmask200k::new_empty();
             h.dfa
                 .compute_allowed_vocab_bitmask(dfa_state, recent, &mut stack_mask);
-            // SAFETY: `out_mask_words` is non-null and has space for >= VOCAB_200K_WORDS u64s.
+            // SAFETY: `out_mask_words` is non-null and writable for >= VOCAB_200K_BYTES bytes;
+            // copying as `u8` avoids the `u64` alignment precondition of `copy_nonoverlapping::<u64>`.
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    stack_mask.words.as_ptr(),
-                    out_mask_words,
-                    VOCAB_200K_WORDS,
+                    stack_mask.words.as_ptr().cast::<u8>(),
+                    out_mask_words.cast::<u8>(),
+                    VOCAB_200K_BYTES,
                 );
             }
         }
