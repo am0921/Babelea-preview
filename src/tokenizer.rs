@@ -469,3 +469,4 @@ mod tests {
 
 pub mod bvocab;
 pub mod simd_kernels;
+pub mod paged_backing;
