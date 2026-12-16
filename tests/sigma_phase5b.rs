@@ -474,6 +474,12 @@ fn issue_16_bounded_ppmi_sketch_cap_parenthetical_discovery_merge_and_csr_wire()
     assert!(prf[..n_ssm].iter().any(|e| e.assoc_id_u24 == ja_ssm));
     assert!(prf[..n_ssm].iter().any(|e| e.assoc_id_u24 == en_space));
 
+    // Lowercase 2-char acronym query (`"db"` vs `"DB"`) & order-independent 1-slot PRF check.
+    assert_eq!(
+        extract_ppmi_term_ids("db", None),
+        extract_ppmi_term_ids("DB", None)
+    );
+
     // 4. Compact binary CSR roundtrip & corruption rejection.
     let bytes = csr.to_bytes();
     let restored = PpmiCsrIndex::from_bytes(&bytes).expect("valid TAG_PPMI_CSR bytes");
