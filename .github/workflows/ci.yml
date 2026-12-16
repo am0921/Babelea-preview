@@ -55,6 +55,10 @@ jobs:
         env:
           RUSTFLAGS: "-C target-feature=+simd128 -D warnings"
         run: cargo check --target wasm32-unknown-unknown --lib --no-default-features
+      - name: Build wasm32-unknown-unknown cdylib and run .bproof runtime selftest
+        run: |
+          cargo build --target wasm32-unknown-unknown --lib --no-default-features
+          cargo test --test v040_phase14 wasm32_runtime_bproof_excerpt_valid_and_invalid_without_panic
 
   msrv:
     name: MSRV (Rust 1.85)
