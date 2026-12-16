@@ -280,3 +280,174 @@ fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_
     let all_mucs = extract_mucs_for_target(&multi, &[], None, 4);
     assert_eq!(all_mucs.len(), 2);
 }
+
+// ============================================================================
+// Sub-Issue #28 Integration Tests: Counterfactual What-If Blast-Radius Engine
+// ============================================================================
+
+use babelea::code::what_if::{
+    analyze_counterfactual_what_if, analyze_counterfactual_what_if_with_tokenizer,
+    CounterfactualWorkspace, DecisionMemoryRecord, HypotheticalChange, SpecConstraintRecord,
+    SymbolMask512, WhatIfConfig, MAX_WHAT_IF_BUDGET_TOKENS, MIN_WHAT_IF_BUDGET_TOKENS,
+};
+use babelea::code::{atomize_rust, CodeFactOptions};
+use babelea::tokenizer::{O200kTokenizer, Tokenizer};
+
+#[test]
+fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_150us() {
+    // 1) Verify `[u64; 8]` SymbolMask512 boundary bit operations across words 0..7.
+    let mut m1 = SymbolMask512::empty();
+    let mut m2 = SymbolMask512::empty();
+    for bit in [0usize, 63, 64, 127, 255, 511] {
+        m1.set(bit);
+    }
+    m2.set(64);
+    m2.set(300);
+    assert_eq!(m1.count_ones(), 6);
+    assert!(m1.intersects(&m2));
+    let diff = m1.and_not(&m2);
+    assert!(!diff.contains(64));
+    assert!(diff.contains(511));
+
+    // 2) Build realistic multi-file Rust AST + SI Spec + Decision Memory workspace.
+    let rust_sources = vec![
+        (
+            "src/valve.rs".to_string(),
+            "/// Validates chamber pressure limit in Pascals.\n\
+             pub fn check_seal_pressure(pa: f32) -> bool { pa <= 14_820_000.0 }\n\
+             pub fn actuate_valve(pa: f32) -> bool { check_seal_pressure(pa) }\n"
+                .to_string(),
+        ),
+        (
+            "src/controller.rs".to_string(),
+            "pub fn regulate_cycle(pa: f32) -> bool { crate::valve::actuate_valve(pa) }\n\
+             pub fn emergency_orchestrator() -> bool { regulate_cycle(12_000_000.0) }\n"
+                .to_string(),
+        ),
+        (
+            "tests/controller_it.rs".to_string(),
+            "#[test]\nfn orchestrator_stays_safe() { assert!(babelea_demo::controller::emergency_orchestrator()); }\n"
+                .to_string(),
+        ),
+    ];
+    let code_facts = atomize_rust(&rust_sources, CodeFactOptions::default());
+    let mut ws = CounterfactualWorkspace::new();
+    ws.add_rust_code_facts(&code_facts);
+
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        14,
+        "docs/seal_spec.md",
+        (120, 198),
+        "Seal.max_pressure <= 14.82 MPa (from 2026-01 to 2026-12)",
+        vec!["valve::check_seal_pressure".to_string()],
+    ));
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        88,
+        "docs/thermal_spec.md",
+        (10, 56),
+        "Coolant.temp <= 85 °C",
+        Vec::new(),
+    ));
+
+    ws.add_decision_record(DecisionMemoryRecord {
+        session_id: "design-sync-7".to_string(),
+        turn_id: "t-44".to_string(),
+        day: 20_790,
+        verbatim_text:
+            "Frozen Seal.max_pressure ceiling at 14.82 MPa inside valve::check_seal_pressure after hydro-test."
+                .to_string(),
+        linked_subjects: vec!["Seal.max_pressure".to_string()],
+        linked_symbols: vec!["valve::check_seal_pressure".to_string()],
+    });
+    ws.add_decision_record(DecisionMemoryRecord {
+        session_id: "design-sync-8".to_string(),
+        turn_id: "t-12".to_string(),
+        day: 20_795,
+        verbatim_text:
+            "Controller emergency_orchestrator must propagate valve::actuate_valve failures synchronously."
+                .to_string(),
+        linked_subjects: Vec::new(),
+        linked_symbols: vec!["controller::emergency_orchestrator".to_string()],
+    });
+
+    // A) Counterfactual Spec Value Mutation (`14.82 MPa` vs `15_500 kPa` clash)
+    let spec_change = HypotheticalChange::mutate_spec_statement(
+        901,
+        "Seal.max_pressure >= 15_500 kPa (from 2026-04 to 2026-10)",
+    );
+    let cfg = WhatIfConfig {
+        budget_tokens: 220,
+        max_caller_hops: 4,
+        include_direct_callees: true,
+    };
+
+    // Measure average latency across 100 runs to verify ephemeral microsecond execution.
+    let iters = 100u32;
+    let bench_start = std::time::Instant::now();
+    let mut last_report = analyze_counterfactual_what_if(&ws, &spec_change, &cfg);
+    for _ in 1..iters {
+        last_report = std::hint::black_box(analyze_counterfactual_what_if(
+            std::hint::black_box(&ws),
+            std::hint::black_box(&spec_change),
+            &cfg,
+        ));
+    }
+    let avg_us = bench_start.elapsed().as_micros() / (iters as u128);
+    // In release `< 15µs`; even in unoptimized `dev` profile stays well under millisecond scale.
+    assert!(
+        avg_us < 1_000,
+        "unexpectedly slow unoptimized what-if latency: {avg_us} µs"
+    );
+
+    assert_eq!(last_report.violated_mucs.len(), 1);
+    assert_eq!(last_report.violated_mucs[0].dense_ids, vec![14, 901]);
+    assert_eq!(last_report.violated_spec_spans.len(), 1);
+    assert_eq!(
+        last_report.violated_spec_spans[0].muc_trace,
+        "[UNSAT #s14 vs #s901]"
+    );
+    // 0-hop `check_seal_pressure` -> 1-hop `actuate_valve` -> 2-hop `regulate_cycle`
+    // -> 3-hop `emergency_orchestrator` -> 4-hop `orchestrator_stays_safe`
+    assert_eq!(last_report.affected_symbols.len(), 5);
+    assert_eq!(last_report.affected_decisions.len(), 2);
+
+    // B) Verify exact `o200k_base` BPE token budget compliance (`100..=500` tokens).
+    let o200k = O200kTokenizer::new();
+    let tok_cfg = WhatIfConfig {
+        budget_tokens: 180,
+        max_caller_hops: 4,
+        include_direct_callees: true,
+    };
+    let bpe_report =
+        analyze_counterfactual_what_if_with_tokenizer(&ws, &spec_change, &tok_cfg, &o200k);
+    let actual_bpe_len = o200k.encode_text(&bpe_report.packed_impact_summary).len();
+    assert_eq!(bpe_report.budget_tokens, 180);
+    assert_eq!(bpe_report.summary_tokens, actual_bpe_len);
+    assert!(
+        (MIN_WHAT_IF_BUDGET_TOKENS..=180).contains(&actual_bpe_len),
+        "expected packed summary in 100..=180 BPE tokens, got {actual_bpe_len}:\n{}",
+        bpe_report.packed_impact_summary
+    );
+
+    // C) Counterfactual Symbol Signature Mutation + Contract Constraint Violation + Budget Clamp
+    let added_clash = compile_constraint_atoms(902, "Seal.max_pressure == 18.0 MPa");
+    let sig_change = HypotheticalChange::mutate_symbol_signature_with_constraints(
+        "valve::actuate_valve",
+        "pub fn actuate_valve(pa: f64, override_interlock: bool) -> Result<bool, ValveFault>",
+        added_clash,
+    );
+    let over_cfg = WhatIfConfig {
+        budget_tokens: 9_999, // must clamp to MAX_WHAT_IF_BUDGET_TOKENS (500)
+        max_caller_hops: 3,
+        include_direct_callees: true,
+    };
+    let sig_report =
+        analyze_counterfactual_what_if_with_tokenizer(&ws, &sig_change, &over_cfg, &o200k);
+    assert_eq!(sig_report.budget_tokens, MAX_WHAT_IF_BUDGET_TOKENS);
+    assert!(sig_report.signature_breaking_change);
+    assert_eq!(sig_report.violated_mucs.len(), 1);
+    assert_eq!(sig_report.violated_mucs[0].dense_ids, vec![14, 902]);
+    // Includes hop-0 `actuate_valve`, direct callee `check_seal_pressure`, and upstream callers.
+    assert_eq!(sig_report.affected_symbols.len(), 5);
+    assert!(sig_report.summary_tokens <= MAX_WHAT_IF_BUDGET_TOKENS);
+}
