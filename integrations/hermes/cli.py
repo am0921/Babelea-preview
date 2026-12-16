@@ -78,6 +78,12 @@ def _run_cli(args: Any) -> None:
                 rem_args["trust_tier"] = args.trust_tier
             out = prov.handle_tool_call("babelea_remember", rem_args)
             print(out)
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError:
+                sys.exit(1)
+            if isinstance(parsed, dict) and (parsed.get("ok") is False or "error" in parsed):
+                sys.exit(1)
         elif sub == "query":
             prov.initialize("cli-query", hermes_home=str(home))
             out = prov.handle_tool_call("babelea_recall", {"query": args.query})

@@ -576,6 +576,7 @@ class HermesPhase12Issue87Tests(unittest.TestCase):
                     },
                 )
             )
+            self.assertFalse(tamper["ok"])
             self.assertTrue(tamper["disputed_fork"])
             self.assertEqual(tamper["superseded_ids"], [])
             self.assertTrue(tamper["protected_ids"])
@@ -643,6 +644,160 @@ class HermesPhase12Issue87Tests(unittest.TestCase):
         self.assertIn("babelea", patch_text)
         self.assertIn("serve", patch_text)
         self.assertIn("stdio", patch_text)
+
+
+    def test_issue_87_regression_cli_l1_trust_tier_persists_across_invocations(self) -> None:
+        import io
+        import types
+        from contextlib import redirect_stdout
+
+        (self.home / "babelea.json").write_text(
+            json.dumps({"binary_path": self.binary, "auto_compact": 0}),
+            encoding="utf-8",
+        )
+        old_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(self.home)
+        try:
+            # Invocation 1: store L1Corroborated port 8443
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                hermes_cli._run_cli(
+                    types.SimpleNamespace(
+                        babelea_cmd="remember",
+                        text="Production payment gateway port is 8443.",
+                        core=False,
+                        trust_tier="L1Corroborated",
+                    )
+                )
+            r1 = json.loads(buf1.getvalue())
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["trust_tier"], "L1Corroborated")
+
+            # Invocation 2 (new process/provider): supersede L1 8443 with L1 9443
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                hermes_cli._run_cli(
+                    types.SimpleNamespace(
+                        babelea_cmd="remember",
+                        text="Production payment gateway port is 9443.",
+                        core=False,
+                        trust_tier="L1Corroborated",
+                    )
+                )
+            r2 = json.loads(buf2.getvalue())
+            self.assertTrue(r2["ok"])
+            self.assertTrue(
+                r2["superseded_ids"],
+                f"Expected L1 update to supersede persisted L1 fact across CLI runs: {r2}",
+            )
+
+            # Invocation 3: recall must see 9443 and NOT 8443
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                hermes_cli._run_cli(
+                    types.SimpleNamespace(
+                        babelea_cmd="query",
+                        query="Production payment gateway port",
+                    )
+                )
+            r3 = json.loads(buf3.getvalue())
+            self.assertIn("9443", r3["intrinsic_premise"])
+            self.assertNotIn("8443", r3["intrinsic_premise"])
+        finally:
+            if old_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_home
+
+    def test_issue_87_regression_kv_delta_false_propagates_to_server(self) -> None:
+        (self.home / "babelea.json").write_text(
+            json.dumps(
+                {
+                    "binary_path": self.binary,
+                    "kv_delta_mode": False,
+                    "budget_tokens": 128,
+                    "auto_compact": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        prov = BabeleaMemoryProvider()
+        try:
+            prov.initialize("sess-kv-off", hermes_home=str(self.home))
+            rem = json.loads(
+                prov.handle_tool_call(
+                    "babelea_remember",
+                    {"text": "Tokyo gateway listens on port 9443 for TLS traffic."},
+                )
+            )
+            self.assertTrue(rem["ok"])
+
+            assert prov._client is not None
+            orig_call = prov._client.call_tool
+            seen_calls = []
+
+            def spy_call(name: str, arguments: dict) -> dict:
+                res = orig_call(name, arguments)
+                seen_calls.append((name, dict(arguments), dict(res)))
+                return res
+
+            prov._client.call_tool = spy_call  # type: ignore[method-assign]
+            prov.prefetch("Tokyo gateway port", session_id="sess-kv-off")
+            self.assertIsNone(prov.kv_metrics())
+            turn_calls = [c for c in seen_calls if c[0] == "babelea_session_turn"]
+            self.assertEqual(len(turn_calls), 1)
+            _, sent_args, rpc_res = turn_calls[0]
+            self.assertIs(sent_args.get("kv_delta"), False)
+            self.assertIs(rpc_res.get("kv_delta_mode"), False)
+            self.assertNotIn("kv_turn", rpc_res)
+        finally:
+            prov.shutdown()
+
+    def test_issue_87_regression_rejected_l0_conflict_exits_nonzero_in_cli(self) -> None:
+        import io
+        import types
+        from contextlib import redirect_stdout
+
+        (self.home / "babelea.json").write_text(
+            json.dumps({"binary_path": self.binary, "auto_compact": 0}),
+            encoding="utf-8",
+        )
+        old_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = str(self.home)
+        try:
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                hermes_cli._run_cli(
+                    types.SimpleNamespace(
+                        babelea_cmd="remember",
+                        text="Production payment gateway port is 8443.",
+                        core=False,
+                        trust_tier="L2Verified",
+                    )
+                )
+            self.assertTrue(json.loads(buf_ok.getvalue())["ok"])
+
+            buf_rej = io.StringIO()
+            with redirect_stdout(buf_rej):
+                with self.assertRaises(SystemExit) as cm:
+                    hermes_cli._run_cli(
+                        types.SimpleNamespace(
+                            babelea_cmd="remember",
+                            text="Production payment gateway port is 9443.",
+                            core=False,
+                            trust_tier="L0Untrusted",
+                        )
+                    )
+            self.assertNotEqual(cm.exception.code, 0)
+            rej = json.loads(buf_rej.getvalue())
+            self.assertFalse(rej["ok"])
+            self.assertTrue(rej["disputed_fork"])
+            self.assertEqual(rej["fact_ids"], [])
+        finally:
+            if old_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_home
 
 if __name__ == "__main__":
     unittest.main()

@@ -586,11 +586,7 @@ class BabeleaMemoryProvider(MemoryProvider):
                         kv_res.get("total_suppressed_duplicate_tokens") or 0
                     ),
                 }
-                emitted = (
-                    str(kv_res.get("prefix_text") or kv_res.get("pack_text") or "").strip()
-                    if kv_turn <= 1
-                    else str(kv_res.get("tail_delta_text") or "").strip()
-                )
+                emitted = str(kv_res.get("pack_text") or "").strip()
                 if emitted:
                     parts.append(emitted)
                     hits = kv_res.get("hits")
@@ -617,6 +613,7 @@ class BabeleaMemoryProvider(MemoryProvider):
                         "session_id": sid,
                         "query": query,
                         "budget_tokens": main_budget,
+                        "kv_delta": self._kv_delta_mode,
                     },
                 )
                 if self._kv_delta_mode and "kv_delta_mode" in turn:
@@ -1039,7 +1036,9 @@ class BabeleaMemoryProvider(MemoryProvider):
             )
             quarantined = bool(up.get("quarantined_directive", False))
             disputed = bool(up.get("disputed_fork", False))
-            if quarantined or disputed:
+            fact_ids = up.get("fact_ids", [])
+            saved = isinstance(fact_ids, list) and len(fact_ids) > 0
+            if quarantined or disputed or not saved:
                 nv: Dict[str, Any] = {}
             else:
                 nv = client.call_tool(
@@ -1048,9 +1047,9 @@ class BabeleaMemoryProvider(MemoryProvider):
                 )
             return json.dumps(
                 {
-                    "ok": not quarantined,
+                    "ok": (not quarantined) and saved,
                     "trust_tier": str(up.get("trust_tier") or tier),
-                    "fact_ids": up.get("fact_ids", []),
+                    "fact_ids": fact_ids,
                     "superseded_ids": up.get("superseded_ids", []),
                     "protected_ids": up.get("protected_ids", []),
                     "quarantined_directive": quarantined,
