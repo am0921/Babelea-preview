@@ -5,7 +5,7 @@ mod pbt;
 use babelea::{
     overlay::OverlayEngine,
     research::{
-        ir::DependencyKind,
+        ir::{DependencyKind, OccurrenceRole},
         ledger::{Action, Actor, CheckOutcome, ReportOutcome, Role, State, Witness},
         math_rel::extract_relations,
         ClaimRevision, EvidenceLedger, Outcome, QueryOptions, ResearchDocIR, ResearchIndex,
@@ -184,14 +184,22 @@ fn actor(s: &str) -> Actor {
 }
 fn propose(pending: BTreeSet<u64>) -> Action {
     Propose {
+        context_sha256: [4; 32],
         subject_sha256: [1; 32],
         answers: pending,
         note: "response".into(),
     }
 }
+fn bound(idx: &ResearchIndex, r: &ClaimRevision, mut action: Action) -> Action {
+    if let Propose { context_sha256, .. } | Check { context_sha256, .. } = &mut action {
+        *context_sha256 = idx.context_sha256(r).unwrap();
+    }
+    action
+}
 fn receipt(proposal: u64, outcome: CheckOutcome) -> Action {
     Check {
         proposal,
+        context_sha256: [4; 32],
         subject_sha256: [1; 32],
         plan_sha256: [2; 32],
         result_sha256: [3; 32],
@@ -211,18 +219,20 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
     let mut ever_blocked = false;
     let mut refuted = false;
     for (i, a, e) in log {
-        let active = |epoch: &u64| current.as_ref().is_some_and(|(j, _, _)| j == epoch);
+        let active = |epoch: &u64| current.as_ref().is_some_and(|(j, _, _, _)| j == epoch);
         match e {
             Propose {
+                context_sha256,
                 subject_sha256,
                 answers,
                 note,
             } if a.role == Role::Proposer
+                && *context_sha256 != [0; 32]
                 && *subject_sha256 != [0; 32]
                 && answers == &blockers
                 && (answers.is_empty() || !note.trim().is_empty()) =>
             {
-                current = Some((*i, a.clone(), *subject_sha256));
+                current = Some((*i, a.clone(), *subject_sha256, *context_sha256));
                 retry = false;
             }
             Challenge {
@@ -236,7 +246,7 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
                 reproduced = None;
             }
             Accept { proposal } if active(proposal) && a.role == Role::Auditor => {
-                let (_, author, _) = current.as_ref()?;
+                let (_, author, _, _) = current.as_ref()?;
                 if author.family == a.family
                     || author.principal == a.principal
                     || blockers.iter().any(|v| v >= proposal)
@@ -255,6 +265,7 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
             }
             Check {
                 proposal,
+                context_sha256,
                 subject_sha256,
                 plan_sha256,
                 result_sha256,
@@ -264,7 +275,8 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
                 && *plan_sha256 != [0; 32]
                 && *result_sha256 != [0; 32] =>
             {
-                if &current.as_ref()?.2 != subject_sha256 {
+                if &current.as_ref()?.2 != subject_sha256 || &current.as_ref()?.3 != context_sha256
+                {
                     return None;
                 }
                 retry = *outcome == CheckOutcome::EnvFail;
@@ -299,6 +311,7 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
     Some(State {
         proposal,
         author: current.as_ref().map(|p| p.1.clone()),
+        context_sha256: current.as_ref().map(|p| p.3),
         subject_sha256: current.map(|p| p.2),
         pending: blockers,
         require_review: ever_blocked,
@@ -363,12 +376,15 @@ fn history(bytes: &[u8]) -> pbt::Check {
             _ => (verifier, receipt(proposal, CheckOutcome::FormalPass)),
         };
         if let Check {
+            context_sha256,
             subject_sha256,
             plan_sha256,
             ..
         } = &mut event
         {
-            if b & 96 == 96 {
+            if b & 224 == 128 {
+                *context_sha256 = [7; 32];
+            } else if b & 96 == 96 {
                 *subject_sha256 = [9; 32]
             } else if b & 224 == 32 {
                 *plan_sha256 = [0; 32]
@@ -518,7 +534,7 @@ fn actor_confinement_and_incremental_replay() {
     .is_err());
     assert!(!path.exists());
     engine.bind_research_actor(actor("Astra:p:proposer"));
-    let proposed = call(&mut engine, propose(BTreeSet::new())).unwrap();
+    let proposed = call(&mut engine, bound(&index, &rev, propose(BTreeSet::new()))).unwrap();
     assert_eq!(proposed.get("epoch").unwrap().as_u64(), Some(1));
     let forged = format!(
         r#"{{"occ_id":"{id}","scope":"fp32","action":"accept","proposal":"1","actor":{{"family":"Carbon","principal":"q","role":"auditor"}}}}"#
@@ -528,7 +544,7 @@ fn actor_confinement_and_incremental_replay() {
     engine.bind_research_actor(actor("Carbon:q:auditor"));
     call(&mut engine, Accept { proposal: 1 }).unwrap();
     engine.bind_research_actor(actor("host:runner:verifier"));
-    let pass = receipt(1, CheckOutcome::FormalPass);
+    let pass = bound(&index, &rev, receipt(1, CheckOutcome::FormalPass));
     assert!(call(&mut engine, pass.clone()).is_err());
     let mut writer = EvidenceLedger::open(&path).unwrap();
     assert_eq!(writer.epoch(), 2);
@@ -646,6 +662,10 @@ fn observational_history_and_scope_canonicalization() {
         .record(rev.clone(), Outcome::FormallyChecked, Witness::default())
         .unwrap();
     assert!(!ledger.state(&rev).proof_eligible());
+    let idx = graph(&["Unrelated."]);
+    assert!(babelea::research::research_diff(&idx, &idx, &ledger)
+        .to_json_string()
+        .contains("unanchored"));
     ledger
         .record_action(
             rev.clone(),
@@ -825,7 +845,7 @@ fn live_companion_and_overlay_block_all_research_paths() {
                 &path,
                 rev.clone(),
                 actor("Astra:p:proposer"),
-                propose(BTreeSet::new()),
+                bound(&idx, &rev, propose(BTreeSet::new())),
                 None,
             )
             .unwrap()
@@ -833,9 +853,9 @@ fn live_companion_and_overlay_block_all_research_paths() {
         ledger
             .append_action(
                 &path,
-                rev,
+                rev.clone(),
                 actor("host:runner:verifier"),
-                receipt(k, CheckOutcome::FormalPass),
+                bound(&idx, &rev, receipt(k, CheckOutcome::FormalPass)),
                 None,
             )
             .unwrap();
@@ -1064,8 +1084,9 @@ fn frontier_accepts_live_hypotheses_but_propagates_challenges_and_refutations() 
         assert_eq!(actions.len(), 1, "{hypothesis}");
         assert_eq!(actions[0].get("occ_id").unwrap().as_u64(), Some(claim));
         let record = |ledger: &mut EvidenceLedger, n, who, action| {
+            let rev = ClaimRevision::new(vec![n], "");
             ledger
-                .record_action(ClaimRevision::new(vec![n], ""), actor(who), action)
+                .record_action(rev.clone(), actor(who), bound(&idx, &rev, action))
                 .unwrap()
                 .epoch
         };
@@ -1290,7 +1311,526 @@ fn bounded_challenges_and_source_overlap() {
     let src = tmp.0.join("source.txt");
     let out = tmp.0.join("same.bpack");
     fs::write(&src, "Preserve this source.").unwrap();
-    fs::hard_link(&src, &out).unwrap();
-    assert!(babelea::research::ingest(&src, &out, "test", &NaiveTokenizer).is_err());
-    assert_eq!(fs::read_to_string(&out).unwrap(), "Preserve this source.");
+    for ext in ["bpack", "bsrc", "bres", "btomb"] {
+        let alias = out.with_extension(ext);
+        fs::hard_link(&src, &alias).unwrap();
+        let missing = tmp.0.join("missing");
+        let indirect = missing.join("nested/../../same.bpack");
+        for (input, output) in [(&src, &out), (&src, &indirect), (&alias, &indirect)] {
+            let err =
+                babelea::research::ingest(input, output, "test", &NaiveTokenizer).unwrap_err();
+            assert!(err.contains("overlap"), "{err}");
+            assert!(!missing.exists());
+        }
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "Preserve this source.");
+        fs::remove_file(alias).unwrap();
+    }
+}
+
+fn dependency_source(seed: u64, transitive: bool) -> String {
+    let link = if transitive {
+        r"\begin{assumption}\label{bridge}$p>0$.\end{assumption}
+\section{D}
+% babelea:requires bridge
+"
+    } else {
+        ""
+    };
+    format!(
+        r"\section{{A}}
+\begin{{assumption}}\label{{first}}$x={seed}$.\end{{assumption}}
+\section{{B}}
+\begin{{assumption}}\label{{second}}$y={seed}$.\end{{assumption}}
+\section{{C}}
+% babelea:requires second
+{link}\begin{{theorem}}Convergence holds.\end{{theorem}}"
+    )
+}
+
+#[test]
+fn graph_context_is_local_and_covers_every_mandatory_hop() {
+    use babelea::research::research_diff;
+    let mut rng = pbt::Gen(0x70bd9ea4);
+    for i in 0..48 {
+        let src = dependency_source(rng.next() % 1_000_000, i % 2 == 0);
+        let old = graph(&[&src]);
+        let added = graph(&[&src, &format!("Independent result {}.", rng.next())]);
+        let o = &old.docs[0].occurrences;
+        let root = o.last().unwrap().occ_id;
+        let mut ledger = EvidenceLedger::default();
+        let single = ClaimRevision::new(vec![root], "");
+        let joint = ClaimRevision::new(vec![root, o[0].occ_id], "run.b=2,run.a=1");
+        let digest = old.context_sha256(&joint).unwrap();
+        let mut permuted = ClaimRevision::new(joint.occ_ids.clone(), "run.a=1,run.b=2");
+        permuted.occ_ids.reverse();
+        assert_eq!(old.context_sha256(&permuted), Some(digest));
+        permuted.scope = Default::default();
+        assert_ne!(old.context_sha256(&permuted), Some(digest));
+        for r in [&single, &joint] {
+            let p = ledger
+                .record_action(
+                    r.clone(),
+                    actor("writer:p:proposer"),
+                    bound(&old, r, propose(BTreeSet::new())),
+                )
+                .unwrap()
+                .epoch;
+            ledger
+                .record_action(r.clone(), actor("other:q:auditor"), Accept { proposal: p })
+                .unwrap();
+            ledger
+                .record_action(
+                    r.clone(),
+                    actor("host:r:verifier"),
+                    bound(&old, r, receipt(p, CheckOutcome::FormalPass)),
+                )
+                .unwrap();
+            assert_eq!(old.context_sha256(r), added.context_sha256(r));
+            let state = added.view(&ledger, r.scope.clone()).inspect_state(r);
+            assert_eq!(state.get("proof_eligible"), Some(&J::Bool(true)));
+        }
+        let count = |diff: &J, key: &str| diff.get(key).unwrap().as_arr().unwrap().len();
+        let same = research_diff(&old, &added, &ledger);
+        assert_eq!(count(&same, "preserved_revisions"), 2);
+        assert_eq!(count(&same, "added_documents"), 1);
+        assert_eq!(count(&same, "added_occurrences"), 1);
+        assert_eq!(count(&same, "retained_but_context_drifted"), 0);
+        for replacement in ["requires first", "comment", "requires absent"] {
+            let new = graph(&[&src.replace("requires second", replacement)]);
+            assert_eq!(old.dense_ids(), new.dense_ids());
+            if i % 2 == 0 {
+                assert_eq!(old.dependencies(root), new.dependencies(root));
+            }
+            let diff = research_diff(&old, &new, &ledger);
+            assert_eq!(count(&diff, "invalidated_revisions"), 2);
+            assert_eq!(diff.get("recheck_queue"), diff.get("invalidated_revisions"));
+            assert!(diff
+                .get("retained_but_context_drifted")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_u64() == Some(root)));
+            let view = new.view(&ledger, Default::default());
+            assert!(!view.proof_eligible(root));
+            let query = |mode| {
+                view.query(
+                    "convergence",
+                    QueryOptions {
+                        mode,
+                        ..Default::default()
+                    },
+                    &NaiveTokenizer,
+                )
+            };
+            assert!(query(ResearchMode::Proof).is_empty());
+            if replacement != "requires absent" {
+                let frontier = view.frontier(&parse_json("{}").unwrap()).unwrap();
+                assert!(frontier
+                    .get("actions")
+                    .unwrap()
+                    .as_arr()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.get("occ_id").unwrap().as_u64() == Some(root)));
+            }
+            let explore = query(ResearchMode::Explore);
+            assert!(!explore.contains("FormalPass") && !explore.contains("Accepted"));
+            for r in [&single, &joint] {
+                let inspect = new
+                    .view(&ledger, r.scope.clone())
+                    .inspect_revision(&r.occ_ids)
+                    .unwrap();
+                let state = inspect.get("state").unwrap();
+                assert_eq!(state.get("stale_context"), Some(&J::Bool(true)));
+                for f in ["formal", "reviewed", "proof_eligible"] {
+                    assert_eq!(state.get(f), Some(&J::Bool(false)));
+                }
+            }
+        }
+        let dropped = research_diff(&old, &graph(&["Unrelated."]), &ledger);
+        assert_eq!(count(&dropped, "invalidated_revisions"), 2);
+        assert_eq!(count(&dropped, "removed_occurrences"), o.len());
+    }
+}
+
+#[test]
+fn research_diff_cli_and_mcp_are_read_only_and_reject_stale_check() {
+    use std::process::Command;
+    let tmp = Temp::new();
+    let old = tmp.0.join("old.bpack");
+    let new = tmp.0.join("new.bpack");
+    let log = tmp.0.join("old.jsonl");
+    let source = dependency_source(17, true);
+    let index = graph(&[&source]);
+    let root = index.docs[0].occurrences.last().unwrap().occ_id;
+    index.save(&old, "old", &NaiveTokenizer).unwrap();
+    graph(&[&source.replace("requires second", "requires first")])
+        .save(&new, "new", &NaiveTokenizer)
+        .unwrap();
+    let mut engine = OverlayEngine::open(&old, None).unwrap();
+    engine.bind_research_actor(actor("writer:p:proposer"));
+    let subject = "01".repeat(32);
+    let row = rpc(
+        &mut engine,
+        "record_witness",
+        &format!(r#"{{"occ_id":"{root}","action":"propose","subject_sha256":"{subject}"}}"#),
+    )
+    .unwrap();
+    assert!(row.get("event").unwrap().get("context_sha256").is_some());
+    let check = |pack: &str| {
+        Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .current_dir(&tmp.0)
+            .args([
+                "research-check",
+                "old.jsonl",
+                "--pack",
+                pack,
+                "--occ",
+                &root.to_string(),
+                "--subject-sha256",
+                &subject,
+                "--plan-sha256",
+                &"02".repeat(32),
+                "--result-sha256",
+                &"03".repeat(32),
+                "--proposal",
+                "1",
+                "--outcome",
+                "formal_pass",
+            ])
+            .output()
+            .unwrap()
+    };
+    let original = fs::read(&log).unwrap();
+    assert!(!check("new.bpack").status.success());
+    assert_eq!(fs::read(&log).unwrap(), original);
+    assert!(check("old.bpack").status.success());
+    let before = fs::read(&log).unwrap();
+    let cli = Command::new(env!("CARGO_BIN_EXE_babelea"))
+        .current_dir(&tmp.0)
+        .args([
+            "research-diff",
+            "--json",
+            "--ledger",
+            "old.jsonl",
+            "--old",
+            "old.bpack",
+            "--new",
+            "new.bpack",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "{:?}", cli.stderr);
+    let report = rpc(
+        &mut engine,
+        "diff",
+        r#"{"old_bpack_path":"old.bpack","new_bpack_path":"new.bpack","ledger_path":"old.jsonl"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parse_json(std::str::from_utf8(&cli.stdout).unwrap()).unwrap(),
+        report
+    );
+    assert_eq!(
+        report.get("recheck_queue").unwrap().as_arr().unwrap().len(),
+        1
+    );
+    for bad in [
+        r#"{"old_bpack_path":"../old.bpack"}"#,
+        r#"{"old":"old.bpack","new":"../new.bpack"}"#,
+        r#"{"old":"old.bpack","ledger_path":"../old.jsonl"}"#,
+    ] {
+        assert!(rpc(&mut engine, "diff", bad).is_err());
+    }
+    #[cfg(unix)]
+    {
+        let side = new.with_extension("bsrc");
+        fs::rename(&side, tmp.0.join("copy.bsrc")).unwrap();
+        std::os::unix::fs::symlink("copy.bsrc", &side).unwrap();
+        assert!(rpc(&mut engine, "diff", r#"{"old":"new.bpack"}"#).is_err());
+    }
+    assert_eq!(fs::read(&log).unwrap(), before);
+}
+
+fn compose_guard(guard: &str) -> J {
+    let idx = graph(&[guard, "Independent result."]);
+    let a = idx.docs[0].occurrences[0].occ_id;
+    let b = idx.docs[1].occurrences[0].occ_id;
+    idx.view(&EvidenceLedger::default(), Default::default())
+        .compose(&parse_json(&format!(r#"{{"roots":["{a}","{b}"]}}"#)).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn conditional_lemma_requires_its_own_check() {
+    let idx = graph(&[
+        r"\begin{lemma}\label{lem:pos} For $x > 0$, $y > 0$. \end{lemma}
+        \begin{theorem}Requires \ref{lem:pos}. The bound follows.\end{theorem}",
+    ]);
+    let occ = &idx.docs[0].occurrences;
+    let lemma = occ[0].occ_id;
+    let theorem = occ.last().unwrap().occ_id;
+    assert!(idx
+        .dependencies(theorem)
+        .iter()
+        .any(|edge| { edge.kind == DependencyKind::Requires && edge.to_occ == lemma }));
+    let mut ledger = EvidenceLedger::default();
+    let check = |ledger: &mut EvidenceLedger, id| {
+        let rev = ClaimRevision::new(vec![id], "");
+        let proposal = ledger
+            .record_action(
+                rev.clone(),
+                actor("writer:p:proposer"),
+                bound(&idx, &rev, propose(BTreeSet::new())),
+            )
+            .unwrap()
+            .epoch;
+        ledger
+            .record_action(
+                rev.clone(),
+                actor("host:r:verifier"),
+                bound(&idx, &rev, receipt(proposal, CheckOutcome::FormalPass)),
+            )
+            .unwrap();
+    };
+    check(&mut ledger, theorem);
+    let view = idx.view(&ledger, Default::default());
+    assert!(!view.proof_eligible(theorem));
+    assert_eq!(occ[0].role, OccurrenceRole::Claim);
+    let frontier = view.frontier(&parse_json("{}").unwrap()).unwrap();
+    let actions = frontier.get("actions").unwrap().as_arr().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].get("occ_id").unwrap().as_u64(), Some(lemma));
+    assert_eq!(actions[0].get("restored").unwrap().as_u64(), Some(1));
+    check(&mut ledger, lemma);
+    assert!(idx
+        .view(&ledger, Default::default())
+        .proof_eligible(theorem));
+
+    for env in ["theorem", "lemma", "proposition", "corollary", "claim"] {
+        for lead in ["For", "Given", "Where", "(A1)", "Assume", "Suppose", "Let"] {
+            let text = format!(r"\begin{{{env}}}{lead} $x > 0$.\end{{{env}}}");
+            let doc = ResearchDocIR::parse("test.tex", &text).unwrap();
+            assert_eq!(doc.occurrences[0].role, OccurrenceRole::Claim, "{text}");
+        }
+    }
+}
+
+#[test]
+fn implications_do_not_contribute_unconditional_atoms() {
+    for lead in [
+        "For",
+        "Given",
+        "For positive inputs with",
+        "Given scale parameter",
+    ] {
+        let text = format!("{lead} $x < 0$, $y < 0$. {lead} $x > 0$, $y > 0$.");
+        let idx = graph(&[&text]);
+        let occ = &idx.docs[0].occurrences;
+        let (a, b) = (occ[0].occ_id, occ[1].occ_id);
+        let result = idx
+            .view(&EvidenceLedger::default(), Default::default())
+            .compose(&parse_json(&format!(r#"{{"roots":[{a},{b}]}}"#)).unwrap())
+            .unwrap();
+        assert_eq!(
+            result.get("status").unwrap().as_str(),
+            Some("unknown"),
+            "{text}"
+        );
+        assert!(occ.iter().all(|o| o.role == OccurrenceRole::Claim));
+        for key in ["active_atoms", "core_occ_ids"] {
+            assert!(
+                result.get(key).unwrap().as_arr().unwrap().is_empty(),
+                "{text}"
+            );
+        }
+        for tail in ["$x=1$ holds", "$x=1$ and $y=2$ hold", "$x=1$, $y=2$ holds"] {
+            let s = format!("{lead} {tail}.");
+            let r = compose_guard(&s);
+            assert!(
+                r.get("active_atoms").unwrap().as_arr().unwrap().is_empty(),
+                "{s}"
+            );
+        }
+    }
+    for s in [
+        "Assume $x > 0$, $y > 0$ holds.",
+        "Suppose $x=1$, $x=2$ holds.",
+        "Where $x=1$, $x=2$ holds.",
+        "Case $x=1$, $x=2$ and $z=3$ holds.",
+    ] {
+        let r = compose_guard(s);
+        assert!(
+            r.get("active_atoms").unwrap().as_arr().unwrap().is_empty(),
+            "{s}"
+        );
+    }
+}
+
+#[test]
+fn negative_and_embedded_subjects_cannot_produce_a_conflict_core() {
+    for lead in [
+        "Assume violation of",
+        "Assume constraint violation with",
+        "Assume failure of",
+        "Suppose counterexample to",
+        "Suppose a counterexample with",
+        "Assume contradiction with",
+        "Assume absence of",
+        "Assume lack of",
+        "Assume falsity of",
+        "Suppose an exception satisfying",
+        "Assume non-existence of",
+        "Assume it is untrue that",
+        "Assume it is wrong that",
+        "Suppose we reject",
+        "Assume we exclude",
+        "Suppose we deny",
+        "Suppose we refute",
+        "Assume we omit",
+    ] {
+        let text = format!("Assume $x=2$. {lead} $x=1$.");
+        let idx = graph(&[&text, "Independent result."]);
+        let a = idx.docs[0].occurrences[1].occ_id;
+        let b = idx.docs[1].occurrences[0].occ_id;
+        let r = idx
+            .view(&EvidenceLedger::default(), Default::default())
+            .compose(&parse_json(&format!(r#"{{"roots":[{a},{b}]}}"#)).unwrap())
+            .unwrap();
+        assert_eq!(r.get("status").unwrap().as_str(), Some("unknown"), "{text}");
+        assert!(r.get("core_occ_ids").unwrap().as_arr().unwrap().is_empty());
+        let atoms = r.get("active_atoms").unwrap().as_arr().unwrap();
+        assert_eq!(atoms.len(), 1, "{text}");
+        assert_eq!(
+            atoms[0].get("occ_id").unwrap().as_u64(),
+            Some(idx.docs[0].occurrences[0].occ_id)
+        );
+    }
+}
+
+#[test]
+fn affirmative_guard_conjunctions_are_atomic() {
+    let count = |j: &J| j.get("active_atoms").unwrap().as_arr().unwrap().len();
+    for prefix in [
+        "Assume",
+        "Assume that",
+        "Suppose",
+        "Suppose that",
+        "We assume",
+        "We assume that",
+        "Let",
+        "Where",
+        "Case",
+        "Case:",
+        "Assumption",
+        "Assumption:",
+        "Assumption 1:",
+        "(A1)",
+    ] {
+        for gap in [",", "and", ", and", ";", "; and"] {
+            let s = format!(r"{prefix} $1 \ge \beta_1 > β₂ \ge 0$ {gap} \(α ∈ (−1,2]\) hold.");
+            let r = compose_guard(&s);
+            assert_eq!(count(&r), 5, "{s} {r:?}");
+            assert_eq!(r.get("status").unwrap().as_str(), Some("sat_fragment"));
+        }
+    }
+    for prefix in ["For", "Given"] {
+        let r = compose_guard(&format!("{prefix} $x > 0$ and $y > 0$."));
+        assert_eq!(count(&r), 2, "{prefix}");
+        assert_eq!(r.get("status").unwrap().as_str(), Some("sat_fragment"));
+    }
+    for prefix in [
+        "Assume centered random noise with",
+        "Assume heavy-tailed noise with",
+        "Assume spectral curvature with",
+        "Suppose step size",
+        "Suppose non-negative margin with",
+        "Assume negative curvature with",
+        "Suppose a time-dependent sequence satisfying",
+        "We assume smooth gradients",
+        "Let latent errors satisfy",
+        "For convex functions such that",
+        "Given scale parameter",
+    ] {
+        let r = compose_guard(&format!(r"{prefix} $0 < \eta \le 1$ and $α₁₂=−2$."));
+        assert_eq!(count(&r), 3, "{prefix} {r:?}");
+        assert_eq!(r.get("status").unwrap().as_str(), Some("unknown"));
+        assert_eq!(
+            r.get("unsupported").unwrap().as_arr().unwrap()[0]
+                .get("reason")
+                .unwrap()
+                .as_str(),
+            Some("prose_qualifier")
+        );
+        assert_eq!(r.get("open_occ_ids").unwrap().as_arr().unwrap().len(), 1);
+    }
+    for s in [
+        "Assume at most one of $x=1$ and $x=2$.",
+        "Assume either $x=1$ or $x=2$.",
+        "Suppose $x=1$ fails when $y=2$.",
+        "Assume $a < b > c$.",
+        "Assume $x=1$ and $f(x)>0$.",
+        "Let $x=1$ and $x=2$ cannot both hold.",
+        "Suppose $x=2$ and $x=3$?",
+        "Assume $x=1$ and $y=1.",
+        "Assume $x=1$ or $x=2$.",
+        "Assume $x=1$ and $a<b>c$.",
+        "Assume $x=1$ and $x^2=2$.",
+        r"Assume $x=1$ and \(x=2$.",
+        "Assume $x=1$ and $x=2$ when needed.",
+        "Assume one two three four five six seven variables $x=1$.",
+    ] {
+        assert_eq!(count(&compose_guard(s)), 0, "{s}");
+    }
+    for lead in ["Assume", "Suppose", "Let", "For", "We assume", "Given"] {
+        for bad in "not no never neither nor or either unless except without only if whether when most least one two three any some exist exists fail fails failed false invalid contradict contradicts violate violates may might \
+            that is are be was were we of to from against than other outside beyond unlike \
+            failure violations contradictions counterexamples exceptions existence falsity invalidity \
+            impossibility inconsistency incompatibility refutation rejection excluded absence \
+            negation negations negate negates negated lack lacks lacking untrue wrong unlikely \
+            doubtful deny denies denied omit omits omitted drop drops dropped".split_whitespace() {
+            let sentence = format!("{lead} condition {bad} with $x=1$ and $x=2$.");
+            assert_eq!(count(&compose_guard(&sentence)), 0, "{sentence}");
+        }
+    }
+}
+
+#[test]
+fn ordered_real_guards_match_pinned_truth_table() {
+    let mut rng = pbt::Gen(0x4318f1b7);
+    for i in 0..768 {
+        let mut num = || (rng.next() % 9) as i32 - 4;
+        let (lo, hi, x) = (num(), num(), num());
+        let (left, right) = (i & 1 == 0, i & 2 == 0);
+        let condition = match i % 3 {
+            0 => format!(
+                r"{lo} {} \alpha_{{12}} {} {hi}",
+                if left { "≤" } else { "<" },
+                if right { r"\le" } else { "<" }
+            ),
+            1 => format!(
+                r"{hi} {} α₁₂ {} {lo}",
+                if right { r"\geq" } else { ">" },
+                if left { "≥" } else { ">" }
+            ),
+            _ => format!(
+                r"α_12 \in {}{lo},{hi}{}",
+                if left { "[" } else { "(" },
+                if right { "]" } else { ")" }
+            ),
+        };
+        let s = format!(r"Suppose \({condition}\) and $\alpha_{{12}}={x}$.");
+        let r = compose_guard(&s);
+        let ok = (lo < x || lo == x && left) && (x < hi || x == hi && right);
+        assert_eq!(
+            r.get("status").unwrap().as_str(),
+            Some(if ok { "sat_fragment" } else { "unsat" }),
+            "{s} {r:?}"
+        );
+        assert_eq!(
+            r.get("core_occ_ids").unwrap().as_arr().unwrap().len(),
+            usize::from(!ok)
+        );
+    }
 }

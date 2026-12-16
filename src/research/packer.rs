@@ -383,7 +383,7 @@ impl ResearchIndex {
 
     // A name or formula is a lead, never a revision equivalence. Keep the
     // other occurrence's ID, text, qualifiers and events separate.
-    fn related(&self, ids: &[u64], ledger: &EvidenceLedger) -> BTreeSet<u64> {
+    fn related(&self, ids: &[u64], view: &ResearchView) -> BTreeSet<u64> {
         let mut possible = BTreeSet::new();
         for &id in ids {
             for edge in self.dependencies(id) {
@@ -417,7 +417,7 @@ impl ResearchIndex {
             !ids.contains(id)
                 && !o.is_local()
                 && o.role != OccurrenceRole::StandingAssumption
-                && (ledger.current(*id).any(|e| negative(e.outcome)) || warning(d.raw(o)))
+                && (view.current(*id).any(|e| negative(e.outcome)) || warning(d.raw(o)))
         });
         possible
     }
@@ -425,14 +425,12 @@ impl ResearchIndex {
     fn bundle(&self, c: Candidate, view: &ResearchView, mode: ResearchMode) -> Option<Bundle> {
         use OccurrenceRole::*;
         let mut ids = self.closure(c.occ_id)?;
-        let ledger = view.ledger;
-        if ids.iter().any(|&id| {
-            view.dead(id) || mode == ResearchMode::Proof && !view.supported(id, c.occ_id)
-        }) {
+        // Proof-mode ranking already checked this immutable view and closure.
+        if ids.iter().any(|&id| view.dead(id)) {
             return None;
         }
         let direct = ids.len();
-        let leads = self.related(&ids, ledger);
+        let leads = self.related(&ids, view);
         let mut unique: HashSet<_> = ids.iter().copied().collect();
         for id in leads {
             if let Some(chain) = self
@@ -462,7 +460,7 @@ impl ResearchIndex {
                 }
             };
             let mut line = format!("[{tag} occ={id}] {text}");
-            for e in ledger.current(id) {
+            for e in view.current(id) {
                 if i >= direct && !negative(e.outcome) {
                     continue;
                 }
@@ -495,7 +493,7 @@ impl ResearchIndex {
                 0
             },
         );
-        let evidence: BTreeSet<_> = ledger
+        let evidence: BTreeSet<_> = view
             .current(id)
             .filter(|e| {
                 matches!(
@@ -514,16 +512,16 @@ impl ResearchIndex {
         features.set(6, if view.premise(id) { 0 } else { 192 });
         features.set(
             7,
-            if ids.len() > direct || ledger.current(id).any(|e| negative(e.outcome)) {
+            if ids.len() > direct || view.current(id).any(|e| negative(e.outcome)) {
                 255
             } else {
                 0
             },
         );
-        if ledger.current(id).any(|e| !e.witness.verifier.is_empty()) {
+        if view.current(id).any(|e| !e.witness.verifier.is_empty()) {
             features.set(
                 9,
-                if ledger
+                if view
                     .current(id)
                     .any(|e| e.outcome == Outcome::EnvFailureRetryable)
                 {
@@ -623,7 +621,7 @@ impl ResearchView<'_> {
                 // answer with unrelated values of the same variable.
                 if covered
                     && b.info.is_disjoint(&formulas)
-                    && ledger.current(b.c.occ_id).next().is_none()
+                    && self.current(b.c.occ_id).next().is_none()
                 {
                     continue;
                 }

@@ -56,12 +56,13 @@ fn query(idx: &ResearchIndex, q: &str) -> String {
     )
 }
 
-fn propose(ledger: &mut EvidenceLedger, rev: &ClaimRevision) -> u64 {
+fn propose(idx: &ResearchIndex, ledger: &mut EvidenceLedger, rev: &ClaimRevision) -> u64 {
     ledger
         .record_action(
             rev.clone(),
             "astra:writer:proposer".parse().unwrap(),
             Action::Propose {
+                context_sha256: idx.context_sha256(rev).unwrap(),
                 subject_sha256: [1; 32],
                 answers: Default::default(),
                 note: String::new(),
@@ -71,16 +72,22 @@ fn propose(ledger: &mut EvidenceLedger, rev: &ClaimRevision) -> u64 {
         .epoch
 }
 
-fn check(ledger: &mut EvidenceLedger, rev: ClaimRevision, outcome: CheckOutcome) {
+fn check(
+    idx: &ResearchIndex,
+    ledger: &mut EvidenceLedger,
+    rev: ClaimRevision,
+    outcome: CheckOutcome,
+) {
     let proposal = ledger
         .state(&rev)
         .proposal
-        .unwrap_or_else(|| propose(ledger, &rev));
+        .unwrap_or_else(|| propose(idx, ledger, &rev));
     ledger
         .record_action(
-            rev,
+            rev.clone(),
             "host:runner:verifier".parse().unwrap(),
             Action::Check {
+                context_sha256: idx.context_sha256(&rev).unwrap(),
                 proposal,
                 subject_sha256: [1; 32],
                 plan_sha256: [2; 32],
@@ -487,6 +494,7 @@ fn proof_eligibility_is_exact_and_distinct_from_environment_and_copy_ranks() {
         (4, CheckOutcome::Reproduced),
     ] {
         check(
+            &idx,
             &mut ledger,
             ClaimRevision::new(vec![id(&idx, i)], ""),
             outcome,
@@ -706,6 +714,8 @@ fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
     cli(&[
         "research-witness",
         ledger.to_str().unwrap(),
+        "--pack",
+        pack,
         "--occ",
         &oid,
         "--action",
@@ -718,6 +728,8 @@ fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
     cli(&[
         "research-check",
         ledger.to_str().unwrap(),
+        "--pack",
+        pack,
         "--occ",
         &oid,
         "--proposal",
@@ -770,6 +782,10 @@ fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
         call("inspect_claim", &format!(r#""occ_id":"{oid}""#)),
         call("query", r#""query":"entropy","budget_tokens":100"#),
         call(
+            "diff",
+            r#""old_bpack_path":"experiment.bpack","ledger_path":"paper.jsonl""#,
+        ),
+        call(
             "query",
             r#""query":"entropy","ledger_path":"../escape.jsonl""#,
         ),
@@ -778,6 +794,7 @@ fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
             &format!(r#""occ_id":"{oid}","outcome":"formal","ledger_path":"../out.jsonl""#),
         ),
     ];
+    requests.push(call("diff", r#""old_bpack_path":"../escape.bpack""#));
     #[cfg(unix)]
     requests.push(call(
         "query",
@@ -792,15 +809,16 @@ fn cli_and_rpc_tools_are_bound_with_or_without_sigma() {
         .iter()
         .map(|t| t.get("name").unwrap().as_str().unwrap())
         .collect::<Vec<_>>();
-    for n in ["query", "inspect_claim", "record_witness"] {
+    for n in ["query", "inspect_claim", "record_witness", "diff"] {
         assert!(names.contains(&format!("babelea_research_{n}").as_str()))
     }
-    for r in &results[1..4] {
+    for r in &results[1..5] {
         assert_eq!(r.get("isError").unwrap().as_bool(), Some(false), "{r:?}")
     }
     assert!(results[2].to_json_string().contains("retry"));
     assert!(results[3].to_json_string().contains("EnvFailureRetryable"));
-    for r in &results[4..] {
+    assert!(results[4].to_json_string().contains("preserved_revisions"));
+    for r in &results[5..] {
         assert_eq!(r.get("isError").unwrap().as_bool(), Some(true), "{r:?}")
     }
 }
@@ -825,6 +843,7 @@ fn precise_operands_do_not_match_by_greek_name_or_decimal_alone() {
         ("α=20", CheckOutcome::Refuted),
     ] {
         check(
+            &idx,
             &mut ledger,
             ClaimRevision::new(vec![id(&idx, 0)], scope),
             outcome,
@@ -1141,6 +1160,7 @@ fn proof_accepts_standard_tex_but_rejects_unknown_macros() {
     let mut ledger = EvidenceLedger::default();
     for oid in idx.dense_ids() {
         check(
+            &idx,
             &mut ledger,
             ClaimRevision::new(vec![oid], ""),
             CheckOutcome::FormalPass,
@@ -1201,6 +1221,24 @@ fn multilingual_stemming_and_formula_fallback_share_one_index() {
     assert_eq!(aliases[0].score, aliases[1].score);
     assert!(aliases[..2].iter().all(|c| c.occ_id != id(&idx, 2)));
     assert_eq!(rel(r"\lambda_{2}>0"), rel("λ₂ > 0"));
+}
+
+#[test]
+fn witness_without_a_pack_returns_ledger_state() {
+    let dir = Temp::new();
+    let path = dir.0.join("standalone.jsonl");
+    let out = cli(&[
+        "research-witness",
+        path.to_str().unwrap(),
+        "--occ",
+        "42",
+        "--outcome",
+        "env_fail",
+    ]);
+    let ledger = EvidenceLedger::open(&path).unwrap();
+    let state = ledger.state(&ClaimRevision::new(vec![42], ""));
+    assert!(state.retryable);
+    assert_eq!(parse_json(&out).unwrap().get("state"), Some(&state.json()));
 }
 
 #[test]

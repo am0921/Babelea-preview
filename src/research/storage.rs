@@ -518,6 +518,79 @@ fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
     }
     Ok(())
 }
+
+// Canonical paths alone cannot distinguish a new output from another hard link.
+#[cfg(unix)]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let key = |p: &Path| p.metadata().map(|m| (m.dev(), m.ino())).ok();
+    key(b).is_some_and(|id| key(a) == Some(id))
+}
+
+#[cfg(windows)]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        attributes: u32,
+        times: [[u32; 2]; 3],
+        volume_serial: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInfo) -> i32;
+    }
+    let key = |p: &Path| {
+        let file = fs::File::open(p).ok()?;
+        let mut info = FileInfo::default();
+        // SAFETY: file owns the handle throughout the call. FileInfo matches
+        // BY_HANDLE_FILE_INFORMATION, including three pairs of FILETIME DWORDs.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        (ok != 0).then_some((info.volume_serial, info.index_high, info.index_low))
+    };
+    key(b).is_some_and(|id| key(a) == Some(id))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file_identity(_: &Path, _: &Path) -> bool {
+    false
+}
+
+// The writer creates missing directories. Resolve the existing prefix first
+// so that ".." in the remaining path can lead back to an input or a hard link.
+fn normalized_output(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut prefix = absolute.as_path();
+    let mut resolved = loop {
+        match prefix.canonicalize() {
+            Ok(path) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                prefix = prefix.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    for component in absolute.strip_prefix(prefix).unwrap().components() {
+        if component == std::path::Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(component);
+            // After backing out of a missing directory, an existing symlink
+            // may change which directory a subsequent ".." reaches.
+            if resolved.try_exists()? {
+                resolved = resolved.canonicalize()?;
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 pub fn ingest<T: Tokenizer>(
     input: &Path,
     path: &Path,
@@ -533,11 +606,15 @@ pub fn ingest<T: Tokenizer>(
         input.parent().unwrap_or(Path::new(""))
     };
     let mut docs = vec![];
-    let outputs = [
+    let mut outputs = [
         path.to_owned(),
         path.with_extension("bsrc"),
         path.with_extension("bres"),
+        path.with_extension("btomb"),
     ];
+    for output in &mut outputs {
+        *output = normalized_output(output).map_err(|e| e.to_string())?;
+    }
     let mut remaining = 64 * 1024 * 1024_u64;
     let mut count = 0;
     let mut edges = 0;
@@ -553,18 +630,8 @@ pub fn ingest<T: Tokenizer>(
             return Err("expected regular research document".into());
         }
         for output in &outputs {
-            if output.canonicalize().is_ok_and(|o| o == src) {
+            if output == &src || same_file_identity(&src, output) {
                 return Err("source and output overlap".into());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if output
-                    .metadata()
-                    .is_ok_and(|o| (meta.dev(), meta.ino()) == (o.dev(), o.ino()))
-                {
-                    return Err("source and output overlap".into());
-                }
             }
         }
         use std::io::Read;

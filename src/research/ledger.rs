@@ -93,7 +93,7 @@ impl EvidenceEvent {
         use JsonVal::*;
         if let Some((actor, event)) = &self.governance {
             return BTreeMap::from([
-                ("version".into(), UInt(2)),
+                ("version".into(), UInt(3)),
                 ("epoch".into(), num(self.epoch)),
                 ("previous".into(), Str(hex_encode_32(&self.previous))),
                 (
@@ -369,7 +369,7 @@ impl EvidenceLedger {
         let row = parse_json(line)?;
         let legacy = match field(&row, "version")? {
             JsonVal::UInt(1) => true,
-            JsonVal::UInt(2) => false,
+            JsonVal::UInt(3) => false,
             _ => return Err("unsupported ledger version".into()),
         };
         let rev = if legacy {

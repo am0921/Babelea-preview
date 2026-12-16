@@ -80,6 +80,17 @@ babelea research-check library.jsonl --occ "$A" --actor host:runner:verifier \
 babelea research-query library.bpack 'upper estimate' --mode proof --ledger library.jsonl
 ```
 
+### 研究パックの更新を確認する
+
+研究用の 8 個のサブコマンドのうち、`research-diff` は 2 世代のパックを読み取り専用で比較します。更新後の資料を別名で取り込み、旧版の台帳を指定します。
+
+```bash
+babelea research-ingest papers updated.bpack --pack papers
+babelea research-diff --old library.bpack --new updated.bpack --ledger library.jsonl --json
+```
+
+`recheck_queue` には出現が消えた提案や必須の依存関係が変わった提案が入ります。新しいパックに対する提案・検証では `--pack updated.bpack` を付けてください。MCP の `babelea_research_diff` は同じディレクトリの `old_bpack_path`、`new_bpack_path`、任意の `ledger_path` を受け取ります。
+
 ### CLIで通常のメモリを試す
 
 ```bash
@@ -96,7 +107,7 @@ babelea query-pack knowledge.bpack "What region is prod in?" --budget 256 --show
 
 ### 統合 MCP サーバー
 
-`babelea serve` は 5 個の `babelea_research_*` を含む [28 個のツール](docs/SPEC.md#7-unified-mcp-server)を公開します。任意の `--actor family:principal:role` でプロセスの役割を固定します。この引数と `BABELEA_RESEARCH_ACTOR` を省略すると、証拠台帳への追記は観察報告に限られます。
+`babelea serve` は 6 個の `babelea_research_*` を含む [29 個のツール](docs/SPEC.md#7-unified-mcp-server)を公開します。任意の `--actor family:principal:role` でプロセスの役割を固定します。この引数と `BABELEA_RESEARCH_ACTOR` を省略すると、証拠台帳への追記は観察報告に限られます。
 
 ```json
 {

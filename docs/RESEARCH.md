@@ -35,13 +35,16 @@ With the alias, `x < 1` and `1 ≤ y` conflict. The minimal unsatisfiable core (
 babelea research-ingest INPUT PACK [--pack NAME]
 babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
-babelea research-witness LEDGER --occ IDS [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
-babelea research-check LEDGER --occ IDS [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-witness LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
+babelea research-check LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
 babelea research-compose PACK [--ledger FILE] [--scope SCOPE] [--roots IDS] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]
+babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]
 babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [--requires JSON] [--limit N] [--json JSON|-]
 ```
 
-`PACK` is a `.bpack`. Ingestion defaults to pack name `research`. Read commands use the sibling `<stem>.jsonl` unless `--ledger` overrides it. A missing ledger is empty. The two append commands take the ledger path directly, create it as needed and print the event plus `state`. They do not open the corpus, so the host should validate the IDs against the right pack first.
+`PACK` is a `.bpack`. Ingestion defaults to pack name `research`. Single-pack read commands use the sibling `<stem>.jsonl` unless `--ledger` overrides it. A missing ledger is empty. Pass `--ledger` to include evidence in `research-diff`. Both append commands take the ledger path directly, create it as needed and print the event plus `state`.
+
+`research-witness --action propose` and `research-check` open `--pack PACK` or the ledger’s sibling `<stem>.bpack` to bind `context_sha256` to the current prerequisites. The other witness actions (`report`, `challenge`, `accept` and `withdraw`) open the pack when specified or when the sibling exists. Without a pack, `state` reflects ledger history alone and cannot verify current prerequisites.
 
 - `IDS` contains comma-separated unsigned 64-bit IDs in decimal or `0x`/`0X` hex. A revision combines 1–128 IDs (sorted and deduplicated) with an exact `Scope`. Joint evidence cannot certify each member individually. In JSON, use decimal strings to avoid rounding above 2⁵³−1.
 - `SCOPE` accepts `run.dtype=fp32,run.seed=42` or the equivalent array below. The engine sorts up to 128 distinct `(slot, dimension)` keys. Ordinary keys and values use 1–64 ASCII letters, digits, underscores, dots or hyphens. Free text without assignment syntax becomes one exact `legacy.text` value. Omission means an empty scope. Query prose never sets the revision scope.
@@ -119,7 +122,7 @@ Use independent review for every proposal. The state machine enforces it after a
 
 ## 4. Unified MCP contract
 
-All five tools use the bound research pack. Read `result.structuredContent`. These examples are separate newline-delimited requests. The third appends an observation.
+Five of the six research tools operate on the bound pack. The comparison tool can also open a sibling pack. Read `result.structuredContent`. These examples are separate newline-delimited requests. The third appends an observation.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_research_query","arguments":{"query":"upper estimate","mode":"explore","budget_tokens":600}}}
@@ -127,13 +130,19 @@ All five tools use the bound research pack. Read `result.structuredContent`. The
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_research_record_witness","arguments":{"occ_id":"1295378571427301373","action":"report","outcome":"inconclusive","note":"Awaiting the checker."}}}
 ```
 
-All five accept optional `scope`, `ledger_path` and `snapshot`. The ledger must be a sibling `.jsonl` or `.bledger` in the bound directory, default `<stem>.jsonl`. Echo the returned `snapshot` object containing `shard_sha256` and `ledger_head_sha256` to detect stale requests. Refresh after each append. Snapshot matching does not freeze tombstones.
+The five single-pack tools accept optional `scope`, `ledger_path` and `snapshot`. The ledger must be a sibling `.jsonl` or `.bledger` in the bound directory, default `<stem>.jsonl`. Echo the returned `snapshot` object containing `shard_sha256` and `ledger_head_sha256` to detect stale requests. Refresh after each append. Snapshot matching does not freeze tombstones.
 
 - `babelea_research_query` requires a nonblank `query`. Optional `mode`, `budget_tokens` and `top_k` use CLI defaults. MCP caps the two integers at 131072 and 4096. Returns `rendered`, `total_tokens`, `ledger_epoch` and `snapshot`. Only `rendered` counts toward the budget.
 - `babelea_research_record_witness` takes exactly one of `occ_id` or `occ_ids` (1–128). Use the action table above with flat snake_case fields `subject_sha256`, `answers` (epoch array), `note`, `proposal` (epoch string), `objection`, `outcome` and `artifact_sha256` as applicable. Omit unrelated fields. Returns the event, revision `state` and new `snapshot`.
-- `babelea_research_inspect_claim` requires `occ_id` in the advertised schema. Returns `occ_id`, `doc_id`, `source_sha256`, `extracted_sha256`, `extractor_id`, `structure_version`, `scope_path`, `role`, `text`, `byte_span`, `uncertainty_flags`, `dependencies` (each `kind` and `to_occ`), `scope`, `tombstoned`, `proof_eligible`, `state`, `ledger_epoch`, `events` and `snapshot`. History covers all events touching that occurrence. The top-level eligibility accounts for prerequisites.
+- `babelea_research_inspect_claim` takes either `occ_id` or `occ_ids`. Returns `occ_id`, `doc_id`, `source_sha256`, `extracted_sha256`, `extractor_id`, `structure_version`, `scope_path`, `role`, `text`, `byte_span`, `uncertainty_flags`, `dependencies` (each `kind` and `to_occ`), `scope`, `tombstoned`, `proof_eligible`, `state`, `ledger_epoch`, `events` and `snapshot`. History covers all events touching that occurrence. The top-level eligibility accounts for prerequisites.
 
-The append response includes `state` with nullable `proposal`, `author` and `subject_sha256`, the `pending` epoch array, `last_epoch` and boolean flags `require_review`, `reviewed`, `formal`, `reproduced`, `refuted`, `retryable` and `proof_eligible`. Append-time eligibility covers the revision alone. Inspect the claim for a decision that includes prerequisites and live deletions.
+The append response includes `state` with nullable `proposal`, `author` and `subject_sha256`, the `pending` epoch array, `last_epoch` and boolean flags `require_review`, `reviewed`, `formal`, `reproduced`, `refuted`, `retryable` and `proof_eligible`. The proposal digest appears as `context_sha256`. If `stale_context` is true, earlier approvals and checks remain in history and cannot support the current claim.
+
+### `research-diff` / `babelea_research_diff`
+
+Pass `old_bpack_path` and optionally `new_bpack_path` (defaulting to the bound pack). Both packs and their sidecars must be siblings in the bound directory. The read-only report lists added, removed and retained document and occurrence IDs. `retained_but_context_drifted` identifies unchanged occurrence IDs with changed prerequisites. Supply `ledger_path` to classify active proposals into `preserved_revisions` and `invalidated_revisions`. The latter also appear in `recheck_queue`. A preserved context still requires review of live challenges, refutations and tombstones.
+
+Proposals and host checks load the ledger’s sibling `.bpack` by default. Pass `--pack PACK` if their names differ. Ledger v3 requires `context_sha256` on each proposal and check. The digest binds sorted root IDs, canonical scope and the transitive mandatory graph. Adding an independent paper leaves it unchanged. Keep v2 ledgers separately and submit fresh proposals and checks to a new ledger.
 
 ### `research-compose` / `babelea_research_compose`
 
@@ -164,6 +173,8 @@ The append response includes `state` with nullable `proposal`, `author` and `sub
 
 The result includes `status`, `snapshot`, `closure`, `active_atoms`, `active_scopes`, `unmapped`, `open_occ_ids`, `unsupported` and `core_occ_ids`. `unsat` gives an inclusion-minimal conflict by source occurrence, even if other constraints are unsupported. Otherwise missing rows or unsupported constraints yield `unknown`. `sat_fragment` means only that the supported fragment is consistent. None of these outcomes certifies a theorem.
 
+An assumption or case may join complete inline inequalities and intervals, for example `Assume $0 < x ≤ 1$ and $y ∈ [2, 3)$.` Unsupported math or connectors invalidate automatic extraction for the entire occurrence. A qualifying subject phrase leaves a `prose_qualifier` obligation open. A conditional such as `For $x > 0$, $y > 0$.` contributes no unconditional constraints. A referenced lemma still needs its own check.
+
 ### `research-frontier` / `babelea_research_frontier`
 
 ```json
@@ -183,5 +194,5 @@ Each `actions` entry gives `occ_id`, `action` (`check`, `retry` or `resolve`), `
 - The adapter visits sorted UTF-8 files, skipping directory-entry symlinks. It supports `.md`, `.markdown`, `.tex`, `.latex`, `.txt`, `.html` and `.htm`. Import limits are 4096 documents, 64 MiB, 250000 occurrences and 1000000 edges. Scientific HTML extraction keeps KaTeX, MathJax and ar5iv TeX annotations while suppressing duplicate visual trees. Archive raw HTML separately. The adapter has no PDF layout engine or arbitrary TeX macro evaluator.
 - Rebuild `.bpack` v2, `.bsrc` and `.bres` v1 together. `FactId` equals `occ_id`. `.bsrc` joins extracted UTF-8 documents with two line breaks. `ResearchDocIR` uses local half-open byte spans while the pack uses global offsets. `.bres` starts with `BRES 01 00 00 00`, binds pack and corpus digests, stores structure, dependency edges, copy sketches and typed postings, and ends with SHA-256. It is published last.
 - `MathRelIndex` matches reversed comparisons and equivalent LaTeX and Unicode symbols such as `ρ₂` and `\rho_{2}`. `ColdStartIndex` uses 24-band MinHash LSH and protected conditions to down-rank echoes while preserving individual occurrences.
-- `EvidenceLedger` v2 appends canonical JSON Lines under a store lock. Each entry has `version`, `epoch`, `previous`, `revision` (`occ_ids` and `scope`), `actor`, `event` and `sha256`. Historical v1 entries remain readable as observations. They cannot supply verifier receipts. Protect the ledger and its trusted head independently.
+- `EvidenceLedger` v3 appends canonical JSON Lines under a store lock. Each entry has `version`, `epoch`, `previous`, `revision` (`occ_ids` and `scope`), `actor`, `event` and `sha256`. Historical v1 entries remain readable as observations. They cannot supply verifier receipts. Protect the ledger and its trusted head independently.
 - The resident MCP process reuses a verified generation, refreshes changed sidecars, tracks live `.btomb` and overlay deletions and reloads ledger changes. Tombstoned occurrences remain inspectable but cannot support a proof. On a local Apple Silicon release build, 100 warm stdio calls on the two-paper example had median round trips of about 0.16 ms for query and 0.10 ms for inspection. These sub-millisecond measurements exclude startup and depend on corpus size, hardware and workload.

@@ -905,3 +905,295 @@ fn inline_proofs_are_detached_and_cannot_validate_as_engine_evidence() {
         handle_sigma_rpc_method(&mut engine, tok(), "babelea_verify_proof", &verify).unwrap();
     assert_eq!(report.get("valid").unwrap().as_bool(), Some(false));
 }
+
+#[test]
+fn source_slices_match_str_boundaries_and_recheck_changed_pages() {
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = Temp::new();
+    let path = dir.0.join("text.bsrc");
+    let mut rng = pbt::Gen(0x8f24e93ca17);
+    for _ in 0..32 {
+        let mut text = String::from("head");
+        for _ in 0..32 {
+            let code = rng.next() as u32 % 0x110000;
+            text.push(char::from_u32(code).unwrap_or('λ'));
+        }
+        BsrcStore::write(&path, &text).unwrap();
+        let store = BsrcStore::open(&path).unwrap();
+        for i in 0..=text.len() + 1 {
+            for j in i..=text.len() + 1 {
+                assert_eq!(
+                    store.excerpt((i, j)),
+                    text.get(i..j).filter(|s| !s.is_empty())
+                );
+            }
+        }
+        assert!(store.excerpt((1, usize::MAX)).is_none());
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(24 + 4)).unwrap();
+        f.write_all(&[0xff]).unwrap();
+        assert_eq!(store.excerpt((0, 4)), Some("head"));
+        #[cfg(target_os = "linux")]
+        assert!(store.as_str().is_empty());
+        if store.as_str().is_empty() {
+            assert!(store.excerpt((4, text.len())).is_none());
+        } else {
+            assert_eq!(store.as_str(), text);
+        }
+    }
+}
+
+fn shard(index: &MemoryIndex) -> MappedMemoryPack {
+    MappedMemoryPack::from_bytes(index.to_bytes_with_tokenizer(&NaiveTokenizer)).unwrap()
+}
+
+#[test]
+fn identical_named_reappend_moves_to_the_tail_across_flushes() {
+    let mut all = MemoryIndex::new();
+    let mut tail = MemoryIndex::new();
+    let append = |idx: &mut MemoryIndex| idx.add_turn(&NaiveTokenizer, "s", "key", 21000, "zephyr");
+    let old = append(&mut all);
+    for id in ["a", "b", "c", "d"] {
+        all.add_turn(&NaiveTokenizer, "s", id, 21000, "nearby note");
+    }
+    let first = shard(&all);
+    append(&mut all);
+    append(&mut tail);
+    let compacted = shard(&all);
+    let empty = MemoryIndex::new();
+    let cfg = MemoryConfig {
+        session_weight: 0.0,
+        bridge_weight: 0.0,
+        concept_weight: 0.0,
+        coverage_weight: 0.0,
+        ..Default::default()
+    };
+    for (shards, live) in [
+        (&[][..], &all),
+        (&[&first][..], &tail),
+        (&[&compacted][..], &empty),
+    ] {
+        let hits =
+            retrieve_and_pack_multi_shard(shards, live, &NaiveTokenizer, "zephyr", None, &cfg)
+                .0
+                .hits;
+        let ids = hits
+            .iter()
+            .map(|hit| hit.turn_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["key", "d", "c"]);
+    }
+    assert!(all.turn_view(old).is_none());
+}
+
+#[test]
+fn newest_named_owner_precedes_scoring_and_neighbors_in_each_layout() {
+    use babelea::memory::merge_bmem_shards;
+    pbt::check("turn corrections", 0x584370a, 64, 24, |bytes| {
+        let mut all = MemoryIndex::new();
+        let mut tail = MemoryIndex::new();
+        let mut shards = Vec::new();
+        let mut add = |sid: &str, tid: &str, text: &str, flush: bool| {
+            for index in [&mut all, &mut tail] {
+                index.add_turn(&NaiveTokenizer, sid, tid, 21000, text);
+            }
+            if flush {
+                shards.push(shard(&tail));
+                tail = MemoryIndex::new();
+            }
+        };
+        add("s", "k", "obsoletequartz", true);
+        add("s", "", "dailyanchor", false);
+        add("other", "k", "dailyanchor", false);
+        for (i, &v) in bytes.iter().enumerate() {
+            if v % 3 == 0 {
+                add("s", "k", "obsoletequartz", v % 2 == 0);
+            } else {
+                add("s", &i.to_string(), "filler", v % 5 == 0);
+            }
+        }
+        add("s", "", "dailyanchor", false);
+        add("s", "k", "latestjasper", false);
+        let disk = shard(&tail);
+        let mut refs: Vec<_> = shards.iter().collect();
+        refs.push(&disk);
+        let merged =
+            MappedMemoryPack::from_bytes(merge_bmem_shards(&refs, Some(&NaiveTokenizer)).unwrap())
+                .unwrap();
+        let empty = MemoryIndex::new();
+        let cfg = MemoryConfig {
+            budget_tokens: 512,
+            ..Default::default()
+        };
+        for (mapped, live) in [
+            (&[][..], &all),
+            (&refs[..refs.len() - 1], &tail),
+            (&refs[..], &empty),
+            (&[&merged][..], &empty),
+        ] {
+            let query = |q| {
+                retrieve_and_pack_multi_shard(mapped, live, &NaiveTokenizer, q, None, &cfg)
+                    .0
+                    .hits
+            };
+            if !query("obsoletequartz").is_empty() {
+                return Err("stale seed");
+            }
+            let new = query("latestjasper");
+            if !new.iter().any(|h| {
+                h.session_id == "s"
+                    && h.turn_id == "k"
+                    && h.excerpt_tokens == NaiveTokenizer.encode_text("latestjasper")
+            }) {
+                return Err("missing replacement");
+            }
+            let around = query("dailyanchor");
+            if around
+                .iter()
+                .any(|h| h.excerpt_tokens == NaiveTokenizer.encode_text("obsoletequartz"))
+            {
+                return Err("stale neighbor");
+            }
+            if around.iter().filter(|h| h.turn_id.is_empty()).count() != 2
+                || !around
+                    .iter()
+                    .any(|h| h.session_id == "other" && h.turn_id == "k")
+            {
+                return Err("name collision");
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn mapped_oov_distinct_top_two_match_exact_trigram_sets() {
+    use babelea::memory::content_stems;
+    let cfg = MemoryConfig {
+        bridge_weight: 0.,
+        session_weight: 0.,
+        neighbor_weight: 0.,
+        neighbor2_weight: 0.,
+        concept_weight: 0.,
+        budget_tokens: 4096,
+        ..Default::default()
+    };
+    let grams = |s: &str| {
+        s.as_bytes()
+            .windows(3)
+            .map(|w| [w[0], w[1], w[2]])
+            .collect::<BTreeSet<_>>()
+    };
+    let mut rng = pbt::Gen(0xf1324b9);
+    for trial in 0..128 {
+        let query: String = (0..(7 + rng.next() % 18))
+            .map(|_| (b'a' + (rng.next() % 8) as u8) as char)
+            .chain(['x'])
+            .collect();
+        let mut words = vec![format!("{query}a"), format!("{query}z")];
+        if trial % 4 != 0 {
+            for _ in 0..24 {
+                let mut c = query.clone();
+                for _ in 0..(1 + rng.next() % 6) {
+                    let pos = rng.next() as usize % c.len();
+                    match rng.next() % 3 {
+                        0 => c.insert(pos, 'q'),
+                        1 => {
+                            c.remove(pos);
+                        }
+                        _ => c.replace_range(pos..=pos, "z"),
+                    }
+                }
+                words.push(c);
+            }
+        }
+        let q = grams(&query);
+        let mut score = Vec::new();
+        let mut idx = [MemoryIndex::new(), MemoryIndex::new(), MemoryIndex::new()];
+        for (i, word) in words.iter().enumerate() {
+            let stems = content_stems(word);
+            let [st] = stems.as_slice() else {
+                continue;
+            };
+            if st == &query || st.len() < 3 {
+                continue;
+            }
+            idx[i % 3].add_turn(&NaiveTokenizer, i.to_string(), st, 20000, word);
+            if i == 0 {
+                idx[2].add_turn(&NaiveTokenizer, "duplicate", st, 20000, word);
+            }
+            let g = grams(st);
+            let gap = query.len().abs_diff(st.len());
+            let sim = if gap <= 5 && (st.starts_with(&query) || query.starts_with(st)) {
+                0.85
+            } else if gap <= 3 && st.len() >= 4 {
+                q.intersection(&g).count() as f64 / q.union(&g).count() as f64
+            } else {
+                0.
+            };
+            if sim >= 0.45 {
+                score.push((st.clone(), sim));
+            }
+        }
+        score.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        score.dedup_by(|a, b| a.0 == b.0);
+        let expected = score
+            .into_iter()
+            .take(2)
+            .map(|(k, _)| k)
+            .collect::<BTreeSet<_>>();
+        let packs = idx.each_ref().map(shard);
+        let got = retrieve_and_pack_multi_shard(
+            &packs.each_ref(),
+            &MemoryIndex::new(),
+            &NaiveTokenizer,
+            &query,
+            None,
+            &cfg,
+        )
+        .0;
+        assert_eq!(
+            got.hits
+                .into_iter()
+                .map(|h| h.turn_id)
+                .collect::<BTreeSet<_>>(),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn rare_bridge_reaches_a_shard_without_the_query() {
+    let mut live = MemoryIndex::new();
+    let parts = [
+        "quartz lattice",
+        "lattice destination",
+        "unrelated material",
+    ];
+    let shards = parts.map(|text| {
+        let mut part = MemoryIndex::new();
+        for index in [&mut part, &mut live] {
+            index.add_turn(&NaiveTokenizer, text, text, 20000, text);
+        }
+        shard(&part)
+    });
+    let cfg = MemoryConfig::default();
+    let target = |p: babelea::memory::MemoryPack| p.hits.iter().any(|h| h.turn_id == parts[1]);
+    assert!(target(live.retrieve_and_pack(
+        &NaiveTokenizer,
+        "quartz",
+        &cfg
+    )));
+    assert!(target(
+        retrieve_and_pack_multi_shard(
+            &shards.each_ref(),
+            &MemoryIndex::new(),
+            &NaiveTokenizer,
+            "quartz",
+            None,
+            &cfg
+        )
+        .0
+    ));
+}

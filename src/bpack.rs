@@ -5563,20 +5563,18 @@ impl BsrcStore {
         Ok(Self { backing, text_len })
     }
 
-    /// Borrow the immutable payload validated at construction.
+    /// Revalidate on access because mapped pages can reflect external writes.
     pub fn as_str(&self) -> &str {
         let bytes = &self.backing.as_slice()[BSRC_HEADER_LEN..][..self.text_len];
-        // SAFETY: from_backing checked these exact bytes. As with Bpack,
-        // writers replace the inode atomically and never mutate a mapping.
-        unsafe { std::str::from_utf8_unchecked(bytes) }
+        std::str::from_utf8(bytes).unwrap_or("")
     }
 
     /// Slice a bounds- and char-boundary-checked verbatim excerpt.
     pub fn excerpt(&self, span: (usize, usize)) -> Option<&str> {
         let (s, e) = span;
-        let full = self.as_str();
-        if s < e && e <= full.len() && full.is_char_boundary(s) && full.is_char_boundary(e) {
-            Some(&full[s..e])
+        let bytes = &self.backing.as_slice()[BSRC_HEADER_LEN..][..self.text_len];
+        if s < e && e <= bytes.len() {
+            std::str::from_utf8(&bytes[s..e]).ok()
         } else {
             None
         }

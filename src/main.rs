@@ -11,8 +11,9 @@
 //! - `babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]`
 //! - `babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]`
 //! - `babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]`
-//! - `babelea research-witness <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
-//! - `babelea research-check <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
+//! - `babelea research-witness <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
+//! - `babelea research-check <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
+//! - `babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]`
 //! - `babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]`
 //! - `babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]`
 //! - `babelea research-frontier <file.bpack> [--ledger FILE] [--scope SCOPE] [--targets ID,ID] [--requires JSON] [--limit N] [--json JSON|-]`
@@ -1742,9 +1743,10 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]\n  \
      babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
-     babelea research-witness <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
+     babelea research-witness <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
      Omit --action for an observational report. Only research-check can certify proof. Serve and witness also read BABELEA_RESEARCH_ACTOR.\n  \
-     babelea research-check <ledger.jsonl> --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
+     babelea research-check <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
+     babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]\n  \
      babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]\n  \
      babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]\n  \
      babelea research-frontier <file.bpack> [--ledger FILE] [--scope SCOPE] [--targets ID,ID] [--requires JSON] [--limit N] [--json JSON|-]\n  \
@@ -1877,6 +1879,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
     };
     let cmd = args[0].as_str();
     let (start, allowed): (_, &[_]) = match cmd {
+        "research-diff" => (1, &["--old", "--new", "--ledger", "--json"]),
         "research-ingest" => (3, &["--pack"]),
         "research-query" => (3, &["--ledger", "--mode", "--budget", "--top-k", "--scope"]),
         "research-inspect-claim" => (2, &["--ledger", "--occ", "--scope"]),
@@ -1906,6 +1909,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
         "research-witness" => (
             2,
             &[
+                "--pack",
                 "--occ",
                 "--scope",
                 "--action",
@@ -1923,6 +1927,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
         "research-check" => (
             2,
             &[
+                "--pack",
                 "--occ",
                 "--scope",
                 "--actor",
@@ -1939,7 +1944,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
     let literal = cmd == "research-query" && args.get(2).is_some_and(|q| q == "--");
     let mut cursor = start + usize::from(literal);
     if args.len() < cursor
-        || args[1].starts_with("--")
+        || (start > 1 && args[1].starts_with("--"))
         || (!literal && start == 3 && args[2].starts_with("--"))
     {
         return Err(format!("missing positional argument for {cmd}"));
@@ -1951,6 +1956,12 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             return Err(format!("unknown option {key}"));
         }
         cursor += 1;
+        if cmd == "research-diff" && key == "--json" {
+            if flags.insert(key, "").is_some() {
+                return Err(format!("duplicate option {key}"));
+            }
+            continue;
+        }
         let value = args
             .get(cursor)
             .filter(|v| !v.starts_with("--"))
@@ -1959,6 +1970,25 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             return Err(format!("duplicate option {key}"));
         }
         cursor += 1;
+    }
+    if cmd == "research-diff" {
+        let index = |flag: &str| {
+            ResearchIndex::open(Path::new(&expand_tilde_path(
+                flags.get(flag).ok_or_else(|| format!("missing {flag}"))?,
+            )))
+        };
+        let old = index("--old")?;
+        let new = index("--new")?;
+        let ledger = flags
+            .get("--ledger")
+            .map(|p| EvidenceLedger::open(Path::new(&expand_tilde_path(p))))
+            .transpose()?
+            .unwrap_or_default();
+        println!(
+            "{}",
+            babelea::research::research_diff(&old, &new, &ledger).to_json_string()
+        );
+        return Ok(());
     }
     let first = expand_tilde_path(&args[1]);
     let path = Path::new(&first);
@@ -2039,7 +2069,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             event.insert("kind".into(), J::Str(kind.into()));
             for (&key, &raw) in &flags {
                 let (name, v) = match key {
-                    "--occ" | "--actor" | "--scope" | "--action" => continue,
+                    "--pack" | "--occ" | "--actor" | "--scope" | "--action" => continue,
                     "--answers" => ("answers".to_owned(), list(raw)?),
                     "--artifact" => ("artifact_sha256".into(), J::Str(raw.into())),
                     "--artifact-file" => {
@@ -2066,13 +2096,32 @@ fn research_cli(args: &[String]) -> Result<(), String> {
                     return Err("duplicate event field".into());
                 }
             }
-            let action = Action::parse(&J::Obj(event), check)?;
+            let pack = flags
+                .get("--pack")
+                .map(|v| std::path::PathBuf::from(expand_tilde_path(v)))
+                .unwrap_or_else(|| path.with_extension("bpack"));
+            let index =
+                if check || kind == "propose" || flags.contains_key("--pack") || pack.exists() {
+                    Some(ResearchIndex::open(&pack)?)
+                } else {
+                    None
+                };
+            let action = match &index {
+                Some(idx) => idx.parse_action(&revision, J::Obj(event), check)?,
+                None => Action::parse(&J::Obj(event), false)?,
+            };
             let mut ledger = EvidenceLedger::default();
             let event = ledger.append_action(path, revision.clone(), actor, action, None)?;
             let J::Obj(mut saved) = event.json() else {
                 unreachable!()
             };
-            saved.insert("state".into(), ledger.state(&revision).json());
+            let state = match index {
+                Some(idx) => idx
+                    .view(&ledger, revision.scope.clone())
+                    .inspect_state(&revision),
+                None => ledger.state(&revision).json(),
+            };
+            saved.insert("state".into(), state);
             println!("{}", J::Obj(saved).to_json_string());
         }
         _ => {
@@ -2171,6 +2220,7 @@ fn main() {
         | "research-query"
         | "research-witness"
         | "research-check"
+        | "research-diff"
         | "research-inspect-claim"
         | "research-compose"
         | "research-frontier" => {

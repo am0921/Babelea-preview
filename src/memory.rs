@@ -43,6 +43,7 @@ pub struct MemoryTurn {
     stem_tf: HashMap<String, usize>,
     bigrams: HashSet<(String, String)>,
     stem_len: f64,
+    superseded: bool,
     pos_in_session: usize,
     has_temporal_cue: bool,
 }
@@ -112,6 +113,8 @@ impl Default for MemoryConfig {
 
 pub struct MemoryIndex {
     turns: Vec<MemoryTurn>,
+    named: HashMap<String, HashMap<String, usize>>,
+    superseded: usize,
     postings: HashMap<String, Vec<usize>>,
     df: HashMap<String, usize>,
     session_turns: HashMap<String, Vec<usize>>,
@@ -137,6 +140,8 @@ impl MemoryIndex {
     pub fn new() -> Self {
         Self {
             turns: Vec::new(),
+            named: HashMap::new(),
+            superseded: 0,
             postings: HashMap::new(),
             df: HashMap::new(),
             session_turns: HashMap::new(),
@@ -153,6 +158,7 @@ impl MemoryIndex {
         }
     }
 
+    /// Number of physical turns, including superseded entries skipped by `turn_view`.
     pub fn len(&self) -> usize {
         self.turns.len()
     }
@@ -163,7 +169,7 @@ impl MemoryIndex {
 
     /// Read `(day, session_id, turn_id, norm_text)` for live turn `idx`.
     pub fn turn_view(&self, idx: usize) -> Option<(Day, &str, &str, &str)> {
-        let t = self.turns.get(idx)?;
+        let t = self.turns.get(idx).filter(|t| !t.superseded)?;
         Some((
             t.day,
             t.session_id.as_str(),
@@ -221,6 +227,8 @@ impl MemoryIndex {
     /// Ingest one conversational turn: parse speaker role, normalize dates,
     /// index morphological stems + irregular lemmas + hyphen compounds +
     /// bigrams + session calendar date (year/month), and update adjacency.
+    /// Reusing a nonempty turn ID in a session supersedes the previous entry
+    /// and returns a new index at the tail, even if the text is unchanged.
     pub fn add_turn<T: Tokenizer>(
         &mut self,
         _tokenizer: &T,
@@ -239,16 +247,26 @@ impl MemoryIndex {
         day: Day,
         text: &str,
     ) -> usize {
+        let norm = normalize_text(text, day);
+        // Even identical re-appends move to the tail, just as after a shard flush.
+        // Invalidate old rows without removing them from long posting lists.
         if !turn_id.is_empty() {
-            if let Some(existing_indices) = self.session_turns.get(&session_id) {
-                for &existing_idx in existing_indices {
-                    if self.turns[existing_idx].turn_id == turn_id {
-                        return existing_idx;
+            let names = self.named.entry(session_id.clone()).or_default();
+            if let Some(&old) = names.get(&turn_id) {
+                let t = &mut self.turns[old];
+                t.superseded = true;
+                self.superseded += 1;
+                self.total_stem_len -= t.stem_len;
+                for key in t.stem_tf.keys() {
+                    let df = self.df.get_mut(key).unwrap();
+                    *df -= 1;
+                    if *df == 0 {
+                        self.df.remove(key);
                     }
                 }
             }
+            names.insert(turn_id.clone(), self.turns.len());
         }
-        let norm = normalize_text(text, day);
         let has_temp = has_temporal_cue(&norm);
 
         let (speaker, body) = split_speaker(&norm);
@@ -329,6 +347,7 @@ impl MemoryIndex {
             stem_tf,
             bigrams,
             stem_len,
+            superseded: false,
             pos_in_session,
             has_temporal_cue: has_temp,
         });
@@ -458,7 +477,7 @@ impl MemoryIndex {
             .collect();
         let is_temp_q = is_temporal_query(query);
 
-        let n_docs = n_turns as f64;
+        let n_docs = (n_turns - self.superseded) as f64;
         let avgdl = (self.total_stem_len / n_docs).max(1.0);
         let k1 = 1.2;
         let b = 0.5;
@@ -478,6 +497,9 @@ impl MemoryIndex {
             term_idfs.push(idf * *weight);
             if let Some(dlist) = self.postings.get(st) {
                 for &ti in dlist {
+                    if self.turns[ti].superseded {
+                        continue;
+                    }
                     let tf = *self.turns[ti].stem_tf.get(st).unwrap_or(&0) as f64;
                     let dl = self.turns[ti].stem_len;
                     base_sc[ti] += (*weight) * bm25_term_score(tf, dl, avgdl, idf, k1, b);
@@ -507,6 +529,9 @@ impl MemoryIndex {
                         let idf = ((n_docs - df_v + 0.5) / (df_v + 0.5) + 1.0).ln().max(1.0);
                         let exact_w = if skel == &qt.skeleton { 1.15 } else { 0.90 };
                         for &ti in dlist {
+                            if self.turns[ti].superseded {
+                                continue;
+                            }
                             let dl = self.turns[ti].stem_len;
                             base_sc[ti] += exact_w * bm25_term_score(1.0, dl, avgdl, idf, k1, b);
                         }
@@ -536,6 +561,7 @@ impl MemoryIndex {
                 active_facets += 1;
                 let mut facet_hits: Vec<(usize, f64)> = dlist
                     .iter()
+                    .filter(|&&ti| !self.turns[ti].superseded)
                     .map(|&ti| {
                         let tf = *self.turns[ti].stem_tf.get(st).unwrap_or(&0) as f64;
                         let dl = self.turns[ti].stem_len;
@@ -552,8 +578,7 @@ impl MemoryIndex {
                         (ti, fsc)
                     })
                     .collect();
-                facet_hits
-                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                facet_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 for (rank, &(ti, _)) in facet_hits.iter().take(24).enumerate() {
                     rrf_sc[ti] += (idf.min(5.0) * 1.6) / (12.0 + (rank as f64));
                 }
@@ -637,7 +662,7 @@ impl MemoryIndex {
                 .filter(|(_, &v)| v > 0.25)
                 .map(|(i, &v)| (i, v * role_prior(i)))
                 .collect();
-            prf_seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            prf_seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let top_prf = prf_seeds.first().map(|x| x.1).unwrap_or(1.0).max(1.0);
             let mut stem_weights: HashMap<&str, f64> = HashMap::new();
             for &(si, ssc) in prf_seeds.iter().take(8) {
@@ -658,7 +683,7 @@ impl MemoryIndex {
                 }
             }
             let mut ranked_prf: Vec<(&str, f64)> = stem_weights.into_iter().collect();
-            ranked_prf.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            ranked_prf.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
             let max_w = ranked_prf.first().map(|x| x.1).unwrap_or(1.0).max(1e-6);
             for (st, w) in ranked_prf.into_iter().take(10) {
                 if term_seen.insert(st.to_string()) {
@@ -678,6 +703,9 @@ impl MemoryIndex {
             term_idfs.push(idf * (*weight) * 0.45);
             if let Some(dlist) = self.postings.get(st) {
                 for &ti in dlist {
+                    if self.turns[ti].superseded {
+                        continue;
+                    }
                     let dl = self.turns[ti].stem_len;
                     let len_norm = (avgdl / dl.max(avgdl)).sqrt();
                     concept_sc[ti] += (*weight) * idf * len_norm;
@@ -724,7 +752,7 @@ impl MemoryIndex {
                 .filter(|(_, &v)| v > 0.1)
                 .map(|(i, &v)| (i, v))
                 .collect();
-            seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let top_seed_sc = seeds.first().map(|x| x.1).unwrap_or(1.0).max(1.0);
             for &(si, ssc) in seeds.iter().take(12) {
                 let seed_norm = (ssc / top_seed_sc).clamp(0.15, 1.0);
@@ -739,6 +767,9 @@ impl MemoryIndex {
                     let idf = ((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln();
                     if let Some(dlist) = self.postings.get(st) {
                         for &ti in dlist {
+                            if self.turns[ti].superseded {
+                                continue;
+                            }
                             if ti != si {
                                 bridge_sc[ti] += (seed_norm * idf) / (df_v as f64).sqrt();
                             }
@@ -753,7 +784,7 @@ impl MemoryIndex {
                 .filter(|(_, &v)| v > 0.4)
                 .map(|(i, &v)| (i, v))
                 .collect();
-            hop1_seeds.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            hop1_seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let top_h1 = hop1_seeds.first().map(|x| x.1).unwrap_or(1.0).max(1.0);
             let mut hop2_sc = vec![0.0f64; n_turns];
             for &(si, ssc) in hop1_seeds.iter().take(8) {
@@ -769,6 +800,9 @@ impl MemoryIndex {
                     let idf = ((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln();
                     if let Some(dlist) = self.postings.get(st) {
                         for &ti in dlist {
+                            if self.turns[ti].superseded {
+                                continue;
+                            }
                             if ti != si {
                                 hop2_sc[ti] += 0.35 * (s_norm * idf) / (df_v as f64).sqrt();
                             }
@@ -796,6 +830,9 @@ impl MemoryIndex {
                 let mut stems_a: HashSet<&str> = HashSet::new();
                 let mut stems_b: HashSet<&str> = HashSet::new();
                 for t in &self.turns {
+                    if t.superseded {
+                        continue;
+                    }
                     if let Some(ref ss) = t.speaker_stem {
                         if ss == sp_a {
                             for k in t.stem_tf.keys() {
@@ -819,6 +856,9 @@ impl MemoryIndex {
                     let idf = ((n_docs - df_v as f64 + 0.5) / (df_v as f64 + 0.5) + 1.0).ln();
                     if let Some(dlist) = self.postings.get(*st) {
                         for &ti in dlist {
+                            if self.turns[ti].superseded {
+                                continue;
+                            }
                             shared_sc[ti] += 0.25 * idf / (df_v as f64).sqrt();
                         }
                     }
@@ -831,7 +871,7 @@ impl MemoryIndex {
         let mut sess_chain_sc = vec![0.0f64; n_turns];
         if self.session_turns.len() >= 2 && !sess_sc.is_empty() {
             let mut top_sess: Vec<(&str, f64)> = sess_sc.iter().map(|(&k, &v)| (k, v)).collect();
-            top_sess.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            top_sess.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
             let mut seed_sids: HashSet<&str> = HashSet::new();
             let mut chain_stems: HashMap<&str, f64> = HashMap::new();
             for &(sid, _ssc) in top_sess.iter().take(4) {
@@ -841,8 +881,7 @@ impl MemoryIndex {
                         .iter()
                         .map(|&ti| (ti, base_sc[ti] * role_prior(ti)))
                         .collect();
-                    st_turns
-                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    st_turns.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     for &(ti, tsc) in st_turns.iter().take(3) {
                         if tsc <= 0.25 {
                             continue;
@@ -867,6 +906,9 @@ impl MemoryIndex {
             for (st, w) in chain_stems {
                 if let Some(dlist) = self.postings.get(st) {
                     for &ti in dlist {
+                        if self.turns[ti].superseded {
+                            continue;
+                        }
                         if !seed_sids.contains(self.turns[ti].session_id.as_str()) {
                             sess_chain_sc[ti] += 0.35 * w;
                         }
@@ -921,30 +963,36 @@ impl MemoryIndex {
             }
         }
 
+        let mut neighbors = vec![0.0; n_turns];
+        if cfg.neighbor_weight > 0.0 || cfg.neighbor2_weight > 0.0 {
+            for rows in self.session_turns.values() {
+                let mut previous = [None, None];
+                for &i in rows {
+                    if self.turns[i].superseded {
+                        continue;
+                    }
+                    for (other, weight) in previous
+                        .into_iter()
+                        .zip([cfg.neighbor_weight, cfg.neighbor2_weight])
+                    {
+                        if let Some(j) = other.filter(|_| weight > 0.0) {
+                            neighbors[i] += weight * base_sc[j];
+                            neighbors[j] += weight * base_sc[i];
+                        }
+                    }
+                    previous = [Some(i), previous[0]];
+                }
+            }
+        }
         // Combine signals, then apply date-window boost and speaker/role attribution.
         let mut candidates: Vec<(usize, f64)> = Vec::new();
         for ti in 0..n_turns {
+            if self.turns[ti].superseded {
+                continue;
+            }
             let mut sc = base_sc[ti];
             let sid = self.turns[ti].session_id.as_str();
-            if let Some(sess_turns) = self.session_turns.get(sid) {
-                let pos = self.turns[ti].pos_in_session;
-                if cfg.neighbor_weight > 0.0 {
-                    if let Some(&prev_ti) = pos.checked_sub(1).and_then(|p| sess_turns.get(p)) {
-                        sc += cfg.neighbor_weight * base_sc[prev_ti];
-                    }
-                    if let Some(&next_ti) = sess_turns.get(pos.saturating_add(1)) {
-                        sc += cfg.neighbor_weight * base_sc[next_ti];
-                    }
-                }
-                if cfg.neighbor2_weight > 0.0 {
-                    if let Some(&prev2_ti) = pos.checked_sub(2).and_then(|p| sess_turns.get(p)) {
-                        sc += cfg.neighbor2_weight * base_sc[prev2_ti];
-                    }
-                    if let Some(&next2_ti) = sess_turns.get(pos.saturating_add(2)) {
-                        sc += cfg.neighbor2_weight * base_sc[next2_ti];
-                    }
-                }
-            }
+            sc += neighbors[ti];
             if cfg.bridge_weight > 0.0 {
                 sc += cfg.bridge_weight * bridge_sc[ti];
             }
@@ -1059,129 +1107,94 @@ impl MemoryIndex {
         });
         candidates.truncate(cfg.candidate_pool);
 
-        let q_tok_set: HashSet<TokenId> = tokenizer.encode_text(query).into_iter().collect();
-
-        // Submodular primary-stem coverage greedy selection within exact token budget.
-        let mut covered = vec![0u32; primary_terms.len() + concept_terms.len()];
-        let mut taken = vec![false; candidates.len()];
-        let mut used_tokens = 0usize;
-        let mut hits: Vec<MemoryPackHit> = Vec::new();
-        let mut out_tokens: Vec<TokenId> = Vec::new();
-        let delim = tokenizer.delimiter();
-
-        loop {
-            let mut best_i: Option<usize> = None;
-            let mut best_val = -1.0f64;
-
-            for (idx, &(ti, sc)) in candidates.iter().enumerate() {
-                if taken[idx] {
-                    continue;
-                }
-                let approx_ex_len = if self.turns[ti].norm_text.len() >= cfg.max_excerpt_tokens * 6
-                {
-                    cfg.max_excerpt_tokens
-                } else {
-                    self.turns[ti]
-                        .tokens(tokenizer)
-                        .len()
-                        .min(cfg.max_excerpt_tokens)
-                        .max(1)
-                };
-                let extra = if hits.is_empty() {
-                    approx_ex_len
-                } else {
-                    approx_ex_len + 1
-                };
-                if used_tokens + extra > cfg.budget_tokens {
-                    continue;
-                }
-
-                let cov = matched_per_turn
-                    .get(&ti)
-                    .map(|mq| {
-                        submodular_marginal_gain(&term_idfs, mq, &covered, cfg.coverage_gamma)
-                    })
-                    .unwrap_or(0.0);
-                let val = sc + cfg.coverage_weight * cov;
-                if val > best_val {
-                    best_val = val;
-                    best_i = Some(idx);
-                }
-            }
-
-            let Some(bi) = best_i else {
-                break;
-            };
-            taken[bi] = true;
-            let (ti, sc) = candidates[bi];
-            let turn_tokens = self.turns[ti].tokens(tokenizer);
-            let excerpt = best_token_window(turn_tokens, &q_tok_set, cfg.max_excerpt_tokens);
-            let delim_cost = if hits.is_empty() { 0 } else { 1 };
-            if used_tokens + delim_cost + excerpt.len() > cfg.budget_tokens {
-                continue;
-            }
-            if delim_cost == 1 {
-                out_tokens.push(delim);
-            }
-            out_tokens.extend_from_slice(&excerpt);
-            used_tokens = out_tokens.len();
-
-            if let Some(mq) = matched_per_turn.get(&ti) {
-                for &qi in mq {
-                    covered[qi] += 1;
-                }
-            }
-
-            hits.push(MemoryPackHit {
-                session_id: self.turns[ti].session_id.clone(),
-                turn_id: self.turns[ti].turn_id.clone(),
-                score: sc,
-                excerpt_tokens: excerpt,
-            });
-        }
-
-        MemoryPack {
-            hits,
-            total_tokens: out_tokens.len(),
-            tokens: out_tokens,
-        }
+        select_excerpts(
+            tokenizer,
+            query,
+            cfg,
+            &candidates,
+            &matched_per_turn,
+            &term_idfs,
+            |i| {
+                let t = &self.turns[i];
+                (t.norm_text.len(), &t.session_id, &t.turn_id)
+            },
+            |i| std::borrow::Cow::Borrowed(self.turns[i].tokens(tokenizer)),
+        )
     }
 
     fn fuzzy_recover_oov(&self, q_stem: &str) -> Vec<(String, f64)> {
         if q_stem.len() < 3 || !q_stem.is_ascii() {
             return Vec::new();
         }
-        let q_tris = char_trigrams(q_stem);
-        let mut best: Vec<(String, f64)> = Vec::new();
+        let mut best = Vec::new();
+        let query = OovQuery::new(q_stem);
         for cand in self.df.keys() {
-            if cand.len() < 3 || !cand.is_ascii() {
-                continue;
-            }
-            let sim = if (cand.starts_with(q_stem) || q_stem.starts_with(cand.as_str()))
-                && cand.len().min(q_stem.len()) >= 3
-                && cand.len().abs_diff(q_stem.len()) <= 5
-            {
-                0.85
-            } else if q_stem.len() >= 4 && cand.len() >= 4 && cand.len().abs_diff(q_stem.len()) <= 3
-            {
-                let c_tris = char_trigrams(cand);
-                let inter = q_tris.iter().filter(|t| c_tris.contains(*t)).count();
-                let uni = q_tris.len() + c_tris.len() - inter;
-                if uni == 0 {
-                    0.0
-                } else {
-                    (inter as f64) / (uni as f64)
-                }
-            } else {
-                0.0
-            };
-            if sim >= 0.45 {
+            if let Some(sim) = query.similarity(cand) {
                 best.push((cand.clone(), sim));
             }
         }
-        best.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        best.truncate(2);
-        best
+        distinct_best(best, |_| true)
+    }
+}
+
+fn distinct_best(
+    mut best: Vec<(String, f64)>,
+    visible: impl Fn(&str) -> bool,
+) -> Vec<(String, f64)> {
+    best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    best.dedup_by(|a, b| a.0 == b.0);
+    best.into_iter()
+        .filter(|(stem, _)| visible(stem))
+        .take(2)
+        .collect()
+}
+
+fn trigram_mask(s: &str) -> u64 {
+    s.as_bytes().windows(3).fold(0, |mask, w| {
+        let x = u32::from_be_bytes([0, w[0], w[1], w[2]]);
+        mask | (1u64 << ((x.wrapping_mul(2_654_435_761) >> 16) & 63))
+    })
+}
+
+struct OovQuery<'a> {
+    stem: &'a str,
+    grams: HashSet<[u8; 3]>,
+    mask: u64,
+}
+impl<'a> OovQuery<'a> {
+    fn new(stem: &'a str) -> Self {
+        Self {
+            stem,
+            grams: char_trigrams(stem),
+            mask: trigram_mask(stem),
+        }
+    }
+    #[inline]
+    fn similarity(&self, cand: &str) -> Option<f64> {
+        let q = self.stem;
+        let gap = cand.len().abs_diff(q.len());
+        if gap > 5 || cand.len() < 3 || !cand.is_ascii() {
+            return None;
+        }
+        if cand.starts_with(q) || q.starts_with(cand) {
+            return Some(0.85);
+        }
+        if gap > 3 || cand.len().min(q.len()) < 4 {
+            return None;
+        }
+        // Each one-sided bit proves at least one missing or extra distinct
+        // gram. Collisions can only loosen this upper bound on Jaccard.
+        let mask = trigram_mask(cand);
+        let n = self.grams.len() as u64;
+        let m = u64::from((self.mask & !mask).count_ones());
+        let e = u64::from((mask & !self.mask).count_ones());
+        if m > 0 && e > 0 && 100 * (n - m) < 45 * (n + e) {
+            return None;
+        }
+        let grams = char_trigrams(cand);
+        let common = self.grams.intersection(&grams).count();
+        let sim = common as f64 / (self.grams.len() + grams.len() - common) as f64;
+        (sim >= 0.45).then_some(sim)
     }
 }
 
@@ -2132,7 +2145,7 @@ impl MemoryIndex {
         }
         let total_stem_len_x100 = (self.total_stem_len * 100.0).round().max(0.0) as u64;
 
-        Ok(assemble_bmem_v3_file(
+        let bytes = assemble_bmem_v3_file(
             self.turns.len() as u32,
             stems.len() as u32,
             next_sess_ord,
@@ -2148,7 +2161,14 @@ impl MemoryIndex {
                 &bloom,
                 &aux_sec,
             ],
-        ))
+        );
+        if self.superseded == 0 {
+            return Ok(bytes);
+        }
+        merge_bmem_shards::<crate::tokenizer::NaiveTokenizer>(
+            &[&MappedMemoryPack::from_bytes(bytes)?],
+            None,
+        )
     }
 
     /// Atomically save this `MemoryIndex` to a `.bmem` v3 file on disk.
@@ -3044,11 +3064,15 @@ impl MappedMemoryPack {
         df
     }
 
-    fn fuzzy_recover_oov(&self, q_stem: &str) -> Vec<(String, f64)> {
+    fn fuzzy_recover_oov(
+        &self,
+        q_stem: &str,
+        visible: impl Fn(usize) -> bool,
+    ) -> Vec<(String, f64)> {
         if q_stem.len() < 3 || !q_stem.is_ascii() || self.num_stems == 0 {
             return Vec::new();
         }
-        let q_tris = char_trigrams(q_stem);
+        let query = OovQuery::new(q_stem);
         let mut best: Vec<(String, f64)> = Vec::new();
         if self.version == 3 {
             let dir = self.section_slice(SEC_MEM_STEM_DIR);
@@ -3065,37 +3089,16 @@ impl MappedMemoryPack {
                 let Ok(cand) = get_str(post, &mut epos) else {
                     continue;
                 };
-                if cand.len() < 3 || !cand.is_ascii() {
-                    continue;
-                }
-                let sim = if (cand.starts_with(q_stem) || q_stem.starts_with(cand))
-                    && cand.len().min(q_stem.len()) >= 3
-                    && cand.len().abs_diff(q_stem.len()) <= 5
-                {
-                    0.85
-                } else if q_stem.len() >= 4
-                    && cand.len() >= 4
-                    && cand.len().abs_diff(q_stem.len()) <= 3
-                {
-                    let c_tris = char_trigrams(cand);
-                    let inter = q_tris.iter().filter(|t| c_tris.contains(*t)).count();
-                    let uni = q_tris.len() + c_tris.len() - inter;
-                    if uni == 0 {
-                        0.0
-                    } else {
-                        (inter as f64) / (uni as f64)
-                    }
-                } else {
-                    0.0
-                };
-                if sim >= 0.45 {
+                if let Some(sim) = query.similarity(cand) {
                     best.push((cand.to_string(), sim));
                 }
             }
         }
-        best.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        best.truncate(2);
-        best
+        distinct_best(best, |stem| {
+            let mut found = false;
+            self.visit_stem_postings(stem, |i, _| found = found || visible(i));
+            found
+        })
     }
 
     fn visit_phonetic_matches(
@@ -3804,7 +3807,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
     }
 
     let mapped_turns: usize = shards.iter().map(|s| s.num_turns()).sum();
-    let total_turns = mapped_turns + live.len();
+    let total_turns = mapped_turns + (live.len() - live.superseded);
     if total_turns == 0 || cfg.budget_tokens == 0 {
         return (
             MemoryPack {
@@ -3883,10 +3886,59 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
     let first_person = is_user_assistant_log && has_first_person(query);
     let date_window = query_day.and_then(|qd| parse_relative_date_window(query, qd));
 
+    // Resolve all named owners in a touched session just once, including
+    // later shards pruned by the query Bloom filter and the unflushed tail.
+    let live_ord = shards.len() as u16;
+    let owners = std::cell::RefCell::new(HashMap::new());
+    let visible = |key: MultiTurnRef| {
+        let ti = key.turn_idx as usize;
+        if key.shard_ord == live_ord {
+            return !live.turns[ti].superseded;
+        }
+        let Some((_, sid, tid, _)) = shards[key.shard_ord as usize].turn_view(ti) else {
+            return false;
+        };
+        if tid.is_empty() {
+            return true;
+        }
+        if live
+            .named
+            .get(sid)
+            .is_some_and(|names| names.contains_key(tid))
+        {
+            return false;
+        }
+        let mut sessions = owners.borrow_mut();
+        let latest = sessions.entry(sid).or_insert_with(|| {
+            let mut latest = HashMap::new();
+            for (ord, sh) in shards.iter().enumerate() {
+                for &turn_idx in sh.session_indices(sid) {
+                    if let Some((_, _, id, _)) = sh.turn_view(turn_idx as usize) {
+                        if !id.is_empty() {
+                            latest.insert(
+                                id,
+                                MultiTurnRef {
+                                    shard_ord: ord as u16,
+                                    turn_idx,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            latest
+        });
+        latest.get(tid) == Some(&key)
+    };
     let global_df_of = |stem: &str| -> usize {
         let mut g = live.df.get(stem).copied().unwrap_or(0);
-        for sh in shards {
-            g += sh.stem_df(stem);
+        for (ord, sh) in shards.iter().enumerate() {
+            sh.visit_stem_postings(stem, |ti, _| {
+                g += usize::from(visible(MultiTurnRef {
+                    shard_ord: ord as u16,
+                    turn_idx: ti as u32,
+                }));
+            });
         }
         g
     };
@@ -3906,11 +3958,15 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
 
         if global_df_of(st) == 0 {
             let mut fz = live.fuzzy_recover_oov(st);
-            for sh in shards {
-                fz.extend(sh.fuzzy_recover_oov(st));
+            for (ord, sh) in shards.iter().enumerate() {
+                fz.extend(sh.fuzzy_recover_oov(st, |ti| {
+                    visible(MultiTurnRef {
+                        shard_ord: ord as u16,
+                        turn_idx: ti as u32,
+                    })
+                }));
             }
-            fz.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            for (cand, sim) in fz.into_iter().take(2) {
+            for (cand, sim) in distinct_best(fz, |_| true) {
                 if term_seen.insert(cand.clone()) {
                     primary_terms.push((cand, 0.75 * sim));
                 }
@@ -3980,7 +4036,6 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         }
     }
 
-    let live_ord = shards.len() as u16;
     let mut base_sc: HashMap<MultiTurnRef, f64> = HashMap::new();
     let mut rrf_sc: HashMap<MultiTurnRef, f64> = HashMap::new();
     let mut active_facets = 0usize;
@@ -4039,6 +4094,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                     shard_ord: s_ord,
                     turn_idx: doc as u32,
                 };
+                if !visible(tref) {
+                    return;
+                }
                 let dl = turn_dl(tref);
                 let raw_bm = bm25_term_score(tf as f64, dl, avgdl, idf, k1, b);
                 *base_sc.entry(tref).or_insert(0.0) += (*weight) * raw_bm;
@@ -4054,6 +4112,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         }
         if let Some(dlist) = live.postings.get(st) {
             for &ti in dlist {
+                if live.turns[ti].superseded {
+                    continue;
+                }
                 let tref = MultiTurnRef {
                     shard_ord: live_ord,
                     turn_idx: ti as u32,
@@ -4075,7 +4136,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
 
         if do_rrf && !facet_hits.is_empty() {
             active_facets += 1;
-            facet_hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            facet_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             for (rank, &(tref, _)) in facet_hits.iter().take(24).enumerate() {
                 *rrf_sc.entry(tref).or_insert(0.0) +=
                     (weighted_idf.min(5.0) * 1.6) / (12.0 + (rank as f64));
@@ -4086,6 +4147,87 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
     if active_facets >= 2 {
         for (tref, add) in rrf_sc {
             *base_sc.entry(tref).or_insert(0.0) += add;
+        }
+    }
+
+    // Probe rare co-occurrences even in shards pruned for the original
+    // query. Bound both seed text and posting fan-out, without building a
+    // second index or allowing new arrivals to seed another expansion.
+    if cfg.bridge_weight > 0.0 {
+        let mut seeds: Vec<_> = base_sc
+            .iter()
+            // A fuzzy suggestion on its own is too weak to propagate.
+            .filter(|(key, score)| {
+                **score > 0.1
+                    && matched_per_turn[*key]
+                        .iter()
+                        .any(|&i| q_seen.contains(&primary_terms[i].0))
+            })
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top = seeds.first().map_or(1.0, |s| s.1.max(1.0));
+        let max_df = (n_docs * 0.04).clamp(6.0, 48.0) as usize;
+        let mut bridge = HashMap::<MultiTurnRef, f64>::new();
+        for (key, score) in seeds.into_iter().take(12) {
+            let ti = key.turn_idx as usize;
+            let turn = if key.shard_ord == live_ord {
+                live.turn_view(ti)
+            } else {
+                shards[key.shard_ord as usize].turn_view(ti)
+            };
+            let Some((_, _, _, text)) = turn else {
+                continue;
+            };
+            let body =
+                split_speaker(std::str::from_utf8(truncate_utf8_bytes(text, 1024)).unwrap_or("")).1;
+            for stem in content_stems(body).into_iter().take(24) {
+                if !term_seen.insert(stem.clone()) {
+                    continue;
+                }
+                let raw_df = shards
+                    .iter()
+                    .fold(live.df.get(&stem).copied().unwrap_or(0), |sum, sh| {
+                        sum.saturating_add(sh.stem_df(&stem))
+                    });
+                if !(2..=max_df).contains(&raw_df) {
+                    continue;
+                }
+                let df = global_df_of(&stem) as f64;
+                if df < 2.0 {
+                    continue;
+                }
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+                let gain = (score / top).clamp(0.15, 1.0) * idf / df.sqrt();
+                let mut visit = |candidate| {
+                    if candidate != key && visible(candidate) {
+                        *bridge.entry(candidate).or_default() += gain;
+                    }
+                };
+                for (ord, sh) in shards.iter().enumerate() {
+                    sh.visit_stem_postings(&stem, |ti, _| {
+                        visit(MultiTurnRef {
+                            shard_ord: ord as u16,
+                            turn_idx: ti as u32,
+                        })
+                    });
+                }
+                for &ti in live.postings.get(&stem).into_iter().flatten() {
+                    visit(MultiTurnRef {
+                        shard_ord: live_ord,
+                        turn_idx: ti as u32,
+                    });
+                }
+            }
+        }
+        for (key, gain) in bridge {
+            let ord = key.shard_ord as usize;
+            if ord < shards.len() && !shard_active[ord] {
+                shard_active[ord] = true;
+                mstats.shards_bloom_pruned -= 1;
+                mstats.shards_evaluated += 1;
+            }
+            *base_sc.entry(key).or_default() += cfg.bridge_weight * gain.min(3.0);
         }
     }
 
@@ -4111,6 +4253,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                     shard_ord: s_ord,
                     turn_idx: doc as u32,
                 };
+                if !visible(tref) {
+                    return;
+                }
                 let dl = turn_dl(tref);
                 let len_norm = (avgdl / dl.max(avgdl)).sqrt();
                 *concept_sc.entry(tref).or_insert(0.0) += (*weight) * idf * len_norm;
@@ -4122,6 +4267,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         }
         if let Some(dlist) = live.postings.get(st) {
             for &ti in dlist {
+                if live.turns[ti].superseded {
+                    continue;
+                }
                 let tref = MultiTurnRef {
                     shard_ord: live_ord,
                     turn_idx: ti as u32,
@@ -4152,6 +4300,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                     shard_ord: s_ord,
                     turn_idx: doc as u32,
                 };
+                if !visible(tref) {
+                    return;
+                }
                 let df_f = df.max(1) as f64;
                 let idf = ((n_docs - df_f + 0.5) / (df_f + 0.5) + 1.0).ln().max(1.0);
                 let exact_w = if is_exact { 1.15 } else { 0.90 };
@@ -4177,6 +4328,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                         let idf = ((n_docs - df_v + 0.5) / (df_v + 0.5) + 1.0).ln().max(1.0);
                         let exact_w = if skel == &qt.skeleton { 1.15 } else { 0.90 };
                         for &ti in dlist {
+                            if live.turns[ti].superseded {
+                                continue;
+                            }
                             let tref = MultiTurnRef {
                                 shard_ord: live_ord,
                                 turn_idx: ti as u32,
@@ -4202,7 +4356,13 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                         .map(|m| m.day)
                         .or_else(|| sh.turn_view(ti).map(|(d, _, _, _)| d));
                     if let Some(d) = day_opt {
-                        if d >= min_d && d <= max_d {
+                        if d >= min_d
+                            && d <= max_d
+                            && visible(MultiTurnRef {
+                                shard_ord: s_ord,
+                                turn_idx: ti as u32,
+                            })
+                        {
                             base_sc
                                 .entry(MultiTurnRef {
                                     shard_ord: s_ord,
@@ -4214,6 +4374,9 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                 }
             }
             for (ti, t) in live.turns.iter().enumerate() {
+                if t.superseded {
+                    continue;
+                }
                 if t.day >= min_d && t.day <= max_d {
                     base_sc
                         .entry(MultiTurnRef {
@@ -4281,6 +4444,7 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
                     turn_idx: ti as u32,
                 }));
             }
+            rows.retain(|&k| visible(k));
             for (i, &key) in rows.iter().enumerate() {
                 let Some(&score) = base_sc.get(&key) else {
                     continue;
@@ -4455,157 +4619,135 @@ pub fn retrieve_and_pack_multi_shard<T: Tokenizer>(
         }
     }
 
-    // Deduplicate `(session_id, turn_id)` newest-shard-first (live_ord > newer shard > older shard)
-    scored_candidates.sort_by(|a, b| {
-        b.0.shard_ord
-            .cmp(&a.0.shard_ord)
-            .then_with(|| b.0.turn_idx.cmp(&a.0.turn_idx))
-    });
-    let mut seen_turn_ids: HashSet<(String, String)> = HashSet::new();
-    scored_candidates.retain(|&(tref, _)| {
-        let pair = if tref.shard_ord == live_ord {
-            live.turns
-                .get(tref.turn_idx as usize)
-                .map(|t| (t.session_id.clone(), t.turn_id.clone()))
-        } else {
-            shards[tref.shard_ord as usize]
-                .turn_view(tref.turn_idx as usize)
-                .map(|(_, s, t, _)| (s.to_string(), t.to_string()))
-        };
-        match pair {
-            Some((s, t)) if !t.is_empty() => seen_turn_ids.insert((s, t)),
-            Some(_) => true,
-            None => false,
-        }
-    });
-
     scored_candidates.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.0.shard_ord.cmp(&a.0.shard_ord))
+            .then_with(|| a.0.shard_ord.cmp(&b.0.shard_ord))
             .then_with(|| a.0.turn_idx.cmp(&b.0.turn_idx))
     });
     scored_candidates.truncate(cfg.candidate_pool);
 
-    let q_tok_set: HashSet<TokenId> = tokenizer.encode_text(query).into_iter().collect();
-    let mut covered = vec![0u32; primary_terms.len() + concept_terms.len()];
-    let mut taken = vec![false; scored_candidates.len()];
-    let mut tok_cache: Vec<Option<Vec<TokenId>>> = vec![None; scored_candidates.len()];
-    let mut used_tokens = 0usize;
-    let mut hits: Vec<MemoryPackHit> = Vec::new();
-    let mut out_tokens: Vec<TokenId> = Vec::new();
-    let delim = tokenizer.delimiter();
-
-    let get_cand_tokens =
-        |idx: usize, tref: MultiTurnRef, cache: &mut [Option<Vec<TokenId>>]| -> Vec<TokenId> {
-            if let Some(ref c) = cache[idx] {
-                return c.clone();
-            }
-            let toks = if tref.shard_ord == live_ord {
-                live.turns[tref.turn_idx as usize]
-                    .tokens(tokenizer)
-                    .to_vec()
-            } else {
-                shards[tref.shard_ord as usize]
-                    .turn_tokens_or_encode(tref.turn_idx as usize, tokenizer)
-            };
-            cache[idx] = Some(toks.clone());
-            toks
+    use std::borrow::Cow;
+    (
+        select_excerpts(
+            tokenizer,
+            query,
+            cfg,
+            &scored_candidates,
+            &matched_per_turn,
+            &term_idfs,
+            |k| {
+                let i = k.turn_idx as usize;
+                if k.shard_ord == live_ord {
+                    let t = &live.turns[i];
+                    (t.norm_text.len(), &t.session_id, &t.turn_id)
+                } else {
+                    let sh = shards[k.shard_ord as usize];
+                    let (_, sid, tid, _) = sh.turn_view(i).unwrap_or((0, "", "", ""));
+                    (
+                        sh.turn_meta_v3(i).map_or(64, |m| m.text_len as usize),
+                        sid,
+                        tid,
+                    )
+                }
+            },
+            |k| {
+                let i = k.turn_idx as usize;
+                if k.shard_ord == live_ord {
+                    Cow::Borrowed(live.turns[i].tokens(tokenizer))
+                } else {
+                    Cow::Owned(shards[k.shard_ord as usize].turn_tokens_or_encode(i, tokenizer))
+                }
+            },
+        ),
+        mstats,
+    )
+}
+// Only short turns need tokenization for the cost estimate. Keep each
+// borrowed live slice or owned mapped vector until that row is selected.
+#[allow(clippy::too_many_arguments)]
+fn select_excerpts<'a, K: Copy + Eq + std::hash::Hash, T: Tokenizer>(
+    tokenizer: &T,
+    query: &str,
+    cfg: &MemoryConfig,
+    candidates: &[(K, f64)],
+    matched: &HashMap<K, Vec<usize>>,
+    weights: &[f64],
+    info: impl Fn(K) -> (usize, &'a str, &'a str),
+    tokens: impl Fn(K) -> std::borrow::Cow<'a, [TokenId]>,
+) -> MemoryPack {
+    let query_tokens: HashSet<_> = tokenizer.encode_text(query).into_iter().collect();
+    let cap = cfg.max_excerpt_tokens;
+    if cap == 0 {
+        return MemoryPack {
+            hits: vec![],
+            tokens: vec![],
+            total_tokens: 0,
         };
-
+    }
+    let mut rows = candidates
+        .iter()
+        .map(|&(k, score)| {
+            let (bytes, sid, tid) = info(k);
+            let cache = (bytes < cap.saturating_mul(6)).then(|| tokens(k));
+            let estimate = cache.as_ref().map_or(cap, |t| t.len().min(cap).max(1));
+            (
+                k,
+                score,
+                sid,
+                tid,
+                cache,
+                estimate,
+                matched.get(&k).map(Vec::as_slice).unwrap_or_default(),
+                false,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut covered = vec![0u32; weights.len()];
+    let mut hits = vec![];
+    let mut out = vec![];
     loop {
-        let mut best_i: Option<usize> = None;
-        let mut best_val = -1.0f64;
-
-        for (idx, &(tref, sc)) in scored_candidates.iter().enumerate() {
-            if taken[idx] {
+        let cost = out.len() + usize::from(!hits.is_empty());
+        let (mut best, mut value) = (None, -1.0);
+        for (i, (_, score, _, _, _, estimate, terms, taken)) in rows.iter().enumerate() {
+            if *taken || cost.saturating_add(*estimate) > cfg.budget_tokens {
                 continue;
             }
-            let text_byte_len = if tref.shard_ord == live_ord {
-                live.turns[tref.turn_idx as usize].norm_text.len()
-            } else {
-                shards[tref.shard_ord as usize]
-                    .turn_meta_v3(tref.turn_idx as usize)
-                    .map_or(64, |m| m.text_len as usize)
-            };
-            let approx_ex_len = if text_byte_len >= cfg.max_excerpt_tokens * 6 {
-                cfg.max_excerpt_tokens
-            } else {
-                get_cand_tokens(idx, tref, &mut tok_cache)
-                    .len()
-                    .min(cfg.max_excerpt_tokens)
-                    .max(1)
-            };
-            let extra = if hits.is_empty() {
-                approx_ex_len
-            } else {
-                approx_ex_len + 1
-            };
-            if used_tokens + extra > cfg.budget_tokens {
-                continue;
-            }
-
-            let cov = matched_per_turn
-                .get(&tref)
-                .map(|mq| submodular_marginal_gain(&term_idfs, mq, &covered, cfg.coverage_gamma))
-                .unwrap_or(0.0);
-            let val = sc + cfg.coverage_weight * cov;
-            if val > best_val {
-                best_val = val;
-                best_i = Some(idx);
+            let v = score
+                + cfg.coverage_weight
+                    * submodular_marginal_gain(weights, terms, &covered, cfg.coverage_gamma);
+            if v > value {
+                value = v;
+                best = Some(i)
             }
         }
-
-        let Some(bi) = best_i else {
-            break;
-        };
-        taken[bi] = true;
-        let (tref, sc) = scored_candidates[bi];
-        let turn_tokens = get_cand_tokens(bi, tref, &mut tok_cache);
-        let excerpt = best_token_window(&turn_tokens, &q_tok_set, cfg.max_excerpt_tokens);
-        let delim_cost = if hits.is_empty() { 0 } else { 1 };
-        if used_tokens + delim_cost + excerpt.len() > cfg.budget_tokens {
+        let Some(i) = best else { break };
+        let (k, score, sid, tid, cache, _, terms, taken) = &mut rows[i];
+        *taken = true;
+        let t = cache.take().unwrap_or_else(|| tokens(*k));
+        let excerpt = best_token_window(&t, &query_tokens, cap);
+        if cost + excerpt.len() > cfg.budget_tokens {
             continue;
         }
-        if delim_cost == 1 {
-            out_tokens.push(delim);
+        if !hits.is_empty() {
+            out.push(tokenizer.delimiter())
         }
-        out_tokens.extend_from_slice(&excerpt);
-        used_tokens = out_tokens.len();
-
-        if let Some(mq) = matched_per_turn.get(&tref) {
-            for &qi in mq {
-                if qi < covered.len() {
-                    covered[qi] += 1;
-                }
-            }
+        out.extend_from_slice(&excerpt);
+        for &qi in *terms {
+            covered[qi] += 1
         }
-
-        let (sid, tid) = if tref.shard_ord == live_ord {
-            let t = &live.turns[tref.turn_idx as usize];
-            (t.session_id.clone(), t.turn_id.clone())
-        } else {
-            let (_, s, t, _) = shards[tref.shard_ord as usize]
-                .turn_view(tref.turn_idx as usize)
-                .unwrap_or((0, "", "", ""));
-            (s.to_string(), t.to_string())
-        };
         hits.push(MemoryPackHit {
-            session_id: sid,
-            turn_id: tid,
-            score: sc,
+            session_id: sid.to_string(),
+            turn_id: tid.to_string(),
+            score: *score,
             excerpt_tokens: excerpt,
         });
     }
-
-    (
-        MemoryPack {
-            hits,
-            total_tokens: out_tokens.len(),
-            tokens: out_tokens,
-        },
-        mstats,
-    )
+    MemoryPack {
+        hits,
+        total_tokens: out.len(),
+        tokens: out,
+    }
 }
 
 #[cfg(test)]

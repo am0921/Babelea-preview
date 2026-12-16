@@ -288,10 +288,18 @@ pub(super) fn inline_condition(text: &str) -> Option<&str> {
     })
 }
 
-fn classify(text: &str, env: &str) -> OccurrenceRole {
+// A premise inside a theorem still constrains subsequent sentences, but as a
+// claim it needs its own evidence when referenced, including from outside.
+fn classify(text: &str, env: &str) -> (OccurrenceRole, bool) {
     use OccurrenceRole::*;
     let low = text.to_lowercase();
     let starts = |words: &[&str]| words.iter().any(|w| low.starts_with(w));
+    if !theorem_env(env)
+        && starts(&["for ", "given ", "where ", "(a"])
+        && super::compose::inline_guard(text)
+    {
+        return (StandingAssumption, true);
+    }
     if env == "assumption"
         || starts(&[
             "assume ",
@@ -329,10 +337,15 @@ fn classify(text: &str, env: &str) -> OccurrenceRole {
                         }))
             });
         if !consequent {
-            return StandingAssumption;
+            let role = if theorem_env(env) {
+                Claim
+            } else {
+                StandingAssumption
+            };
+            return (role, true);
         }
     }
-    if env == "definition"
+    let role = if env == "definition"
         || starts(&[
             "definition ",
             "definition:",
@@ -340,8 +353,7 @@ fn classify(text: &str, env: &str) -> OccurrenceRole {
             "we define ",
             "denote ",
             "we denote ",
-        ])
-    {
+        ]) {
         Definition
     } else if starts(&["case ", "case:", "otherwise:", "except ", "unless "]) {
         CaseClause
@@ -355,7 +367,8 @@ fn classify(text: &str, env: &str) -> OccurrenceRole {
         ExperimentResult
     } else {
         Claim
-    }
+    };
+    (role, false)
 }
 
 fn command(s: &str) -> Option<(&str, &str, usize)> {
@@ -493,14 +506,15 @@ impl Adapter {
             .find(|s| s.env == "proof")
             .map(|s| s.owner);
         let frame = self.scopes.last_mut().unwrap();
-        occ.role = if proof.is_some() {
+        let (role, is_premise) = if proof.is_some() {
             occ.uncertainty_flags |= PROOF_LOCAL;
-            ProofStep
+            (ProofStep, false)
         } else if cell {
-            TableCell
+            (TableCell, false)
         } else {
             classify(statement, &frame.env)
         };
+        occ.role = role;
         if occ.role == CaseClause {
             let (a, d, r, parent) = *frame.case_base.get_or_insert((
                 frame.assumptions.len(),
@@ -616,8 +630,10 @@ impl Adapter {
             }
         } else {
             let frame = self.scopes.last_mut().unwrap();
+            if is_premise {
+                frame.assumptions.push(id);
+            }
             match occ.role {
-                StandingAssumption => frame.assumptions.push(id),
                 Definition => frame.definitions.push(id),
                 CaseClause => {
                     if let Some(owner) = self.last_claim {

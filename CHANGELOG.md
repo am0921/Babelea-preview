@@ -25,6 +25,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added a configurable Hermes RPC deadline and response-ID checks. Limited retries to known read-only queries and prevented overlapping sync workers after a drain timeout.
 - Updated the English and Japanese research walkthroughs, unified MCP catalog, installation URLs and Codex agent routing examples.
 
+### Wave D
+
+- Bound proposals and checks to the full prerequisite graph with `context_sha256`. Added `research-diff` and `babelea_research_diff` to identify revisions that need rechecking.
+- Hid superseded turns from retrieval and neighbor selection. Unified greedy packing, added a one-hop cross-shard bridge probe and accelerated out-of-vocabulary matching with a 64-bit trigram bound (16.8× in the OOV benchmark).
+- Added extraction of affirmative conjunctions of inline inequalities and intervals. Conditional claims and negated assumptions no longer produce unconditional constraints.
+- Fixed CI across three runner targets, detected hard-linked output conflicts on Windows and revalidated mapped `BsrcStore` text after external writes on Linux.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

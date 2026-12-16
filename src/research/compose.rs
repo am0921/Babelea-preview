@@ -132,11 +132,11 @@ impl Symbol {
     fn parse(v: &J, closure: &BTreeSet<u64>) -> Result<Self, String> {
         closed(v, &["binder_occ", "symbol"])?;
         let binder = id(field(v, "binder_occ")?)?;
-        let s = string(v, "symbol")?;
-        if !closure.contains(&binder) || !valid_symbol(s) {
+        let s = normalize(string(v, "symbol")?);
+        if !closure.contains(&binder) || !valid_symbol(&s) {
             return Err("foreign or invalid symbol binding".into());
         }
-        Ok(Self(binder, normalize(s)))
+        Ok(Self(binder, s))
     }
     fn json(&self) -> J {
         obj(vec![
@@ -205,6 +205,151 @@ impl Atom {
     }
 }
 
+// The lead and every gap must be affirmative. A subject phrase may
+// contribute a separate obligation even when its math is decidable.
+fn affirmative(lead: &str) -> Option<bool> {
+    let numbered = |s: &str| {
+        let s = s.strip_suffix(':').unwrap_or(s);
+        let digits = s
+            .strip_prefix("(a")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(s);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    if matches!(
+        lead,
+        "" | "assume"
+            | "assume that"
+            | "suppose"
+            | "suppose that"
+            | "we assume"
+            | "we assume that"
+            | "let"
+            | "for"
+            | "given"
+            | "where"
+            | "case"
+            | "case:"
+            | "assumption"
+            | "assumption:"
+    ) || lead.starts_with("(a") && numbered(lead)
+        || ["assumption ", "case "]
+            .iter()
+            .any(|p| lead.strip_prefix(p).is_some_and(numbered))
+    {
+        return Some(false);
+    }
+    let subject = [
+        "assume ",
+        "suppose ",
+        "we assume ",
+        "let ",
+        "for ",
+        "given ",
+    ]
+    .iter()
+    .find_map(|p| lead.strip_prefix(p))?;
+    let subject = [
+        " with",
+        " satisfies",
+        " satisfy",
+        " satisfying",
+        " such that",
+    ]
+    .iter()
+    .find_map(|s| subject.strip_suffix(s))
+    .unwrap_or(subject);
+    if !(1..=6).contains(&subject.split_whitespace().count()) {
+        return None;
+    }
+    // Do not read a clause, negated condition or counterexample as a positive
+    // subject. Match negation verbs exactly so "non-negative" remains valid.
+    const EXCLUDED: &str = "not no never neither nor or either unless without only if \
+        whether when most least one two three any some may might could would can cannot should \
+        possibly perhaps zero none exactly that is are be was were we of to from against than \
+        other outside beyond unlike negation negations negate negates negated lack lacks lacking \
+        untrue wrong unlikely doubtful deny denies denied omit omits omitted drop drops dropped";
+    const EXCLUDED_STEMS: &[&str] = &[
+        "fail",
+        "violat",
+        "contradict",
+        "counterexample",
+        "except",
+        "exist",
+        "nonexist",
+        "fals",
+        "invalid",
+        "impossib",
+        "inconsisten",
+        "incompatib",
+        "refut",
+        "reject",
+        "exclud",
+        "absen",
+    ];
+    for word in subject.split([' ', '-']) {
+        if word.is_empty()
+            || !word.bytes().all(|c| c.is_ascii_alphabetic())
+            || EXCLUDED.split_whitespace().any(|bad| bad == word)
+            || EXCLUDED_STEMS.iter().any(|stem| word.starts_with(stem))
+        {
+            return None;
+        }
+    }
+    Some(true)
+}
+
+fn inline_start(s: &str) -> Option<usize> {
+    s.char_indices()
+        .find_map(|(i, c)| (c == '$' || s[i..].starts_with(r"\(")).then_some(i))
+}
+
+// The additional introductory words alone are ambiguous in ordinary prose.
+// Recognize them as guards only with a complete inline condition.
+pub(super) fn inline_guard(text: &str) -> bool {
+    conjunction(0, text).is_ok()
+}
+
+fn conjunction(id: u64, text: &str) -> Result<(Vec<Atom>, bool), &'static str> {
+    let text = text.trim();
+    let text = text.strip_suffix('.').unwrap_or(text);
+    let start = inline_start(text).ok_or("parse")?;
+    let lead = text[..start]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let qualified = affirmative(&lead).ok_or("lead")?;
+    let prepositional = matches!(lead.split(' ').next(), Some("for" | "given"));
+    let mut bare_comma = false;
+    let mut rest = &text[start..];
+    let mut rows = vec![];
+    loop {
+        let (after, close) = if let Some(t) = rest.strip_prefix('$') {
+            (t, "$")
+        } else {
+            (rest.strip_prefix(r"\(").ok_or("parse")?, r"\)")
+        };
+        let (body, tail) = after.split_once(close).ok_or("parse")?;
+        rows.extend(formula(id, body.trim(), true)?);
+        match tail.trim() {
+            // A main verb can complete an implication instead of a list of guards.
+            "holds" if bare_comma => return Err("trailing"),
+            "holds" | "hold" if prepositional => return Err("trailing"),
+            "" | "holds" | "hold" => return Ok((rows, qualified)),
+            _ => {}
+        }
+        let next = inline_start(tail).ok_or("trailing")?;
+        match tail[..next].trim() {
+            "and" | ", and" | "; and" => {}
+            "," if !prepositional => bare_comma = true,
+            ";" if !prepositional => {}
+            _ => return Err("connector"),
+        }
+        rest = &tail[next..];
+    }
+}
+
 // Lexical matches inside prose are insufficient. Consume the entire guard,
 // including interval delimiters, with the same operator vocabulary as the IR.
 fn extract(id: u64, text: &str) -> Result<Vec<Atom>, &'static str> {
@@ -227,6 +372,10 @@ fn extract(id: u64, text: &str) -> Result<Vec<Atom>, &'static str> {
         .and_then(|t| t.strip_suffix('$'))
         .unwrap_or(body)
         .trim();
+    formula(id, body, false)
+}
+
+fn formula(id: u64, body: &str, chain: bool) -> Result<Vec<Atom>, &'static str> {
     if body.split_whitespace().any(|w| {
         matches!(
             w,
@@ -238,7 +387,14 @@ fn extract(id: u64, text: &str) -> Result<Vec<Atom>, &'static str> {
     let scalar = |s: String| {
         if decimal(&s).is_some() {
             Ok(Scalar::Literal(s))
-        } else if valid_symbol(&s) {
+        } else if valid_symbol(&s)
+            && !matches!(
+                s.as_str(),
+                "not" | "or" | "and" | "ℤ" | "ℂ" | "ℕ" | "ℚ" | "ℝ"
+            )
+            && s.split_once('_')
+                .is_none_or(|(_, sub)| !sub.is_empty() && !sub.contains('_'))
+        {
             Ok(Scalar::Variable(Symbol(id, s)))
         } else {
             Err("parse")
@@ -273,39 +429,55 @@ fn extract(id: u64, text: &str) -> Result<Vec<Atom>, &'static str> {
             ),
         ]);
     }
-    let rels = extract_relations(body);
-    let [rel] = rels.as_slice() else {
-        return Err("parse");
-    };
-    if rel.negated {
+    // Consume complete operands between operators. Use the relation
+    // lexer’s operator vocabulary and reverse descending comparisons.
+    let mut sides = vec![];
+    let mut signs = vec![];
+    let mut start = 0;
+    for (i, _) in body.char_indices() {
+        if i < start {
+            continue;
+        }
+        let tail = &body[i..];
+        let Some(sign) = [
+            "<=", ">=", "!=", "==", "≤", "≥", "≠", r"\leq", r"\geq", r"\neq", r"\le", r"\ge",
+            r"\lt", r"\gt", r"\ne", "<", ">", "=",
+        ]
+        .into_iter()
+        .find(|sign| tail.starts_with(sign)) else {
+            continue;
+        };
+        let end = i + sign.len();
+        if sign.starts_with('\\') && body[end..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return Err("parse");
+        }
+        let (kind, reverse) = super::math_rel::operator(sign).ok_or("parse")?;
+        let op = match kind {
+            M::Lt => Lt,
+            M::Le => Le,
+            M::Eq => Eq,
+            M::Ne => Ne,
+            _ => return Err("domain"),
+        };
+        if let Some(&(first, dir)) = signs.first() {
+            if !chain || dir != reverse || matches!(first, Eq | Ne) || matches!(op, Eq | Ne) {
+                return Err("chain");
+            }
+        }
+        sides.push(scalar(normalize(&body[start..i]))?);
+        signs.push((op, reverse));
+        start = end;
+    }
+    if signs.is_empty() {
         return Err("parse");
     }
-    let op = match rel.op {
-        M::Lt => Lt,
-        M::Le => Le,
-        M::Eq => Eq,
-        M::Ne => Ne,
-        _ => return Err("domain"),
-    };
-    let (mut a, mut b, reverse) = [
-        "<=", ">=", "!=", "==", "≤", "≥", "≠", r"\leq", r"\geq", r"\neq", r"\le", r"\ge", r"\lt",
-        r"\gt", r"\ne", "<", ">", "=",
-    ]
-    .iter()
-    .find_map(|sign| {
-        let (l, r) = body.split_once(sign)?;
-        let (kind, reverse) = super::math_rel::operator(sign)?;
-        (kind == rel.op).then_some((l, r, reverse))
-    })
-    .ok_or("parse")?;
-    if reverse {
-        std::mem::swap(&mut a, &mut b)
+    sides.push(scalar(normalize(&body[start..]))?);
+    let mut rows = vec![];
+    for (pair, (op, reverse)) in sides.windows(2).zip(signs) {
+        let (a, b) = if reverse { (1, 0) } else { (0, 1) };
+        rows.push(Atom(id, pair[a].clone(), op, pair[b].clone()));
     }
-    let (a, b) = (normalize(a), normalize(b));
-    if !((a == rel.lhs && b == rel.rhs) || matches!(op, Eq | Ne) && a == rel.rhs && b == rel.lhs) {
-        return Err("parse");
-    }
-    Ok(vec![Atom(id, scalar(a)?, op, scalar(b)?)])
+    Ok(rows)
 }
 impl ResearchView<'_> {
     fn mandatory(&self, roots: &BTreeSet<u64>) -> Result<Vec<u64>, String> {
@@ -380,8 +552,19 @@ impl ResearchView<'_> {
                 }
             }
             let text = doc.text(o);
-            let rows = match extract(n, &text) {
-                Ok(a) => a,
+            let extracted = if guard && inline_start(&text).is_some() {
+                conjunction(n, &text)
+            } else {
+                extract(n, &text).map(|rows| (rows, false))
+            };
+            let rows = match extracted {
+                Ok((a, qualified)) => {
+                    if qualified {
+                        unsupported.insert((n, "prose_qualifier"));
+                        open.insert(n);
+                    }
+                    a
+                }
                 Err(reason) => {
                     if guard
                         || !roots.contains(&n)

@@ -35,13 +35,16 @@ babelea research-inspect-claim library.bpack --occ "$A"
 babelea research-ingest INPUT PACK [--pack NAME]
 babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
-babelea research-witness LEDGER --occ IDS [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
-babelea research-check LEDGER --occ IDS [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-witness LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
+babelea research-check LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
 babelea research-compose PACK [--ledger FILE] [--scope SCOPE] [--roots IDS] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]
+babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]
 babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [--requires JSON] [--limit N] [--json JSON|-]
 ```
 
-`PACK` は `.bpack` ファイルです。取り込み時のパック名は既定で `research` です。読み取りコマンドは `--ledger` を省略すると同じディレクトリの `<stem>.jsonl` を参照し、ファイルがなければ空の台帳として扱います。追記用の 2 コマンドは台帳パスを直接受け取り、必要なら新規作成し、イベントと `state` を出力します。追記時にコーパスを開かないため、ホストは先に対象パックで ID を確認してください。
+`PACK` は `.bpack` ファイルです。取り込み時のパック名は既定で `research` です。単一のパックを読み取るコマンドは `--ledger` を省略すると同じディレクトリの `<stem>.jsonl` を参照し、ファイルがなければ空の台帳として扱います。`research-diff` で証拠も比較する場合は `--ledger` を指定します。追記用の 2 コマンドは台帳パスを直接受け取り、必要なら新規作成し、イベントと `state` を出力します。
+
+`research-witness --action propose` と `research-check` は、`--pack PACK` で指定したパックか、台帳と同じディレクトリにある同名の `<stem>.bpack` を開き、現在の前提条件を `context_sha256` に反映します。その他の操作（`report`、`challenge`、`accept`、`withdraw`）では、パックを指定した場合か、同名のパックが存在する場合に開きます。パックがない場合の `state` は台帳の履歴だけに基づくため、現在の前提条件は検証できません。
 
 - `IDS` は符号なし 64 ビット ID のカンマ区切りで、10 進数と `0x` / `0X` 付き 16 進数が使えます。1〜128 個の ID を整列して重複を除き、厳密な `Scope` と組み合わせたものがリビジョンです。複数 ID をまとめた証拠は個々の主張を証明しません。JSON では 2⁵³−1 を超える値の丸めを防ぐため、10 進文字列を使います。
 - `SCOPE` には `run.dtype=fp32,run.seed=42` または次の等価な配列を指定します。`(slot, dimension)` の組は最大 128 個で、重複は許されず、保存前に整列されます。通常のキーと値には英数字、アンダースコア、ピリオド、ハイフンを 1〜64 文字使えます。代入式を含まない自由文は `legacy.text` の完全一致条件 1 件になります。省略時は空です。検索文からスコープは推測しません。
@@ -119,7 +122,7 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 
 ## 4. 統合 MCP の仕様
 
-5 ツールはすべて起動時に指定した研究パックを参照します。応答は `result.structuredContent` から取得します。以下は 1 行 1 リクエストで、3 行目は観察報告を追記します。
+研究用の 6 ツールのうち、差分比較以外の 5 ツールは起動時に指定した研究パックを参照します。応答は `result.structuredContent` から取得します。以下は 1 行 1 リクエストで、3 行目は観察報告を追記します。
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_research_query","arguments":{"query":"upper estimate","mode":"explore","budget_tokens":600}}}
@@ -127,13 +130,19 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_research_record_witness","arguments":{"occ_id":"1295378571427301373","action":"report","outcome":"inconclusive","note":"Awaiting the checker."}}}
 ```
 
-共通の任意項目は `scope`、`ledger_path`、`snapshot` です。台帳は同じディレクトリ内の `.jsonl` または `.bledger` に限られ、既定は `<stem>.jsonl` です。返された `shard_sha256` と `ledger_head_sha256` を含む `snapshot` を次回の引数に渡すと古い状態での要求を検出できます。追記のたびに更新してください。スナップショットを指定しても削除状態は固定されません。
+差分比較以外の共通の任意項目は `scope`、`ledger_path`、`snapshot` です。台帳は同じディレクトリ内の `.jsonl` または `.bledger` に限られ、既定は `<stem>.jsonl` です。返された `shard_sha256` と `ledger_head_sha256` を含む `snapshot` を次回の引数に渡すと古い状態での要求を検出できます。追記のたびに更新してください。スナップショットを指定しても削除状態は固定されません。
 
 - `babelea_research_query` は空白だけでない `query` が必須です。任意の `mode`、`budget_tokens`、`top_k` は CLI と同じ既定値です。MCP での数値の上限は順に 131072 と 4096 です。応答は `rendered`、`total_tokens`、`ledger_epoch`、`snapshot` で、予算の対象は `rendered` だけです。
 - `babelea_research_record_witness` は `occ_id` または `occ_ids`（1〜128 件）の片方だけを指定します。上のアクション表に従い `subject_sha256`、`answers`（エポックの配列）、`note`、`proposal`（エポック文字列）、`objection`、`outcome`、`artifact_sha256` のうち必要な項目だけを同じ階層に並べます。イベント、リビジョンの `state`、新しい `snapshot` が返ります。
-- `babelea_research_inspect_claim` の公開スキーマでは `occ_id` が必須です。応答は `occ_id`、`doc_id`、`source_sha256`、`extracted_sha256`、`extractor_id`、`structure_version`、`scope_path`、`role`、`text`、`byte_span`、`uncertainty_flags`、`dependencies`（各要素に `kind`、`to_occ`）、`scope`、`tombstoned`、`proof_eligible`、`state`、`ledger_epoch`、`events`、`snapshot` です。履歴には対象の出現に関係する全イベントを含みます。最上位の適格性判定には前提条件も反映されます。
+- `babelea_research_inspect_claim`  は `occ_id` または `occ_ids` を受け取ります。応答は `occ_id`、`doc_id`、`source_sha256`、`extracted_sha256`、`extractor_id`、`structure_version`、`scope_path`、`role`、`text`、`byte_span`、`uncertainty_flags`、`dependencies`（各要素に `kind`、`to_occ`）、`scope`、`tombstoned`、`proof_eligible`、`state`、`ledger_epoch`、`events`、`snapshot` です。履歴には対象の出現に関係する全イベントを含みます。最上位の適格性判定には前提条件も反映されます。
 
-追記時の `state` には、値がない場合に null となる `proposal`、`author`、`subject_sha256`、保留エポックの配列 `pending`、`last_epoch`、真偽値 `require_review`、`reviewed`、`formal`、`reproduced`、`refuted`、`retryable`、`proof_eligible` が含まれます。追記結果の適格性はリビジョン単体の判定です。前提や削除状態を含めた判定は詳細確認で取得してください。
+追記時の `state` には、値がない場合に null となる `proposal`、`author`、`subject_sha256`、保留エポックの配列 `pending`、`last_epoch`、真偽値 `require_review`、`reviewed`、`formal`、`reproduced`、`refuted`、`retryable`、`proof_eligible` が含まれます。`context_sha256` は提案時の証明の前提を表し、現在の前提と異なる場合は `stale_context` が真になります。
+
+### `research-diff` / `babelea_research_diff`
+
+`old_bpack_path` に旧版を、`new_bpack_path` に新版（既定は起動時のパック）を指定します。両方のパックと付随ファイルは同じディレクトリ内に置きます。文書と出現の追加・削除・維持に加え、同一 ID で必須の前提が変化した出現を `retained_but_context_drifted` に表示します。任意の `ledger_path` を指定すると提案を `preserved_revisions` と `invalidated_revisions` に分類します。後者は `recheck_queue` と同じ内容です。比較では台帳を更新しません。
+
+提案と検証では台帳と同名の `.bpack` を読み込みます。名前が異なる場合は `--pack PACK` で指定します。v3 の提案と検証には、整列済みの出現 ID、スコープ、推移的に必要な前提を含む `context_sha256` が必須です。無関係な論文の追加では変わりません。v2 の台帳は保管し、別の台帳で改めて提案と検証を行ってください。
 
 ### `research-compose` / `babelea_research_compose`
 
@@ -164,6 +173,8 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 
 応答は `status`、`snapshot`、`closure`、`active_atoms`、`active_scopes`、`unmapped`、`open_occ_ids`、`unsupported`、`core_occ_ids` です。`unsat` では他に未対応の制約があっても、出典の出現単位で包含極小の矛盾集合を返します。矛盾が見つからず、制約が空か未対応の項目があれば `unknown` です。`sat_fragment` は対応範囲内で整合することだけを示します。いずれも定理の証明にはなりません。
 
+仮定と場合分けでは、同じ向きの連鎖不等式や区間を含むインライン数式の連言を扱えます。数式や接続表現を解釈できない場合、その出現全体からの自動抽出を見送ります。文章で指定された条件は `prose_qualifier` として未解決のまま残ります。`For $x > 0$, $y > 0$.` のような条件文からは無条件の制約を抽出しません。前提として参照する補題には個別の検証が必要です。
+
 ### `research-frontier` / `babelea_research_frontier`
 
 ```json
@@ -183,5 +194,5 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 - ディレクトリ内の UTF-8 ファイルをパス順に読み、シンボリックリンクはスキップします。対応拡張子は `.md`、`.markdown`、`.tex`、`.latex`、`.txt`、`.html`、`.htm` です。上限は 4096 文書、64 MiB、250000 出現、1000000 辺です。科学論文 HTML では KaTeX、MathJax、ar5iv の TeX 注釈を保持し、重複表示用の部分を取り除きます。元の HTML は別途保存してください。PDF のレイアウト復元や任意の TeX マクロ実行は行いません。
 - `.bpack` v2、`.bsrc`、`.bres` v1 は一緒に再構築します。`FactId` と `occ_id` は同じです。`.bsrc` は抽出した UTF-8 文書を改行 2 個で連結します。`ResearchDocIR` のバイト範囲は文書内の半開区間で、パックのオフセットは全体基準です。`.bres` は `BRES 01 00 00 00` で始まり、パックとコーパスのダイジェスト、構造、依存辺、複製判定用のスケッチ、型付き索引を保持し、末尾に SHA-256 を付けて最後に公開します。
 - `MathRelIndex` は比較の向きの違いや、`ρ₂` と `\rho_{2}` のような Unicode と LaTeX の表記差を吸収します。`ColdStartIndex` は 24 バンドの MinHash LSH と保護対象の条件を使い、各出現を残したまま反復引用の順位を下げます。
-- `EvidenceLedger` v2 はストアのロック下で正規化した JSON Lines を追記します。各行に `version`、`epoch`、`previous`、`revision`（`occ_ids` と `scope`）、`actor`、`event`、`sha256` を格納します。v1 の履歴は観察記録として読み取れますが、検証レシートには使えません。台帳と信頼できる最新ハッシュを別々に保護してください。
+- `EvidenceLedger` v3 はストアのロック下で正規化した JSON Lines を追記します。各行に `version`、`epoch`、`previous`、`revision`（`occ_ids` と `scope`）、`actor`、`event`、`sha256` を格納します。v1 の履歴は観察記録として読み取れますが、検証レシートには使えません。台帳と信頼できる最新ハッシュを別々に保護してください。
 - 常駐 MCP は検証済みの世代を再利用し、サイドカーの変更、`.btomb` とオーバーレイでの削除、台帳の更新を反映します。削除済みの出現は詳細を確認できますが証明の前提から外れます。上記 2 文書の例で Apple Silicon 上のリリースビルドを使い、起動後に標準入出力で各 100 回測定した往復時間の中央値は検索が約 0.16 ms、詳細確認が約 0.10 ms でした。起動時間を除くこの測定値はコーパスの規模、機器、処理内容に依存します。

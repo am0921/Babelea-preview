@@ -42,6 +42,8 @@ fn short_hash(fields: &[&[u8]]) -> u64 {
 }
 
 pub mod compose;
+mod context;
+pub use context::research_diff;
 pub mod frontier;
 mod governance;
 mod resident;
@@ -118,24 +120,30 @@ impl<'a> ResearchView<'a> {
         })
     }
     fn state(&self, id: u64) -> ledger::State {
-        self.ledger.state(&ClaimRevision {
+        self.revision_state(&ClaimRevision {
             occ_ids: vec![id],
             scope: self.scope.clone(),
         })
+        .0
     }
     fn premise(&self, id: u64) -> bool {
-        !self.dead(id)
-            && self
-                .index
-                .lookup(id)
-                .is_some_and(|(_, o)| o.uncertainty_flags == 0)
-            && self.state(id).proof_eligible()
-            && !self.ledger.conflicting_refutation(id, &self.scope)
+        self.supported(id, false)
     }
     pub fn proof_eligible(&self, id: u64) -> bool {
-        self.index
-            .closure(id)
-            .is_some_and(|chain| chain.into_iter().all(|n| self.supported(n, id)))
+        self.state(id).proof_eligible() && self.roots_supported(&[id])
+    }
+    fn roots_supported(&self, roots: &[u64]) -> bool {
+        roots.iter().all(|&root| {
+            self.index.closure(root).is_some_and(|chain| {
+                chain.into_iter().all(|n| {
+                    self.supported(
+                        n,
+                        roots.contains(&n)
+                            || self.index.lookup(n).is_some_and(|(_, o)| o.is_hypothesis()),
+                    )
+                })
+            })
+        })
     }
     pub fn snapshot(&self) -> J {
         obj(vec![
@@ -163,17 +171,15 @@ impl<'a> ResearchView<'a> {
                 ])
             })
             .collect();
-        let eligible = self.proof_eligible(id);
-        let J::Obj(mut state) = self.state(id).json() else {
-            unreachable!()
-        };
-        state.insert("proof_eligible".into(), J::Bool(eligible));
+        let revision = ClaimRevision::scoped(vec![id], self.scope.clone())?;
+        let state = self.inspect_state(&revision);
+        let eligible = state.get("proof_eligible").unwrap().clone();
         Ok(obj(vec![
             ("snapshot", self.snapshot()),
-            ("state", J::Obj(state)),
+            ("state", state),
             ("scope", self.scope.json()),
             ("tombstoned", J::Bool(self.dead(id))),
-            ("proof_eligible", J::Bool(eligible)),
+            ("proof_eligible", eligible),
             ("doc_id", J::Str(doc.doc_id.clone())),
             ("occ_id", J::Str(id.to_string())),
             ("source_sha256", J::Str(hex_encode_32(&doc.source_sha256))),
@@ -206,20 +212,18 @@ impl<'a> ResearchView<'a> {
         ]))
     }
 
-    fn supported(&self, id: u64, root: u64) -> bool {
-        let Some((_, o)) = self.index.lookup(id) else {
-            return false;
-        };
-        if id != root && o.is_hypothesis() {
-            let state = self.state(id);
-            return !self.dead(id)
-                && o.uncertainty_flags == 0
-                && state.pending.is_empty()
-                && (!state.require_review || state.reviewed)
-                && !state.refuted
-                && !self.ledger.conflicting_refutation(id, &self.scope);
-        }
-        self.premise(id)
+    fn supported(&self, id: u64, covered: bool) -> bool {
+        let state = self.state(id);
+        !self.dead(id)
+            && self
+                .index
+                .lookup(id)
+                .is_some_and(|(_, o)| o.uncertainty_flags == 0)
+            && state.pending.is_empty()
+            && (!state.require_review || state.reviewed)
+            && !state.refuted
+            && (covered || state.proof_eligible())
+            && !self.ledger.conflicting_refutation(id, &self.scope)
     }
 }
 
@@ -242,7 +246,7 @@ impl ResearchView<'_> {
             .collect();
         Ok(obj(vec![
             ("snapshot", self.snapshot()),
-            ("state", self.ledger.state(&revision).json()),
+            ("state", self.inspect_state(&revision)),
             ("occurrences", J::Arr(occurrences)),
             ("events", J::Arr(events)),
         ]))

@@ -62,7 +62,7 @@ Evaluated under `o200k_base` at an exact **500-token budget** (`max_excerpt_toke
 
 ## 7. Unified MCP server
 
-`babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE]` speaks newline-delimited JSON-RPC 2.0 on stdio (MCP `2024-11-05`). `tools/list` advertises these 28 tools. The catalog is the same for every actor. Individual operations require the appropriate pack, sidecars, repository or actor.
+`babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE]` speaks newline-delimited JSON-RPC 2.0 on stdio (MCP `2024-11-05`). `tools/list` advertises these 29 tools. The catalog is the same for every actor. Individual operations require the appropriate pack, sidecars, repository or actor.
 
 | Tool | Contract |
 |---|---|
@@ -93,6 +93,7 @@ Evaluated under `o200k_base` at an exact **500-token budget** (`max_excerpt_toke
 | `babelea_research_record_witness` | Append a proposal, audit, withdrawal or report under the bound identity |
 | `babelea_research_inspect_claim` | Return source, dependencies, state and event history |
 | `babelea_research_compose` | Check cross-paper assumptions and isolate conflicting source groups |
+| `babelea_research_diff` | Compare research packs and list scoped revisions that need new checks |
 | `babelea_research_frontier` | Rank checks, retries and resolutions and trace threatened dependents |
 
 Use decimal strings for 64-bit identifiers in JSON. Tool responses serialize fact IDs this way to preserve precision in JavaScript. Research occurrence IDs accept unsigned integers, decimal strings and `0x` or `0X` hex strings.
@@ -123,6 +124,6 @@ Under `src/serialize/`, `span_lexicon` indexes grounded tokens, numeric literals
 
 `src/research/` compiles a separate, source-preserving corpus. `ResearchDocIR` records document hashes, roles, local UTF-8 byte spans, uncertainty flags and dependencies. `.bpack` v2 binds each fact ID to an occurrence. `.bsrc` contains extracted documents. The little-endian `.bres` v1 sidecar binds both files by SHA-256, stores graph and index data and is published last with a digest trailer. `MathRelIndex` normalizes typed comparisons and symbols. `ColdStartIndex` uses 24-band MinHash LSH to attenuate copies at ranking time.
 
-`EvidenceLedger` v2 chains canonical JSON Lines with a previous digest, epoch, scoped revision, actor and event. Legacy v1 rows remain historical observations. `governance` distinguishes independent review, checker evidence and refutation. The packer enforces prerequisite closure, live tombstones and the rendered BPE budget. `resident` reuses verified generations and refreshes the ledger and deletion state as files change.
+`EvidenceLedger` v3 chains canonical JSON Lines with a previous digest, epoch, scoped revision, actor and event. Proposals and checks bind `context_sha256` to the revision and its mandatory dependency closure. Legacy v1 rows remain historical observations. `governance` distinguishes independent review, checker evidence and refutation. The packer enforces prerequisite closure, live tombstones and the rendered BPE budget. `resident` reuses verified generations and refreshes the ledger and deletion state as files change.
 
 `compose` reasons over ordered real scalars with exact decimal literals, explicit symbol aliases and categorical scope constraints. It returns `unsat` with a source-group MUC, `sat_fragment` or `unknown`. `frontier` analyzes a mandatory dependency DAG and scores each available action by checked dependents restored and open dependents made ready. It separately reports descendants threatened by challenges or refutations. See the [English](RESEARCH.md) and [Japanese](RESEARCH.ja.md) guides for executable examples.

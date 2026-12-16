@@ -240,6 +240,7 @@ pub enum CheckOutcome {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum Action {
     Propose {
+        context_sha256: Hash,
         subject_sha256: Hash,
         answers: BTreeSet<u64>,
         note: String,
@@ -261,6 +262,7 @@ pub enum Action {
     },
     Check {
         proposal: u64,
+        context_sha256: Hash,
         subject_sha256: Hash,
         plan_sha256: Hash,
         result_sha256: Hash,
@@ -273,11 +275,13 @@ impl Action {
         let mut fields = vec![];
         let kind = match self {
             Propose {
+                context_sha256,
                 subject_sha256,
                 answers,
                 note,
             } => {
                 fields.extend([
+                    ("context_sha256", hex(context_sha256)),
                     ("subject_sha256", hex(subject_sha256)),
                     ("answers", ids(answers.iter().copied())),
                     ("note", J::Str(note.clone())),
@@ -323,6 +327,7 @@ impl Action {
             }
             Check {
                 proposal,
+                context_sha256,
                 subject_sha256,
                 plan_sha256,
                 result_sha256,
@@ -337,6 +342,7 @@ impl Action {
                 };
                 fields.extend([
                     ("proposal", num(*proposal)),
+                    ("context_sha256", hex(context_sha256)),
                     ("subject_sha256", hex(subject_sha256)),
                     ("plan_sha256", hex(plan_sha256)),
                     ("result_sha256", hex(result_sha256)),
@@ -359,13 +365,23 @@ impl Action {
         };
         Ok(match string(v, "kind")? {
             "propose" => {
-                closed(v, &["kind", "answers", "subject_sha256", "note"])?;
+                closed(
+                    v,
+                    &[
+                        "kind",
+                        "answers",
+                        "context_sha256",
+                        "subject_sha256",
+                        "note",
+                    ],
+                )?;
                 let values = array(v, "answers", 128)?;
                 let answers: BTreeSet<_> = values.iter().map(id).collect::<Result<_, _>>()?;
                 if answers.len() != values.len() {
                     return Err("duplicate answer".into());
                 }
                 Propose {
+                    context_sha256: hash(v, "context_sha256")?,
                     subject_sha256: hash(v, "subject_sha256")?,
                     answers,
                     note: note()?,
@@ -419,6 +435,7 @@ impl Action {
                     &[
                         "kind",
                         "proposal",
+                        "context_sha256",
                         "subject_sha256",
                         "plan_sha256",
                         "result_sha256",
@@ -435,6 +452,7 @@ impl Action {
                 };
                 Check {
                     proposal: proposal()?,
+                    context_sha256: hash(v, "context_sha256")?,
                     subject_sha256: hash(v, "subject_sha256")?,
                     plan_sha256: hash(v, "plan_sha256")?,
                     result_sha256: hash(v, "result_sha256")?,
@@ -450,6 +468,7 @@ impl Action {
 pub struct State {
     pub proposal: Option<u64>,
     pub author: Option<Actor>,
+    pub context_sha256: Option<Hash>,
     pub subject_sha256: Option<Hash>,
     pub pending: BTreeSet<u64>,
     pub require_review: bool,
@@ -463,6 +482,7 @@ pub struct State {
 impl State {
     pub fn proof_eligible(&self) -> bool {
         self.proposal.is_some()
+            && self.context_sha256.is_some()
             && self.formal
             && !self.refuted
             && self.pending.is_empty()
@@ -475,6 +495,10 @@ impl State {
             (
                 "subject_sha256",
                 self.subject_sha256.as_ref().map_or(J::Null, hex),
+            ),
+            (
+                "context_sha256",
+                self.context_sha256.as_ref().map_or(J::Null, hex),
             ),
             ("pending", ids(self.pending.iter().copied())),
             ("require_review", J::Bool(self.require_review)),
@@ -507,12 +531,14 @@ impl State {
         let current = |p: &u64| Some(*p) == self.proposal;
         match event {
             Propose {
+                context_sha256,
                 subject_sha256,
                 answers,
                 note,
             } if actor.role == Role::Proposer => {
                 bounded(note)?;
-                if *subject_sha256 == [0; 32]
+                if *context_sha256 == [0; 32]
+                    || *subject_sha256 == [0; 32]
                     || answers != &self.pending
                     || (!answers.is_empty() && note.trim().is_empty())
                 {
@@ -520,6 +546,7 @@ impl State {
                 }
                 self.proposal = Some(epoch);
                 self.author = Some(actor.clone());
+                self.context_sha256 = Some(*context_sha256);
                 self.subject_sha256 = Some(*subject_sha256);
                 self.reviewed = false;
                 self.formal = false;
@@ -554,6 +581,7 @@ impl State {
             {
                 self.proposal = None;
                 self.author = None;
+                self.context_sha256 = None;
                 self.subject_sha256 = None;
                 self.reviewed = false;
                 self.formal = false;
@@ -568,12 +596,14 @@ impl State {
             }
             Check {
                 proposal,
+                context_sha256,
                 subject_sha256,
                 plan_sha256,
                 result_sha256,
                 outcome,
             } if actor.role == Role::Verifier
                 && current(proposal)
+                && self.context_sha256 == Some(*context_sha256)
                 && self.subject_sha256 == Some(*subject_sha256)
                 && *plan_sha256 != [0; 32]
                 && *result_sha256 != [0; 32] =>

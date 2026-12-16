@@ -80,6 +80,17 @@ babelea research-check library.jsonl --occ "$A" --actor host:runner:verifier \
 babelea research-query library.bpack 'upper estimate' --mode proof --ledger library.jsonl
 ```
 
+### Compare research revisions
+
+Research Mode has eight CLI subcommands. Use the read-only `research-diff` after rebuilding your sources under a new pack name.
+
+```bash
+babelea research-ingest papers updated.bpack --pack papers
+babelea research-diff --old library.bpack --new updated.bpack --ledger library.jsonl --json
+```
+
+Check `recheck_queue` for proposals with missing occurrences or changed prerequisites. Pass `--pack updated.bpack` when proposing and checking against the updated pack with the original ledger. In MCP, call `babelea_research_diff` with sibling filenames in `old_bpack_path`, `new_bpack_path` and optional `ledger_path`. See [Getting started](docs/GETTING_STARTED.md) for an example.
+
 ### Try standard memory from the CLI
 
 ```bash
@@ -96,7 +107,7 @@ babelea query-pack knowledge.bpack "What region is prod in?" --budget 256 --show
 
 ### Unified MCP server
 
-`babelea serve` advertises [28 tools](docs/SPEC.md#7-unified-mcp-server), including the five `babelea_research_*` tools. The optional `--actor family:principal:role` binds the server process. Omit it and leave `BABELEA_RESEARCH_ACTOR` unset for report-only witness access.
+`babelea serve` advertises [29 tools](docs/SPEC.md#7-unified-mcp-server), including the six `babelea_research_*` tools. The optional `--actor family:principal:role` binds the server process. Omit it and leave `BABELEA_RESEARCH_ACTOR` unset for report-only witness access.
 
 ```json
 {

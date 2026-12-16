@@ -740,25 +740,15 @@ fn dates_and_text_norm_and_memory_hardening() {
     let sig_no_num = DedupSignature::from_text("Cache TTL is seconds.");
     assert!(!sig_no_num.is_near_duplicate_of(&[sig_with_num], 0.5));
 
-    // MemoryIndex Unicode speaker + (session_id, turn_id) dedup.
+    // Re-appending a named Unicode turn keeps only the newest occurrence visible.
     let tok = O200kTokenizer::new();
     let mut mem = MemoryIndex::new();
-    let idx1 = mem.add_turn(
-        &tok,
-        "s1",
-        "t1",
-        20_000,
-        "太郎：大阪オフィスへ移動しました。",
-    );
-    let idx2 = mem.add_turn(
-        &tok,
-        "s1",
-        "t1",
-        20_000,
-        "太郎：大阪オフィスへ移動しました。",
-    );
-    assert_eq!(idx1, idx2);
-    assert_eq!(mem.len(), 1);
+    let text = "太郎：大阪オフィスへ移動しました。";
+    let idx1 = mem.add_turn(&tok, "s1", "t1", 20_000, text);
+    let idx2 = mem.add_turn(&tok, "s1", "t1", 20_000, text);
+    assert_eq!((idx1, idx2, mem.len()), (0, 1, 2));
+    assert!(mem.turn_view(idx1).is_none());
+    assert_eq!(mem.turn_view(idx2), Some((20_000, "s1", "t1", text)));
 }
 
 #[test]
