@@ -217,6 +217,51 @@ fn issue29_draft_tree_bpack_u24_arena_and_boundary_invariants() {
     }
 }
 
+#[test]
+fn issue29_adversarial_collision_branch_starvation_and_max_nodes_support() {
+    let mut arena = DraftTreeArena::new();
+    arena.push_fact_tokens(&[5, 8, 10, 20, 42, 43]);
+    arena.push_fact_tokens(&[7, 10, 20, 30, 31]);
+    for x in 0..180u32 {
+        arena.push_fact_tokens(&[10, 20, 1000 + x]);
+        arena.push_fact_tokens(&[9, 10, 20, 2000 + x]);
+    }
+
+    let cfg3 = DraftTreeConfig::default().with_suffix_window(3, 8);
+    let tree3 = build_continuation_draft_tree(&arena, &[99, 7, 10, 20], &cfg3);
+    assert_eq!(tree3.matched_suffix_len(), 3);
+    assert_eq!(tree3.nodes()[0].token, 30);
+
+    let tree4 = build_continuation_draft_tree(&arena, &[5, 8, 10, 20], &cfg3);
+    assert_eq!(tree4.matched_suffix_len(), 4);
+    assert_eq!(tree4.nodes()[0].token, 42);
+
+    arena.clear();
+    arena.push_fact_tokens(&[10, 20, 40, 41]);
+    for x in 0..40u32 {
+        arena.push_fact_tokens(&[10, 20, 30, 500 + (x % 12)]);
+    }
+    let tree_branch = build_continuation_draft_tree(
+        &arena,
+        &[10, 20],
+        &DraftTreeConfig::default().with_max_branch(4),
+    );
+    let roots: Vec<_> = tree_branch
+        .children_of(-1)
+        .map(|(_, n)| (n.token, n.support_count))
+        .collect();
+    assert_eq!(roots, vec![(30, 40), (40, 1)]);
+
+    let tree_capped = build_continuation_draft_tree(
+        &arena,
+        &[10, 20],
+        &DraftTreeConfig::default().with_max_nodes(1).with_max_branch(4),
+    );
+    assert_eq!(tree_capped.len(), 1);
+    assert_eq!(tree_capped.nodes()[0].token, 30);
+    assert_eq!(tree_capped.nodes()[0].support_count, 40);
+}
+
 // ============================================================================
 // Sub-Issue #30: 25,000-Byte VocabBitmask200k & Sub-15µs GroundedDecodingDfa
 // ============================================================================
@@ -305,6 +350,8 @@ fn issue30_vocab_bitmask_dfa_sub_15us_and_zero_ungrounded_emissions() {
         " 8192",
         " 999",
         " 31337",
+        " 56",
+        " 00k",
         " 99.99%",
         " 2026-12-17",
         " 50µs",
@@ -420,5 +467,65 @@ fn issue30_dfa_builds_directly_from_bpack_u24_token_arena() {
         DfaState::GroundedNumericOrIdentifier,
         &tok.encode_text("Port is"),
         &tok.encode_text(" 8080")
+    ));
+}
+
+#[test]
+fn issue30_adversarial_splicing_quotes_and_signed_numbers() {
+    use babelea::serialize::dfa_mask::{DfaState, GroundedDecodingDfa, GroundedSpanInput};
+
+    let tok = shared_o200k();
+    let s0 = "Code A is 123456 and Code B is 456789 with offset -5 degrees.";
+    let s1 = "Cats are really fond of milk";
+    let s2 = "Dogs are really fond of milk and cheese.";
+    let s3 = "The quick brown fox jumps over every obstacle cleanly.";
+    let spans = vec![
+        GroundedSpanInput::new("#s0", tok.encode_text(s0), s0),
+        GroundedSpanInput::new("#s1", tok.encode_text(s1), s1),
+        GroundedSpanInput::new("#s2", tok.encode_text(s2), s2),
+        GroundedSpanInput::new("#s3", tok.encode_text(s3), s3),
+    ];
+    let dfa = GroundedDecodingDfa::build(tok, &spans);
+
+    // 1) Never splice `123456` + `456789` into `123456789`, and preserve unary minus `-5` (blocking `5`).
+    let ctx = tok.encode_text("Result:");
+    assert!(dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" 123456")
+    ));
+    assert!(!dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" 123456789")
+    ));
+    assert!(dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" -5")
+    ));
+    assert!(!dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" 5")
+    ));
+
+    // 2) Never cross-splice quotes across #s1 and #s2, allow closing quote at end of span,
+    //    and continue mid-sentence space-stripped quotes past 3 words.
+    let qctx = tok.encode_text("Quote: \"");
+    assert!(dfa.accepts_token_sequence(
+        DfaState::VerbatimQuote,
+        &qctx,
+        &tok.encode_text("Cats are really fond of milk\"")
+    ));
+    assert!(!dfa.accepts_token_sequence(
+        DfaState::VerbatimQuote,
+        &qctx,
+        &tok.encode_text("Cats are really fond of milk and cheese")
+    ));
+    assert!(dfa.accepts_token_sequence(
+        DfaState::VerbatimQuote,
+        &qctx,
+        &tok.encode_text("quick brown fox jumps over every obstacle cleanly.\"")
     ));
 }
