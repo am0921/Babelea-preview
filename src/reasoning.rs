@@ -3473,3 +3473,4 @@ mod tests {
 }
 
 pub mod concept_csr;
+pub mod multi_phonetic;
