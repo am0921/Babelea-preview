@@ -217,6 +217,51 @@ fn issue29_draft_tree_bpack_u24_arena_and_boundary_invariants() {
     }
 }
 
+#[test]
+fn issue29_adversarial_collision_branch_starvation_and_max_nodes_support() {
+    let mut arena = DraftTreeArena::new();
+    arena.push_fact_tokens(&[5, 8, 10, 20, 42, 43]);
+    arena.push_fact_tokens(&[7, 10, 20, 30, 31]);
+    for x in 0..180u32 {
+        arena.push_fact_tokens(&[10, 20, 1000 + x]);
+        arena.push_fact_tokens(&[9, 10, 20, 2000 + x]);
+    }
+
+    let cfg3 = DraftTreeConfig::default().with_suffix_window(3, 8);
+    let tree3 = build_continuation_draft_tree(&arena, &[99, 7, 10, 20], &cfg3);
+    assert_eq!(tree3.matched_suffix_len(), 3);
+    assert_eq!(tree3.nodes()[0].token, 30);
+
+    let tree4 = build_continuation_draft_tree(&arena, &[5, 8, 10, 20], &cfg3);
+    assert_eq!(tree4.matched_suffix_len(), 4);
+    assert_eq!(tree4.nodes()[0].token, 42);
+
+    arena.clear();
+    arena.push_fact_tokens(&[10, 20, 40, 41]);
+    for x in 0..40u32 {
+        arena.push_fact_tokens(&[10, 20, 30, 500 + (x % 12)]);
+    }
+    let tree_branch = build_continuation_draft_tree(
+        &arena,
+        &[10, 20],
+        &DraftTreeConfig::default().with_max_branch(4),
+    );
+    let roots: Vec<_> = tree_branch
+        .children_of(-1)
+        .map(|(_, n)| (n.token, n.support_count))
+        .collect();
+    assert_eq!(roots, vec![(30, 40), (40, 1)]);
+
+    let tree_capped = build_continuation_draft_tree(
+        &arena,
+        &[10, 20],
+        &DraftTreeConfig::default().with_max_nodes(1).with_max_branch(4),
+    );
+    assert_eq!(tree_capped.len(), 1);
+    assert_eq!(tree_capped.nodes()[0].token, 30);
+    assert_eq!(tree_capped.nodes()[0].support_count, 40);
+}
+
 // ============================================================================
 // Sub-Issue #30: 25,000-Byte VocabBitmask200k & Sub-15µs GroundedDecodingDfa
 // ============================================================================
@@ -305,6 +350,8 @@ fn issue30_vocab_bitmask_dfa_sub_15us_and_zero_ungrounded_emissions() {
         " 8192",
         " 999",
         " 31337",
+        " 56",
+        " 00k",
         " 99.99%",
         " 2026-12-17",
         " 50µs",
@@ -423,7 +470,6 @@ fn issue30_dfa_builds_directly_from_bpack_u24_token_arena() {
     ));
 }
 
-// ============================================================================
 // Sub-Issue #31: Policy-Separated EvidenceFrame & <= 12% Metadata Overhead
 // ============================================================================
 
@@ -626,6 +672,158 @@ fn issue31_serialize_evidence_frame_enforces_le_12_percent_overhead_and_zero_tok
     assert!(gated_ser.tokens.is_empty());
 }
 
+#[test]
+fn issue30_adversarial_splicing_quotes_and_signed_numbers() {
+    use babelea::serialize::dfa_mask::{DfaState, GroundedDecodingDfa, GroundedSpanInput};
+
+    let tok = shared_o200k();
+    let s0 = "Code A is 123456 and Code B is 456789 with offset -5 degrees.";
+    let s1 = "Cats are really fond of milk";
+    let s2 = "Dogs are really fond of milk and cheese.";
+    let s3 = "The quick brown fox jumps over every obstacle cleanly.";
+    let spans = vec![
+        GroundedSpanInput::new("#s0", tok.encode_text(s0), s0),
+        GroundedSpanInput::new("#s1", tok.encode_text(s1), s1),
+        GroundedSpanInput::new("#s2", tok.encode_text(s2), s2),
+        GroundedSpanInput::new("#s3", tok.encode_text(s3), s3),
+    ];
+    let dfa = GroundedDecodingDfa::build(tok, &spans);
+
+    // 1) Never splice `123456` + `456789` into `123456789`, and preserve unary minus `-5` (blocking `5`).
+    let ctx = tok.encode_text("Result:");
+    assert!(dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" 123456")
+    ));
+    assert!(!dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" 123456789")
+    ));
+    assert!(dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" -5")
+    ));
+    assert!(!dfa.accepts_token_sequence(
+        DfaState::GroundedNumericOrIdentifier,
+        &ctx,
+        &tok.encode_text(" 5")
+    ));
+
+    // 2) Never cross-splice quotes across #s1 and #s2, allow closing quote at end of span,
+    //    and continue mid-sentence space-stripped quotes past 3 words.
+    let qctx = tok.encode_text("Quote: \"");
+    assert!(dfa.accepts_token_sequence(
+        DfaState::VerbatimQuote,
+        &qctx,
+        &tok.encode_text("Cats are really fond of milk\"")
+    ));
+    assert!(!dfa.accepts_token_sequence(
+        DfaState::VerbatimQuote,
+        &qctx,
+        &tok.encode_text("Cats are really fond of milk and cheese")
+    ));
+    assert!(dfa.accepts_token_sequence(
+        DfaState::VerbatimQuote,
+        &qctx,
+        &tok.encode_text("quick brown fox jumps over every obstacle cleanly.\"")
+    ));
+}
+
+
+#[test]
+fn issue31_adversarial_temporal_exceptions_coalescing_signed_and_tied_winners() {
+    use babelea::pack::Pack;
+    use babelea::resolve::days_from_civil;
+    use babelea::serialize::dfa_mask::{DfaState, GroundedDecodingDfa};
+    use babelea::serialize::evidence_frame::{
+        serialize_evidence_frame, EvidenceCandidate, EvidenceFrame, FrameStatus,
+    };
+
+    let tok = shared_o200k();
+
+    // 1) Bounded historical exception (1942..1944 Algiers) must never supersede permanent rule (1789..open Paris) in 2026.
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let day_2026 = days_from_civil(2026, 12, 16);
+    let paris = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        tok,
+        "The capital of France is Paris (from 1789-10-05).",
+        "atlas",
+        day_2026,
+    )[0];
+    let algiers = ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        tok,
+        "The capital of France is Algiers (from 1942 to 1944).",
+        "atlas",
+        day_2026,
+    )[0];
+    let pack = Pack {
+        facts: vec![paris, algiers],
+        total_tokens: 36,
+    };
+    let hist_frame =
+        EvidenceFrame::from_store_pack_as_of(&store, &pack, tok, None, Some(day_2026));
+    assert_eq!(hist_frame.entry_by_num(0).unwrap().status, FrameStatus::Active);
+    assert_eq!(
+        hist_frame.entry_by_num(1).unwrap().status,
+        FrameStatus::PrevSupersededBy(0)
+    );
+
+    // 2) Coalesced short spans maintain 1-to-1 emitted_span_ids and DFA spans (`#s0` covers both 8443 and 9443, `#s1` absent).
+    let short_frame = EvidenceFrame::resolve(vec![
+        EvidenceCandidate::new(0, tok.encode_text("Port is 8443."), "Port is 8443."),
+        EvidenceCandidate::new(1, tok.encode_text("Port is 9443."), "Port is 9443."),
+    ]);
+    let ser = serialize_evidence_frame(&short_frame, tok, 120);
+    assert_eq!(ser.emitted_span_ids, vec!["#s0".to_string()]);
+    let ser_dfa = GroundedDecodingDfa::build(tok, &ser.to_dfa_spans());
+    assert!(ser_dfa.contains_span_id("#s0"));
+    assert!(!ser_dfa.contains_span_id("#s1"));
+    assert!(ser_dfa.is_number_grounded_in_span("#s0", "8443"));
+    assert!(ser_dfa.is_number_grounded_in_span("#s0", "9443"));
+    assert!(!ser_dfa.accepts_token_sequence(
+        DfaState::SpanTagCitation,
+        &tok.encode_text("Ref"),
+        &tok.encode_text(" [#s1]")
+    ));
+
+    // 3) Signed value conflict (`-5` vs `5` -> UnsatConflict) & tied latest agreement retires stale value.
+    let mixed = EvidenceFrame::resolve(vec![
+        EvidenceCandidate::new(0, tok.encode_text("Offset is -5."), "Offset is -5.")
+            .with_slot("pll", "offset")
+            .with_serial(1),
+        EvidenceCandidate::new(1, tok.encode_text("Offset is 5."), "Offset is 5.")
+            .with_slot("pll", "offset")
+            .with_serial(1),
+        EvidenceCandidate::new(2, tok.encode_text("Timeout is 100ms."), "Timeout is 100ms.")
+            .with_slot("gw", "timeout")
+            .with_serial(1),
+        EvidenceCandidate::new(3, tok.encode_text("Timeout is 250ms."), "Timeout is 250ms.")
+            .with_slot("gw", "timeout")
+            .with_serial(2),
+        EvidenceCandidate::new(4, tok.encode_text("Timeout is 250ms."), "Timeout is 250ms.")
+            .with_slot("gw", "timeout")
+            .with_serial(2),
+    ]);
+    assert_eq!(mixed.entry_by_num(0).unwrap().status, FrameStatus::UnsatConflict(1));
+    assert_eq!(mixed.entry_by_num(1).unwrap().status, FrameStatus::UnsatConflict(0));
+    assert_eq!(
+        mixed.entry_by_num(2).unwrap().status,
+        FrameStatus::PrevSupersededBy(3)
+    );
+    assert_eq!(mixed.entry_by_num(3).unwrap().status, FrameStatus::Active);
+    assert_eq!(mixed.entry_by_num(4).unwrap().status, FrameStatus::Active);
+}
+
 // ============================================================================
 // Sub-Issue #32: Sub-500µs Text-Mode SubClaimRepair (EN + JA 4-Class Grounding)
 // ============================================================================
@@ -787,4 +985,98 @@ fn issue32_subclaim_repair_100_percent_detection_bilingual_and_sub_500us_latency
         avg_us < 500.0,
         "SubClaimRepair exceeded 500µs budget: {avg_us:.2}µs"
     );
+}
+
+#[test]
+fn issue32_adversarial_parentheticals_signed_coupled_polarity_and_uncited_l0() {
+    use babelea::serialize::evidence_frame::{EvidenceCandidate, EvidenceFrame, TrustTier};
+    use babelea::serialize::subclaim_repair::{
+        ClauseDisposition, SubClaimRepair, SubClaimViolation, L0_UNVERIFIED_PREFIX,
+    };
+
+    let tok = shared_o200k();
+
+    let c0 = EvidenceCandidate::new(
+        0,
+        tok.encode_text("Outbound connections are not allowed on port 8443."),
+        "Outbound connections are not allowed on port 8443.",
+    )
+    .with_negated(true);
+    let c1 = EvidenceCandidate::new(
+        1,
+        tok.encode_text("Outbound connections are allowed on port 443."),
+        "Outbound connections are allowed on port 443.",
+    );
+    let c2 = EvidenceCandidate::new(
+        2,
+        tok.encode_text("The minimum temperature is -20 degrees."),
+        "The minimum temperature is -20 degrees.",
+    );
+    let c3 = EvidenceCandidate::new(
+        3,
+        tok.encode_text("The timeout is 250ms."),
+        "The timeout is 250ms.",
+    );
+    let c4 = EvidenceCandidate::new(
+        4,
+        tok.encode_text("The benchmark reports 2.1x speedup."),
+        "The benchmark reports 2.1x speedup.",
+    )
+    .with_trust(TrustTier::L0Unverified);
+
+    let frame = EvidenceFrame::resolve(vec![c0, c1, c2, c3, c4]);
+    let dfa = SubClaimRepair::build_dfa_for_frame(tok, &frame);
+    let repairer = SubClaimRepair::new(&frame, &dfa);
+
+    // Combine all 4 PR #72 adversarial cases in one multi-clause response:
+    // 1) Mixed parenthetical `(999ms [#s3])` -> UngroundedNumericOrUnit("999ms") -> Replaced!
+    // 2) Opposite sign `20 degrees [#s2]` vs `-20 degrees` -> UngroundedNumericOrUnit("20") -> Replaced!
+    // 3) Multi-citation polarity masking `allowed on port 8443 [#s0, #s1]` -> NegationPolarityMismatch("#s0") -> Replaced!
+    // 4) Uncited L0 claim `The benchmark reports 2.1x speedup.` -> MissingL0UnverifiedPrefix("#s4") -> PrefixedL0!
+    // 5) Valid mixed parenthetical `(250ms [#s3])` -> Preserved!
+    let draft = concat!(
+        "The timeout (999ms [#s3]) is configurable. ",
+        "The minimum temperature is 20 degrees [#s2]. ",
+        "Outbound connections are allowed on port 8443 [#s0, #s1]. ",
+        "The benchmark reports 2.1x speedup. ",
+        "The timeout (250ms [#s3]) is verified."
+    );
+
+    let report = repairer.verify_and_repair(draft);
+    assert_eq!(report.clauses.len(), 5, "clauses: {:?}", report.clauses);
+
+    assert!(report.clauses[0]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::UngroundedNumericOrUnit { literal } if literal == "999ms")));
+    assert_eq!(report.clauses[0].disposition, ClauseDisposition::ReplacedWithVerbatim);
+
+    assert!(report.clauses[1]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::UngroundedNumericOrUnit { literal } if literal == "20")));
+    assert_eq!(report.clauses[1].disposition, ClauseDisposition::ReplacedWithVerbatim);
+
+    assert!(report.clauses[2].violations.iter().any(|v| matches!(
+        v,
+        SubClaimViolation::NegationPolarityMismatch { span_id, expected_negated: true, found_negated: false }
+            if span_id == "#s0"
+    )));
+    assert_eq!(report.clauses[2].disposition, ClauseDisposition::ReplacedWithVerbatim);
+
+    assert!(report.clauses[3]
+        .violations
+        .iter()
+        .any(|v| matches!(v, SubClaimViolation::MissingL0UnverifiedPrefix { span_id } if span_id == "#s4")));
+    assert_eq!(report.clauses[3].disposition, ClauseDisposition::PrefixedL0);
+
+    assert_eq!(report.clauses[4].disposition, ClauseDisposition::Preserved);
+
+    assert!(!report.repaired_text.contains("999ms"));
+    assert!(report.repaired_text.contains("-20 degrees"));
+    assert!(report.repaired_text.contains("not allowed on port 8443"));
+    assert!(report.repaired_text.contains(&format!("{L0_UNVERIFIED_PREFIX} The benchmark reports 2.1x speedup [#s4].")));
+
+    let idempotent = repairer.verify_and_repair(&report.repaired_text);
+    assert!(idempotent.is_clean(), "expected clean second pass, got {:?}", idempotent.clauses);
 }
