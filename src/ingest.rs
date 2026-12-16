@@ -2033,3 +2033,4 @@ mod tests {
 }
 
 pub mod biba_manifest;
+pub mod ingest_gate;
