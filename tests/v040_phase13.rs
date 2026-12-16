@@ -534,7 +534,7 @@ fn issue90_l2_verified_and_l3_sovereign_immunity() {
     );
 }
 
-// ============================================================================
+// =====================================================================
 // Issue #91: Local .bpack + .bsrc TTL cache, strict token-budget packing,
 // unresponsive_engines diagnostics, and Bproof offline verification
 // ============================================================================
@@ -738,7 +738,7 @@ fn issue91_strict_token_budget_and_offline_bproof_verification() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
-// ============================================================================
+// =====================================================================
 // Issue #92: Provider-agnostic SearchHit / WebSearchProvider trait,
 // babelea web-search / web-sync CLI, and babelea_web_search MCP E2E tests
 // ============================================================================
@@ -798,6 +798,387 @@ fn issue92_provider_trait_abstraction_with_rustxng_and_custom_provider() {
             })
         }
     }
+=======
+#[test]
+fn issue89_interim_103_skipped_and_101_rejected() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+
+    let (base_url, handle) = spawn_mock_server(2, move |_target| {
+        let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            let body = r#"{"query":"hints","results":[{"title":"After103","url":"https://example.org/h","content":"ok"}],"unresponsive_engines":[]}"#;
+            let combined = format!(
+                "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            MockReply::Raw(combined.into_bytes())
+        } else {
+            MockReply::Raw(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                    .to_vec(),
+            )
+        }
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let resp = client
+        .search(&RustXngSearchRequest::new("hints"))
+        .expect("103 Early Hints + 200 OK must succeed");
+    assert_eq!(resp.results.len(), 1);
+    assert_eq!(resp.results[0].title, "After103");
+
+    let err = client
+        .search(&RustXngSearchRequest::new("ws"))
+        .expect_err("101 Switching Protocols must be rejected");
+    assert!(
+        matches!(err, RustXngError::MalformedHttp(ref m) if m.contains("101")),
+        "expected MalformedHttp for 101, got {err:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_non_utf8_error_body_preserves_http_status() {
+    let (base_url, handle) = spawn_mock_server(2, |_target| {
+        // Shift_JIS-like invalid UTF-8 bytes in a 503 error page
+        let mut resp = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html; charset=Shift_JIS\r\nContent-Length: 6\r\nConnection: close\r\n\r\n".to_vec();
+        resp.extend_from_slice(&[0x82, 0xA0, 0xFF, 0xFE, 0x82, 0xA2]);
+        MockReply::Raw(resp)
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err_search = client
+        .search(&RustXngSearchRequest::new("sjis"))
+        .expect_err("503 search must return HttpStatus");
+    assert!(
+        matches!(err_search, RustXngError::HttpStatus { status: 503, .. }),
+        "expected HttpStatus 503, got {err_search:?}"
+    );
+
+    let err_cfg = client
+        .fetch_config()
+        .expect_err("503 fetch_config must return HttpStatus");
+    assert!(
+        matches!(err_cfg, RustXngError::HttpStatus { status: 503, .. }),
+        "expected HttpStatus 503, got {err_cfg:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_oversized_response_headers_straddling_64kib_rejected() {
+    let (base_url, handle) = spawn_mock_server(1, |_target| {
+        // Total header section = 65540 bytes (> 64 KiB), straddling the 64 KiB boundary
+        let pad = "x".repeat(65_500);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\n\r\nok"
+        );
+        MockReply::Raw(resp.into_bytes())
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err = client
+        .healthz()
+        .expect_err("headers > 64 KiB must be rejected");
+    assert!(
+        matches!(err, RustXngError::MalformedHttp(ref m) if m.contains("64 KiB")),
+        "expected 64 KiB header error, got {err:?}"
+    );
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue89_adversarial_chunked_and_crlf_injection_rejected() {
+    // CRLF injection in base_url
+    assert!(matches!(
+        RustXngClient::new("http://127.0.0.1:29483/foo\r\nX-Injected: 1"),
+        Err(RustXngError::InvalidBaseUrl(_))
+    ));
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    let (base_url, handle) = spawn_mock_server(2, move |_target| {
+        let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            // Signed hex chunk size (+2) must be rejected
+            MockReply::Raw(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n"
+                    .to_vec(),
+            )
+        } else {
+            // Excessive trailer lines (> 64) must be rejected
+            let mut resp = String::from(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n",
+            );
+            for i in 0..70 {
+                resp.push_str(&format!("X-Trailer-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            MockReply::Raw(resp.into_bytes())
+        }
+    });
+
+    let client = RustXngClient::new(&base_url).expect("create client");
+    let err1 = client
+        .search(&RustXngSearchRequest::new("plus"))
+        .expect_err("signed chunk size must be rejected");
+    assert!(matches!(err1, RustXngError::MalformedHttp(_)));
+
+    let err2 = client
+        .search(&RustXngSearchRequest::new("trailers"))
+        .expect_err("excessive chunk trailers must be rejected");
+    assert!(matches!(err2, RustXngError::MalformedHttp(_)));
+
+    handle.join().expect("server thread finished");
+}
+
+#[test]
+fn issue90_syndicated_repost_with_different_headline_does_not_promote() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let hits = vec![
+        RustXngResult {
+            title: "Market Watch".to_string(),
+            url: "https://market-alpha.example/story/1".to_string(),
+            content: "Acme will launch Atlas.".to_string(),
+            body: Some("Acme will launch Atlas.".to_string()),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Launch Report".to_string(),
+            url: "https://launch-beta.org/news/2".to_string(),
+            content: "Acme will launch Atlas.".to_string(),
+            body: Some("Acme will launch Atlas.".to_string()),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let report = pipe.ingest_hits(&hits);
+    assert_eq!(
+        report.promoted_l1_count, 0,
+        "identical syndicated body with different headlines must not promote to L1"
+    );
+    assert!(report.claims.iter().all(|c| c.tier == TrustTier::L0Staging));
+}
+
+#[test]
+fn issue90_batch_promotion_syncs_biba_tracker_for_earlier_fact_id() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let claim = "Babelea deterministic cache verifies offline proofs.";
+    let hits = vec![
+        RustXngResult {
+            title: "Source One".to_string(),
+            url: "https://journal-one.example/a".to_string(),
+            content: claim.to_string(),
+            body: Some(
+                "Systems engineers reviewed deterministic indexing and zero-dependency HTTP clients."
+                    .to_string(),
+            ),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Source Two".to_string(),
+            url: "https://journal-two.org/b".to_string(),
+            content: claim.to_string(),
+            body: Some(
+                "Cryptographic auditors inspected Merkle leaf commitments, token budgets, and storage invariants."
+                    .to_string(),
+            ),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let report = pipe.ingest_hits(&hits);
+
+    let first_claim = report
+        .claims
+        .iter()
+        .find(|c| c.source_url == "https://journal-one.example/a" && c.statement == claim)
+        .expect("first domain claim present");
+    assert_eq!(first_claim.tier, TrustTier::L1Corroborated);
+
+    let tracked = pipe
+        .biba_tracker()
+        .get(first_claim.fact_id)
+        .expect("earlier fact_id tracked in BibaConflictTracker");
+    assert_eq!(
+        tracked.tier,
+        TrustTier::L1Corroborated,
+        "BibaConflictTracker must be promoted to L1Corroborated for earlier batch fact_id"
+    );
+}
+
+#[test]
+fn issue90_cold_archived_claim_never_reports_l1_promotion() {
+    use babelea::ingest::biba_manifest::TrustTier;
+    use babelea::ingest::ingest_gate::GateDecision;
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let cfg = QuarantineConfig {
+        default_source_reliability: 0.30, // below default 0.35 normal admission threshold
+        ..QuarantineConfig::default()
+    };
+    let claim = "Quiet village festival happens every autumn.";
+    let hits = vec![
+        RustXngResult {
+            title: "Blog A".to_string(),
+            url: "https://cold-one.example/post".to_string(),
+            content: claim.to_string(),
+            body: Some("Travel notes covering mountain trails, tea houses, and rail passes.".to_string()),
+            engine: Some("duckduckgo".to_string()),
+            engines: vec!["duckduckgo".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+        RustXngResult {
+            title: "Blog B".to_string(),
+            url: "https://cold-two.org/article".to_string(),
+            content: claim.to_string(),
+            body: Some("Historical survey of regional ceramics, lacquerware, and woodblock printing.".to_string()),
+            engine: Some("brave".to_string()),
+            engines: vec!["brave".to_string()],
+            score: Some(1.0),
+            published_date: None,
+        },
+    ];
+
+    let mut pipe = WebQuarantinePipeline::new(cfg);
+    let report = pipe.ingest_hits(&hits);
+    assert!(report.archived_cold_count >= 2);
+    assert_eq!(
+        report.promoted_l1_count, 0,
+        "cold-archived claims must never be counted as L1 promotions"
+    );
+    for c in &report.claims {
+        if c.gate_decision == GateDecision::ArchiveCold {
+            assert_eq!(c.tier, TrustTier::ColdArchive);
+            assert!(pipe.biba_tracker().get(c.fact_id).is_none());
+        }
+    }
+}
+
+#[test]
+fn issue90_html_list_items_split_into_separate_claims() {
+    use babelea::web::{QuarantineConfig, RustXngResult, WebQuarantinePipeline};
+
+    let hit = RustXngResult {
+        title: "Office Schedule".to_string(),
+        url: "https://schedule.example/offices".to_string(),
+        content: "<ul><li>London office opens Monday</li><li>Paris office opens Friday</li></ul>"
+            .to_string(),
+        body: None,
+        engine: Some("duckduckgo".to_string()),
+        engines: vec!["duckduckgo".to_string()],
+        score: Some(1.0),
+        published_date: None,
+    };
+
+    let mut pipe = WebQuarantinePipeline::new(QuarantineConfig::default());
+    let claims = pipe.ingest_hit(&hit);
+    let stmts: Vec<&str> = claims.iter().map(|c| c.statement.as_str()).collect();
+    assert_eq!(
+        stmts,
+        vec!["London office opens Monday", "Paris office opens Friday"],
+        "HTML list items without periods must remain distinct claims"
+    );
+}
+
+#[test]
+fn issue91_bproof_fact_ids_exist_in_persisted_bpack_shard() {
+    use babelea::bpack::Bpack;
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_shard_id_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 300,
+        ..WebCacheConfig::default()
+    });
+    let req = RustXngSearchRequest::new("shard id alignment");
+    let tok = NaiveTokenizer;
+    let res = packer
+        .execute_with_fetcher(&req, &tok, 1_700_000_000, || {
+            Ok(RustXngSearchResponse {
+                query: req.query.clone(),
+                number_of_results: 1,
+                results: vec![RustXngResult {
+                    title: "Shard Doc".to_string(),
+                    url: "https://shard.example.org/item".to_string(),
+                    content: "Persisted shard fact IDs must match Bproof certificates.".to_string(),
+                    body: None,
+                    engine: Some("duckduckgo".to_string()),
+                    engines: vec!["duckduckgo".to_string()],
+                    score: Some(1.0),
+                    published_date: None,
+                }],
+                unresponsive_engines: Vec::new(),
+            })
+        })
+        .expect("cache pack ok");
+
+    let bpack = Bpack::open(&res.bpack_path).expect("open persisted .bpack");
+    assert!(bpack.verify_tokenizer(&tok));
+    let cert = res.bproof.as_ref().expect("bproof present");
+    assert!(!res.packed_spans.is_empty());
+    for sp in &res.packed_spans {
+        assert!(
+            bpack.contains_fact_id(sp.fact_id),
+            "packed span fact_id {} must exist in persisted .bpack shard",
+            sp.fact_id
+        );
+    }
+    for sp in &cert.spans {
+        assert!(
+            bpack.contains_fact_id(sp.fact_id),
+            "Bproof span fact_id {} must exist in persisted .bpack shard",
+            sp.fact_id
+        );
+    }
+    assert!(verify_packed_bproof(&res).expect("verify").valid);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_budget_change_on_cache_hit_persists_matching_bproof_file() {
+    use babelea::serve::bproof::BproofCertificate;
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let uniq = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -823,6 +1204,165 @@ fn issue92_provider_trait_abstraction_with_rustxng_and_custom_provider() {
     assert_eq!(res.unresponsive_engines.len(), 1);
     assert!(verify_packed_bproof(&res).expect("bproof ok").valid);
 
+
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_budget_hit_{uniq}"));
+    let req = RustXngSearchRequest::new("budget hit");
+    let tok = NaiveTokenizer;
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let fetches_c = Arc::clone(&fetches);
+
+    // 1. Cache miss with budget = 0 -> no bproof, empty bproof_path
+    let packer0 = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 0,
+        ..WebCacheConfig::default()
+    });
+    let r0 = packer0
+        .execute_with_fetcher(&req, &tok, 1_700_000_000, || {
+            fetches_c.fetch_add(1, Ordering::SeqCst);
+            Ok(RustXngSearchResponse {
+                query: req.query.clone(),
+                number_of_results: 1,
+                results: vec![RustXngResult {
+                    title: "Budget Doc".to_string(),
+                    url: "https://budget.example.org/a".to_string(),
+                    content: "First claim for budget test. Second claim for budget test.".to_string(),
+                    body: None,
+                    engine: Some("duckduckgo".to_string()),
+                    engines: vec!["duckduckgo".to_string()],
+                    score: Some(1.0),
+                    published_date: None,
+                }],
+                unresponsive_engines: Vec::new(),
+            })
+        })
+        .expect("budget 0 ok");
+    assert!(r0.bproof.is_none());
+    assert!(r0.bproof_path.as_os_str().is_empty());
+
+    // 2. Cache hit with budget = 300 -> 0 fetches, bproof persisted at bproof_path!
+    let packer300 = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 300,
+        ..WebCacheConfig::default()
+    });
+    let r300 = packer300
+        .execute_with_fetcher(&req, &tok, 1_700_000_100, || {
+            fetches_c.fetch_add(1, Ordering::SeqCst);
+            panic!("must be a cache hit");
+        })
+        .expect("budget 300 hit ok");
+    assert!(r300.cache_hit);
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    assert!(r300.bproof_path.exists(), "bproof_path must exist on cache hit");
+    let disk_cert = BproofCertificate::from_bytes(&std::fs::read(&r300.bproof_path).unwrap())
+        .expect("decode persisted .bproof");
+    assert_eq!(
+        disk_cert.commitment_digest(),
+        r300.bproof.as_ref().unwrap().commitment_digest()
+    );
+    assert!(verify_packed_bproof(&r300).expect("verify").valid);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_same_page_case_variant_claims_verify_offline_cleanly() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_casevar_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 300,
+        ..WebCacheConfig::default()
+    });
+    let req = RustXngSearchRequest::new("Tokyo capital");
+    let tok = NaiveTokenizer;
+    let res = packer
+        .execute_with_fetcher(&req, &tok, 1_700_000_000, || {
+            Ok(RustXngSearchResponse {
+                query: req.query.clone(),
+                number_of_results: 1,
+                results: vec![RustXngResult {
+                    title: "Japan Facts".to_string(),
+                    url: "https://japan.example.org/tokyo".to_string(),
+                    content: "Tokyo is the capital of Japan.".to_string(),
+                    body: Some("TOKYO is the capital of Japan.".to_string()),
+                    engine: Some("duckduckgo".to_string()),
+                    engines: vec!["duckduckgo".to_string()],
+                    score: Some(1.0),
+                    published_date: None,
+                }],
+                unresponsive_engines: Vec::new(),
+            })
+        })
+        .expect("case variant pack ok");
+
+    let rep = verify_packed_bproof(&res).expect("verify_packed_bproof");
+    assert!(
+        rep.valid,
+        "case-variant claims on same URL must not cause FactSpanMismatch, got {:?}",
+        rep.reject_reason
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_different_endpoints_and_configs_do_not_collide_in_cache() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{RustXngClient, RustXngSearchRequest, WebCacheConfig, WebCachePacker};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (url_a, handle_a) = spawn_mock_server(1, |_| {
+        http_ok_json(r#"{"query":"rust","results":[{"title":"A","url":"https://a.example/1","content":"From server A."}],"unresponsive_engines":[]}"#)
+    });
+    let (url_b, handle_b) = spawn_mock_server(1, |_| {
+        http_ok_json(r#"{"query":"rust","results":[{"title":"B","url":"https://b.example/1","content":"From server B."}],"unresponsive_engines":[]}"#)
+    });
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_ns_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 200,
+        ..WebCacheConfig::default()
+    });
+    let req = RustXngSearchRequest::new("rust");
+    let tok = NaiveTokenizer;
+
+    let client_a = RustXngClient::new(&url_a).unwrap();
+    let client_b = RustXngClient::new(&url_b).unwrap();
+
+    let ra = packer
+        .search_cached_at(&client_a, &req, &tok, 1_700_000_000)
+        .expect("search A");
+    let rb = packer
+        .search_cached_at(&client_b, &req, &tok, 1_700_000_010)
+        .expect("search B");
+
+    assert!(!ra.cache_hit);
+    assert!(!rb.cache_hit, "different endpoint must not hit server A cache");
+    assert!(ra.packed_text.contains("From server A."));
+    assert!(rb.packed_text.contains("From server B."));
+
+    handle_a.join().unwrap();
+    handle_b.join().unwrap();
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
@@ -860,6 +1400,15 @@ fn issue92_mcp_babelea_web_search_e2e() {
             }"#,
         )
     });
+
+
+fn issue91_concurrent_updates_never_mix_generations() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let uniq = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -931,6 +1480,50 @@ fn issue92_mcp_babelea_web_search_e2e() {
     assert_eq!(http_calls.load(Ordering::SeqCst), 1);
 
     handle.join().expect("server thread finished");
+
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_conc_{uniq}"));
+
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let dir = cache_dir.clone();
+        handles.push(thread::spawn(move || {
+            let tok = NaiveTokenizer;
+            let req = RustXngSearchRequest::new("concurrent cache");
+            for iter in 0..4usize {
+                // Force miss with ttl=0 on even iters, warm read on odd iters
+                let packer = WebCachePacker::new(WebCacheConfig {
+                    cache_dir: dir.clone(),
+                    ttl_secs: if iter % 2 == 0 { 0 } else { 600 },
+                    budget_tokens: 200,
+                    ..WebCacheConfig::default()
+                });
+                let stmt = format!("Worker {worker} iteration {iter} atomic claim.");
+                let res = packer
+                    .execute_with_fetcher(&req, &tok, 1_700_000_000 + iter as u64, || {
+                        Ok(RustXngSearchResponse {
+                            query: req.query.clone(),
+                            number_of_results: 1,
+                            results: vec![RustXngResult {
+                                title: format!("W{worker}"),
+                                url: format!("https://w{worker}.example/{iter}"),
+                                content: stmt.clone(),
+                                body: None,
+                                engine: Some("duckduckgo".to_string()),
+                                engines: vec!["duckduckgo".to_string()],
+                                score: Some(1.0),
+                                published_date: None,
+                            }],
+                            unresponsive_engines: Vec::new(),
+                        })
+                    })
+                    .expect("concurrent cache op ok");
+                assert!(verify_packed_bproof(&res).expect("bproof verify").valid);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker finished cleanly");
+    }
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
@@ -1054,4 +1647,52 @@ fn issue92_cli_web_search_and_web_sync_e2e() {
 
     handle.join().expect("server thread finished");
     let _ = std::fs::remove_dir_all(&cache_dir);
+
+fn issue91_default_cache_dir_is_user_private_and_rejects_symlinks() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        default_web_cache_dir, RustXngSearchRequest, RustXngSearchResponse, WebCacheConfig,
+        WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let def = default_web_cache_dir();
+    assert_ne!(
+        def,
+        std::env::temp_dir().join("babelea_web_cache"),
+        "default cache dir must not be a shared world-writable /tmp/babelea_web_cache path"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target = std::env::temp_dir().join(format!("babelea_phase13_sym_target_{uniq}"));
+        let link = std::env::temp_dir().join(format!("babelea_phase13_sym_link_{uniq}"));
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let packer = WebCachePacker::new(WebCacheConfig {
+            cache_dir: link.clone(),
+            ..WebCacheConfig::default()
+        });
+        let req = RustXngSearchRequest::new("symlink");
+        let err = packer
+            .execute_with_fetcher(&req, &NaiveTokenizer, 1_700_000_000, || {
+                Ok(RustXngSearchResponse {
+                    query: req.query.clone(),
+                    number_of_results: 0,
+                    results: Vec::new(),
+                    unresponsive_engines: Vec::new(),
+                })
+            })
+            .expect_err("symlink cache_dir must be rejected");
+        assert!(err.to_string().contains("symlink"));
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&target);
+    }
 }
