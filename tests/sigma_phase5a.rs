@@ -359,3 +359,168 @@ fn issue_12_tag_span_scope_16b_multilingual_guards_and_kway_merge_compat() {
         vec![r2, SpanScopeRecord::default(), r0, r1]
     );
 }
+
+#[test]
+fn issue_13_discontiguous_verbatim_projection_over_150_tokens_zero_guard_drop() {
+    use babelea::atomize::span_scope::{
+        extract_span_scope, SCOPE_CONDITIONAL, SCOPE_NEGATED, SCOPE_TEMPORAL_BOUND,
+    };
+    use babelea::atomize::verbatim_proj::{
+        project_discontiguous_verbatim, DISCONTIGUOUS_JOINER,
+    };
+
+    let tok = O200kTokenizer::new();
+
+    // Case 1: >150-token English conditional/negated/temporal specification with front guard + tail core.
+    let long_en_stmt = concat!(
+        "Unless emergency containment override latch L-77 is manually engaged prior to 2027-03-01, ",
+        "primary molten-salt circulation loop P-12 must never disable neutron flux trip relay R-804, ",
+        "even while secondary heat-exchanger telemetry collectors, ultrasonic flow-meter multiplexers, ",
+        "redundant thermocouple calibration sweeps, axial vibration spectrum analyzers, ",
+        "graphite moderator creep monitors, off-gas krypton scintillation counters, ",
+        "auxiliary freeze-valve current regulators, harmonic power-factor compensators, ",
+        "distributed Modbus-TCP diagnostic ring buffers, asynchronous audit ring writers, ",
+        "periodic hash-chain checkpoint verifiers, Hastelloy-N corrosion coupon impedance analyzers, ",
+        "helium cover-gas mass-flow controllers, primary pump shaft orbit proximity probes, ",
+        "emergency drain-tank freeze-plug heaters, and tertiary containment sump leakage detectors ",
+        "continuously record 250 Hz diagnostic frames across sixteen isolated instrument cabinets, ",
+        "maintaining nominal core outlet temperature at 648.5 C with 0.03 MPa loop pressure."
+    );
+
+    // Case 2: >150-token English sentence with TAIL-positioned negation/exception guard + front/mid core.
+    let tail_guard_stmt = concat!(
+        "Autonomous geo-replicated consensus coordinator RaftGrid-9 commits cross-region state snapshots ",
+        "at 99.995% durability with p99 commit latency of 4.18 ms across Tokyo, Frankfurt, and Virginia ",
+        "availability zones while background compaction workers, bloom-filter rebuild threads, ",
+        "erasure-coded segment scrubbers, adaptive congestion window estimators, TLS session ticket rotators, ",
+        "incremental Merkle tree verifiers, gossip heartbeat coalescers, write-ahead log segment preallocators, ",
+        "snapshot streaming throttlers, read-index batch multiplexers, deterministic lease-clock drift monitors, ",
+        "asymmetric network partition probes, CRC64 page checksum scrubbers, dynamic quorum weight balancers, ",
+        "cross-rack RDMA ring allocators, and asynchronous follower catch-up replication pipelines ",
+        "operate concurrently on NVMe storage pools, ",
+        "except when split-brain quorum fencing is triggered or witness lease renewal fails."
+    );
+
+    // Case 3: >150-token Japanese conditional/prohibition policy sentence.
+    let long_ja_stmt = concat!(
+        "ただし緊急縮退運転モードが発令された2026年以前の旧型制御基板を除く通常稼働環境においては、",
+        "高圧水素供給バルブV-302の自動遮断インターロックを決して解除してはならないものとし、",
+        "付随する配管歪みゲージの周期サンプリング処理や赤外線分光リーク監視テレメトリの集約キュー、",
+        "多段コンプレッサ軸受温度の移動平均フィルタ、冗長系CANバス通信フレームの巡回冗長検査ログ、",
+        "蓄圧タンク圧力脈動の高速フーリエ変換スペクトル記録、冷却水導電率センサの自動ゼロ点補正処理、",
+        "非常用バッテリセル電圧バランサの診断パケット送信、液体窒素予冷熱交換器の差圧トレンド収集、",
+        "防爆エリア内水素濃度触媒センサの二重化投票ロジック検証、および遠隔監視コンソール向け暗号化監査証跡の非同期書込が",
+        "毎秒500フレームで並列実行されている状況下であっても定格供給圧力は70.2MPaに厳密制御される。"
+    );
+
+    let full_doc = format!(
+        "## Section 4.1 Molten-Salt Loop Safety\n{long_en_stmt}\n\
+         ## Section 5.3 Distributed Consensus SLA\n{tail_guard_stmt}\n\
+         ## 第8条 水素供給インターロック規定\n{long_ja_stmt}"
+    );
+
+    let en1_s = full_doc.find(long_en_stmt).unwrap();
+    let en1_span = (en1_s, en1_s + long_en_stmt.len());
+    let en2_s = full_doc.find(tail_guard_stmt).unwrap();
+    let en2_span = (en2_s, en2_s + tail_guard_stmt.len());
+    let ja_s = full_doc.find(long_ja_stmt).unwrap();
+    let ja_span = (ja_s, ja_s + long_ja_stmt.len());
+
+    // Confirm all three source sentences exceed 150 BPE tokens in o200k_base.
+    assert!(
+        tok.encode_text(long_en_stmt).len() > 150,
+        "en1 tokens = {}",
+        tok.encode_text(long_en_stmt).len()
+    );
+    assert!(
+        tok.encode_text(tail_guard_stmt).len() > 150,
+        "en2 tokens = {}",
+        tok.encode_text(tail_guard_stmt).len()
+    );
+    assert!(
+        tok.encode_text(long_ja_stmt).len() > 150,
+        "ja tokens = {}",
+        tok.encode_text(long_ja_stmt).len()
+    );
+
+    let tmp = TempDir::new("issue13_vproj");
+    let bsrc_path = tmp.0.join("long_policy.bsrc");
+    BsrcStore::write(&bsrc_path, &full_doc).unwrap();
+    let bsrc = BsrcStore::open(&bsrc_path).unwrap();
+
+    // Verify budgets across 35..=50 tokens preserve 100% of mandatory guards (0.0% drop rate)
+    // and 100% verbatim `.bsrc` slice fidelity.
+    for budget in [35usize, 42, 50] {
+        // --- Case 1 ---
+        let scope1 = extract_span_scope(&full_doc, en1_span, None);
+        assert_ne!(scope1.scope_flags & SCOPE_CONDITIONAL, 0);
+        assert_ne!(scope1.scope_flags & SCOPE_NEGATED, 0);
+        assert_ne!(scope1.scope_flags & SCOPE_TEMPORAL_BOUND, 0);
+
+        let q1 = tok.encode_text("nominal core outlet temperature 648.5 C");
+        let p1 =
+            project_discontiguous_verbatim(&bsrc, en1_span, &scope1, &q1, &tok, budget).unwrap();
+        let p1_toks = tok.encode_text(&p1).len();
+        assert!(p1_toks <= budget, "Case 1 exceeded {budget}: {p1_toks} ({p1})");
+        assert!(
+            p1.contains("never") || p1.contains("Unless"),
+            "Case 1 dropped mandatory guard at budget {budget}: {p1}"
+        );
+        assert!(
+            p1.contains("648.5 C"),
+            "Case 1 missed queried core at budget {budget}: {p1}"
+        );
+        for seg in p1.split(DISCONTIGUOUS_JOINER) {
+            assert!(
+                full_doc.contains(seg),
+                "Case 1 non-verbatim segment: {seg:?}"
+            );
+        }
+
+        // --- Case 2 ---
+        let scope2 = extract_span_scope(&full_doc, en2_span, None);
+        assert_ne!(scope2.scope_flags & SCOPE_CONDITIONAL, 0);
+        let q2 = tok.encode_text("p99 commit latency 4.18 ms");
+        let p2 =
+            project_discontiguous_verbatim(&bsrc, en2_span, &scope2, &q2, &tok, budget).unwrap();
+        let p2_toks = tok.encode_text(&p2).len();
+        assert!(p2_toks <= budget, "Case 2 exceeded {budget}: {p2_toks} ({p2})");
+        assert!(
+            p2.contains("except when"),
+            "Case 2 dropped tail conditional guard at budget {budget}: {p2}"
+        );
+        assert!(
+            p2.contains("4.18 ms"),
+            "Case 2 missed queried core at budget {budget}: {p2}"
+        );
+        for seg in p2.split(DISCONTIGUOUS_JOINER) {
+            assert!(
+                full_doc.contains(seg),
+                "Case 2 non-verbatim segment: {seg:?}"
+            );
+        }
+
+        // --- Case 3 ---
+        let scope3 = extract_span_scope(&full_doc, ja_span, None);
+        assert_ne!(scope3.scope_flags & (SCOPE_NEGATED | SCOPE_CONDITIONAL), 0);
+        let q3 = tok.encode_text("定格供給圧力 70.2MPa");
+        let p3 =
+            project_discontiguous_verbatim(&bsrc, ja_span, &scope3, &q3, &tok, budget).unwrap();
+        let p3_toks = tok.encode_text(&p3).len();
+        assert!(p3_toks <= budget, "Case 3 exceeded {budget}: {p3_toks} ({p3})");
+        assert!(
+            p3.contains("してはならない") || p3.contains("ただし") || p3.contains("除く"),
+            "Case 3 dropped Japanese guard at budget {budget}: {p3}"
+        );
+        assert!(
+            p3.contains("70.2MPa"),
+            "Case 3 missed Japanese queried core at budget {budget}: {p3}"
+        );
+        for seg in p3.split(DISCONTIGUOUS_JOINER) {
+            assert!(
+                full_doc.contains(seg),
+                "Case 3 non-verbatim segment: {seg:?}"
+            );
+        }
+    }
+}
