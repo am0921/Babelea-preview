@@ -1261,3 +1261,4 @@ mod tests {
 
 pub mod reflex;
 pub mod chase_dp;
+pub mod modal_packer;

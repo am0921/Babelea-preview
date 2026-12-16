@@ -6,6 +6,7 @@ use babelea::repack::reflex::{
     try_reflex_short_circuit, try_reflex_short_circuit_detailed, ReflexAttributeKind,
     ReflexCandidate, ReflexConfig, ReflexDecision, ReflexFallbackReason,
 };
+use babelea::tokenizer::Tokenizer;
 
 fn make_l3_candidate(
     fact_id: u64,
@@ -261,6 +262,7 @@ fn issue_21_reflex_latency_under_200_microseconds() {
 
     // Warm-up + average latency over 200 evaluations to eliminate single-sample jitter while
     // also verifying single-call execution stays strictly below 200µs.
+    let _ = default_o200k_tokenizer();
     let _ = try_reflex_short_circuit("What is the version of SigmaKernel?", &candidates, &cfg);
 
     let start = Instant::now();
@@ -446,5 +448,207 @@ fn issue_22_3hop_conformal_dp_latency_under_2_milliseconds() {
     assert!(
         avg_ms < 2.0,
         "CHASE 3-hop conformal DP exceeded 2ms budget: avg {avg_ms:.3}ms"
+    );
+}
+
+// ============================================================================
+// Sub-Issue #23: Modal Submodular Packer & 40-Bit Bloom Skeleton Integration Tests
+// ============================================================================
+
+use babelea::repack::modal_packer::{
+    classify_query_modality, compute_content_bloom40_mask, default_o200k_tokenizer, pack_for_query,
+    pack_modal_submodular, ModalCandidate, ModalPackerConfig, QueryModality,
+    TypedVerbatimSkeleton, BLOOM40_MASK,
+};
+
+fn build_128_modal_candidates() -> Vec<ModalCandidate> {
+    let mut out = Vec::with_capacity(128);
+    // Explicit [prev, curr] transition pair on fact 10 -> fact 11.
+    out.push(ModalCandidate {
+        fact_id: 10,
+        relevance: 6.2,
+        bloom40: 0b0000_1111_0001,
+        verbatim_tokens: 24,
+        skeleton_tokens: None,
+        tier: 3,
+        source_id: 1,
+        subject: "ConsensusTimeout".to_string(),
+        attribute_key: "limit_ms".to_string(),
+        value: "250ms".to_string(),
+        verbatim_span: "In 2025 ConsensusTimeout limit_ms was 250ms.".to_string(),
+        year_month: "2025-06".to_string(),
+        valid_from_year: Some(2025),
+        valid_to_year: Some(2025),
+        is_superseded: true,
+        supersedes_fact_id: None,
+    });
+    out.push(ModalCandidate {
+        fact_id: 11,
+        relevance: 7.4,
+        bloom40: 0b0011_1100_0010,
+        verbatim_tokens: 26,
+        skeleton_tokens: None,
+        tier: 3,
+        source_id: 2,
+        subject: "ConsensusTimeout".to_string(),
+        attribute_key: "limit_ms".to_string(),
+        value: "120ms".to_string(),
+        verbatim_span: "In 2026 ConsensusTimeout limit_ms decreased to 120ms.".to_string(),
+        year_month: "2026-12".to_string(),
+        valid_from_year: Some(2026),
+        valid_to_year: None,
+        is_superseded: false,
+        supersedes_fact_id: Some(10),
+    });
+
+    for idx in 2..128u64 {
+        let fid = 100 + idx;
+        let bit1 = (idx % 40) as u32;
+        let bit2 = ((idx * 7 + 3) % 40) as u32;
+        let bit3 = ((idx * 13 + 11) % 40) as u32;
+        let bloom = ((1u64 << bit1) | (1u64 << bit2) | (1u64 << bit3)) & BLOOM40_MASK;
+        out.push(ModalCandidate {
+            fact_id: fid,
+            relevance: 5.5 - (idx as f64) * 0.035,
+            bloom40: bloom,
+            verbatim_tokens: 18 + ((idx as usize) % 15),
+            skeleton_tokens: None,
+            tier: ((idx % 3) + 1) as u8,
+            source_id: (idx % 12) as u32,
+            subject: format!("Module{}", idx % 16),
+            attribute_key: format!("param_{}", idx % 6),
+            value: format!("v{}", idx),
+            verbatim_span: format!(
+                "Module{} sets param_{} to v{} under verified operational profile.",
+                idx % 16,
+                idx % 6,
+                idx
+            ),
+            year_month: "2026-12".to_string(),
+            valid_from_year: Some(2024 + (idx % 3) as i32),
+            valid_to_year: None,
+            is_superseded: false,
+            supersedes_fact_id: None,
+        });
+    }
+    out
+}
+
+#[test]
+fn issue_23_modality_routing_diff_pairs_and_skeleton_budgets_100_250_500() {
+    let candidates = build_128_modal_candidates();
+    let tok = default_o200k_tokenizer();
+
+    // Multilingual modality checks
+    assert_eq!(
+        classify_query_modality("Compare ConsensusTimeout limit_ms changes from 2025 to 2026"),
+        QueryModality::Diff
+    );
+    assert_eq!(
+        classify_query_modality("ConsensusTimeoutの2025年から2026年の変更点と差分"),
+        QueryModality::Diff
+    );
+    assert_eq!(
+        classify_query_modality("2025年時点のConsensusTimeoutの設定値は？"),
+        QueryModality::AsOf(2025)
+    );
+    assert_eq!(
+        classify_query_modality("统计所有Module活跃参数的总计数量"),
+        QueryModality::Aggregate
+    );
+
+    // Check budgets B in {100, 250, 500}: strict real-tokenizer budget non-exceedance,
+    // exact skeleton token measurement, and [prev, curr] transition pair co-survival in Diff mode!
+    for budget in [100usize, 250, 500] {
+        let cfg = ModalPackerConfig::with_budget(budget);
+        let diff_pack = pack_for_query(
+            "How did ConsensusTimeout limit_ms change between 2025 and 2026?",
+            &candidates,
+            &cfg,
+        );
+        assert_eq!(diff_pack.modality, QueryModality::Diff);
+        assert!(
+            diff_pack.total_tokens <= budget,
+            "budget {budget} exceeded: got {}",
+            diff_pack.total_tokens
+        );
+        assert_eq!(
+            diff_pack.verbatim_tokens + diff_pack.skeleton_tokens,
+            diff_pack.total_tokens
+        );
+        let rendered_frame = diff_pack.render_frame(&candidates);
+        let rendered_tokens = tok.encode_text(&rendered_frame).len();
+        assert!(
+            rendered_tokens <= budget,
+            "O200kTokenizer rendered frame exceeded budget {budget}: {rendered_tokens} tokens"
+        );
+        assert!(rendered_tokens <= diff_pack.total_tokens);
+
+        // Both old (#10) and new (#11) transition facts MUST survive together!
+        assert!(
+            diff_pack.contains_fact(10) && diff_pack.contains_fact(11),
+            "Diff transition pair (10, 11) failed to co-survive at budget B={budget}"
+        );
+        assert!(diff_pack.diff_pairs_covered.contains(&(10, 11)));
+
+        // Skeleton items must exist and format strictly as `@s{id}[L{tier},{ym}]: {Subj}->{Val}`
+        // with exact O200kTokenizer token cost accounting.
+        assert!(
+            !diff_pack.skeletons.is_empty(),
+            "expected compact TypedVerbatimSkeleton items in 15-20% tier at B={budget}"
+        );
+        for sk in &diff_pack.skeletons {
+            assert_eq!(sk.token_cost, tok.encode_text(&sk.rendered).len());
+            assert!(sk.rendered.starts_with("@s"));
+            assert!(sk.rendered.contains("]: "));
+            assert!(sk.rendered.contains("->"));
+        }
+    }
+
+    // Verify exact canonical format `@s42[L2,2026-12]: Subj->Val` and exact O200k token cost
+    let sample = ModalCandidate {
+        fact_id: 42,
+        relevance: 5.0,
+        bloom40: compute_content_bloom40_mask("Subj Val"),
+        verbatim_tokens: 20,
+        skeleton_tokens: None,
+        tier: 2,
+        source_id: 1,
+        subject: "Subj".to_string(),
+        attribute_key: "attr".to_string(),
+        value: "Val".to_string(),
+        verbatim_span: "Subj has Val.".to_string(),
+        year_month: "2026-12".to_string(),
+        valid_from_year: Some(2026),
+        valid_to_year: None,
+        is_superseded: false,
+        supersedes_fact_id: None,
+    };
+    let sk = TypedVerbatimSkeleton::from_candidate(&sample);
+    assert_eq!(sk.rendered, "@s42[L2,2026-12]: Subj->Val");
+    assert_eq!(sk.token_cost, tok.encode_text(&sk.rendered).len());
+}
+
+#[test]
+fn issue_23_128_candidate_submodular_pack_latency_under_100_microseconds() {
+    let candidates = build_128_modal_candidates();
+    let cfg = ModalPackerConfig::with_budget(250);
+    let mask40 = 0x00ff_ffff_ffffu64 & BLOOM40_MASK;
+
+    let _ = default_o200k_tokenizer();
+    let warm = pack_modal_submodular(QueryModality::Current, mask40, &candidates, &cfg);
+    assert!(warm.total_tokens <= 250);
+    assert!(warm.covered_bloom40.count_ones() >= 15);
+
+    let iterations = 200u32;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let res = pack_modal_submodular(QueryModality::Current, mask40, &candidates, &cfg);
+        assert!(res.total_tokens <= 250);
+    }
+    let avg_us = start.elapsed().as_secs_f64() * 1_000_000.0 / (iterations as f64);
+    assert!(
+        avg_us < 100.0,
+        "128-candidate modal submodular packer exceeded 100us budget: avg {avg_us:.2}us"
     );
 }
