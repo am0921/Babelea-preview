@@ -504,6 +504,8 @@ pub struct OverlaySessionState {
     pub emitted_facts: HashSet<FactId>,
     pub seen_triggers: HashSet<String>,
     pub last_prefix_tokens: Vec<TokenId>,
+    /// Phase 6B / Phase 12 monotonic Turn-1 KV-prefix pinning + Tail Δ-Frame ledger.
+    pub kv_ledger: crate::repack::kv_delta::KvMonotonicSessionLedger,
 }
 
 impl Default for OverlaySessionState {
@@ -517,8 +519,31 @@ impl Default for OverlaySessionState {
             emitted_facts: HashSet::new(),
             seen_triggers: HashSet::new(),
             last_prefix_tokens: Vec::new(),
+            kv_ledger: crate::repack::kv_delta::KvMonotonicSessionLedger::new(),
         }
     }
+}
+
+/// Output of one Phase 6B / Phase 12 monotonic KV-prefix + Tail Δ-Frame session turn.
+#[derive(Clone, Debug)]
+pub struct OverlayKvDeltaTurnResult {
+    pub session_id: String,
+    pub turn: u32,
+    pub passthrough: bool,
+    pub prefix_byte_identical: bool,
+    pub prefix_retention_ratio: f64,
+    pub prefix_text: String,
+    pub prefix_tokens: usize,
+    pub tail_delta_text: String,
+    pub delta_tokens: usize,
+    pub suppressed_duplicate_tokens: usize,
+    pub suppressed_duplicate_facts: usize,
+    pub total_suppressed_duplicate_tokens: usize,
+    pub total_pinned_facts: usize,
+    pub newly_emitted_fact_ids: Vec<FactId>,
+    pub patch_count: usize,
+    pub hits: Vec<OverlayHit>,
+    pub elapsed_us: u128,
 }
 
 /// Output of one stateful session turn (`OverlayEngine::session_turn`, L1 + L2).
@@ -5472,6 +5497,187 @@ impl OverlayEngine {
         }
         false
     }
+    /// Execute a Phase 6B monotonic KV-prefix lock + Tail Δ-Frame turn against an
+    /// external [`crate::repack::kv_delta::KvMonotonicSessionLedger`] (used by both the
+    /// persistent MCP server and cross-process CLI hooks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_delta_session_turn_with_ledger<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        ledger: &mut crate::repack::kv_delta::KvMonotonicSessionLedger,
+        session_id: &str,
+        query: &str,
+        turn1_prefix_budget: usize,
+        delta_budget: usize,
+        facet_mask: Option<u64>,
+        top_k: usize,
+    ) -> OverlayKvDeltaTurnResult {
+        use crate::repack::kv_delta::{KvDeltaCandidate, KvDeltaConfig};
+        use crate::repack::modal_packer::compute_content_bloom40_mask;
+
+        let t0 = Instant::now();
+        if turn1_prefix_budget == 0 || query.trim().is_empty() {
+            return OverlayKvDeltaTurnResult {
+                session_id: session_id.to_string(),
+                turn: ledger.turn_count,
+                passthrough: true,
+                prefix_byte_identical: ledger.verify_prefix_integrity(),
+                prefix_retention_ratio: ledger.prefix_retention_ratio(),
+                prefix_text: ledger.prefix_text().to_string(),
+                prefix_tokens: ledger.pinned_prefix_tokens,
+                tail_delta_text: String::new(),
+                delta_tokens: 0,
+                suppressed_duplicate_tokens: 0,
+                suppressed_duplicate_facts: 0,
+                total_suppressed_duplicate_tokens: ledger.total_suppressed_duplicate_tokens,
+                total_pinned_facts: ledger.pinned_fact_ids.len(),
+                newly_emitted_fact_ids: Vec::new(),
+                patch_count: 0,
+                hits: Vec::new(),
+                elapsed_us: t0.elapsed().as_micros(),
+            };
+        }
+
+        let (raw_hits, _stats) = self.search_multihop(tokenizer, query, &[], facet_mask, top_k.max(16));
+        let scored_items: Vec<(f64, Vec<u32>)> = raw_hits
+            .iter()
+            .take(8)
+            .map(|h| (h.score, self.hit_tokens(h)))
+            .collect();
+        let conf = crate::pack::assess_hit_confidence(tokenizer, query, &scored_items);
+        let no_match = raw_hits.is_empty() || conf.query_coverage == 0.0;
+
+        if no_match && ledger.turn_count == 0 {
+            return OverlayKvDeltaTurnResult {
+                session_id: session_id.to_string(),
+                turn: 0,
+                passthrough: true,
+                prefix_byte_identical: true,
+                prefix_retention_ratio: 1.0,
+                prefix_text: String::new(),
+                prefix_tokens: 0,
+                tail_delta_text: String::new(),
+                delta_tokens: 0,
+                suppressed_duplicate_tokens: 0,
+                suppressed_duplicate_facts: 0,
+                total_suppressed_duplicate_tokens: ledger.total_suppressed_duplicate_tokens,
+                total_pinned_facts: ledger.pinned_fact_ids.len(),
+                newly_emitted_fact_ids: Vec::new(),
+                patch_count: 0,
+                hits: Vec::new(),
+                elapsed_us: t0.elapsed().as_micros(),
+            };
+        }
+
+        let mut candidates: Vec<KvDeltaCandidate> = Vec::with_capacity(raw_hits.len());
+        if !no_match {
+            for h in &raw_hits {
+                let text = self.hit_text(tokenizer, h).trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let verbatim_tokens = tokenizer.encode_text(&text).len().max(1);
+                let bloom40 = compute_content_bloom40_mask(&text);
+                let (subject, attribute_key) =
+                    crate::ingest::biba_manifest::BibaConflictTracker::slot_key_for_statement(
+                        &text,
+                    )
+                    .unwrap_or_else(|| (String::new(), String::new()));
+                candidates.push(KvDeltaCandidate {
+                    fact_id: h.fact_id,
+                    version_serial: 1,
+                    relevance: h.score.max(0.1),
+                    bloom40,
+                    verbatim_tokens,
+                    skeleton_tokens: None,
+                    tier: 2,
+                    source_id: (h.fact_id as u32) % 64,
+                    subject,
+                    attribute_key,
+                    value: text.clone(),
+                    verbatim_span: text,
+                    year_month: String::new(),
+                    valid_from_year: None,
+                    valid_to_year: None,
+                    is_superseded: false,
+                    supersedes_fact_id: None,
+                });
+            }
+        }
+
+        let cfg = KvDeltaConfig {
+            turn1_prefix_budget,
+            delta_budget,
+            ..KvDeltaConfig::default()
+        };
+        let frame = ledger.advance_turn_with_tokenizer(query, &candidates, &cfg, tokenizer);
+        let prefix_text = ledger.prefix_text().to_string();
+        let emitted_set: HashSet<FactId> = frame.newly_emitted_fact_ids.iter().copied().collect();
+        let matched_hits: Vec<OverlayHit> = raw_hits
+            .into_iter()
+            .filter(|h| emitted_set.contains(&h.fact_id))
+            .collect();
+        let passthrough = if frame.turn == 1 {
+            prefix_text.is_empty()
+        } else {
+            frame.tail_delta_payload.is_empty() && frame.suppressed_duplicate_facts == 0
+        };
+
+        OverlayKvDeltaTurnResult {
+            session_id: session_id.to_string(),
+            turn: frame.turn,
+            passthrough,
+            prefix_byte_identical: frame.prefix_byte_identical,
+            prefix_retention_ratio: frame.prefix_retention_ratio(),
+            prefix_text,
+            prefix_tokens: frame.prefix_tokens,
+            tail_delta_text: frame.tail_delta_payload,
+            delta_tokens: frame.delta_tokens,
+            suppressed_duplicate_tokens: frame.suppressed_duplicate_tokens,
+            suppressed_duplicate_facts: frame.suppressed_duplicate_facts,
+            total_suppressed_duplicate_tokens: ledger.total_suppressed_duplicate_tokens,
+            total_pinned_facts: ledger.pinned_fact_ids.len(),
+            newly_emitted_fact_ids: frame.newly_emitted_fact_ids,
+            patch_count: frame.patches.len(),
+            hits: matched_hits,
+            elapsed_us: t0.elapsed().as_micros(),
+        }
+    }
+
+    /// Execute a stateful Phase 6B monotonic KV-prefix lock + Tail Δ-Frame turn for `session_id`
+    /// using the engine's resident session ledger.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_delta_session_turn<T: Tokenizer>(
+        &mut self,
+        tokenizer: &T,
+        session_id: &str,
+        query: &str,
+        turn1_prefix_budget: usize,
+        delta_budget: usize,
+        facet_mask: Option<u64>,
+        top_k: usize,
+    ) -> OverlayKvDeltaTurnResult {
+        self.ensure_session_capacity(session_id);
+        let mut ledger = {
+            let sess = self.sessions.entry(session_id.to_string()).or_default();
+            std::mem::take(&mut sess.kv_ledger)
+        };
+        let res = self.kv_delta_session_turn_with_ledger(
+            tokenizer,
+            &mut ledger,
+            session_id,
+            query,
+            turn1_prefix_budget,
+            delta_budget,
+            facet_mask,
+            top_k,
+        );
+        if let Some(sess) = self.sessions.get_mut(session_id) {
+            sess.kv_ledger = ledger;
+        }
+        res
+    }
+
     /// Execute one stateful session turn combining:
     /// - **L2 Monotonic Append-Only Resident KV Prefix** (never drops active anchors across topic switches),
     /// - **L1 Unlabeled Epistemic World-State Premise & `U4` Known-Unknown Boundary** (zero meta-tags,

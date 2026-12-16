@@ -658,6 +658,9 @@ fn tools_list_result() -> JsonVal {
                     ("dedup_threshold", "number", "Stem-overlap threshold for conflict-safe DedupSignature (0.5..1.0, default 0.88)."),
                     ("gate", "boolean", "Apply attribute & possessive U4 confidence gate ([EVIDENCE: INSUFFICIENT]) when ungrounded (default false)."),
                     ("emit_slots", "boolean", "Include token-space delimiter-split 'slots' array for non-shared reader contexts (default false)."),
+                    ("session_id", "string", "Optional session identifier enabling monotonic Turn-1 KV-prefix pinning + Tail Delta-Frame delivery (default mode when session_id is set)."),
+                    ("kv_delta", "boolean", "Enable monotonic KV-prefix pinning + Tail Delta-Frame delivery (default true when session_id is provided)."),
+                    ("delta_budget_tokens", "integer", "Strict token budget for Turn-2+ Tail Delta-Frame payload (default min(64, budget_tokens))."),
                 ],
                 &["query"],
             ),
@@ -800,6 +803,8 @@ fn tools_list_result() -> JsonVal {
                     ("resident_ratio", "number", "Fraction of budget reserved for permanent append-only KV anchors (0.1..0.85, default 0.55)."),
                     ("top_k", "integer", "Candidate pool size (default 24, max 4096)."),
                     ("pin_fact_id", "string", "Optional 64-bit FactId (decimal string; integer also accepted) to pin immediately into the session's monotonic resident KV prefix."),
+                    ("kv_delta", "boolean", "Enable Phase 6B monotonic Turn-1 KV-prefix pinning + Tail Delta-Frame metrics (default true)."),
+                    ("delta_budget_tokens", "integer", "Strict token budget for Turn-2+ Tail Delta-Frame payload (default min(64, budget_tokens))."),
                 ],
                 &["query"],
             ),
@@ -914,6 +919,94 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("emit_slots")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
+            let session_id_opt = args
+                .get("session_id")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let kv_delta = args
+                .get("kv_delta")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(session_id_opt.is_some());
+
+            if let Some(sid) = session_id_opt.filter(|_| kv_delta) {
+                let delta_budget = args
+                    .get("delta_budget_tokens")
+                    .and_then(JsonVal::as_usize)
+                    .unwrap_or_else(|| budget.min(64))
+                    .min(budget);
+                let kv = engine.kv_delta_session_turn(
+                    tokenizer,
+                    sid,
+                    query,
+                    budget,
+                    delta_budget,
+                    facet_mask,
+                    top_k,
+                );
+                let delivered_text = if kv.turn <= 1 {
+                    kv.prefix_text.clone()
+                } else {
+                    kv.tail_delta_text.clone()
+                };
+                let delivered_tokens = if kv.turn <= 1 {
+                    kv.prefix_tokens
+                } else {
+                    kv.delta_tokens
+                };
+                let hits_json: Vec<JsonVal> = kv
+                    .hits
+                    .iter()
+                    .map(|h| {
+                        let src = match h.source {
+                            OverlaySource::Base { .. } | OverlaySource::Shard { .. } => "base",
+                            OverlaySource::Delta => "delta",
+                        };
+                        obj(vec![
+                            ("fact_id", JsonVal::Str(h.fact_id.to_string())),
+                            ("source", JsonVal::Str(src.to_string())),
+                            ("score", JsonVal::Num((h.score * 1000.0).round() / 1000.0)),
+                            ("text", JsonVal::Str(engine.hit_text(tokenizer, h))),
+                        ])
+                    })
+                    .collect();
+                return Ok(obj(vec![
+                    ("kv_delta_mode", JsonVal::Bool(true)),
+                    ("session_id", JsonVal::Str(kv.session_id)),
+                    ("turn", JsonVal::UInt(kv.turn as u64)),
+                    ("passthrough", JsonVal::Bool(kv.passthrough)),
+                    ("pack_text", JsonVal::Str(delivered_text)),
+                    ("total_tokens", JsonVal::Num(delivered_tokens as f64)),
+                    ("prefix_byte_identical", JsonVal::Bool(kv.prefix_byte_identical)),
+                    (
+                        "prefix_retention_ratio",
+                        JsonVal::Num((kv.prefix_retention_ratio * 10000.0).round() / 10000.0),
+                    ),
+                    ("prefix_text", JsonVal::Str(kv.prefix_text)),
+                    ("prefix_tokens", JsonVal::Num(kv.prefix_tokens as f64)),
+                    ("tail_delta_text", JsonVal::Str(kv.tail_delta_text)),
+                    ("delta_tokens", JsonVal::Num(kv.delta_tokens as f64)),
+                    (
+                        "suppressed_duplicate_tokens",
+                        JsonVal::Num(kv.suppressed_duplicate_tokens as f64),
+                    ),
+                    (
+                        "suppressed_duplicate_facts",
+                        JsonVal::Num(kv.suppressed_duplicate_facts as f64),
+                    ),
+                    (
+                        "total_suppressed_duplicate_tokens",
+                        JsonVal::Num(kv.total_suppressed_duplicate_tokens as f64),
+                    ),
+                    (
+                        "total_pinned_facts",
+                        JsonVal::Num(kv.total_pinned_facts as f64),
+                    ),
+                    ("patch_count", JsonVal::Num(kv.patch_count as f64)),
+                    ("elapsed_us", JsonVal::Num(kv.elapsed_us as f64)),
+                    ("hits", JsonVal::Arr(hits_json)),
+                ]));
+            }
 
             let (hits, stats) = if multihop {
                 engine.search_multihop(tokenizer, query, &anchors, facet_mask, top_k)
@@ -1660,9 +1753,18 @@ fn dispatch_tool<T: Tokenizer>(
             if let Some(pin_id) = parse_optional_fact_id_arg(args, "pin_fact_id")? {
                 engine.pin_session_anchor(session_id, pin_id);
             }
+            let kv_delta = args
+                .get("kv_delta")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(true);
+            let delta_budget = args
+                .get("delta_budget_tokens")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or_else(|| budget.min(64))
+                .min(budget);
             let res =
                 engine.session_turn(tokenizer, session_id, query, budget, resident_ratio, top_k);
-            Ok(obj(vec![
+            let mut fields = vec![
                 ("session_id", JsonVal::Str(res.session_id)),
                 ("passthrough", JsonVal::Bool(res.passthrough)),
                 (
@@ -1710,7 +1812,49 @@ fn dispatch_tool<T: Tokenizer>(
                     res.best_synthesis.map(JsonVal::Str).unwrap_or(JsonVal::Null),
                 ),
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
-            ]))
+                ("kv_delta_mode", JsonVal::Bool(kv_delta)),
+            ];
+            if kv_delta {
+                let kv = engine.kv_delta_session_turn(
+                    tokenizer,
+                    session_id,
+                    query,
+                    budget,
+                    delta_budget,
+                    None,
+                    top_k,
+                );
+                fields.push(("kv_turn", JsonVal::UInt(kv.turn as u64)));
+                fields.push((
+                    "prefix_byte_identical",
+                    JsonVal::Bool(kv.prefix_byte_identical),
+                ));
+                fields.push((
+                    "prefix_retention_ratio",
+                    JsonVal::Num((kv.prefix_retention_ratio * 10000.0).round() / 10000.0),
+                ));
+                fields.push(("kv_prefix_text", JsonVal::Str(kv.prefix_text)));
+                fields.push(("kv_prefix_tokens", JsonVal::Num(kv.prefix_tokens as f64)));
+                fields.push(("tail_delta_text", JsonVal::Str(kv.tail_delta_text)));
+                fields.push(("delta_tokens", JsonVal::Num(kv.delta_tokens as f64)));
+                fields.push((
+                    "suppressed_duplicate_tokens",
+                    JsonVal::Num(kv.suppressed_duplicate_tokens as f64),
+                ));
+                fields.push((
+                    "suppressed_duplicate_facts",
+                    JsonVal::Num(kv.suppressed_duplicate_facts as f64),
+                ));
+                fields.push((
+                    "total_suppressed_duplicate_tokens",
+                    JsonVal::Num(kv.total_suppressed_duplicate_tokens as f64),
+                ));
+                fields.push((
+                    "total_pinned_facts",
+                    JsonVal::Num(kv.total_pinned_facts as f64),
+                ));
+            }
+            Ok(obj(fields))
         }
         "babelea_preconscious"
         | "babelea/preconscious"
