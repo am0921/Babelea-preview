@@ -1,7 +1,7 @@
 //! Integration tests for Babelea Σ Phase 5A (Parent Epic #1: Sub-Issues #10..#13).
 
 use babelea::atomize::bfmi::{
-    BfmiError, BfmiIndex, BFMI_HEADER_LEN, BFMI_MAGIC, DEFAULT_ISA_SAMPLE_RATE,
+    crc64_ecma, BfmiError, BfmiIndex, BFMI_HEADER_LEN, BFMI_MAGIC, DEFAULT_ISA_SAMPLE_RATE,
     DEFAULT_SA_SAMPLE_RATE,
 };
 use babelea::atomize::SentenceAtomizer;
@@ -41,6 +41,9 @@ impl Drop for TempDir {
 #[test]
 fn issue_10_bfmi_mmap_roundtrip_cross_bpe_recall_and_isa_reconstruction() {
     let tok = O200kTokenizer::new();
+    // Standard non-reflected CRC-64/ECMA-182 known test vector check.
+    assert_eq!(crc64_ecma(b"123456789"), 0x6C40_DF5F_0B49_7347);
+
     // Includes BPE-boundary-straddling substrings (`ERR_0x7F3A_TIMEOUT`, CamelCase,
     // Japanese compound nouns, chemical formulas, and embedded version literals).
     let corpus = concat!(
@@ -81,6 +84,27 @@ fn issue_10_bfmi_mmap_roundtrip_cross_bpe_recall_and_isa_reconstruction() {
 
     let written = BfmiIndex::write_to_path(&bfmi_path, bsrc.as_str(), &spans).unwrap();
     assert!(written > BFMI_HEADER_LEN);
+
+    // Verify on-disk .bfmi header & payload CRCs against independent bitwise ECMA-182 calculation.
+    let raw_bfmi_bytes = std::fs::read(&bfmi_path).unwrap();
+    let bitwise_ecma182 = |data: &[u8]| -> u64 {
+        let mut crc = 0u64;
+        for &b in data {
+            crc ^= (b as u64) << 56;
+            for _ in 0..8 {
+                if (crc & (1u64 << 63)) != 0 {
+                    crc = (crc << 1) ^ 0x42F0_E1EB_A9EA_3693;
+                } else {
+                    crc <<= 1;
+                }
+            }
+        }
+        crc
+    };
+    let disk_pay_crc = u64::from_le_bytes(raw_bfmi_bytes[48..56].try_into().unwrap());
+    let disk_hdr_crc = u64::from_le_bytes(raw_bfmi_bytes[56..64].try_into().unwrap());
+    assert_eq!(disk_pay_crc, bitwise_ecma182(&raw_bfmi_bytes[64..]));
+    assert_eq!(disk_hdr_crc, bitwise_ecma182(&raw_bfmi_bytes[0..56]));
 
     let bfmi = BfmiIndex::open(&bfmi_path).unwrap();
     assert_eq!(bfmi.header().magic, BFMI_MAGIC);
@@ -126,6 +150,42 @@ fn issue_10_bfmi_mmap_roundtrip_cross_bpe_recall_and_isa_reconstruction() {
     // Verify sampled ISA reconstructs arbitrary UTF-8 ranges across 64-byte ISA sample boundaries.
     let reconstructed = bfmi.reconstruct_slice(0, corpus.len()).unwrap();
     assert_eq!(reconstructed, corpus.as_bytes());
+}
+
+#[test]
+fn issue_10_bfmi_intra_fact_repetition_never_starves_distinct_fact_hits() {
+    // Fact 0 repeats `"timeout at "` 24 times (`"timeout at ..."` sorts lexicographically BEFORE
+    // `"timeout while ..."` in Fact 1, occupying the first 24 rows of the `"timeout"` BWT interval).
+    let fact0 = format!("{}final.", "timeout at ".repeat(24));
+    let fact1 = "Secondary node hit timeout while draining connections.";
+    let corpus = format!("{fact0} {fact1}");
+    let spans = [(0, fact0.len()), (fact0.len() + 1, corpus.len())];
+
+    let tmp = TempDir::new("issue10_rep");
+    let bsrc_path = tmp.0.join("rep.bsrc");
+    BsrcStore::write(&bsrc_path, &corpus).unwrap();
+    let bsrc = BsrcStore::open(&bsrc_path).unwrap();
+
+    let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(&corpus, &spans)).unwrap();
+    assert_eq!(bfmi.count(b"timeout"), 25);
+
+    // Requesting `max_hits = 2` distinct facts must return BOTH Fact 0 and Fact 1!
+    let mut fast_hits = bfmi.locate_fact_dense_ids("timeout", 2);
+    let mut verified_hits = bfmi
+        .locate_fact_dense_ids_in_bsrc(&bsrc, "timeout", 2)
+        .unwrap();
+    assert_eq!(fast_hits, verified_hits);
+    fast_hits.sort_unstable();
+    verified_hits.sort_unstable();
+    assert_eq!(fast_hits, vec![0, 1]);
+
+    // Meanwhile `locate_interval_dense_ids` preserves its explicit `max_row_probes` cap.
+    let (sp, ep) = bfmi.search_interval(b"timeout");
+    assert_eq!(ep - sp, 25);
+    let capped_4_rows = bfmi.locate_interval_dense_ids(sp, ep, "timeout".len(), 4);
+    assert_eq!(capped_4_rows, vec![0]);
+    let full_25_rows = bfmi.locate_interval_dense_ids(sp, ep, "timeout".len(), 25);
+    assert_eq!(full_25_rows, vec![0, 1]);
 }
 
 #[test]
@@ -284,12 +344,73 @@ fn issue_11_bwt_mem_multilingual_arabic_thai_japanese_rust_chem_sub_millisecond(
 }
 
 #[test]
+fn issue_11_bwt_mem_fact_level_maximality_survives_whitespace_cross_fact_and_nonfact_quotes() {
+    use babelea::atomize::bwt_mem::{rank_dense_ids_bwt_mem, BwtMemConfig};
+
+    // 1. Devin exact reproducer: SentenceAtomizer trims inter-fact whitespace out of fact spans.
+    let corpus = "Alice likes tea. Bob works hard! Carol studies rust.";
+    let raw_facts = SentenceAtomizer.atomize(corpus);
+    assert_eq!(raw_facts.len(), 3);
+    let spans: Vec<(usize, usize)> = raw_facts.iter().map(|f| f.source_span).collect();
+    let bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(corpus, &spans)).unwrap();
+    let cfg = BwtMemConfig::default();
+
+    // Leading/trailing whitespace copied from raw source must NOT wipe out single-fact recall.
+    let clean_bob = rank_dense_ids_bwt_mem(&bfmi, "Bob works hard!", &cfg, 5);
+    let lead_ws_bob = rank_dense_ids_bwt_mem(&bfmi, " Bob works hard!", &cfg, 5);
+    let both_ws_bob = rank_dense_ids_bwt_mem(&bfmi, " Bob works hard! ", &cfg, 5);
+    assert_eq!(clean_bob.len(), 1);
+    assert_eq!(clean_bob[0].dense_id, 1);
+    assert_eq!(lead_ws_bob, clean_bob);
+    assert_eq!(both_ws_bob, clean_bob);
+
+    // Multi-fact quote spanning across Fact 0 and Fact 1 must recall BOTH facts without dropping either,
+    // and each fact must score strictly its own maximal in-fact match (zero double-counting).
+    let cross_hits = rank_dense_ids_bwt_mem(&bfmi, "Alice likes tea. Bob works hard!", &cfg, 5);
+    let hit_ids: Vec<u32> = cross_hits.iter().map(|h| h.dense_id).collect();
+    assert!(hit_ids.contains(&0) && hit_ids.contains(&1), "cross_hits = {cross_hits:?}");
+    let bob_in_cross = cross_hits.iter().find(|h| h.dense_id == 1).unwrap();
+    assert_eq!(bob_in_cross.matched_mems, 1);
+    assert_eq!(bob_in_cross.matched_chars, "Bob works hard!".chars().count());
+
+    // 2. Adversarial cross-boundary partial shadow: `"Hi. Bob!\nBob"` where `" Bob"` occurs ONLY
+    // across the inter-fact space before Fact 1, while Fact 2 (`"Bob"`) is preceded by `'\n'`.
+    let shadow_corpus = "Hi. Bob!\nBob";
+    let shadow_facts = SentenceAtomizer.atomize(shadow_corpus);
+    assert_eq!(shadow_facts.len(), 3);
+    let shadow_spans: Vec<(usize, usize)> = shadow_facts.iter().map(|f| f.source_span).collect();
+    let shadow_bfmi =
+        BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(shadow_corpus, &shadow_spans)).unwrap();
+    let shadow_cfg = BwtMemConfig {
+        tau: 0.0,
+        ..BwtMemConfig::default()
+    };
+    let shadow_hits = rank_dense_ids_bwt_mem(&shadow_bfmi, " Bob", &shadow_cfg, 5);
+    let mut shadow_ids: Vec<u32> = shadow_hits.iter().map(|h| h.dense_id).collect();
+    shadow_ids.sort_unstable();
+    assert_eq!(shadow_ids, vec![1, 2], "must recall both Bob! and Bob: {shadow_hits:?}");
+
+    // 3. Adversarial unindexed header region in .bsrc: `"## Reactor Policy\n"` is outside `spans`,
+    // while Fact 0 (`"Reactor Policy applies strictly."`) is inside `spans`.
+    let hdr_doc = "## Reactor Policy\nReactor Policy applies strictly.";
+    let f0_start = hdr_doc.find("Reactor Policy applies").unwrap();
+    let hdr_bfmi = BfmiIndex::from_bytes(BfmiIndex::compile_to_bytes(
+        hdr_doc,
+        &[(f0_start, hdr_doc.len())],
+    ))
+    .unwrap();
+    let hdr_hits = rank_dense_ids_bwt_mem(&hdr_bfmi, "## Reactor Policy\n", &cfg, 5);
+    assert_eq!(hdr_hits.len(), 1);
+    assert_eq!(hdr_hits[0].dense_id, 0);
+}
+
+#[test]
 fn issue_12_tag_span_scope_16b_multilingual_guards_and_kway_merge_compat() {
     use babelea::atomize::span_scope::{
         decode_scope_record_at, decode_scope_section, encode_scope_section,
         extract_span_scopes_batch, remap_raw_scope_sections_for_merge,
-        remap_scope_records_for_merge, SpanScopeRecord, SCOPE_CONDITIONAL, SCOPE_DEPRECATED,
-        SCOPE_NEGATED, SCOPE_TEMPORAL_BOUND, TAG_SPAN_SCOPE,
+        remap_scope_records_for_merge, SpanScopeRecord, MAX_GUARD_SPAN_BYTES, SCOPE_CONDITIONAL,
+        SCOPE_DEPRECATED, SCOPE_NEGATED, SCOPE_TEMPORAL_BOUND, TAG_SPAN_SCOPE,
     };
 
     assert_eq!(TAG_SPAN_SCOPE, 15);
@@ -324,16 +445,27 @@ fn issue_12_tag_span_scope_16b_multilingual_guards_and_kway_merge_compat() {
     let g0 = r0.guard_span(spans[0]).unwrap();
     assert!(doc.is_char_boundary(g0.0) && doc.is_char_boundary(g0.1));
     assert!(!doc[g0.0..g0.1].is_empty());
+    assert!(
+        g0.1 - g0.0 <= MAX_GUARD_SPAN_BYTES,
+        "guard span exceeded 96B: {}",
+        g0.1 - g0.0
+    );
 
     // Record 1: JA conditional (`ただし`, `除く`) + temporal (`以前`) + negated (`してはならない`) under "日本語運用規定".
+    // Because `"ただし"` (byte 0) through `"してはならない"` (byte 118) spans 118B > 96B in one unpunctuated
+    // clause, `guard_span` MUST return `None` (never violating the <= 96B contract) while signaling
+    // `requires_full_span_guard_fallback()` and preserving all mandatory scope_flags!
     let r1 = records[1];
     assert_ne!(r1.scope_flags & SCOPE_CONDITIONAL, 0);
     assert_ne!(r1.scope_flags & SCOPE_TEMPORAL_BOUND, 0);
     assert_ne!(r1.scope_flags & SCOPE_NEGATED, 0);
     let h1 = r1.heading_span(s1_start).unwrap();
     assert_eq!(&doc[h1.0..h1.1], "日本語運用規定");
-    let g1 = r1.guard_span(spans[1]).unwrap();
-    assert!(doc.is_char_boundary(g1.0) && doc.is_char_boundary(g1.1));
+    assert_eq!(r1.guard_span(spans[1]), None);
+    assert!(r1.requires_full_span_guard_fallback());
+    let fb1 = r1.effective_guard_or_full_span(spans[1]).unwrap();
+    assert_eq!(fb1, spans[1]);
+    assert!(doc.is_char_boundary(fb1.0) && doc.is_char_boundary(fb1.1));
 
     // Record 2: Deprecated + conditional (`except when`).
     let r2 = records[2];
@@ -358,6 +490,167 @@ fn issue_12_tag_span_scope_16b_multilingual_guards_and_kway_merge_compat() {
         remapped_structs,
         vec![r2, SpanScopeRecord::default(), r0, r1]
     );
+}
+
+#[test]
+fn issue_12_bpack_write_open_and_merge_persists_and_remaps_tag_span_scope() {
+    use babelea::atomize::span_scope::{
+        SpanScopeRecord, MAX_GUARD_SPAN_BYTES, SCOPE_CONDITIONAL, SCOPE_DEPRECATED, SCOPE_NEGATED,
+        SCOPE_TEMPORAL_BOUND, SPAN_SCOPE_RECORD_BYTES,
+    };
+    use babelea::bpack::{
+        merge_bpacks, write_bpack, write_bpack_v1, write_bpack_with_source, BpackView, Tombstone,
+    };
+
+    let tok = O200kTokenizer::new();
+    let doc_a = concat!(
+        "## Reactor-7 Thermal Interlock Policy\n",
+        "Unless emergency maintenance override is engaged prior to 2027-01, operators must never bypass sensor T-409.\n",
+        "Legacy v1 telemetry frames are deprecated except when replaying historical archives."
+    );
+
+    let mut store_a = Store::new();
+    let mut index_a = Index::new();
+    ingest(
+        &mut store_a,
+        &mut index_a,
+        &SentenceAtomizer,
+        &tok,
+        doc_a,
+        "pack-a",
+        20_810,
+    );
+
+    let tmp = TempDir::new("issue12_bpack_tag15");
+    let p_export = tmp.0.join("export_v2.bpack");
+    let p_with_src = tmp.0.join("with_src_v2.bpack");
+    let p_v1 = tmp.0.join("legacy_v1.bpack");
+    let p_merged = tmp.0.join("merged_v2.bpack");
+
+    // 1. Standard `write_bpack` (`babelea export` path) writes TAG_SPAN_SCOPE (tag 15) automatically.
+    write_bpack(&p_export, &store_a, &index_a, &tok, &BuildOptions::default()).unwrap();
+    write_bpack_with_source(
+        &p_with_src,
+        &store_a,
+        &index_a,
+        &tok,
+        &BuildOptions::default(),
+        doc_a,
+    )
+    .unwrap();
+
+    // Measure < 50us mmap cold-open latency on TAG_SPAN_SCOPE-enabled v2 pack (best of 5 runs).
+    let mut best_open_us = u128::MAX;
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        let opened = BpackView::open(&p_export).unwrap();
+        let us = t0.elapsed().as_micros();
+        assert!(opened.has_span_scope());
+        if us < best_open_us {
+            best_open_us = us;
+        }
+    }
+    assert!(
+        best_open_us < 50,
+        "expected < 50 us mmap open latency, got {best_open_us} us"
+    );
+
+    let pack_export = Bpack::open(&p_export).unwrap();
+    let pack_src = Bpack::open(&p_with_src).unwrap();
+    pack_export.verify_integrity().unwrap();
+    pack_src.verify_integrity().unwrap();
+    assert!(pack_export.has_span_scope());
+    assert_eq!(
+        pack_export.raw_span_scope_slice().len(),
+        pack_export.num_facts() as usize * SPAN_SCOPE_RECORD_BYTES
+    );
+
+    // Find the conditional/negated interlock fact and verify both `write_bpack` and `write_bpack_with_source`
+    // persisted its parent heading + <= 96B guard span + scope flags in TAG_SPAN_SCOPE.
+    let mut interlock_dense = None;
+    let mut deprec_dense = None;
+    for d in 0..pack_export.num_facts() {
+        let excerpt = pack_export.verbatim_excerpt(d, doc_a).unwrap();
+        let rec_exp = pack_export.fact_span_scope(d).unwrap();
+        let rec_src = pack_src.fact_span_scope(d).unwrap();
+        assert_eq!(rec_exp, rec_src);
+        if let Some(g) = rec_exp.guard_span(pack_export.fact_span(d).unwrap()) {
+            assert!(g.1 - g.0 <= MAX_GUARD_SPAN_BYTES);
+        }
+        if excerpt.starts_with("Unless emergency") {
+            interlock_dense = Some((d, rec_exp));
+            assert_ne!(
+                rec_exp.scope_flags & (SCOPE_CONDITIONAL | SCOPE_TEMPORAL_BOUND | SCOPE_NEGATED),
+                0
+            );
+            let f_span = pack_export.fact_span(d).unwrap();
+            let h_span = rec_exp.heading_span(f_span.0).unwrap();
+            assert_eq!(&doc_a[h_span.0..h_span.1], "Reactor-7 Thermal Interlock Policy");
+        } else if excerpt.starts_with("Legacy v1") {
+            deprec_dense = Some((d, rec_exp));
+            assert_ne!(rec_exp.scope_flags & (SCOPE_DEPRECATED | SCOPE_CONDITIONAL), 0);
+        }
+    }
+    let (interlock_d, interlock_rec) = interlock_dense.expect("interlock fact present");
+    let (deprec_d, _deprec_rec) = deprec_dense.expect("deprecated fact present");
+
+    // 2. Legacy v1 shard lacks TAG_SPAN_SCOPE; merging (v1 + tombstoned v2) must remap surviving
+    // TAG_SPAN_SCOPE records accurately and fill SpanScopeRecord::default() for the legacy v1 fact.
+    let mut store_v1 = Store::new();
+    let mut index_v1 = Index::new();
+    ingest(
+        &mut store_v1,
+        &mut index_v1,
+        &SentenceAtomizer,
+        &tok,
+        "Plain baseline coolant flow settles at 120 L/min.",
+        "pack-legacy-v1",
+        20_811,
+    );
+    write_bpack_v1(&p_v1, &store_v1, &index_v1, &tok, &BuildOptions::default()).unwrap();
+    let pack_v1 = Bpack::open(&p_v1).unwrap();
+    assert!(!pack_v1.has_span_scope());
+    assert_eq!(pack_v1.fact_span_scope(0), None);
+    assert_eq!(pack_v1.fact_span_scope_or_default(0), SpanScopeRecord::default());
+
+    let mut tomb_a = Tombstone::new(pack_export.num_facts());
+    tomb_a.mark_dead(deprec_d);
+
+    merge_bpacks(
+        &[(&pack_v1, None), (&pack_export, Some(&tomb_a))],
+        &p_merged,
+        &BuildOptions::default(),
+    )
+    .unwrap();
+
+    let merged = Bpack::open(&p_merged).unwrap();
+    merged.verify_integrity().unwrap();
+    assert!(merged.has_span_scope());
+    assert_eq!(
+        merged.raw_span_scope_slice().len(),
+        merged.num_facts() as usize * SPAN_SCOPE_RECORD_BYTES
+    );
+    assert_eq!(
+        merged.num_facts(),
+        pack_v1.num_facts() + pack_export.num_facts() - 1
+    );
+
+    let interlock_fact_id = pack_export.fact_meta_v2(interlock_d).unwrap().fact_id_hash;
+    let v1_fact_id = pack_v1.fact_meta_v2(0).unwrap().fact_id_hash;
+    let mut saw_interlock = false;
+    let mut saw_v1 = false;
+    for md in 0..merged.num_facts() {
+        let fh = merged.fact_meta_v2(md).unwrap().fact_id_hash;
+        let m_rec = merged.fact_span_scope(md).unwrap();
+        if fh == interlock_fact_id {
+            assert_eq!(m_rec, interlock_rec);
+            saw_interlock = true;
+        } else if fh == v1_fact_id {
+            assert_eq!(m_rec, SpanScopeRecord::default());
+            saw_v1 = true;
+        }
+    }
+    assert!(saw_interlock && saw_v1);
 }
 
 #[test]

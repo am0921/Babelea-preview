@@ -11,6 +11,7 @@
 
 use crate::atomize::bfmi::BfmiIndex;
 use crate::bpack::BpackHit;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 /// Hyperparameters for empirical Shannon surprisal scoring and `dense_id` ranking.
@@ -112,14 +113,24 @@ pub fn empirical_shannon_surprisal(
     gamma: f64,
     tau: f64,
 ) -> f64 {
-    if char_len == 0 || n_bytes == 0 || corpus_freq == 0 {
+    if char_len == 0
+        || n_bytes == 0
+        || corpus_freq == 0
+        || !gamma.is_finite()
+        || !tau.is_finite()
+    {
         return 0.0;
     }
     let info_bits = ((n_bytes as f64) / (corpus_freq as f64)).log2() - tau;
-    if info_bits <= 0.0 {
+    if !info_bits.is_finite() || info_bits <= 0.0 {
         0.0
     } else {
-        (char_len as f64).powf(gamma) * info_bits
+        let val = (char_len as f64).powf(gamma) * info_bits;
+        if val.is_finite() && val > 0.0 {
+            val
+        } else {
+            0.0
+        }
     }
 }
 
@@ -229,15 +240,115 @@ pub fn query_bwt_mem_surprisal(bfmi: &BfmiIndex, query: &str, cfg: &BwtMemConfig
         .sum()
 }
 
+/// Extract maximal substrings inside `query[base_range.0..base_range.1]` that occur completely
+/// inside at least one single fact span. Invoked only on the rare fallback path when a corpus-wide
+/// MEM matched non-fact regions of `.bsrc` (e.g., an unindexed section header line).
+fn extract_in_fact_sub_mems(
+    bfmi: &BfmiIndex,
+    query: &str,
+    base_range: (usize, usize),
+    cfg: &BwtMemConfig,
+    out_ranges: &mut Vec<(usize, usize)>,
+) {
+    let sub = &query[base_range.0..base_range.1];
+    if sub.is_empty() {
+        return;
+    }
+    let mut bounds: Vec<usize> = sub.char_indices().map(|(i, _)| base_range.0 + i).collect();
+    bounds.push(base_range.1);
+    let m = bounds.len() - 1;
+    let q_bytes = query.as_bytes();
+
+    let occurs_in_fact = |c_s: usize, c_e: usize| -> bool {
+        let slice = &q_bytes[bounds[c_s]..bounds[c_e]];
+        let (sp, ep) = bfmi.search_interval(slice);
+        if sp >= ep {
+            return false;
+        }
+        let freq = ep - sp;
+        if freq > cfg.max_locate_freq {
+            return true;
+        }
+        !bfmi
+            .locate_interval_dense_ids(sp, ep, slice.len(), cfg.max_locate_freq)
+            .is_empty()
+    };
+
+    let mut r = m;
+    while r > 0 {
+        let (mut sp, mut ep) = bfmi.full_interval();
+        let mut l = r;
+        let mut best_in_fact_l: Option<usize> = None;
+
+        while l > 0 {
+            let ch_bytes = &q_bytes[bounds[l - 1]..bounds[l]];
+            let (nsp, nep) = backward_step_utf8_char(bfmi, sp, ep, ch_bytes);
+            if nsp >= nep {
+                break;
+            }
+            sp = nsp;
+            ep = nep;
+            l -= 1;
+            let freq = ep - sp;
+            let len = bounds[r] - bounds[l];
+            if freq > cfg.max_locate_freq
+                || !bfmi
+                    .locate_interval_dense_ids(sp, ep, len, cfg.max_locate_freq)
+                    .is_empty()
+            {
+                best_in_fact_l = Some(l);
+            }
+        }
+
+        let Some(valid_l) = best_in_fact_l else {
+            r -= 1;
+            continue;
+        };
+
+        let cand = (bounds[valid_l], bounds[r]);
+        if cand != base_range && !out_ranges.contains(&cand) {
+            out_ranges.push(cand);
+        }
+
+        if valid_l == 0 {
+            break;
+        }
+        let pivot = valid_l - 1;
+        if !occurs_in_fact(pivot, pivot + 1) {
+            r = pivot;
+            continue;
+        }
+        let mut lo = pivot + 1;
+        let mut hi = r;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if occurs_in_fact(pivot, mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        r = lo;
+    }
+}
+
 /// Rank `.bpack` `dense_id`s for arbitrary UTF-8 `query` using tokenizer-free BWT-MEM
 /// empirical Shannon surprisal over `bfmi`.
+///
+/// Enforces **fact-level maximality**:
+/// - When a corpus-wide MEM straddles fact boundaries (e.g., includes leading/trailing inter-fact
+///   whitespace or spans multiple sentences) or matches an unindexed `.bsrc` region, its in-fact
+///   clipped sub-matches are recovered and scored at their exact corpus frequencies so boundary
+///   matches never shadow single-fact evidence.
+/// - Within each candidate `dense_id`, any sub-match contained inside a larger match on that same
+///   `dense_id` is pruned in $O(k \log k)$ time so contained fragments are never double-counted.
 pub fn rank_dense_ids_bwt_mem(
     bfmi: &BfmiIndex,
     query: &str,
     cfg: &BwtMemConfig,
     top_k: usize,
 ) -> Vec<BwtMemHit> {
-    if query.is_empty() || top_k == 0 {
+    if query.is_empty() || top_k == 0 || cfg.max_locate_freq == 0 {
         return Vec::new();
     }
     let mems = extract_bwt_mems(bfmi, query, cfg);
@@ -245,40 +356,128 @@ pub fn rank_dense_ids_bwt_mem(
         return Vec::new();
     }
 
-    // (accumulated_score, matched_mems, matched_chars)
-    let mut acc: HashMap<u32, (f64, usize, usize)> = HashMap::new();
+    let n_bytes = bfmi.bsrc_text_len();
+    // `dense_id -> Vec<(q_byte_start, q_byte_end, char_len, surprisal)>`
+    let mut per_fact_matches: HashMap<u32, Vec<(usize, usize, usize, f64)>> = HashMap::new();
+    let mut enclosed_ids: Vec<u32> = Vec::new();
+    let mut clipped_rel: Vec<(usize, usize)> = Vec::new();
+    let mut extra_query_subranges: Vec<(usize, usize)> = Vec::new();
+
     for mem in &mems {
-        if mem.surprisal <= 0.0 || mem.corpus_freq > cfg.max_locate_freq {
+        if mem.corpus_freq > cfg.max_locate_freq {
             continue;
         }
-        // Reject pure-whitespace MEMs when attributing document evidence so accidental
-        // multi-space runs do not outrank lexical content.
         if mem.as_str(query).chars().all(char::is_whitespace) {
             continue;
         }
-        let dense_ids = bfmi.locate_interval_dense_ids(
-            mem.sp,
-            mem.ep + 1,
-            mem.byte_len(),
-            cfg.max_locate_freq,
-        );
-        for dense_id in dense_ids {
-            let entry = acc.entry(dense_id).or_insert((0.0, 0, 0));
-            entry.0 += mem.surprisal;
-            entry.1 += 1;
-            entry.2 += mem.char_len;
+
+        enclosed_ids.clear();
+        clipped_rel.clear();
+        let probes = mem.corpus_freq.min(cfg.max_locate_freq);
+        let mut had_unindexed_hit = false;
+
+        for row in mem.sp..(mem.sp + probes) {
+            let pos = bfmi.sa_at_row(row);
+            let overlaps = bfmi.inspect_pos_fact_overlaps(
+                pos,
+                mem.byte_len(),
+                &mut enclosed_ids,
+                &mut clipped_rel,
+            );
+            if overlaps == 0 {
+                had_unindexed_hit = true;
+            }
+        }
+
+        if mem.surprisal > 0.0 {
+            for &dense_id in &enclosed_ids {
+                per_fact_matches.entry(dense_id).or_default().push((
+                    mem.byte_range.0,
+                    mem.byte_range.1,
+                    mem.char_len,
+                    mem.surprisal,
+                ));
+            }
+        }
+
+        for &(rel_s, rel_e) in &clipped_rel {
+            let sub_s = mem.byte_range.0 + rel_s;
+            let sub_e = mem.byte_range.0 + rel_e;
+            if sub_s < sub_e
+                && sub_e <= query.len()
+                && query.is_char_boundary(sub_s)
+                && query.is_char_boundary(sub_e)
+            {
+                let pair = (sub_s, sub_e);
+                if !extra_query_subranges.contains(&pair) {
+                    extra_query_subranges.push(pair);
+                }
+            }
+        }
+
+        if had_unindexed_hit {
+            extract_in_fact_sub_mems(bfmi, query, mem.byte_range, cfg, &mut extra_query_subranges);
         }
     }
 
-    let mut hits: Vec<BwtMemHit> = acc
-        .into_iter()
-        .map(|(dense_id, (score, matched_mems, matched_chars))| BwtMemHit {
-            dense_id,
-            score,
-            matched_mems,
-            matched_chars,
-        })
-        .collect();
+    // Score and attribute all recovered in-fact sub-matches across `.bfmi`.
+    for (sub_s, sub_e) in extra_query_subranges {
+        let sub_str = &query[sub_s..sub_e];
+        if sub_str.chars().all(char::is_whitespace) {
+            continue;
+        }
+        let (sp, ep) = bfmi.search_interval(sub_str.as_bytes());
+        if sp >= ep {
+            continue;
+        }
+        let freq = ep - sp;
+        if freq > cfg.max_locate_freq {
+            continue;
+        }
+        let char_len = sub_str.chars().count();
+        let surprisal =
+            empirical_shannon_surprisal(char_len, n_bytes, freq, cfg.gamma, cfg.tau);
+        if surprisal <= 0.0 {
+            continue;
+        }
+        let dense_ids =
+            bfmi.locate_interval_dense_ids(sp, ep, sub_str.len(), cfg.max_locate_freq);
+        for dense_id in dense_ids {
+            per_fact_matches
+                .entry(dense_id)
+                .or_default()
+                .push((sub_s, sub_e, char_len, surprisal));
+        }
+    }
+
+    // Enforce strict per-fact maximality (`(q_start ASC, q_end DESC)` sweep prunes every
+    // duplicate or contained `[s, e)` interval on the same `dense_id`).
+    let mut hits: Vec<BwtMemHit> = Vec::with_capacity(per_fact_matches.len());
+    for (dense_id, mut intervals) in per_fact_matches {
+        intervals.sort_unstable_by_key(|&(s, e, _, _)| (s, Reverse(e)));
+        let mut max_end = 0usize;
+        let mut total_score = 0.0f64;
+        let mut matched_mems = 0usize;
+        let mut matched_chars = 0usize;
+
+        for (s, e, char_len, surprisal) in intervals {
+            let _ = s;
+            if e > max_end {
+                max_end = e;
+                total_score += surprisal;
+                matched_mems += 1;
+                matched_chars += char_len;
+            }
+        }
+        if matched_mems > 0 && total_score > 0.0 {
+            hits.push(BwtMemHit {
+                dense_id,
+                score: total_score,
+                matched_mems,
+                matched_chars,
+            });
+        }
+    }
 
     hits.sort_by(|a, b| {
         b.score
@@ -352,9 +551,6 @@ mod tests {
         for a in 0..m {
             for b in (a + 1)..=m {
                 let sub = &q[bounds[a]..bounds[b]];
-                let freq = corpus.matches(sub).count(); // non-overlapping count? No, BWT counts overlapping too!
-                let _ = freq;
-                // Count all (possibly overlapping) byte occurrences in corpus:
                 let mut c = 0usize;
                 let mut start = 0usize;
                 while let Some(pos) = corpus[start..].find(sub) {
@@ -410,5 +606,17 @@ mod tests {
             let expected = brute_force_mems(corpus, q);
             assert_eq!(got, expected, "MEM mismatch on query {q:?}");
         }
+    }
+
+    #[test]
+    fn empirical_shannon_surprisal_guards_nan_and_infinite_params() {
+        assert_eq!(
+            empirical_shannon_surprisal(10, 1024, 1, f64::NAN, 2.0),
+            0.0
+        );
+        assert_eq!(
+            empirical_shannon_surprisal(10, 1024, 1, 1.35, f64::INFINITY),
+            0.0
+        );
     }
 }
