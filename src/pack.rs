@@ -2363,6 +2363,7 @@ mod tests {
         assert_eq!(p2.facts.len(), 1);
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn gate_blocks_single_generic_content_token_o200k() {
         // Regression (production batch 1, SPEC §11.4): "What is a

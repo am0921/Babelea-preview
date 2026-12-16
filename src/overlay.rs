@@ -7630,6 +7630,7 @@ mod tests {
     }
 
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn issue_82_overlay_stigmergic_wave1_blocks_attr_trap_u4_trap_and_weak_single_word_boost() {
         let dir = std::env::temp_dir().join(format!(

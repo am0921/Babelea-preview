@@ -2459,6 +2459,7 @@ mod tests {
         assert_eq!(store_scale_ramp(291731), 1.0);
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn typed_evidence_veto_reads_best_evidence_not_seed_tail() {
         // Cycle 36 (SPEC §12.36): short relation-typed evidence
@@ -2624,6 +2625,7 @@ mod tests {
                 "subject rescoring must raise the name-matching tail fact");
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn drop_short_tokens_keeps_content_and_cjk() {
         // Cycle 62: the code-shaped seed filter drops
