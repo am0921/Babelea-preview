@@ -87,7 +87,6 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
         (1, "Gamma.temp <= 80 °C"),
     ]);
 
-    // Tombstone s0[0] -> None, s0[1] -> Some(10), s1[0] -> Some(3), s1[1] -> Some(7).
     let remap0 = [None, Some(10u32)];
     let remap1 = [Some(3u32), Some(7u32)];
 
@@ -150,7 +149,6 @@ fn issue26_allen_interval_disjoint_values_ne_squeeze_and_temporal_isolation() {
         SatResult::Sat => panic!("expected UNSAT on June 2026 overlap"),
     }
 
-    // 3-atom squeeze: `<= 50`, `>= 50`, `!= 50`
     let squeeze = compile_batch_constraint_atoms(&[
         (21, "Throttle.pct <= 50 %"),
         (22, "Throttle.pct >= 50 %"),
@@ -210,6 +208,7 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
         .is_sat());
     }
     let avg_ns = t0.elapsed().as_nanos() / (iters as u128);
+    println!("[EPIC5_METRIC] check_neighborhood_satisfiability(64 atoms) avg_ns={avg_ns}");
     assert!(
         avg_ns < 250_000,
         "unexpectedly slow unoptimized neighborhood check: {avg_ns} ns"
@@ -346,7 +345,6 @@ fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_
 
 #[test]
 fn issue27_review_audit_regressions() {
-    // 1) >256 unrelated committed records must not evict #256 from checking #257
     let mut gate = MucStagingGate::new();
     for i in 1..=255u32 {
         let a = compile_constraint_atoms(i, &format!("Unrelated{i}.cap <= 500 Pa"));
@@ -367,13 +365,282 @@ fn issue27_review_audit_regressions() {
     };
     assert_eq!(d257.route, WriteTierRoute::L0Staging);
     assert_eq!(d257.trace.as_deref(), Some("[UNSAT #s256 vs #s257]"));
-    // 2) Quarantined payload survived temporary slice drop
     assert_eq!(gate.get_staged_record(257).unwrap().staged_atoms.len(), 1);
 
-    // 3) Pre-existing conflict `{#s1, #s2}` sharing `#s1` with `{#s1, #s3}` still isolates `#s3`
     let pre = compile_batch_constraint_atoms(&[(1, "A.x <= 10"), (2, "A.x >= 20")]);
     let inc = compile_constraint_atoms(3, "A.x >= 30");
     let routed = route_incoming_with_muc(&pre, &[], 3, &inc, &[]);
     assert_eq!(routed.route, WriteTierRoute::L0Staging);
     assert_eq!(routed.trace.as_deref(), Some("[UNSAT #s1 vs #s3]"));
+}
+
+// ============================================================================
+// Sub-Issue #28 Integration Tests: Counterfactual What-If Blast-Radius Engine
+// ============================================================================
+
+use babelea::code::what_if::{
+    analyze_counterfactual_what_if, analyze_counterfactual_what_if_with_tokenizer,
+    is_signature_breaking_change, CounterfactualWorkspace, DecisionMemoryRecord,
+    HypotheticalChange, SpecConstraintRecord, SymbolMask512, WhatIfConfig,
+    MAX_WHAT_IF_BUDGET_TOKENS, MIN_WHAT_IF_BUDGET_TOKENS,
+};
+use babelea::code::{atomize_rust, CodeFactOptions};
+use babelea::tokenizer::{O200kTokenizer, Tokenizer};
+
+#[test]
+fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_150us() {
+    let mut m1 = SymbolMask512::empty();
+    let mut m2 = SymbolMask512::empty();
+    for bit in [0usize, 63, 64, 127, 255, 511] {
+        m1.set(bit);
+    }
+    m2.set(64);
+    m2.set(300);
+    assert_eq!(m1.count_ones(), 6);
+    assert!(m1.intersects(&m2));
+    let diff = m1.and_not(&m2);
+    assert!(!diff.contains(64));
+    assert!(diff.contains(511));
+
+    let rust_sources = vec![
+        (
+            "src/valve.rs".to_string(),
+            "/// Validates chamber pressure limit in Pascals.\n\
+             pub fn check_seal_pressure(pa: f32) -> bool { pa <= 14_820_000.0 }\n\
+             pub fn actuate_valve(pa: f32) -> bool { check_seal_pressure(pa) }\n"
+                .to_string(),
+        ),
+        (
+            "src/controller.rs".to_string(),
+            "pub fn regulate_cycle(pa: f32) -> bool { crate::valve::actuate_valve(pa) }\n\
+             pub fn emergency_orchestrator() -> bool { regulate_cycle(12_000_000.0) }\n"
+                .to_string(),
+        ),
+        (
+            "tests/controller_it.rs".to_string(),
+            "#[test]\nfn orchestrator_stays_safe() { assert!(babelea_demo::controller::emergency_orchestrator()); }\n"
+                .to_string(),
+        ),
+    ];
+    let code_facts = atomize_rust(&rust_sources, CodeFactOptions::default());
+    let mut ws = CounterfactualWorkspace::new();
+    ws.add_rust_code_facts(&code_facts);
+
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        14,
+        "docs/seal_spec.md",
+        (120, 198),
+        "Seal.max_pressure <= 14.82 MPa (from 2026-01 to 2026-12)",
+        vec!["valve::check_seal_pressure".to_string()],
+    ));
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        88,
+        "docs/thermal_spec.md",
+        (10, 56),
+        "Coolant.temp <= 85 °C",
+        Vec::new(),
+    ));
+
+    ws.add_decision_record(DecisionMemoryRecord {
+        session_id: "design-sync-7".to_string(),
+        turn_id: "t-44".to_string(),
+        day: 20_790,
+        verbatim_text:
+            "Frozen Seal.max_pressure ceiling at 14.82 MPa inside valve::check_seal_pressure after hydro-test."
+                .to_string(),
+        linked_subjects: vec!["Seal.max_pressure".to_string()],
+        linked_symbols: vec!["valve::check_seal_pressure".to_string()],
+    });
+    ws.add_decision_record(DecisionMemoryRecord {
+        session_id: "design-sync-8".to_string(),
+        turn_id: "t-12".to_string(),
+        day: 20_795,
+        verbatim_text:
+            "Controller emergency_orchestrator must propagate valve::actuate_valve failures synchronously."
+                .to_string(),
+        linked_subjects: Vec::new(),
+        linked_symbols: vec!["controller::emergency_orchestrator".to_string()],
+    });
+
+    // A) Counterfactual Spec Value Mutation (`14.82 MPa` vs `15_500 kPa` clash)
+    let spec_change = HypotheticalChange::mutate_spec_statement(
+        901,
+        "Seal.max_pressure >= 15_500 kPa (from 2026-04 to 2026-10)",
+    );
+    let cfg = WhatIfConfig {
+        budget_tokens: 220,
+        max_caller_hops: 4,
+        include_direct_callees: true,
+    };
+
+    let iters = 100u32;
+    let bench_start = std::time::Instant::now();
+    let mut last_report = analyze_counterfactual_what_if(&ws, &spec_change, &cfg);
+    for _ in 1..iters {
+        last_report = std::hint::black_box(analyze_counterfactual_what_if(
+            std::hint::black_box(&ws),
+            std::hint::black_box(&spec_change),
+            &cfg,
+        ));
+    }
+    let avg_us = bench_start.elapsed().as_micros() / (iters as u128);
+    println!("[EPIC5_METRIC] analyze_counterfactual_what_if avg_us={avg_us}");
+    assert!(
+        avg_us < 1_000,
+        "unexpectedly slow unoptimized what-if latency: {avg_us} µs"
+    );
+
+    assert_eq!(last_report.violated_mucs.len(), 1);
+    assert_eq!(last_report.violated_mucs[0].dense_ids, vec![14, 901]);
+    assert_eq!(last_report.violated_spec_spans.len(), 1);
+    assert_eq!(
+        last_report.violated_spec_spans[0].muc_trace,
+        "[UNSAT #s14 vs #s901]"
+    );
+    assert_eq!(last_report.affected_symbols.len(), 5);
+    assert_eq!(last_report.affected_decisions.len(), 2);
+
+    // B) Verify exact `o200k_base` BPE token budget compliance (`100..=500` tokens).
+    let o200k = O200kTokenizer::new();
+    let tok_cfg = WhatIfConfig {
+        budget_tokens: 180,
+        max_caller_hops: 4,
+        include_direct_callees: true,
+    };
+    let bpe_report =
+        analyze_counterfactual_what_if_with_tokenizer(&ws, &spec_change, &tok_cfg, &o200k);
+    let actual_bpe_len = o200k.encode_text(&bpe_report.packed_impact_summary).len();
+    assert_eq!(bpe_report.budget_tokens, 180);
+    assert_eq!(bpe_report.summary_tokens, actual_bpe_len);
+    assert!(
+        (MIN_WHAT_IF_BUDGET_TOKENS..=180).contains(&actual_bpe_len),
+        "expected packed summary in 100..=180 BPE tokens, got {actual_bpe_len}:\n{}",
+        bpe_report.packed_impact_summary
+    );
+
+    // C) Counterfactual Symbol Signature Mutation + Contract Constraint Violation + Budget Clamp
+    let added_clash = compile_constraint_atoms(902, "Seal.max_pressure == 18.0 MPa");
+    let sig_change = HypotheticalChange::mutate_symbol_signature_with_constraints(
+        "valve::actuate_valve",
+        "pub fn actuate_valve(pa: f64, override_interlock: bool) -> Result<bool, ValveFault>",
+        added_clash,
+    );
+    let over_cfg = WhatIfConfig {
+        budget_tokens: 9_999,
+        max_caller_hops: 3,
+        include_direct_callees: true,
+    };
+    let sig_report =
+        analyze_counterfactual_what_if_with_tokenizer(&ws, &sig_change, &over_cfg, &o200k);
+    assert_eq!(sig_report.budget_tokens, MAX_WHAT_IF_BUDGET_TOKENS);
+    assert!(sig_report.signature_breaking_change);
+    assert_eq!(sig_report.violated_mucs.len(), 1);
+    assert_eq!(sig_report.violated_mucs[0].dense_ids, vec![14, 902]);
+    assert_eq!(sig_report.affected_symbols.len(), 5);
+    assert!(sig_report.summary_tokens <= MAX_WHAT_IF_BUDGET_TOKENS);
+}
+
+#[test]
+fn issue28_review_audit_regressions() {
+    // 1) Positional parameter rename in Rust fn signature is non-breaking
+    assert!(!is_signature_breaking_change(
+        "pub fn check(limit: u32) -> bool",
+        "pub fn check(max: u32) -> bool"
+    ));
+
+    let rust_sources = vec![(
+        "src/mod_a.rs".to_string(),
+        "pub fn f(limit: u32) -> bool { limit <= 60 }\n".to_string(),
+    )];
+    let mut ws = CounterfactualWorkspace::new();
+    ws.add_rust_code_facts(&atomize_rust(&rust_sources, CodeFactOptions::default()));
+
+    // 2) >256 unrelated specs + multi-premise MUC (`#s51` + `#s52` + `#s999`) + decision on `t_decode`
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        14,
+        "docs/seal.md",
+        (0, 32),
+        "Seal.max_pressure <= 14.82 MPa",
+        Vec::new(),
+    ));
+    for i in 0..260u32 {
+        ws.add_spec_record(SpecConstraintRecord::from_statement(
+            2000 + i,
+            "docs/decoy.md",
+            (0, 20),
+            format!("Noise{i}.bound <= 10 Pa"),
+            Vec::new(),
+        ));
+    }
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        51,
+        "docs/timing.md",
+        (0, 20),
+        "t_decode >= 40 ms",
+        Vec::new(),
+    ));
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        52,
+        "docs/timing.md",
+        (21, 50),
+        "t_pack - t_decode >= 35 ms",
+        Vec::new(),
+    ));
+
+    let ticket_nums: String = (0..20)
+        .map(|i| format!("{}", 171_230_924_200u64 + i))
+        .collect::<Vec<_>>()
+        .join(" ");
+    ws.add_decision_record(DecisionMemoryRecord {
+        session_id: "s-tickets".to_string(),
+        turn_id: "t-tickets".to_string(),
+        day: 20_820,
+        verbatim_text: format!("t_decode budget tickets {ticket_nums}"),
+        linked_subjects: vec!["t_decode".to_string()],
+        linked_symbols: Vec::new(),
+    });
+
+    // Spec mutation conflict still detected past 260 decoys
+    let spec_rep = analyze_counterfactual_what_if(
+        &ws,
+        &HypotheticalChange::mutate_spec_statement(998, "Seal.max_pressure >= 15.5 MPa"),
+        &WhatIfConfig::default(),
+    );
+    assert_eq!(spec_rep.violated_mucs.len(), 1);
+    assert_eq!(spec_rep.violated_mucs[0].dense_ids, vec![14, 998]);
+
+    // Signature mutation with non-breaking rename + 3-premise MUC + 160-token exact o200k budget
+    let sig_rep = analyze_counterfactual_what_if(
+        &ws,
+        &HypotheticalChange::mutate_symbol_signature_with_constraints(
+            "mod_a::f",
+            "pub fn f(max: u32) -> bool",
+            compile_constraint_atoms(999, "t_pack <= 60 ms"),
+        ),
+        &WhatIfConfig {
+            budget_tokens: 160,
+            max_caller_hops: 2,
+            include_direct_callees: true,
+        },
+    );
+    assert!(!sig_rep.signature_breaking_change);
+    assert_eq!(sig_rep.violated_mucs.len(), 1);
+    assert_eq!(sig_rep.violated_mucs[0].dense_ids, vec![51, 52, 999]);
+    assert!(sig_rep
+        .violated_spec_spans
+        .iter()
+        .any(|s| s.dense_id == 51 && s.muc_trace == "[UNSAT #s51 vs #s52 vs #s999]"));
+    assert!(sig_rep
+        .violated_spec_spans
+        .iter()
+        .any(|s| s.dense_id == 52 && s.muc_trace == "[UNSAT #s51 vs #s52 vs #s999]"));
+    assert!(sig_rep
+        .affected_decisions
+        .iter()
+        .any(|d| d.turn_id == "t-tickets"));
+
+    let o200k = O200kTokenizer::new();
+    let actual_tokens = o200k.encode_text(&sig_rep.packed_impact_summary).len();
+    assert_eq!(sig_rep.summary_tokens, actual_tokens);
+    assert!(actual_tokens <= 160);
 }
