@@ -26,7 +26,7 @@ const NO_POS: u32 = u32::MAX;
 const HASH_BITS: u32 = 11;
 const HASH_BUCKETS: usize = 1 << HASH_BITS; // 2,048 buckets
 const HASH_MASK: usize = HASH_BUCKETS - 1;
-const MAX_CHAIN_PROBES: usize = 128;
+const MAX_CHAIN_PROBES: usize = 4_096;
 
 /// Fixed 25,000-byte bitmask (`[u64; 3125]`) covering all 200,000 `o200k_base` BPE token IDs.
 #[repr(C)]
@@ -61,13 +61,19 @@ impl VocabBitmask200k {
     /// Clear all 200,000 bits in `< 0.5µs`.
     #[inline]
     pub fn clear(&mut self) {
-        self.words.fill(0);
+        self.words = [0u64; VOCAB_200K_WORDS];
     }
 
     /// Allow all 200,000 bits in `< 0.5µs`.
     #[inline]
     pub fn allow_all(&mut self) {
-        self.words.fill(u64::MAX);
+        self.words = [u64::MAX; VOCAB_200K_WORDS];
+    }
+
+    /// Fast bulk copy from a precomputed bitmask in `< 0.5µs`.
+    #[inline]
+    pub fn copy_from(&mut self, src: &Self) {
+        self.words.copy_from_slice(&src.words);
     }
 
     /// Set the bit for `token` if `token < 200,000`.
@@ -145,7 +151,7 @@ pub enum DfaState {
 pub use DfaState::{FreeProse, GroundedNumericOrIdentifier, SpanTagCitation, VerbatimQuote};
 
 /// Input descriptor for one active evidence span indexed into [`GroundedDecodingDfa`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroundedSpanInput {
     /// Canonical span identifier (e.g. `"#s0"` or `"s0"`, normalized to `"#s0"`).
     pub span_id: String,
@@ -278,6 +284,15 @@ impl FlatTokenTrie {
     }
 
     #[inline]
+    fn root_edges(&self) -> &[(TokenId, u32)] {
+        let Some(root) = self.nodes.first() else {
+            return &[];
+        };
+        let start = root.edge_start as usize;
+        &self.edges[start..start + root.edge_len as usize]
+    }
+
+    #[inline]
     fn step(&self, node_idx: usize, tok: TokenId) -> Option<usize> {
         let node = self.nodes.get(node_idx)?;
         let start = node.edge_start as usize;
@@ -301,18 +316,37 @@ impl FlatTokenTrie {
         slice.len()
     }
 
+    /// Match the strictly longest boundary-valid suffix of `recent_tokens` from the trie root
+    /// using zero-hashing O(1) bitmask checks.
     #[inline]
-    fn match_longest_suffix(&self, recent_tokens: &[TokenId]) -> Option<(usize, usize)> {
+    fn match_longest_suffix(
+        &self,
+        recent_tokens: &[TokenId],
+        root_mask: &VocabBitmask200k,
+        boundary_guard: Option<(&VocabBitmask200k, &VocabBitmask200k)>,
+    ) -> Option<(usize, usize)> {
         if recent_tokens.is_empty() || self.max_depth == 0 || self.nodes.len() <= 1 {
             return None;
         }
         let rlen = recent_tokens.len();
         let max_k = self.max_depth.min(rlen);
-        let mut best_continuable: Option<(usize, usize)> = None;
-        let mut best_any: Option<(usize, usize)> = None;
 
         for k in (1..=max_k).rev() {
-            let suffix = &recent_tokens[rlen - k..];
+            let start_idx = rlen - k;
+            let first_tok = recent_tokens[start_idx];
+            if !root_mask.is_allowed(first_tok) {
+                continue;
+            }
+            if let Some((spaced_roots, mid_literal_toks)) = boundary_guard {
+                if start_idx > 0
+                    && !spaced_roots.is_allowed(first_tok)
+                    && mid_literal_toks.is_allowed(recent_tokens[start_idx - 1])
+                {
+                    continue;
+                }
+            }
+
+            let suffix = &recent_tokens[start_idx..];
             let mut cur = 0usize;
             let mut ok = true;
             for &tok in suffix {
@@ -325,16 +359,10 @@ impl FlatTokenTrie {
                 }
             }
             if ok && cur != 0 {
-                if best_any.is_none() {
-                    best_any = Some((cur, k));
-                }
-                if self.nodes[cur].edge_len > 0 {
-                    best_continuable = Some((cur, k));
-                    break;
-                }
+                return Some((cur, k));
             }
         }
-        best_continuable.or(best_any)
+        None
     }
 }
 
@@ -419,13 +447,64 @@ fn is_standalone_unit_word(word: &str) -> bool {
     )
 }
 
+fn parse_currency_prefix(text: &str, pos: usize) -> Option<(&'static str, usize)> {
+    let bytes = text.as_bytes();
+    if pos >= bytes.len() {
+        return None;
+    }
+    if bytes[pos] == b'$' {
+        Some(("usd", 1))
+    } else if text[pos..].starts_with('¥') || text[pos..].starts_with('￥') {
+        let clen = text[pos..].chars().next().map_or(1, char::len_utf8);
+        Some(("jpy", clen))
+    } else {
+        None
+    }
+}
+
+fn is_preceded_by_identifier(
+    text: &str,
+    start: usize,
+    last_numeric_end: Option<usize>,
+) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let prev = bytes[start - 1];
+    if prev.is_ascii_alphabetic() || prev == b'_' {
+        return true;
+    }
+    if start >= 2 && bytes[start - 2].is_ascii_alphabetic() {
+        if prev == b'-' {
+            return last_numeric_end != Some(start - 1);
+        }
+        if prev == b'.' {
+            return true;
+        }
+        if prev == b':' {
+            let mut w = start - 2;
+            while w > 0 && bytes[w - 1].is_ascii_alphabetic() {
+                w -= 1;
+            }
+            let prefix = &text[w..start - 1];
+            return prefix.eq_ignore_ascii_case("arxiv")
+                || prefix.chars().all(|c| c.is_ascii_uppercase());
+        }
+    }
+    false
+}
+
 /// Extract canonicalized numeric, unit, percentage, and date literals from `text`
-/// (excluding `#s<ID>` span tags and digits embedded inside alphanumeric identifiers).
+/// (preserving leading unary minus signs `-5`, `-$50`, `-20.5%` while distinguishing
+/// date/range hyphens `2026-12-16`, `10-20` and excluding `#s<ID>` span tags and
+/// digits embedded inside technical identifiers like `SHA-256` or `VocabBitmask200k`).
 pub fn extract_numeric_literals_with_keys(text: &str) -> Vec<(String, String)> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut i = 0usize;
+    let mut last_numeric_end: Option<usize> = None;
 
     while i < len {
         if bytes[i] == b'#' && i + 1 < len && (bytes[i + 1] == b's' || bytes[i + 1] == b'S') {
@@ -439,28 +518,48 @@ pub fn extract_numeric_literals_with_keys(text: &str) -> Vec<(String, String)> {
             continue;
         }
 
-        let mut prefix_currency = "";
         let start = i;
-        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1].is_ascii_digit() {
-            prefix_currency = "usd";
-            i += 1;
-        } else if text[i..].starts_with('¥') || text[i..].starts_with('￥') {
-            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-            if i + ch_len < len && bytes[i + ch_len].is_ascii_digit() {
-                prefix_currency = "jpy";
-                i += ch_len;
+        let mut is_negative = false;
+        let mut prefix_currency = "";
+
+        let can_start_unary_minus = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric()
+                && !matches!(bytes[start - 1], b'_' | b')' | b']' | b'%'));
+
+        if bytes[i] == b'-' && can_start_unary_minus {
+            if i + 1 < len && bytes[i + 1].is_ascii_digit() {
+                is_negative = true;
+                i += 1;
+            } else if let Some((curr, clen)) = parse_currency_prefix(text, i + 1) {
+                if i + 1 + clen < len && bytes[i + 1 + clen].is_ascii_digit() {
+                    is_negative = true;
+                    prefix_currency = curr;
+                    i += 1 + clen;
+                }
+            }
+        } else if let Some((curr, clen)) = parse_currency_prefix(text, i) {
+            if i + clen < len && bytes[i + clen].is_ascii_digit() {
+                prefix_currency = curr;
+                i += clen;
+            } else if i + clen + 1 < len
+                && bytes[i + clen] == b'-'
+                && bytes[i + clen + 1].is_ascii_digit()
+                && can_start_unary_minus
+            {
+                is_negative = true;
+                prefix_currency = curr;
+                i += clen + 1;
             }
         }
 
         if i < len && bytes[i].is_ascii_digit() {
-            let preceded_by_ident = start > 0
-                && (bytes[start - 1].is_ascii_alphabetic()
-                    || bytes[start - 1] == b'_'
-                    || (start >= 2
-                        && matches!(bytes[start - 1], b'-' | b':' | b'.')
-                        && bytes[start - 2].is_ascii_alphabetic()));
-            if preceded_by_ident {
-                i += 1;
+            if is_preceded_by_identifier(text, start, last_numeric_end) {
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || matches!(bytes[i], b'_' | b'.' | b'-'))
+                {
+                    i += 1;
+                }
                 continue;
             }
 
@@ -478,7 +577,12 @@ pub fn extract_numeric_literals_with_keys(text: &str) -> Vec<(String, String)> {
                 }
             }
             let num_raw = &text[num_start..i];
-            let num_clean: String = num_raw.chars().filter(|&c| c != ',').collect();
+            let abs_clean: String = num_raw.chars().filter(|&c| c != ',').collect();
+            let num_clean = if is_negative {
+                format!("-{abs_clean}")
+            } else {
+                abs_clean
+            };
 
             let unit_start = i;
             if i < len && bytes[i] == b'%' {
@@ -523,6 +627,7 @@ pub fn extract_numeric_literals_with_keys(text: &str) -> Vec<(String, String)> {
                 }
             };
 
+            last_numeric_end = Some(i);
             let canonical = if unit_norm.is_empty() {
                 num_clean
             } else {
@@ -532,8 +637,8 @@ pub fn extract_numeric_literals_with_keys(text: &str) -> Vec<(String, String)> {
             continue;
         }
 
-        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
+        let ch_len = text[start..].chars().next().map_or(1, char::len_utf8);
+        i = start + ch_len;
     }
 
     out
@@ -654,21 +759,34 @@ pub fn is_technical_identifier(token: &str) -> bool {
     false
 }
 
-fn push_indexed_block(
+/// Space-stripped mid-sentence quote entry path bridging cleanly into `evidence_tokens[join_pos..span_end]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AltQuoteStart {
+    prefix_tokens: Vec<TokenId>,
+    join_pos: u32,
+    span_end: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_primary_span_block(
     block: &[TokenId],
     delimiter_token: TokenId,
     evidence_tokens: &mut Vec<TokenId>,
-    prev_pos: &mut Vec<u32>,
+    span_end_by_pos: &mut Vec<u32>,
+    next_pos: &mut Vec<u32>,
     head: &mut [u32],
+    tail: &mut [u32],
     vocab_set: &mut HashSet<TokenId>,
-    unigram_map: &mut HashMap<TokenId, HashSet<TokenId>>,
-) {
+    unigram_positions: &mut HashMap<TokenId, Vec<u32>>,
+) -> (usize, usize) {
     if block.is_empty() {
-        return;
+        let cur = evidence_tokens.len();
+        return (cur, cur);
     }
     if !evidence_tokens.is_empty() {
         evidence_tokens.push(ARENA_SENTINEL);
-        prev_pos.push(NO_POS);
+        span_end_by_pos.push(0);
+        next_pos.push(NO_POS);
     }
     let start = evidence_tokens.len();
     for &t in block {
@@ -678,25 +796,55 @@ fn push_indexed_block(
             t
         };
         evidence_tokens.push(safe_t);
-        prev_pos.push(NO_POS);
+        span_end_by_pos.push(0);
+        next_pos.push(NO_POS);
         if (safe_t as usize) < VOCAB_200K_SIZE && safe_t != delimiter_token {
             vocab_set.insert(safe_t);
         }
     }
     let end = evidence_tokens.len();
-    for i in start..end {
-        let t0 = evidence_tokens[i];
-        let entry = unigram_map.entry(t0).or_default();
-        if i + 1 < end {
-            entry.insert(evidence_tokens[i + 1]);
+    let end_u32 = end as u32;
+    for slot in &mut span_end_by_pos[start..end] {
+        *slot = end_u32;
+    }
+    for (i, &t0) in evidence_tokens.iter().enumerate().take(end).skip(start) {
+        unigram_positions.entry(t0).or_default().push(i as u32);
+    }
+    if end.saturating_sub(start) >= 2 {
+        for i in start..(end - 1) {
+            let b = hash_bigram(evidence_tokens[i], evidence_tokens[i + 1]);
+            let pos_u32 = i as u32;
+            if head[b] == NO_POS {
+                head[b] = pos_u32;
+                tail[b] = pos_u32;
+            } else {
+                let prev_tail = tail[b] as usize;
+                next_pos[prev_tail] = pos_u32;
+                tail[b] = pos_u32;
+            }
         }
     }
-    if end.saturating_sub(start) >= 3 {
-        for i in ((start + 1)..(end - 1)).rev() {
-            let b = hash_bigram(evidence_tokens[i - 1], evidence_tokens[i]);
-            prev_pos[i] = head[b];
-            head[b] = i as u32;
-        }
+    (start, end)
+}
+
+fn extract_signed_bare_number(raw_surf: &str, norm_key: &str) -> String {
+    let is_neg = norm_key.starts_with('-')
+        || raw_surf.starts_with('-')
+        || raw_surf.starts_with("$-")
+        || raw_surf.starts_with("¥-")
+        || raw_surf.starts_with("￥-");
+    let digits_part: String = raw_surf
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '-' | '/' | ':'))
+        .filter(|&c| c != ',')
+        .collect();
+    if digits_part.is_empty() {
+        String::new()
+    } else if is_neg {
+        format!("-{digits_part}")
+    } else {
+        digits_part
     }
 }
 
@@ -707,18 +855,28 @@ pub struct GroundedDecodingDfa {
     span_ids: Vec<String>,
     span_id_set: HashSet<String>,
     span_trie: FlatTokenTrie,
-    citation_marker_tokens: Vec<TokenId>,
+    span_root_mask: Box<VocabBitmask200k>,
+    citation_marker_mask: Box<VocabBitmask200k>,
     citation_close_tokens: Vec<TokenId>,
 
     literal_trie: FlatTokenTrie,
+    literal_root_mask: Box<VocabBitmask200k>,
+    spaced_literal_roots_mask: Box<VocabBitmask200k>,
+    mid_literal_tokens_mask: Box<VocabBitmask200k>,
     slot_exit_tokens: Vec<TokenId>,
 
     evidence_tokens: Vec<TokenId>,
-    prev_pos: Vec<u32>,
+    span_end_by_pos: Vec<u32>,
+    next_pos: Vec<u32>,
     head: Vec<u32>,
-    evidence_vocab: Vec<TokenId>,
-    unigram_followers: HashMap<TokenId, Vec<TokenId>>,
-    quote_open_tokens: Vec<TokenId>,
+    has_evidence_vocab: bool,
+    evidence_vocab_mask: Box<VocabBitmask200k>,
+    unigram_positions: Vec<(TokenId, Vec<u32>)>,
+    alt_starts_trigger_mask: Box<VocabBitmask200k>,
+    alt_starts_by_tok: Vec<(TokenId, Vec<AltQuoteStart>)>,
+    merged_punct_trigger_mask: Box<VocabBitmask200k>,
+    merged_punct_close_by_tok: Vec<(TokenId, Vec<TokenId>)>,
+    quote_open_mask: Box<VocabBitmask200k>,
     quote_close_tokens: Vec<TokenId>,
 
     global_numbers: HashSet<String>,
@@ -746,12 +904,15 @@ impl GroundedDecodingDfa {
         let mut per_span_raw_numbers: HashMap<String, HashSet<String>> = HashMap::new();
         let mut per_span_identifiers: HashMap<String, HashSet<String>> = HashMap::new();
 
-        let total_toks: usize = spans.iter().map(|s| s.tokens.len() * 2 + 4).sum();
+        let total_toks: usize = spans.iter().map(|s| s.tokens.len() + 2).sum();
         let mut evidence_tokens = Vec::with_capacity(total_toks.max(64));
-        let mut prev_pos = Vec::with_capacity(total_toks.max(64));
+        let mut span_end_by_pos = Vec::with_capacity(total_toks.max(64));
+        let mut next_pos = Vec::with_capacity(total_toks.max(64));
         let mut head = vec![NO_POS; HASH_BUCKETS];
-        let mut vocab_set = HashSet::new();
-        let mut unigram_map: HashMap<TokenId, HashSet<TokenId>> = HashMap::new();
+        let mut tail_heads = vec![NO_POS; HASH_BUCKETS];
+        let mut vocab_set: HashSet<TokenId> = HashSet::new();
+        let mut unigram_positions_map: HashMap<TokenId, Vec<u32>> = HashMap::new();
+        let mut alt_starts_map: HashMap<TokenId, Vec<AltQuoteStart>> = HashMap::new();
 
         for span in spans {
             let sid = normalize_span_id(&span.span_id);
@@ -772,54 +933,68 @@ impl GroundedDecodingDfa {
                 }
             }
 
-            push_indexed_block(
+            let (_span_start, span_end) = push_primary_span_block(
                 &span.tokens,
                 delimiter_token,
                 &mut evidence_tokens,
-                &mut prev_pos,
+                &mut span_end_by_pos,
+                &mut next_pos,
                 &mut head,
+                &mut tail_heads,
                 &mut vocab_set,
-                &mut unigram_map,
+                &mut unigram_positions_map,
             );
 
-            // Index quote-initial space-stripped 3-word bridges at mid-sentence word boundaries
-            // so quotes opening directly after `"` (without leading space) seamlessly bridge into `span.tokens`.
-            for (sp_idx, _) in span.verbatim_text.match_indices(' ') {
-                let tail = span.verbatim_text[sp_idx + 1..].trim_start_matches(' ');
-                if tail.is_empty() {
-                    continue;
-                }
-                let mut spaces_seen = 0usize;
-                let mut bridge_end = tail.len();
-                for (bi, ch) in tail.char_indices() {
-                    if ch == ' ' {
-                        spaces_seen += 1;
-                        if spaces_seen == 3 {
-                            bridge_end = bi;
-                            break;
+            let mut prev_was_ws = false;
+            for (byte_idx, ch) in span.verbatim_text.char_indices() {
+                let is_ws = ch.is_whitespace();
+                if prev_was_ws && !is_ws && byte_idx > 0 && span_end > 0 {
+                    let tail_str = &span.verbatim_text[byte_idx..];
+                    let tail_toks = tokenizer.encode_text(tail_str);
+                    if !tail_toks.is_empty() {
+                        for &t in &tail_toks {
+                            if (t as usize) < VOCAB_200K_SIZE && t != delimiter_token {
+                                vocab_set.insert(t);
+                            }
+                        }
+                        let common_suffix = tail_toks
+                            .iter()
+                            .rev()
+                            .zip(span.tokens.iter().rev())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        if common_suffix < tail_toks.len() {
+                            let prefix_tokens: Vec<TokenId> = tail_toks
+                                [..tail_toks.len() - common_suffix]
+                                .iter()
+                                .map(|&t| {
+                                    if t == ARENA_SENTINEL {
+                                        ARENA_SENTINEL - 1
+                                    } else {
+                                        t
+                                    }
+                                })
+                                .collect();
+                            let first_tok = prefix_tokens[0];
+                            let alt = AltQuoteStart {
+                                prefix_tokens,
+                                join_pos: (span_end - common_suffix) as u32,
+                                span_end: span_end as u32,
+                            };
+                            let bucket_list = alt_starts_map.entry(first_tok).or_default();
+                            if !bucket_list.contains(&alt) {
+                                bucket_list.push(alt);
+                            }
                         }
                     }
                 }
-                let bridge_toks = tokenizer.encode_text(&tail[..bridge_end]);
-                push_indexed_block(
-                    &bridge_toks,
-                    delimiter_token,
-                    &mut evidence_tokens,
-                    &mut prev_pos,
-                    &mut head,
-                    &mut vocab_set,
-                    &mut unigram_map,
-                );
+                prev_was_ws = is_ws;
             }
 
             let span_num_entry = per_span_numbers.entry(sid.clone()).or_default();
             let span_raw_num_entry = per_span_raw_numbers.entry(sid.clone()).or_default();
             for (raw_surf, norm_key) in extract_numeric_literals_with_keys(&span.verbatim_text) {
-                let bare_digits: String = raw_surf
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | '-' | '/'))
-                    .filter(|&c| c != ',')
-                    .collect();
+                let bare_digits = extract_signed_bare_number(&raw_surf, &norm_key);
                 if !bare_digits.is_empty() {
                     global_raw_numbers.insert(bare_digits.clone());
                     span_raw_num_entry.insert(bare_digits);
@@ -837,6 +1012,20 @@ impl GroundedDecodingDfa {
                     let enc = tokenizer.encode_text(&form);
                     if !enc.is_empty() {
                         literal_seqs.push(enc);
+                    }
+                }
+                if let Some((pre_space, _)) = raw_surf.split_once(' ') {
+                    let pre_clean: String = pre_space.chars().filter(|&c| c != ',').collect();
+                    for form in [
+                        pre_space.to_string(),
+                        format!(" {pre_space}"),
+                        pre_clean.clone(),
+                        format!(" {pre_clean}"),
+                    ] {
+                        let enc = tokenizer.encode_text(&form);
+                        if !enc.is_empty() {
+                            literal_seqs.push(enc);
+                        }
                     }
                 }
             }
@@ -868,19 +1057,14 @@ impl GroundedDecodingDfa {
             }
         }
 
-        let mut evidence_vocab: Vec<TokenId> = vocab_set.into_iter().collect();
-        evidence_vocab.sort_unstable();
+        let has_evidence_vocab = !vocab_set.is_empty();
+        let mut evidence_vocab_mask = Box::new(VocabBitmask200k::new_empty());
+        for t in vocab_set {
+            evidence_vocab_mask.allow(t);
+        }
+        evidence_vocab_mask.disallow(delimiter_token);
 
-        let unigram_followers: HashMap<TokenId, Vec<TokenId>> = unigram_map
-            .into_iter()
-            .map(|(k, set)| {
-                let mut v: Vec<TokenId> = set.into_iter().collect();
-                v.sort_unstable();
-                (k, v)
-            })
-            .collect();
-
-        let collect_first_tokens = |surfaces: &[&str]| -> Vec<TokenId> {
+        let collect_all_tokens = |surfaces: &[&str]| -> Vec<TokenId> {
             let mut toks = Vec::new();
             for s in surfaces {
                 for t in tokenizer.encode_text(s) {
@@ -895,29 +1079,173 @@ impl GroundedDecodingDfa {
             toks
         };
 
-        let citation_marker_tokens =
-            collect_first_tokens(&["#", " #", "#s", " #s", "[#", " [#", "[#s", " [#s"]);
+        let mut citation_marker_mask = Box::new(VocabBitmask200k::new_empty());
+        for s in ["#", " #", "[#", " [#", "(#", " (#", "#s", " #s", "[#s", " [#s"] {
+            for t in tokenizer.encode_text(s) {
+                if (t as usize) < VOCAB_200K_SIZE
+                    && t != delimiter_token
+                    && tokenizer.decode(&[t]).contains('#')
+                {
+                    citation_marker_mask.allow(t);
+                }
+            }
+        }
+
         let citation_close_tokens =
-            collect_first_tokens(&["]", "].", "],", "] ", ")", ").", ", "]);
-        let slot_exit_tokens = collect_first_tokens(&[" ", ".", ",", ";", ":", ")", "]", "\n"]);
-        let quote_open_tokens = collect_first_tokens(&["\"", " \"", "「", "『"]);
-        let quote_close_tokens = collect_first_tokens(&["\"", "\".", "\",", "」", "』"]);
+            collect_all_tokens(&["]", "].", "],", "] ", ")", ").", ", "]);
+        let slot_exit_tokens =
+            collect_all_tokens(&[" ", ".", ",", ";", ":", ")", "]", "\n"]);
+
+        let mut quote_open_mask = Box::new(VocabBitmask200k::new_empty());
+        for s in [
+            "\"", " \"", "(\"", " (\"", ":\"", ": \"", "[\"", " [\"", "=\"", "\n\"", "「",
+            " 「", "『", " 『",
+        ] {
+            if let Some(&last_t) = tokenizer.encode_text(s).last() {
+                if (last_t as usize) < VOCAB_200K_SIZE
+                    && last_t != delimiter_token
+                    && tokenizer
+                        .decode(&[last_t])
+                        .ends_with(['"', '「', '『'])
+                {
+                    quote_open_mask.allow(last_t);
+                }
+            }
+        }
+
+        let mut quote_close_tokens = Vec::new();
+        for s in [
+            "\"", "\".", "\",", "\")", "\"]", "\";", "\":", "\"\n", "」", "」。", "」、",
+            "』", "』。"]
+        {
+            if let Some(&first_t) = tokenizer.encode_text(s).first() {
+                if (first_t as usize) < VOCAB_200K_SIZE
+                    && first_t != delimiter_token
+                    && !quote_close_tokens.contains(&first_t)
+                {
+                    quote_close_tokens.push(first_t);
+                }
+            }
+        }
+
+        // Map trailing punctuation tokens (e.g. `.`, `,`, `!`, `?`, `。`) to single BPE tokens
+        // that merge that exact punctuation with a closing quote (e.g. `."`, `,"`, `!"`, `?"`, `。」`).
+        let mut merged_punct_map: HashMap<TokenId, Vec<TokenId>> = HashMap::new();
+        for (punct, merged_forms) in [
+            (".", &[".\"", ".\"\n", ".\")", ".\","][..]),
+            (",", &[",\"", ",\" "][..]),
+            ("!", &["!\"", "!\"\n"][..]),
+            ("?", &["?\"", "?\"\n"][..]),
+            (";", &[";\""][..]),
+            ("。", &["。」", "。『", "。」\n"][..]),
+        ] {
+            let p_toks = tokenizer.encode_text(punct);
+            if p_toks.len() == 1 {
+                let p_tok = p_toks[0];
+                for mf in merged_forms {
+                    if let Some(&first_m) = tokenizer.encode_text(mf).first() {
+                        if first_m != p_tok
+                            && (first_m as usize) < VOCAB_200K_SIZE
+                            && first_m != delimiter_token
+                        {
+                            let dec = tokenizer.decode(&[first_m]);
+                            if dec.starts_with(punct)
+                                && (dec.contains('"') || dec.contains('」') || dec.contains('』'))
+                            {
+                                let entry =
+                                    merged_punct_map.entry(p_tok).or_default();
+                                if !entry.contains(&first_m) {
+                                    entry.push(first_m);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let span_trie = FlatTokenTrie::build(&span_seqs);
+        let mut span_root_mask = Box::new(VocabBitmask200k::new_empty());
+        span_trie.allow_children_of(0, &mut span_root_mask);
+        span_root_mask.disallow(delimiter_token);
+
+        let literal_trie = FlatTokenTrie::build(&literal_seqs);
+        let mut literal_root_mask = Box::new(VocabBitmask200k::new_empty());
+        literal_trie.allow_children_of(0, &mut literal_root_mask);
+        literal_root_mask.disallow(delimiter_token);
+
+        let mut spaced_literal_roots_mask = Box::new(VocabBitmask200k::new_empty());
+        for &(tok, _) in literal_trie.root_edges() {
+            if (tok as usize) < VOCAB_200K_SIZE
+                && tok != delimiter_token
+                && tokenizer
+                    .decode(&[tok])
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+            {
+                spaced_literal_roots_mask.allow(tok);
+            }
+        }
+
+        let mut unigram_positions: Vec<(TokenId, Vec<u32>)> = unigram_positions_map.into_iter().collect();
+        unigram_positions.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut alt_starts_trigger_mask = Box::new(VocabBitmask200k::new_empty());
+        let mut alt_starts_by_tok: Vec<(TokenId, Vec<AltQuoteStart>)> = alt_starts_map.into_iter().collect();
+        alt_starts_by_tok.sort_unstable_by_key(|(k, _)| *k);
+        for &(k, _) in &alt_starts_by_tok {
+            alt_starts_trigger_mask.allow(k);
+        }
+
+        let mut merged_punct_trigger_mask = Box::new(VocabBitmask200k::new_empty());
+        let mut merged_punct_close_by_tok: Vec<(TokenId, Vec<TokenId>)> = merged_punct_map.into_iter().collect();
+        merged_punct_close_by_tok.sort_unstable_by_key(|(k, _)| *k);
+        for &(k, _) in &merged_punct_close_by_tok {
+            merged_punct_trigger_mask.allow(k);
+        }
+
+        let mut unique_lit_toks: HashSet<TokenId> = HashSet::new();
+        for seq in &literal_seqs {
+            for &t in seq {
+                if (t as usize) < VOCAB_200K_SIZE {
+                    unique_lit_toks.insert(t);
+                }
+            }
+        }
+        let mut mid_literal_tokens_mask = Box::new(VocabBitmask200k::new_empty());
+        for t in unique_lit_toks {
+            let dec = tokenizer.decode(&[t]);
+            if !dec.is_empty() && !dec.chars().all(char::is_whitespace) {
+                mid_literal_tokens_mask.allow(t);
+            }
+        }
 
         Self {
             delimiter_token,
             span_ids,
             span_id_set,
-            span_trie: FlatTokenTrie::build(&span_seqs),
-            citation_marker_tokens,
+            span_trie,
+            span_root_mask,
+            citation_marker_mask,
             citation_close_tokens,
-            literal_trie: FlatTokenTrie::build(&literal_seqs),
+            literal_trie,
+            literal_root_mask,
+            spaced_literal_roots_mask,
+            mid_literal_tokens_mask,
             slot_exit_tokens,
             evidence_tokens,
-            prev_pos,
+            span_end_by_pos,
+            next_pos,
             head,
-            evidence_vocab,
-            unigram_followers,
-            quote_open_tokens,
+            has_evidence_vocab,
+            evidence_vocab_mask,
+            unigram_positions,
+            alt_starts_trigger_mask,
+            alt_starts_by_tok,
+            merged_punct_trigger_mask,
+            merged_punct_close_by_tok,
+            quote_open_mask,
             quote_close_tokens,
             global_numbers,
             global_raw_numbers,
@@ -985,9 +1313,10 @@ impl GroundedDecodingDfa {
         {
             return true;
         }
-        let claim_is_unitless = norm_num
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'));
+        let claim_is_unitless = !norm_num.is_empty()
+            && norm_num
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'));
         claim_is_unitless
             && self
                 .per_span_raw_numbers
@@ -999,9 +1328,10 @@ impl GroundedDecodingDfa {
         if self.global_numbers.contains(norm_num) {
             return true;
         }
-        let claim_is_unitless = norm_num
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'));
+        let claim_is_unitless = !norm_num.is_empty()
+            && norm_num
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'));
         claim_is_unitless && self.global_raw_numbers.contains(norm_num)
     }
 
@@ -1042,6 +1372,114 @@ impl GroundedDecodingDfa {
         true
     }
 
+    #[inline]
+    fn allow_quote_next_token(&self, nxt: TokenId, out_mask: &mut VocabBitmask200k) {
+        if nxt != ARENA_SENTINEL && (nxt as usize) < VOCAB_200K_SIZE {
+            out_mask.allow(nxt);
+            if self.merged_punct_trigger_mask.is_allowed(nxt) {
+                if let Ok(pos) = self.merged_punct_close_by_tok.binary_search_by_key(&nxt, |(k, _)| *k) {
+                    for &mc in &self.merged_punct_close_by_tok[pos].1 {
+                        out_mask.allow(mc);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Match a complete active quote slice from its opening token along a single contiguous
+    /// evidence span (including space-stripped mid-sentence `AltQuoteStart` bridges),
+    /// allowing the next token in that same span and/or closing quote tokens when matched.
+    fn allow_contiguous_quote_continuations(
+        &self,
+        quote_slice: &[TokenId],
+        out_mask: &mut VocabBitmask200k,
+    ) -> bool {
+        let qlen = quote_slice.len();
+        if qlen == 0 {
+            return false;
+        }
+        let mut matched_any = false;
+
+        if qlen == 1 {
+            if let Ok(upos) = self.unigram_positions.binary_search_by_key(&quote_slice[0], |(k, _)| *k) {
+                for &p0 in &self.unigram_positions[upos].1 {
+                    matched_any = true;
+                    let idx = p0 as usize;
+                    let se = self.span_end_by_pos[idx] as usize;
+                    if idx + 1 < se {
+                        self.allow_quote_next_token(self.evidence_tokens[idx + 1], out_mask);
+                    }
+                }
+            }
+        } else {
+            let q0 = quote_slice[0];
+            let q1 = quote_slice[1];
+            let bucket = hash_bigram(q0, q1);
+            let mut cur = self.head[bucket];
+            let mut probes = 0usize;
+            while cur != NO_POS && probes < MAX_CHAIN_PROBES {
+                probes += 1;
+                let pos = cur as usize;
+                cur = self.next_pos[pos];
+                if self.evidence_tokens[pos] != q0 || self.evidence_tokens[pos + 1] != q1 {
+                    continue;
+                }
+                let se = self.span_end_by_pos[pos] as usize;
+                if pos + qlen > se {
+                    continue;
+                }
+                if self.evidence_tokens[pos + 2..pos + qlen] != quote_slice[2..qlen] {
+                    continue;
+                }
+                matched_any = true;
+                if pos + qlen < se {
+                    self.allow_quote_next_token(self.evidence_tokens[pos + qlen], out_mask);
+                }
+            }
+        }
+
+        if self.alt_starts_trigger_mask.is_allowed(quote_slice[0]) {
+            if let Ok(apos) = self.alt_starts_by_tok.binary_search_by_key(&quote_slice[0], |(k, _)| *k) {
+            for alt in &self.alt_starts_by_tok[apos].1 {
+                let plen = alt.prefix_tokens.len();
+                if qlen <= plen {
+                    if alt.prefix_tokens[..qlen] == *quote_slice {
+                        matched_any = true;
+                        if qlen < plen {
+                            self.allow_quote_next_token(alt.prefix_tokens[qlen], out_mask);
+                        } else {
+                            let jp = alt.join_pos as usize;
+                            let se = alt.span_end as usize;
+                            if jp < se {
+                                self.allow_quote_next_token(self.evidence_tokens[jp], out_mask);
+                            }
+                        }
+                    }
+                } else if alt.prefix_tokens[..] == quote_slice[..plen] {
+                    let rem = qlen - plen;
+                    let jp = alt.join_pos as usize;
+                    let se = alt.span_end as usize;
+                    if jp + rem <= se
+                        && self.evidence_tokens[jp..jp + rem] == quote_slice[plen..]
+                    {
+                        matched_any = true;
+                        if jp + rem < se {
+                            self.allow_quote_next_token(self.evidence_tokens[jp + rem], out_mask);
+                        }
+                    }
+                }
+            }
+            }
+        }
+
+        if matched_any {
+            for &close_t in &self.quote_close_tokens {
+                out_mask.allow(close_t);
+            }
+        }
+        matched_any
+    }
+
     /// Compute the 25,000-byte allowed BPE vocabulary bitmask for `(state, recent_tokens)` in `< 15µs`.
     pub fn compute_allowed_vocab_bitmask(
         &self,
@@ -1055,166 +1493,103 @@ impl GroundedDecodingDfa {
                 out_mask.disallow(self.delimiter_token);
             }
             DfaState::SpanTagCitation => {
-                out_mask.clear();
                 if self.span_ids.is_empty() {
+                    out_mask.clear();
                     return;
                 }
-                if let Some((node_idx, _matched_len)) =
-                    self.span_trie.match_longest_suffix(recent_tokens)
-                {
+                if let Some((node_idx, _matched_len)) = self.span_trie.match_longest_suffix(
+                    recent_tokens,
+                    &self.span_root_mask,
+                    None,
+                ) {
+                    out_mask.clear();
                     let added = self.span_trie.allow_children_of(node_idx, out_mask);
                     if self.span_trie.nodes[node_idx].is_terminal || added == 0 {
                         for &t in &self.citation_close_tokens {
                             out_mask.allow(t);
                         }
                     }
+                    out_mask.disallow(self.delimiter_token);
                 } else {
                     let tail_window = &recent_tokens[recent_tokens.len().saturating_sub(4)..];
                     let has_dangling_marker = tail_window
                         .iter()
-                        .any(|t| self.citation_marker_tokens.contains(t));
-                    if !has_dangling_marker {
-                        self.span_trie.allow_children_of(0, out_mask);
+                        .any(|&t| self.citation_marker_mask.is_allowed(t));
+                    if has_dangling_marker {
+                        out_mask.clear();
+                    } else {
+                        out_mask.copy_from(&self.span_root_mask);
                     }
                 }
             }
             DfaState::VerbatimQuote => {
-                out_mask.clear();
-                if self.evidence_vocab.is_empty() {
+                if !self.has_evidence_vocab {
+                    out_mask.clear();
                     return;
                 }
                 if recent_tokens.is_empty()
                     || recent_tokens
                         .last()
-                        .is_some_and(|t| self.quote_open_tokens.contains(t))
+                        .is_some_and(|&t| self.quote_open_mask.is_allowed(t))
                 {
-                    for &t in &self.evidence_vocab {
-                        out_mask.allow(t);
-                    }
+                    out_mask.copy_from(&self.evidence_vocab_mask);
                     return;
                 }
 
-                let lookback = &recent_tokens[recent_tokens.len().saturating_sub(16)..];
-                let (quote_slice, saw_opener) = match lookback
+                out_mask.clear();
+                if let Some(open_idx) = recent_tokens
                     .iter()
-                    .rposition(|t| self.quote_open_tokens.contains(t))
+                    .rposition(|&t| self.quote_open_mask.is_allowed(t))
                 {
-                    Some(idx) => (&lookback[idx + 1..], true),
-                    None => (&lookback[lookback.len().saturating_sub(8)..], false),
-                };
-
-                if quote_slice.is_empty() {
-                    for &t in &self.evidence_vocab {
-                        out_mask.allow(t);
+                    let quote_slice = &recent_tokens[open_idx + 1..];
+                    if quote_slice.is_empty() {
+                        out_mask.copy_from(&self.evidence_vocab_mask);
+                        return;
                     }
-                    return;
-                }
-
-                if quote_slice.len() == 1 {
-                    let t0 = quote_slice[0];
-                    if let Some(followers) = self.unigram_followers.get(&t0) {
-                        for &nxt in followers {
-                            out_mask.allow(nxt);
-                        }
-                        for &close_t in &self.quote_close_tokens {
-                            out_mask.allow(close_t);
-                        }
-                    }
-                    return;
-                }
-
-                let qlen = quote_slice.len();
-                let required_min = if saw_opener { qlen.min(4) } else { 2 };
-                let t_last = quote_slice[qlen - 1];
-                let t_prev = quote_slice[qlen - 2];
-                let bucket = hash_bigram(t_prev, t_last);
-                let mut cur = self.head[bucket];
-                let mut probes = 0usize;
-                let mut best_match = 0usize;
-                let mut best_followers: [TokenId; 32] = [0; 32];
-                let mut best_f_len = 0usize;
-
-                while cur != NO_POS && probes < MAX_CHAIN_PROBES {
-                    probes += 1;
-                    let pos = cur as usize;
-                    cur = self.prev_pos[pos];
-                    if self.evidence_tokens[pos] != t_last
-                        || self.evidence_tokens[pos - 1] != t_prev
-                    {
-                        continue;
-                    }
-                    let mut m = 2usize;
-                    while m < qlen && pos >= m {
-                        let at = self.evidence_tokens[pos - m];
-                        if at == ARENA_SENTINEL || at != quote_slice[qlen - 1 - m] {
+                    self.allow_contiguous_quote_continuations(quote_slice, out_mask);
+                } else if !self.allow_contiguous_quote_continuations(recent_tokens, out_mask) {
+                    let max_try = recent_tokens.len().min(32);
+                    for k in (1..max_try).rev() {
+                        let tail_slice = &recent_tokens[recent_tokens.len() - k..];
+                        if self.allow_contiguous_quote_continuations(tail_slice, out_mask) {
                             break;
                         }
-                        m += 1;
-                    }
-                    if m < required_min {
-                        continue;
-                    }
-                    let nxt_pos = pos + 1;
-                    if nxt_pos >= self.evidence_tokens.len() {
-                        continue;
-                    }
-                    let nxt_tok = self.evidence_tokens[nxt_pos];
-                    if m > best_match {
-                        best_match = m;
-                        best_f_len = 0;
-                        if nxt_tok != ARENA_SENTINEL && (nxt_tok as usize) < VOCAB_200K_SIZE {
-                            best_followers[0] = nxt_tok;
-                            best_f_len = 1;
-                        }
-                    } else if m == best_match
-                        && nxt_tok != ARENA_SENTINEL
-                        && (nxt_tok as usize) < VOCAB_200K_SIZE
-                        && best_f_len < best_followers.len()
-                        && !best_followers[..best_f_len].contains(&nxt_tok)
-                    {
-                        best_followers[best_f_len] = nxt_tok;
-                        best_f_len += 1;
                     }
                 }
-
-                if best_match >= required_min {
-                    for &tok in &best_followers[..best_f_len] {
-                        out_mask.allow(tok);
-                    }
-                    for &close_t in &self.quote_close_tokens {
-                        out_mask.allow(close_t);
-                    }
-                } else if !saw_opener {
-                    if let Some(followers) = self.unigram_followers.get(&t_last) {
-                        for &nxt in followers {
-                            out_mask.allow(nxt);
-                        }
-                        for &close_t in &self.quote_close_tokens {
-                            out_mask.allow(close_t);
-                        }
-                    }
-                }
+                out_mask.disallow(self.delimiter_token);
             }
             DfaState::GroundedNumericOrIdentifier => {
-                out_mask.clear();
                 if self.literal_trie.nodes.len() <= 1 {
+                    out_mask.clear();
                     return;
                 }
-                if let Some((node_idx, _matched_len)) =
-                    self.literal_trie.match_longest_suffix(recent_tokens)
-                {
+                let guard = (
+                    &*self.spaced_literal_roots_mask,
+                    &*self.mid_literal_tokens_mask,
+                );
+                if let Some((node_idx, _matched_len)) = self.literal_trie.match_longest_suffix(
+                    recent_tokens,
+                    &self.literal_root_mask,
+                    Some(guard),
+                ) {
+                    out_mask.clear();
                     let added = self.literal_trie.allow_children_of(node_idx, out_mask);
                     if self.literal_trie.nodes[node_idx].is_terminal || added == 0 {
                         for &t in &self.slot_exit_tokens {
                             out_mask.allow(t);
                         }
                     }
+                    out_mask.disallow(self.delimiter_token);
+                } else if recent_tokens
+                    .last()
+                    .is_some_and(|&t| self.mid_literal_tokens_mask.is_allowed(t))
+                {
+                    out_mask.copy_from(&self.spaced_literal_roots_mask);
                 } else {
-                    self.literal_trie.allow_children_of(0, out_mask);
+                    out_mask.copy_from(&self.literal_root_mask);
                 }
             }
         }
-        out_mask.disallow(self.delimiter_token);
     }
 }
 
@@ -1267,5 +1642,143 @@ mod tests {
             &num_prefix,
             &tok.encode_text(" 8192")
         ));
+    }
+
+    #[test]
+    fn numeric_slot_never_splices_overlapping_digit_chunks() {
+        let tok = O200kTokenizer::new();
+        let text = "Primary ID is 123456 and secondary ID is 456789.";
+        let spans = vec![GroundedSpanInput::new("#s0", tok.encode_text(text), text)];
+        let dfa = GroundedDecodingDfa::build(&tok, &spans);
+
+        let ctx = tok.encode_text("ID:");
+        assert!(dfa.accepts_token_sequence(
+            DfaState::GroundedNumericOrIdentifier,
+            &ctx,
+            &tok.encode_text(" 123456.")
+        ));
+        assert!(dfa.accepts_token_sequence(
+            DfaState::GroundedNumericOrIdentifier,
+            &ctx,
+            &tok.encode_text(" 456789.")
+        ));
+        assert!(
+            !dfa.accepts_token_sequence(
+                DfaState::GroundedNumericOrIdentifier,
+                &ctx,
+                &tok.encode_text(" 123456789")
+            ),
+            "must never splice 123456 + 456789 into 123456789"
+        );
+        assert!(
+            !dfa.accepts_token_sequence(
+                DfaState::GroundedNumericOrIdentifier,
+                &[],
+                &tok.encode_text("123456789")
+            ),
+            "unspaced 123456789 splice must also be rejected"
+        );
+    }
+
+    #[test]
+    fn verbatim_quote_blocks_cross_span_splicing_allows_end_close_and_mid_sentence_continuation() {
+        let tok = O200kTokenizer::new();
+        let s0 = "Cats are really fond of milk";
+        let s1 = "Dogs are really fond of milk and cheese.";
+        let s2 = "Hello world.";
+        let s3 = "The quick brown fox jumps over the lazy dog.";
+        let spans = vec![
+            GroundedSpanInput::new("#s0", tok.encode_text(s0), s0),
+            GroundedSpanInput::new("#s1", tok.encode_text(s1), s1),
+            GroundedSpanInput::new("#s2", tok.encode_text(s2), s2),
+            GroundedSpanInput::new("#s3", tok.encode_text(s3), s3),
+        ];
+        let dfa = GroundedDecodingDfa::build(&tok, &spans);
+
+        let open_ctx = tok.encode_text("Excerpt: \"");
+
+        assert!(dfa.accepts_token_sequence(
+            DfaState::VerbatimQuote,
+            &open_ctx,
+            &tok.encode_text("Cats are really fond of milk\"")
+        ));
+        assert!(dfa.accepts_token_sequence(
+            DfaState::VerbatimQuote,
+            &open_ctx,
+            &tok.encode_text("Dogs are really fond of milk and cheese.\"")
+        ));
+        assert!(
+            !dfa.accepts_token_sequence(
+                DfaState::VerbatimQuote,
+                &open_ctx,
+                &tok.encode_text("Cats are really fond of milk and cheese")
+            ),
+            "cross-span verbatim quote splicing must be rejected"
+        );
+
+        // Step-by-step separate `.` + `"` AND BPE-merged `."` must both succeed at span end!
+        let mut step_quote = Vec::new();
+        step_quote.extend_from_slice(&tok.encode_text("Hello world."));
+        step_quote.extend_from_slice(&tok.encode_text("\""));
+        assert!(
+            dfa.accepts_token_sequence(DfaState::VerbatimQuote, &open_ctx, &step_quote),
+            "step-by-step end-of-span quote close must succeed"
+        );
+        assert!(
+            dfa.accepts_token_sequence(
+                DfaState::VerbatimQuote,
+                &open_ctx,
+                &tok.encode_text("Hello world.\"")
+            ),
+            "BPE-merged end-of-span quote close must succeed"
+        );
+
+        assert!(
+            dfa.accepts_token_sequence(
+                DfaState::VerbatimQuote,
+                &open_ctx,
+                &tok.encode_text("quick brown fox jumps over the lazy dog.\"")
+            ),
+            "mid-sentence space-stripped quote must continue seamlessly past word 3"
+        );
+    }
+
+    #[test]
+    fn negative_numbers_preserve_unary_minus_and_reject_positive_flip() {
+        let tok = O200kTokenizer::new();
+        let text = "Temperature: -5 degrees on 2026-12-16 with range 10-20 under SHA-256.";
+        assert_eq!(
+            extract_numeric_literals(text),
+            vec![
+                "-5".to_string(),
+                "2026-12-16".to_string(),
+                "10-20".to_string()
+            ]
+        );
+
+        let only_neg = "Temperature: -5 degrees.";
+        let spans = vec![GroundedSpanInput::new(
+            "#s0",
+            tok.encode_text(only_neg),
+            only_neg,
+        )];
+        let dfa = GroundedDecodingDfa::build(&tok, &spans);
+        assert!(dfa.is_number_grounded_in_span("#s0", "-5"));
+        assert!(!dfa.is_number_grounded_in_span("#s0", "5"));
+
+        let ctx = tok.encode_text("Temp is");
+        assert!(dfa.accepts_token_sequence(
+            DfaState::GroundedNumericOrIdentifier,
+            &ctx,
+            &tok.encode_text(" -5")
+        ));
+        assert!(
+            !dfa.accepts_token_sequence(
+                DfaState::GroundedNumericOrIdentifier,
+                &ctx,
+                &tok.encode_text(" 5")
+            ),
+            "positive 5 must never be permitted when evidence only has -5"
+        );
     }
 }
