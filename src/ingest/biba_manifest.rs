@@ -567,6 +567,9 @@ impl BibaConflictTracker {
         tier: TrustTier,
         statement: &str,
     ) -> BibaResolution {
+        if tier == TrustTier::ColdArchive {
+            return BibaResolution::Retain;
+        }
         let norm_stmt = statement.trim().to_string();
         let Some(slot_key) = Self::slot_key_for_statement(&norm_stmt) else {
             if tier != TrustTier::ColdArchive {

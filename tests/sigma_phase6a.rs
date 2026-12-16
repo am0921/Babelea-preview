@@ -323,3 +323,257 @@ fn issue18_allowed_trust_mask_filters_multi_shard_block_max_wand() {
         search_trusted_shards_block_max_wand(&shards, TRUST_MASK_ALL, &q, None, 10);
     assert_eq!(all_hits.len(), 3);
 }
+
+#[test]
+fn issue18_overlay_engine_opens_saves_and_filters_bman_v3_alongside_v1_v2() {
+    use babelea::bpack::write_bpack;
+    use babelea::overlay::{manifest_path_for, OverlayEngine};
+    use babelea::tokenizer::O200kTokenizer;
+
+    let tok = O200kTokenizer::new();
+    let day = days_from_civil(2026, 12, 16);
+    let dir = std::env::temp_dir().join(format!(
+        "babelea_issue18_overlay_v3_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let write_shard = |path: &std::path::Path, stmt: &str, pack: &str| {
+        let mut store = Store::new();
+        let mut index = Index::new();
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            stmt,
+            pack,
+            day,
+        );
+        write_bpack(path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    };
+
+    let anchor_bp = dir.join("kb.bpack");
+    let s1_bp = dir.join("kb.s00000001.bpack");
+    let s2_bp = dir.join("kb.s00000002.bpack");
+    let s3_bp = dir.join("kb.s00000003.bpack");
+    let wal_path = dir.join("kb.bwal");
+    let mpath = manifest_path_for(&anchor_bp);
+
+    write_shard(
+        &anchor_bp,
+        "AtlasCore cluster primary region is TokyoAxiom.",
+        "axiom",
+    );
+    write_shard(
+        &s1_bp,
+        "AtlasCore cluster replica region is OsakaCorroborated.",
+        "l1",
+    );
+    write_shard(
+        &s2_bp,
+        "AtlasCore cluster staging region is NagoyaStaging.",
+        "l0",
+    );
+    write_shard(
+        &s3_bp,
+        "AtlasCore cluster archive region is SapporoCold.",
+        "cold",
+    );
+
+    let bloom_l1 = domain_bloom64_mask(0x1111_2222) | domain_bloom64_mask(0x3333_4444);
+    let bloom_l0 = domain_bloom64_mask(0x5555_6666);
+    let bloom_cold = domain_bloom64_mask(0x7777_8888);
+
+    // 1) Legacy BMAN v1 and BMAN v2 on-disk manifests open identically in OverlayEngine.
+    let v1_raw = build_raw_bman_v1(&[
+        (0, 2, "kb.bpack", ""),
+        (1, 1, "kb.s00000001.bpack", ""),
+    ]);
+    std::fs::write(&mpath, &v1_raw).unwrap();
+    let eng_v1 = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        eng_v1.shard_trust_tiers(),
+        vec![TrustTier::L2Verified, TrustTier::L2Verified]
+    );
+    assert_eq!(eng_v1.shard_origin_domain_blooms(), vec![0, 0]);
+    let (v1_hits, _) = eng_v1.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(v1_hits.len(), 2);
+    drop(eng_v1);
+
+    let v2_manifest = Bmanifest {
+        generation: 4,
+        next_shard_id: 2,
+        entries: vec![
+            BmanifestEntry {
+                shard_id: 0,
+                level: 2,
+                bpack_rel: "kb.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestEntry {
+                shard_id: 1,
+                level: 1,
+                bpack_rel: "kb.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    v2_manifest.save_atomic(&mpath).unwrap();
+    let eng_v2 = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        eng_v2.shard_trust_tiers(),
+        vec![TrustTier::L2Verified, TrustTier::L2Verified]
+    );
+    let (v2_hits, _) = eng_v2.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(v2_hits.len(), 2);
+    drop(eng_v2);
+
+    // 2) Write BMAN v3 manifest with all trust tiers & Bloom masks, then open via OverlayEngine.
+    let v3_manifest = BmanifestV3 {
+        generation: 9,
+        next_shard_id: 10,
+        entries: vec![
+            BmanifestV3Entry {
+                shard_id: 0,
+                level: 3,
+                trust_tier: TrustTier::L3Axiom,
+                origin_domain_bloom: 0,
+                bpack_rel: "kb.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 1,
+                level: 1,
+                trust_tier: TrustTier::L1Corroborated,
+                origin_domain_bloom: bloom_l1,
+                bpack_rel: "kb.s00000001.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 2,
+                level: 1,
+                trust_tier: TrustTier::L0Staging,
+                origin_domain_bloom: bloom_l0,
+                bpack_rel: "kb.s00000002.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+            BmanifestV3Entry {
+                shard_id: 3,
+                level: 0,
+                trust_tier: TrustTier::ColdArchive,
+                origin_domain_bloom: bloom_cold,
+                bpack_rel: "kb.s00000003.bpack".to_string(),
+                btomb_rel: String::new(),
+            },
+        ],
+        next_mem_shard_id: 1,
+        mem_entries: Vec::new(),
+    };
+    v3_manifest.save_atomic(&mpath).unwrap();
+
+    // Legacy Bmanifest::load_from_path also seamlessly decodes BMAN v3.
+    let compat_loaded = Bmanifest::load_from_path(&mpath).expect("Bmanifest::decode on BMAN v3");
+    assert_eq!(compat_loaded.entries.len(), 4);
+
+    let mut eng = OverlayEngine::open_with_wal(&anchor_bp, None, Some(&wal_path), &tok)
+        .expect("OverlayEngine::open_with_wal must load BMAN v3 seamlessly");
+    assert_eq!(
+        eng.shard_trust_tiers(),
+        vec![
+            TrustTier::L3Axiom,
+            TrustTier::L1Corroborated,
+            TrustTier::L0Staging,
+            TrustTier::ColdArchive,
+        ]
+    );
+    assert_eq!(
+        eng.shard_origin_domain_blooms(),
+        vec![0, bloom_l1, bloom_l0, bloom_cold]
+    );
+
+    // Default search (TRUST_MASK_VERIFIED_DEFAULT) includes ONLY L3Axiom + L1Corroborated.
+    let (def_hits, _) = eng.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    let def_texts: Vec<String> = def_hits.iter().map(|h| eng.hit_text(&tok, h)).collect();
+    assert_eq!(def_texts.len(), 2);
+    assert!(def_texts.iter().any(|t| t.contains("TokyoAxiom")));
+    assert!(def_texts.iter().any(|t| t.contains("OsakaCorroborated")));
+    assert!(!def_texts.iter().any(|t| t.contains("NagoyaStaging")));
+    assert!(!def_texts.iter().any(|t| t.contains("SapporoCold")));
+
+    // Active mask includes L0Staging while still excluding ColdArchive.
+    let (act_hits, _) = eng.search_with_trust_mask(
+        &tok,
+        "AtlasCore cluster region",
+        &[],
+        None,
+        TRUST_MASK_ACTIVE_ALL,
+        10,
+    );
+    assert_eq!(act_hits.len(), 3);
+
+    // Full diagnostic mask includes all 4 shards.
+    let (all_hits, _) = eng.search_with_trust_mask(
+        &tok,
+        "AtlasCore cluster region",
+        &[],
+        None,
+        TRUST_MASK_ALL,
+        10,
+    );
+    assert_eq!(all_hits.len(), 4);
+
+    // Flush a new L2Verified delta shard via auto-compact and verify BMAN v3 persists all tiers & Blooms.
+    eng.set_auto_compact(1, anchor_bp.clone());
+    eng.upsert_fact(
+        &tok,
+        "AtlasCore cluster edge region is FukuokaVerified.",
+        "l2",
+        None,
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    drop(eng);
+
+    let raw_saved = std::fs::read(&mpath).unwrap();
+    assert_eq!(&raw_saved[..8], &BMAN_V3_MAGIC);
+
+    let reopened = OverlayEngine::open(&anchor_bp, None).unwrap();
+    assert_eq!(
+        reopened.shard_trust_tiers(),
+        vec![
+            TrustTier::L3Axiom,
+            TrustTier::L1Corroborated,
+            TrustTier::L0Staging,
+            TrustTier::ColdArchive,
+            TrustTier::L2Verified,
+        ]
+    );
+    assert_eq!(
+        reopened.shard_origin_domain_blooms(),
+        vec![0, bloom_l1, bloom_l0, bloom_cold, 0]
+    );
+    let (re_hits, _) = reopened.search(&tok, "AtlasCore cluster region", &[], None, 10);
+    assert_eq!(re_hits.len(), 3); // L3Axiom + L1Corroborated + L2Verified
+
+    // Also verify ColdArchive duplicate statement never pollutes BibaConflictTracker.
+    let mut tracker = BibaConflictTracker::new();
+    assert_eq!(
+        tracker.apply_write(1, TrustTier::L2Verified, "NodeX runs in Tokyo."),
+        BibaResolution::Supersede
+    );
+    assert_eq!(
+        tracker.apply_write(2, TrustTier::ColdArchive, "NodeX runs in Tokyo."),
+        BibaResolution::Retain
+    );
+    assert_eq!(tracker.live_count_at_tier(TrustTier::ColdArchive), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
