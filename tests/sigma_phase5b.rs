@@ -320,6 +320,23 @@ fn issue_15_cross_script_convergence_across_katakana_latin_cyrillic_hangul() {
         universal_phonetic_skeleton("algoritmo")
     );
 
+    // Verify French NFD cedilla, mixed-script handakuten/dakuten, and voiced Wa-row parity.
+    assert_eq!(
+        universal_phonetic_skeleton("Franc\u{0327}ois"),
+        universal_phonetic_skeleton("François")
+    );
+    assert_eq!(universal_phonetic_skeleton("Webページ"), None);
+    assert_eq!(universal_phonetic_skeleton("Webヘ\u{309A}ーシ\u{3099}"), None);
+    assert_eq!(universal_phonetic_skeleton("Webﾍﾟｰｼﾞ"), None);
+    assert_eq!(
+        universal_phonetic_skeleton("ワ\u{3099}イオリン"),
+        universal_phonetic_skeleton("ヷイオリン")
+    );
+    assert_eq!(
+        universal_phonetic_skeleton("Аҫҡын"),
+        universal_phonetic_skeleton("Аскино")
+    );
+
     // 3. Cyrillic extended range U+0400..U+04FF & Hangul arithmetic Jamo check.
     assert_eq!(cyrillic_char_phoneme('Ё'), 0);
     assert_eq!(cyrillic_char_phoneme('Ґ'), b'k');
