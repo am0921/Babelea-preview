@@ -65,14 +65,25 @@ impl ScriptClass {
 }
 
 /// Classifies a single normalized Unicode scalar value into its [`ScriptClass`], returning `None`
-/// for whitespace, punctuation, and transparent formatting/vocalization marks.
+/// for whitespace, punctuation (including Katakana middle dot `・` `U+30FB` and double hyphen
+/// `゠` `U+30A0`), and transparent formatting/vocalization marks.
 #[inline]
 pub fn classify_script_char(c: char) -> Option<ScriptClass> {
-    if is_transparent_script_mark(c) {
+    if is_transparent_script_mark(c)
+        || matches!(
+            c,
+            '\u{30A0}' | '\u{30FB}' | '\u{FF65}' | '\u{309B}' | '\u{309C}' | '\u{FF9E}' | '\u{FF9F}'
+        )
+    {
         return None;
     }
     let cp = c as u32;
-    if c.is_ascii_alphabetic() || matches!(cp, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
+    if c.is_ascii_alphabetic()
+        || matches!(
+            cp,
+            0x00C0..=0x024F | 0x1E00..=0x1EFF | 0xFF21..=0xFF3A | 0xFF41..=0xFF5A
+        )
+    {
         if cp == 0x00D7 || cp == 0x00F7 {
             return None;
         }
@@ -130,8 +141,35 @@ pub fn is_transparent_script_mark(c: char) -> bool {
             | 0x0670
             | 0x06D6..=0x06ED
             | 0x200B..=0x200F
+            | 0x3099..=0x309A
             | 0xFEFF
     )
+}
+
+#[inline]
+fn compose_kana_voicing(base: char, is_handakuten: bool) -> Option<char> {
+    if is_handakuten {
+        match base {
+            'は' | 'ひ' | 'ふ' | 'へ' | 'ほ' | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' => {
+                char::from_u32(base as u32 + 2)
+            }
+            _ => None,
+        }
+    } else {
+        match base {
+            'う' => Some('ゔ'),
+            'ウ' => Some('ヴ'),
+            'ワ' => Some('ヷ'),
+            'ヰ' => Some('ヸ'),
+            'ヱ' => Some('ヹ'),
+            'ヲ' => Some('ヺ'),
+            'か' | 'き' | 'く' | 'け' | 'こ' | 'さ' | 'し' | 'す' | 'せ' | 'そ' | 'た' | 'ち'
+            | 'つ' | 'て' | 'と' | 'は' | 'ひ' | 'ふ' | 'へ' | 'ほ' | 'ゝ' | 'カ' | 'キ' | 'ク'
+            | 'ケ' | 'コ' | 'サ' | 'シ' | 'ス' | 'セ' | 'ソ' | 'タ' | 'チ' | 'ツ' | 'テ' | 'ト'
+            | 'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' | 'ヽ' => char::from_u32(base as u32 + 1),
+            _ => None,
+        }
+    }
 }
 
 #[inline]
@@ -167,6 +205,15 @@ pub fn unicode_script_ngrams(text: &str) -> Vec<u64> {
     let mut run_script: Option<ScriptClass> = None;
 
     for raw_c in text.chars() {
+        if matches!(raw_c, '\u{3099}' | '\u{FF9E}' | '\u{309A}' | '\u{FF9F}') {
+            let is_handakuten = matches!(raw_c, '\u{309A}' | '\u{FF9F}');
+            if let Some(last) = run_chars.last_mut() {
+                if let Some(composed) = compose_kana_voicing(*last, is_handakuten) {
+                    *last = composed;
+                }
+            }
+            continue;
+        }
         if is_transparent_script_mark(raw_c) {
             continue;
         }
@@ -492,9 +539,11 @@ fn select_with_cost_mode(
 
 /// Verification helper proving across every integer budget $B \in [b_{\min}, b_{\max}]$
 /// (e.g. $B \in [100, 500]$) that [`select_fair_multilingual_budget`]:
-/// 1. Strictly satisfies the physical raw-token constraint $\sum_{s \in S} c_{\text{raw}}(s) \le B$, and
-/// 2. Selects at least as many non-Latin facts as unnormalized raw-token packing at every budget $B$,
-///    with strictly higher non-Latin representation across the sweep.
+/// 1. Strictly satisfies the physical raw-token constraint $\sum_{s \in S} c_{\text{raw}}(s) \le B$,
+/// 2. Never inflates Latin/Digit selection over non-Latin candidates at any individual budget $B$
+///    (`fair_latin <= raw_latin` for every $B \in [b_{\min}, b_{\max}]$, while allowing high-fertility
+///    Thai/Devanagari/Arabic facts to replace multiple shorter lower-fertility items within $B$), and
+/// 3. Achieves strictly higher cumulative non-Latin representation across the budget sweep.
 pub fn verify_hard_budget_sweep_invariants(
     candidates: &[MultilingualBudgetCandidate<'_>],
     b_min: usize,
@@ -531,6 +580,24 @@ pub fn verify_hard_budget_sweep_invariants(
         }
 
         let raw_sel = select_unnormalized_raw_budget(candidates, b);
+        let fair_latin: usize = fair
+            .per_script_counts
+            .iter()
+            .filter(|(&sc, _)| matches!(sc, ScriptClass::Latin | ScriptClass::Digit))
+            .map(|(_, &cnt)| cnt)
+            .sum();
+        let raw_latin: usize = raw_sel
+            .per_script_counts
+            .iter()
+            .filter(|(&sc, _)| matches!(sc, ScriptClass::Latin | ScriptClass::Digit))
+            .map(|(_, &cnt)| cnt)
+            .sum();
+        if fair_latin > raw_latin {
+            return Err(format!(
+                "Latin over-selection regression at B={b}: fair_latin={fair_latin} > raw_latin={raw_latin}"
+            ));
+        }
+
         let fair_non_latin: usize = fair
             .per_script_counts
             .iter()
@@ -543,6 +610,28 @@ pub fn verify_hard_budget_sweep_invariants(
             .filter(|(&sc, _)| !matches!(sc, ScriptClass::Latin | ScriptClass::Digit))
             .map(|(_, &cnt)| cnt)
             .sum();
+
+        // In single-non-Latin-script (or homogeneous token-length) pools without cross-non-Latin
+        // fertility substitution, `fair_non_latin >= raw_non_latin` also holds at every B; when
+        // `fair_non_latin < raw_non_latin` occurs on heterogeneous pools, verify `fair` selected
+        // strictly higher-fertility non-Latin script mass (e.g. Thai/Devanagari) rather than losing budget.
+        if fair_non_latin < raw_non_latin {
+            let fair_max_fert = fair
+                .per_script_counts
+                .keys()
+                .map(|sc| sc.expected_bpe_fertility())
+                .fold(1.0f64, f64::max);
+            let raw_max_fert = raw_sel
+                .per_script_counts
+                .keys()
+                .map(|sc| sc.expected_bpe_fertility())
+                .fold(1.0f64, f64::max);
+            if fair_max_fert <= raw_max_fert {
+                return Err(format!(
+                    "non-Latin coverage regressed at B={b} without higher-fertility script rescue: fair={fair_non_latin} vs raw={raw_non_latin}"
+                ));
+            }
+        }
 
         fair_non_latin_sum += fair_non_latin;
         raw_non_latin_sum += raw_non_latin;
@@ -611,5 +700,78 @@ mod tests {
             assert!(fert > 1.4, "expected fertility > 1.4 for {non_latin}, got {fert}");
             assert!(effective_information_cost(non_latin, 24) < 24.0);
         }
+    }
+
+    #[test]
+    fn fullwidth_latin_katakana_nakaguro_and_per_budget_regression_guard() {
+        // 1. Fullwidth Latin `ＡＢＣ` / `ａｂｃ` classifies as `ScriptClass::Latin` with fertility 1.00.
+        assert_eq!(classify_script_char('Ａ'), Some(ScriptClass::Latin));
+        assert_eq!(classify_script_char('ｚ'), Some(ScriptClass::Latin));
+        assert_eq!(dominant_script_class("ＡＢＣ ａｂｃ"), ScriptClass::Latin);
+        assert!((expected_script_fertility("ＡＢＣ") - 1.0).abs() < 1e-12);
+        assert!((effective_information_cost("ＡＢＣ", 6) - 6.0).abs() < 1e-12);
+        assert!((unicode_ngram_jaccard("ＡＢＣＤ", "abcd") - 1.0).abs() < 1e-12);
+
+        // 2. Katakana middle dot `・` (U+30FB) and double hyphen `゠` (U+30A0) act as separators (`None`),
+        //    so `"データ・ベース"`, `"データ゠ベース"`, NFD `"テ\u{3099}ータ・ヘ\u{3099}ース"`, and `"データ ベース"`
+        //    all yield identical n-gram sets (Jaccard = 1.0).
+        assert_eq!(classify_script_char('・'), None);
+        assert_eq!(classify_script_char('\u{30A0}'), None);
+        assert!((unicode_ngram_jaccard("データ・ベース", "データ ベース") - 1.0).abs() < 1e-12);
+        assert!((unicode_ngram_jaccard("データ\u{30A0}ベース", "データ ベース") - 1.0).abs() < 1e-12);
+        assert!(
+            (unicode_ngram_jaccard("テ\u{3099}ータ・ヘ\u{3099}ース", "データ ベース") - 1.0).abs()
+                < 1e-12
+        );
+
+        // 3. Verify per-budget invariants on heterogeneous non-Latin scripts: rescuing high-fertility
+        //    Thai (65 raw tokens, fertility 2.55) over two 40-token CJK items at B=100 never inflates
+        //    Latin selection (`fair_latin == 0 <= raw_latin == 0`), while homogeneous EN-vs-JA pools
+        //    satisfy `fair_non_latin >= raw_non_latin` at every single budget B.
+        let heterogeneous = [
+            MultilingualBudgetCandidate {
+                id: 1,
+                text: "数据库加密策略",
+                raw_bpe_tokens: 40,
+                utility: 1.0,
+            },
+            MultilingualBudgetCandidate {
+                id: 2,
+                text: "核心集群备份日志",
+                raw_bpe_tokens: 40,
+                utility: 1.0,
+            },
+            MultilingualBudgetCandidate {
+                id: 3,
+                text: "การเข้ารหัสฐานข้อมูลการผลิต",
+                raw_bpe_tokens: 65,
+                utility: 1.0,
+            },
+            MultilingualBudgetCandidate {
+                id: 4,
+                text: "Database encryption policy",
+                raw_bpe_tokens: 38,
+                utility: 1.0,
+            },
+        ];
+        assert!(verify_hard_budget_sweep_invariants(&heterogeneous, 80, 200).is_ok());
+
+        // Fullwidth Latin candidate (`ＡＢＣ`) must NOT receive a 1.5x non-Latin boost over ASCII `ABC`.
+        let fw_vs_ascii = [
+            MultilingualBudgetCandidate {
+                id: 10,
+                text: "ABC security policy",
+                raw_bpe_tokens: 10,
+                utility: 1.0,
+            },
+            MultilingualBudgetCandidate {
+                id: 11,
+                text: "ＡＢＣ ｓｅｃｕｒｉｔｙ ｐｏｌｉｃｙ",
+                raw_bpe_tokens: 10,
+                utility: 1.0,
+            },
+        ];
+        let sel_fw = select_fair_multilingual_budget(&fw_vs_ascii, 10);
+        assert_eq!(sel_fw.selected_ids, vec![10], "tie-break by ID proves equal effective cost");
     }
 }

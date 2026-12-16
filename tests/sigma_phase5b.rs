@@ -529,6 +529,10 @@ fn issue_17_unicode_script_ngrams_fix_3byte_utf8_bias_across_cjk_thai_arabic_dev
             > 0
     );
 
+    // Katakana middle dot (`・` U+30FB) and double hyphen (`゠` U+30A0) segment identically to spaces.
+    assert!((unicode_ngram_jaccard("データ・ベース", "データ ベース") - 1.0).abs() < 1e-12);
+    assert!((unicode_ngram_jaccard("ＡＢＣＤ", "abcd") - 1.0).abs() < 1e-12);
+
     // 2. True partial lexical overlap produces positive, symmetric similarity across all scripts.
     let related_pairs = [
         ("データベースの暗号化鍵", "暗号化鍵のローテーション"),
