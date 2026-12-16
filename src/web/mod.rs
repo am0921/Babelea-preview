@@ -80,6 +80,11 @@ pub trait WebSearchProvider {
     /// Short identifier of the provider (e.g. `"rustxng"`).
     fn provider_name(&self) -> &'static str;
 
+    /// Deterministic cache namespace isolating entries across providers and endpoints.
+    fn cache_namespace(&self) -> String {
+        self.provider_name().to_string()
+    }
+
     /// Execute a search request and return normalized [`SearchHit`] records plus diagnostics.
     fn search_hits(
         &self,
@@ -90,6 +95,10 @@ pub trait WebSearchProvider {
 impl WebSearchProvider for RustXngClient {
     fn provider_name(&self) -> &'static str {
         "rustxng"
+    }
+
+    fn cache_namespace(&self) -> String {
+        normalize_endpoint_namespace(self.provider_name(), &self.config().base_url)
     }
 
     fn search_hits(
@@ -166,7 +175,18 @@ where
     P: WebSearchProvider + ?Sized,
     T: Tokenizer,
 {
-    packer.execute_with_fetcher_mode(req, tokenizer, now_epoch_secs, force_refresh, || {
+    let ns = packer
+        .config()
+        .provider_namespace
+        .clone()
+        .unwrap_or_else(|| provider.cache_namespace());
+    packer.execute_with_fetcher_namespaced_mode(
+        req,
+        &ns,
+        tokenizer,
+        now_epoch_secs,
+        force_refresh,
+        || {
         let p_resp = provider.search_hits(req)?;
         let results: Vec<RustXngResult> = p_resp
             .hits
@@ -230,7 +250,11 @@ pub fn web_search_result_to_json(res: &WebSearchPackedResult, provider: &str) ->
     );
     root.insert(
         "bproof_path".to_string(),
-        JsonVal::Str(res.bproof_path.to_string_lossy().into_owned()),
+        if res.bproof.is_some() && !res.bproof_path.as_os_str().is_empty() {
+            JsonVal::Str(res.bproof_path.to_string_lossy().into_owned())
+        } else {
+            JsonVal::Null
+        },
     );
     root.insert("bproof_valid".to_string(), JsonVal::Bool(bproof_valid));
     root.insert(

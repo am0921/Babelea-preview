@@ -738,67 +738,6 @@ fn issue91_strict_token_budget_and_offline_bproof_verification() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
-// =====================================================================
-// Issue #92: Provider-agnostic SearchHit / WebSearchProvider trait,
-// babelea web-search / web-sync CLI, and babelea_web_search MCP E2E tests
-// ============================================================================
-
-#[test]
-fn issue92_provider_trait_abstraction_with_rustxng_and_custom_provider() {
-    use babelea::tokenizer::NaiveTokenizer;
-    use babelea::web::{
-        search_with_provider, verify_packed_bproof, ProviderSearchResponse, RustXngError,
-        RustXngSearchRequest, RustXngUnresponsiveEngine, SearchHit, WebCacheConfig, WebCachePacker,
-        WebSearchProvider,
-    };
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct StaticMockProvider;
-    impl WebSearchProvider for StaticMockProvider {
-        fn provider_name(&self) -> &'static str {
-            "mock-provider"
-        }
-
-        fn search_hits(
-            &self,
-            req: &RustXngSearchRequest,
-        ) -> Result<ProviderSearchResponse, RustXngError> {
-            Ok(ProviderSearchResponse {
-                query: req.query.clone(),
-                hits: vec![
-                    SearchHit {
-                        url: "https://provider-a.example.org/doc".to_string(),
-                        title: "Provider A".to_string(),
-                        snippet: "Provider-agnostic search hits support Brave, Tavily, and RustXNG."
-                            .to_string(),
-                        body: Some(
-                            "Engineering documentation detailing zero-dep HTTP/1.1 transports."
-                                .to_string(),
-                        ),
-                        fetched_at: 1_700_000_000,
-                        engine: "mock-alpha".to_string(),
-                    },
-                    SearchHit {
-                        url: "https://provider-b.example.net/article".to_string(),
-                        title: "Provider B".to_string(),
-                        snippet: "Provider-agnostic search hits support Brave, Tavily, and RustXNG."
-                            .to_string(),
-                        body: Some(
-                            "Independent benchmark report measuring deterministic Merkle roots."
-                                .to_string(),
-                        ),
-                        fetched_at: 1_700_000_000,
-                        engine: "mock-beta".to_string(),
-                    },
-                ],
-                unresponsive_engines: vec![RustXngUnresponsiveEngine {
-                    engine: "fallback-engine".to_string(),
-                    reason: "rate-limited".to_string(),
-                }],
-            })
-        }
-    }
-=======
 #[test]
 fn issue89_interim_103_skipped_and_101_rejected() {
     let counter = Arc::new(AtomicUsize::new(0));
@@ -1184,27 +1123,6 @@ fn issue91_budget_change_on_cache_hit_persists_matching_bproof_file() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_provider_{uniq}"));
-    let packer = WebCachePacker::new(WebCacheConfig {
-        cache_dir: cache_dir.clone(),
-        ttl_secs: 300,
-        budget_tokens: 200,
-        ..WebCacheConfig::default()
-    });
-
-    let provider = StaticMockProvider;
-    let tok = NaiveTokenizer;
-    let req = RustXngSearchRequest::new("provider agnostic schema");
-
-    let res = search_with_provider(&packer, &provider, &req, &tok, 1_700_000_000)
-        .expect("custom provider search ok");
-    assert_eq!(provider.provider_name(), "mock-provider");
-    assert!(!res.cache_hit);
-    assert!(res.promoted_l1_count >= 1);
-    assert_eq!(res.unresponsive_engines.len(), 1);
-    assert!(verify_packed_bproof(&res).expect("bproof ok").valid);
-
-
     let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_budget_hit_{uniq}"));
     let req = RustXngSearchRequest::new("budget hit");
     let tok = NaiveTokenizer;
@@ -1367,6 +1285,203 @@ fn issue91_different_endpoints_and_configs_do_not_collide_in_cache() {
 }
 
 #[test]
+fn issue91_concurrent_updates_never_mix_generations() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
+        WebCacheConfig, WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_conc_{uniq}"));
+
+    let mut handles = Vec::new();
+    for worker in 0..4usize {
+        let dir = cache_dir.clone();
+        handles.push(thread::spawn(move || {
+            let tok = NaiveTokenizer;
+            let req = RustXngSearchRequest::new("concurrent cache");
+            for iter in 0..4usize {
+                // Force miss with ttl=0 on even iters, warm read on odd iters
+                let packer = WebCachePacker::new(WebCacheConfig {
+                    cache_dir: dir.clone(),
+                    ttl_secs: if iter % 2 == 0 { 0 } else { 600 },
+                    budget_tokens: 200,
+                    ..WebCacheConfig::default()
+                });
+                let stmt = format!("Worker {worker} iteration {iter} atomic claim.");
+                let res = packer
+                    .execute_with_fetcher(&req, &tok, 1_700_000_000 + iter as u64, || {
+                        Ok(RustXngSearchResponse {
+                            query: req.query.clone(),
+                            number_of_results: 1,
+                            results: vec![RustXngResult {
+                                title: format!("W{worker}"),
+                                url: format!("https://w{worker}.example/{iter}"),
+                                content: stmt.clone(),
+                                body: None,
+                                engine: Some("duckduckgo".to_string()),
+                                engines: vec!["duckduckgo".to_string()],
+                                score: Some(1.0),
+                                published_date: None,
+                            }],
+                            unresponsive_engines: Vec::new(),
+                        })
+                    })
+                    .expect("concurrent cache op ok");
+                assert!(verify_packed_bproof(&res).expect("bproof verify").valid);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker finished cleanly");
+    }
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue91_default_cache_dir_is_user_private_and_rejects_symlinks() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        default_web_cache_dir, RustXngSearchRequest, RustXngSearchResponse, WebCacheConfig,
+        WebCachePacker,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let def = default_web_cache_dir();
+    assert_ne!(
+        def,
+        std::env::temp_dir().join("babelea_web_cache"),
+        "default cache dir must not be a shared world-writable /tmp/babelea_web_cache path"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target = std::env::temp_dir().join(format!("babelea_phase13_sym_target_{uniq}"));
+        let link = std::env::temp_dir().join(format!("babelea_phase13_sym_link_{uniq}"));
+        std::fs::create_dir_all(&target).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let packer = WebCachePacker::new(WebCacheConfig {
+            cache_dir: link.clone(),
+            ..WebCacheConfig::default()
+        });
+        let req = RustXngSearchRequest::new("symlink");
+        let err = packer
+            .execute_with_fetcher(&req, &NaiveTokenizer, 1_700_000_000, || {
+                Ok(RustXngSearchResponse {
+                    query: req.query.clone(),
+                    number_of_results: 0,
+                    results: Vec::new(),
+                    unresponsive_engines: Vec::new(),
+                })
+            })
+            .expect_err("symlink cache_dir must be rejected");
+        assert!(err.to_string().contains("symlink"));
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+}
+
+// ============================================================================
+// Issue #92: Provider-agnostic SearchHit / WebSearchProvider trait,
+// babelea web-search / web-sync CLI, and babelea_web_search MCP E2E tests
+// ============================================================================
+
+#[test]
+fn issue92_provider_trait_abstraction_with_rustxng_and_custom_provider() {
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        search_with_provider, verify_packed_bproof, ProviderSearchResponse, RustXngError,
+        RustXngSearchRequest, RustXngUnresponsiveEngine, SearchHit, WebCacheConfig, WebCachePacker,
+        WebSearchProvider,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct StaticMockProvider;
+    impl WebSearchProvider for StaticMockProvider {
+        fn provider_name(&self) -> &'static str {
+            "mock-provider"
+        }
+
+        fn search_hits(
+            &self,
+            req: &RustXngSearchRequest,
+        ) -> Result<ProviderSearchResponse, RustXngError> {
+            Ok(ProviderSearchResponse {
+                query: req.query.clone(),
+                hits: vec![
+                    SearchHit {
+                        url: "https://provider-a.example.org/doc".to_string(),
+                        title: "Provider A".to_string(),
+                        snippet: "Provider-agnostic search hits support Brave, Tavily, and RustXNG."
+                            .to_string(),
+                        body: Some(
+                            "Engineering documentation detailing zero-dep HTTP/1.1 transports."
+                                .to_string(),
+                        ),
+                        fetched_at: 1_700_000_000,
+                        engine: "mock-alpha".to_string(),
+                    },
+                    SearchHit {
+                        url: "https://provider-b.example.net/article".to_string(),
+                        title: "Provider B".to_string(),
+                        snippet: "Provider-agnostic search hits support Brave, Tavily, and RustXNG."
+                            .to_string(),
+                        body: Some(
+                            "Independent benchmark report measuring deterministic Merkle roots."
+                                .to_string(),
+                        ),
+                        fetched_at: 1_700_000_000,
+                        engine: "mock-beta".to_string(),
+                    },
+                ],
+                unresponsive_engines: vec![RustXngUnresponsiveEngine {
+                    engine: "fallback-engine".to_string(),
+                    reason: "rate-limited".to_string(),
+                }],
+            })
+        }
+    }
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_provider_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 300,
+        budget_tokens: 200,
+        ..WebCacheConfig::default()
+    });
+
+    let provider = StaticMockProvider;
+    let tok = NaiveTokenizer;
+    let req = RustXngSearchRequest::new("provider agnostic schema");
+
+    let res = search_with_provider(&packer, &provider, &req, &tok, 1_700_000_000)
+        .expect("custom provider search ok");
+    assert_eq!(provider.provider_name(), "mock-provider");
+    assert!(!res.cache_hit);
+    assert!(res.promoted_l1_count >= 1);
+    assert_eq!(res.unresponsive_engines.len(), 1);
+    assert!(verify_packed_bproof(&res).expect("bproof ok").valid);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
 fn issue92_mcp_babelea_web_search_e2e() {
     use babelea::overlay::OverlayEngine;
     use babelea::serve::{handle_rpc_line, parse_json, JsonVal};
@@ -1376,7 +1491,10 @@ fn issue92_mcp_babelea_web_search_e2e() {
     let http_calls = Arc::new(AtomicUsize::new(0));
     let http_calls_clone = Arc::clone(&http_calls);
 
-    let (base_url, handle) = spawn_mock_server(1, move |_target| {
+    let (base_url, handle) = spawn_mock_server(2, move |target| {
+        if target == "/config" {
+            return http_ok_json(r#"{"version":"RustXNG 0.2.4","engines":["duckduckgo"]}"#);
+        }
         http_calls_clone.fetch_add(1, Ordering::SeqCst);
         http_ok_json(
             r#"{
@@ -1400,15 +1518,6 @@ fn issue92_mcp_babelea_web_search_e2e() {
             }"#,
         )
     });
-
-
-fn issue91_concurrent_updates_never_mix_generations() {
-    use babelea::tokenizer::NaiveTokenizer;
-    use babelea::web::{
-        verify_packed_bproof, RustXngResult, RustXngSearchRequest, RustXngSearchResponse,
-        WebCacheConfig, WebCachePacker,
-    };
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     let uniq = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1480,50 +1589,6 @@ fn issue91_concurrent_updates_never_mix_generations() {
     assert_eq!(http_calls.load(Ordering::SeqCst), 1);
 
     handle.join().expect("server thread finished");
-
-    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_conc_{uniq}"));
-
-    let mut handles = Vec::new();
-    for worker in 0..4usize {
-        let dir = cache_dir.clone();
-        handles.push(thread::spawn(move || {
-            let tok = NaiveTokenizer;
-            let req = RustXngSearchRequest::new("concurrent cache");
-            for iter in 0..4usize {
-                // Force miss with ttl=0 on even iters, warm read on odd iters
-                let packer = WebCachePacker::new(WebCacheConfig {
-                    cache_dir: dir.clone(),
-                    ttl_secs: if iter % 2 == 0 { 0 } else { 600 },
-                    budget_tokens: 200,
-                    ..WebCacheConfig::default()
-                });
-                let stmt = format!("Worker {worker} iteration {iter} atomic claim.");
-                let res = packer
-                    .execute_with_fetcher(&req, &tok, 1_700_000_000 + iter as u64, || {
-                        Ok(RustXngSearchResponse {
-                            query: req.query.clone(),
-                            number_of_results: 1,
-                            results: vec![RustXngResult {
-                                title: format!("W{worker}"),
-                                url: format!("https://w{worker}.example/{iter}"),
-                                content: stmt.clone(),
-                                body: None,
-                                engine: Some("duckduckgo".to_string()),
-                                engines: vec!["duckduckgo".to_string()],
-                                score: Some(1.0),
-                                published_date: None,
-                            }],
-                            unresponsive_engines: Vec::new(),
-                        })
-                    })
-                    .expect("concurrent cache op ok");
-                assert!(verify_packed_bproof(&res).expect("bproof verify").valid);
-            }
-        }));
-    }
-    for h in handles {
-        h.join().expect("worker finished cleanly");
-    }
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
@@ -1647,52 +1712,204 @@ fn issue92_cli_web_search_and_web_sync_e2e() {
 
     handle.join().expect("server thread finished");
     let _ = std::fs::remove_dir_all(&cache_dir);
+}
 
-fn issue91_default_cache_dir_is_user_private_and_rejects_symlinks() {
+#[test]
+fn issue92_provider_cache_isolates_different_rustxng_endpoints() {
     use babelea::tokenizer::NaiveTokenizer;
     use babelea::web::{
-        default_web_cache_dir, RustXngSearchRequest, RustXngSearchResponse, WebCacheConfig,
-        WebCachePacker,
+        search_with_provider, sync_with_provider, RustXngClient, RustXngSearchRequest,
+        WebCacheConfig, WebCachePacker,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let def = default_web_cache_dir();
-    assert_ne!(
-        def,
-        std::env::temp_dir().join("babelea_web_cache"),
-        "default cache dir must not be a shared world-writable /tmp/babelea_web_cache path"
+    let (url_a, handle_a) = spawn_mock_server(1, |_| {
+        http_ok_json(r#"{"query":"release","results":[{"title":"A","url":"https://a.example/r","content":"Endpoint A result."}],"unresponsive_engines":[]}"#)
+    });
+    let (url_b, handle_b) = spawn_mock_server(2, |_| {
+        http_ok_json(r#"{"query":"release","results":[{"title":"B","url":"https://b.example/r","content":"Endpoint B result."}],"unresponsive_engines":[]}"#)
+    });
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_p109_ns_{uniq}"));
+    let packer = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 200,
+        ..WebCacheConfig::default()
+    });
+    let tok = NaiveTokenizer;
+    let req = RustXngSearchRequest::new("release");
+    let client_a = RustXngClient::new(&url_a).unwrap();
+    let client_b = RustXngClient::new(&url_b).unwrap();
+
+    let ra = search_with_provider(&packer, &client_a, &req, &tok, 1_700_000_000).unwrap();
+    let rb = search_with_provider(&packer, &client_b, &req, &tok, 1_700_000_010).unwrap();
+    assert!(!ra.cache_hit);
+    assert!(!rb.cache_hit);
+    assert!(ra.packed_text.contains("Endpoint A result."));
+    assert!(rb.packed_text.contains("Endpoint B result."));
+
+    // sync_with_provider on B must not overwrite A's cache
+    let rb_sync = sync_with_provider(&packer, &client_b, &req, &tok, 1_700_000_020).unwrap();
+    assert!(!rb_sync.cache_hit);
+    let ra_hit = search_with_provider(&packer, &client_a, &req, &tok, 1_700_000_030).unwrap();
+    assert!(ra_hit.cache_hit);
+    assert!(ra_hit.packed_text.contains("Endpoint A result."));
+
+    handle_a.join().unwrap();
+    handle_b.join().unwrap();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue92_json_bproof_path_matches_budget_and_null_when_empty() {
+    use babelea::serve::bproof::BproofCertificate;
+    use babelea::serve::JsonVal;
+    use babelea::tokenizer::NaiveTokenizer;
+    use babelea::web::{
+        search_with_provider, web_search_result_to_json, RustXngClient, RustXngSearchRequest,
+        WebCacheConfig, WebCachePacker, WebSearchProvider,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (base_url, handle) = spawn_mock_server(1, |_| {
+        http_ok_json(r#"{"query":"json proof","results":[{"title":"Doc","url":"https://doc.example/1","content":"First sentence for proof. Second sentence for proof."}],"unresponsive_engines":[]}"#)
+    });
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!("babelea_phase13_p109_bp_{uniq}"));
+    let client = RustXngClient::new(&base_url).unwrap();
+    let tok = NaiveTokenizer;
+    let req = RustXngSearchRequest::new("json proof");
+
+    let p500 = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 500,
+        ..WebCacheConfig::default()
+    });
+    let r500 = search_with_provider(&p500, &client, &req, &tok, 1_700_000_000).unwrap();
+    let j500 = web_search_result_to_json(&r500, client.provider_name());
+    let path500 = j500.get("bproof_path").and_then(JsonVal::as_str).unwrap();
+
+    // Hit with tighter budget (10 tokens) -> different bproof_path matching the smaller span set
+    let p10 = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 10,
+        ..WebCacheConfig::default()
+    });
+    let r10 = search_with_provider(&p10, &client, &req, &tok, 1_700_000_050).unwrap();
+    assert!(r10.cache_hit);
+    let j10 = web_search_result_to_json(&r10, client.provider_name());
+    let path10 = j10.get("bproof_path").and_then(JsonVal::as_str).unwrap();
+    assert_ne!(path500, path10, "different span set must persist to distinct bproof_path");
+    let cert10 = BproofCertificate::from_bytes(&std::fs::read(path10).unwrap()).unwrap();
+    assert_eq!(cert10.spans.len(), r10.packed_spans.len());
+
+    // Hit with budget 0 -> bproof_path must be Null and bproof_valid false
+    let p0 = WebCachePacker::new(WebCacheConfig {
+        cache_dir: cache_dir.clone(),
+        ttl_secs: 600,
+        budget_tokens: 0,
+        ..WebCacheConfig::default()
+    });
+    let r0 = search_with_provider(&p0, &client, &req, &tok, 1_700_000_060).unwrap();
+    let j0 = web_search_result_to_json(&r0, client.provider_name());
+    assert!(matches!(j0.get("bproof_path"), Some(JsonVal::Null)));
+    assert_eq!(j0.get("bproof_valid").and_then(JsonVal::as_bool), Some(false));
+
+    handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn issue92_mcp_zero_budget_and_security_guards() {
+    use babelea::overlay::OverlayEngine;
+    use babelea::serve::{handle_rpc_line, parse_json, JsonVal};
+    use babelea::tokenizer::NaiveTokenizer;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. Mock RustXNG server for budget=0 test
+    let (good_url, good_handle) = spawn_mock_server(2, |target| {
+        if target == "/config" {
+            http_ok_json(r#"{"version":"RustXNG 0.2.4","engines":["duckduckgo"]}"#)
+        } else {
+            http_ok_json(r#"{"query":"zero","results":[{"title":"Z","url":"https://z.example/1","content":"Should not appear."}],"unresponsive_engines":[]}"#)
+        }
+    });
+
+    // 2. Mock non-RustXNG local HTTP service (e.g. unrelated admin daemon)
+    let (bad_url, bad_handle) = spawn_mock_server(1, |_target| {
+        MockReply::Raw(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 22\r\nConnection: close\r\n\r\nSECRET_INTERNAL_TOKEN!"
+                .to_vec(),
+        )
+    });
+
+    let uniq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let engine_dir = std::env::temp_dir().join(format!("babelea_phase13_mcp_sec_{uniq}"));
+    std::fs::create_dir_all(&engine_dir).unwrap();
+    let engine_dir_str = engine_dir.to_string_lossy().replace('\\', "\\\\");
+    let tok = NaiveTokenizer;
+    let engine_bpack = engine_dir.join("engine.bpack");
+    let mut engine =
+        OverlayEngine::open_or_create_with_wal(&engine_bpack, None, None, &tok).unwrap();
+
+    // A. budget_tokens: 0 must NOT be clamped to 1
+    let zero_req = format!(
+        r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"babelea_web_search","arguments":{{"query":"zero","rustxng_url":"{good_url}","budget_tokens":0,"cache_dir":"{engine_dir_str}"}}}}}}"#
+    );
+    let r_zero = handle_rpc_line(&mut engine, &tok, &zero_req).unwrap();
+    let j_zero = parse_json(&r_zero).unwrap();
+    let text_zero = j_zero
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(JsonVal::as_arr)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("text"))
+        .and_then(JsonVal::as_str)
+        .unwrap();
+    let payload_zero = parse_json(text_zero).unwrap();
+    assert_eq!(payload_zero.get("budget_tokens").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(payload_zero.get("used_tokens").and_then(JsonVal::as_usize), Some(0));
+    assert_eq!(payload_zero.get("packed_text").and_then(JsonVal::as_str), Some(""));
+
+    // B. Unrelated local HTTP service must be blocked by /config verification without leaking error body
+    let bad_req = format!(
+        r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"babelea_web_search","arguments":{{"query":"probe","rustxng_url":"{bad_url}","cache_dir":"{engine_dir_str}"}}}}}}"#
+    );
+    let r_bad = handle_rpc_line(&mut engine, &tok, &bad_req).unwrap();
+    assert!(r_bad.contains("\"isError\":true") || r_bad.contains("\"error\""), "non-RustXNG service must fail: {r_bad}");
+    assert!(
+        !r_bad.contains("SECRET_INTERNAL_TOKEN"),
+        "MCP error must not leak unrelated local HTTP service response body: {r_bad}"
     );
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let target = std::env::temp_dir().join(format!("babelea_phase13_sym_target_{uniq}"));
-        let link = std::env::temp_dir().join(format!("babelea_phase13_sym_link_{uniq}"));
-        std::fs::create_dir_all(&target).unwrap();
-        symlink(&target, &link).unwrap();
+    // C. cache_dir outside allowed roots or with '..' traversal must be rejected
+    let escape_req = format!(
+        r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"babelea_web_search","arguments":{{"query":"escape","rustxng_url":"{good_url}","cache_dir":"/tmp/outside_untrusted_dir_{uniq}"}}}}}}"#
+    );
+    let r_esc = handle_rpc_line(&mut engine, &tok, &escape_req).unwrap();
+    assert!(r_esc.contains("\"isError\":true") || r_esc.contains("\"error\""), "out-of-root cache_dir must fail: {r_esc}");
 
-        let packer = WebCachePacker::new(WebCacheConfig {
-            cache_dir: link.clone(),
-            ..WebCacheConfig::default()
-        });
-        let req = RustXngSearchRequest::new("symlink");
-        let err = packer
-            .execute_with_fetcher(&req, &NaiveTokenizer, 1_700_000_000, || {
-                Ok(RustXngSearchResponse {
-                    query: req.query.clone(),
-                    number_of_results: 0,
-                    results: Vec::new(),
-                    unresponsive_engines: Vec::new(),
-                })
-            })
-            .expect_err("symlink cache_dir must be rejected");
-        assert!(err.to_string().contains("symlink"));
+    let trav_req = format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"babelea_web_search","arguments":{{"query":"trav","rustxng_url":"{good_url}","cache_dir":"../escape"}}}}}}"#
+    );
+    let r_trav = handle_rpc_line(&mut engine, &tok, &trav_req).unwrap();
+    assert!(r_trav.contains("\"isError\":true") || r_trav.contains("\"error\""), "path traversal cache_dir must fail: {r_trav}");
 
-        let _ = std::fs::remove_file(&link);
-        let _ = std::fs::remove_dir_all(&target);
-    }
+    good_handle.join().unwrap();
+    bad_handle.join().unwrap();
+    let _ = std::fs::remove_dir_all(&engine_dir);
 }
