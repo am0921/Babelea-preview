@@ -375,3 +375,315 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
         Some(BproofRejectReason::FactRevoked { fact_id: ids[2] })
     );
 }
+
+// ===========================================================================
+// Sub-Issue #40: Sigma JSON-RPC, AssociativeCoprocessor & Bound Confinement
+// ===========================================================================
+
+use babelea::bpack::write_bpack;
+use babelea::serve::sigma_rpc::{
+    handle_sigma_rpc_method, handle_sigma_rpc_method_with, sigma_tool_schemas,
+    AssociativeCoprocessor, L3AssociativeAdapter, NullCoprocessor, SigmaFeatureToggles,
+    MINIDORA_L3_FOOTPRINT_BYTES,
+};
+use babelea::serve::{handle_rpc_line, parse_json, JsonVal};
+
+#[test]
+fn issue_40_associative_coprocessor_and_feature_toggles_contract() {
+    let tok = babelea::tokenizer::O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let f_direct = "Gateway-Nord listens on port 7070.";
+    let f_assoc = "ZephyrVault uses mTLS rotation interval 900s.";
+    let f_bg1 = "Telemetry collector flushes metrics every 60s.";
+    let f_bg2 = "Storage pool allocates 4KiB aligned extents.";
+    let f_bg3 = "Audit daemon writes daily checkpoints at midnight.";
+    let source = format!("{f_direct}\n{f_assoc}\n{f_bg1}\n{f_bg2}\n{f_bg3}\n");
+    let off2 = f_direct.len() + 1;
+    let off3 = off2 + f_assoc.len() + 1;
+    let off4 = off3 + f_bg1.len() + 1;
+    let off5 = off4 + f_bg2.len() + 1;
+    let raws = [
+        RawFact {
+            statement: f_direct.to_string(),
+            source_span: (0, f_direct.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_assoc.to_string(),
+            source_span: (off2, off2 + f_assoc.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_bg1.to_string(),
+            source_span: (off3, off3 + f_bg1.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_bg2.to_string(),
+            source_span: (off4, off4 + f_bg2.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_bg3.to_string(),
+            source_span: (off5, off5 + f_bg3.len()),
+            aliases: vec![],
+            title: None,
+        },
+    ];
+    ingest_raw_facts(&mut store, &mut index, &tok, &raws, "net", 20_800);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut engine = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).unwrap());
+
+    // Attach L3AssociativeAdapter (7.55 MiB Minidora L3 footprint) mapping "Gateway-Nord" -> "ZephyrVault".
+    let mut minidora = L3AssociativeAdapter::default();
+    assert_eq!(minidora.resident_bytes(), MINIDORA_L3_FOOTPRINT_BYTES);
+    assert!(minidora.is_attached());
+    minidora.register_association("gateway-nord", "ZephyrVault", 2.5, 0.82);
+
+    let initial_surprise = minidora.score_surprise("ZephyrVault rotation interval");
+    minidora.observe_feedback("gateway-nord", &[f_assoc.to_string()]);
+    let post_feedback_surprise = minidora.score_surprise("ZephyrVault rotation interval");
+    assert!(
+        post_feedback_surprise < initial_surprise,
+        "online feedback should lower surprise ({post_feedback_surprise} < {initial_surprise})"
+    );
+
+    let toggles = SigmaFeatureToggles::default();
+    let caps = handle_sigma_rpc_method_with(
+        &mut engine,
+        &tok,
+        &minidora,
+        &toggles,
+        "babelea_sigma_capabilities",
+        &parse_json(r#"{"probe_query":"Check Gateway-Nord TLS"}"#).unwrap(),
+    )
+    .unwrap();
+    let coproc_obj = caps.get("coprocessor").unwrap();
+    assert_eq!(
+        coproc_obj.get("name").and_then(JsonVal::as_str),
+        Some("babelea-minidora-l3")
+    );
+    assert_eq!(
+        coproc_obj.get("resident_bytes").and_then(JsonVal::as_u64),
+        Some(MINIDORA_L3_FOOTPRINT_BYTES as u64)
+    );
+    assert_eq!(
+        coproc_obj
+            .get("probe_hints")
+            .and_then(JsonVal::as_arr)
+            .map(|a| a.len()),
+        Some(1)
+    );
+
+    // Issue proof using query + attached coprocessor seed hints.
+    let issue_args = parse_json(&format!(
+        r#"{{"query":"Gateway-Nord","bsrc_text":"{}"}}"#,
+        source.replace('\n', "\\n")
+    ))
+    .unwrap();
+    let issued = handle_sigma_rpc_method_with(
+        &mut engine,
+        &tok,
+        &minidora,
+        &toggles,
+        "babelea_issue_proof",
+        &issue_args,
+    )
+    .unwrap();
+    let hints_used = issued
+        .get("coprocessor_hints_used")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    assert_eq!(hints_used.len(), 1);
+    assert_eq!(hints_used[0].as_str(), Some("ZephyrVault"));
+    assert_eq!(issued.get("num_spans").and_then(JsonVal::as_u64), Some(2));
+
+    // Disabling bproof_verifier via feature toggles must fail closed.
+    let disabled = SigmaFeatureToggles {
+        bproof_verifier: false,
+        ..SigmaFeatureToggles::default()
+    };
+    assert!(handle_sigma_rpc_method_with(
+        &mut engine,
+        &tok,
+        &NullCoprocessor,
+        &disabled,
+        "babelea_issue_proof",
+        &issue_args,
+    )
+    .is_err());
+
+    // Schema check: all array properties in sigma_tool_schemas specify items.type == "string".
+    for schema in sigma_tool_schemas() {
+        if let Some(props) = schema
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(JsonVal::as_obj)
+        {
+            for p in props.values() {
+                if p.get("type").and_then(JsonVal::as_str) == Some("array") {
+                    assert_eq!(
+                        p.get("items")
+                            .and_then(|i| i.get("type"))
+                            .and_then(JsonVal::as_str),
+                        Some("string")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_40_jsonrpc_stdio_preserves_16_mcp_tools_and_enforces_bound_path_confinement() {
+    let tok = NaiveTokenizer;
+    let base_dir = std::env::temp_dir().join(format!("sigma_rpc_bound_{}", std::process::id()));
+    let outside_dir =
+        std::env::temp_dir().join(format!("sigma_rpc_outside_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let stmt = "ChronosCluster quorum size is 5 nodes on 2026-12-10.";
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let ids = ingest_raw_facts(
+        &mut store,
+        &mut index,
+        &tok,
+        &[RawFact {
+            statement: stmt.to_string(),
+            source_span: (0, stmt.len()),
+            aliases: vec![],
+            title: Some("cluster".to_string()),
+        }],
+        "infra",
+        20_800,
+    );
+
+    let bpack_path = base_dir.join("store.bpack");
+    let bsrc_path = base_dir.join("store.bsrc");
+    let outside_bsrc = outside_dir.join("escape.bsrc");
+    write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    BsrcStore::write(&bsrc_path, stmt).unwrap();
+    BsrcStore::write(&outside_bsrc, stmt).unwrap();
+
+    // 1. Unbound in-memory engine must reject any filesystem bsrc_path / out_proof_path.
+    let mut unbound = OverlayEngine::from_bpack(Bpack::open(&bpack_path).unwrap());
+    let unbound_err = handle_sigma_rpc_method(
+        &mut unbound,
+        &tok,
+        "babelea_issue_proof",
+        &parse_json(&format!(
+            r#"{{"bsrc_path":"{}"}}"#,
+            bsrc_path.to_string_lossy().replace('\\', "\\\\")
+        ))
+        .unwrap(),
+    );
+    assert!(unbound_err.is_err(), "unbound engine must reject bsrc_path");
+
+    // 2. Bound engine preserves exact 16 tools in tools/list while serving Sigma RPC methods.
+    let mut engine = OverlayEngine::open(&bpack_path, None).unwrap();
+    let list_json = parse_json(
+        &handle_rpc_line(
+            &mut engine,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        list_json
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonVal::as_arr)
+            .map(|a| a.len()),
+        Some(16),
+        "tools/list must preserve exact 16 baseline MCP tools"
+    );
+
+    // 3. Traversal and outside-directory paths must be rejected.
+    for bad_path in [
+        "../escape.bsrc".to_string(),
+        outside_bsrc.to_string_lossy().into_owned(),
+        base_dir.join("wrong_ext.txt").to_string_lossy().into_owned(),
+    ] {
+        let escaped = bad_path.replace('\\', "\\\\");
+        let res = handle_sigma_rpc_method(
+            &mut engine,
+            &tok,
+            "babelea_issue_proof",
+            &parse_json(&format!(r#"{{"bsrc_path":"{escaped}"}}"#)).unwrap(),
+        );
+        assert!(res.is_err(), "expected confinement rejection for {bad_path}");
+    }
+
+    // 4. Valid bound sidecar issue_proof -> verify_proof -> tombstone revocation over JSON-RPC.
+    let issue_req = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"babelea/issue_proof","params":{{"bsrc_path":"store.bsrc","out_proof_path":"cert.bproof","fact_ids":["{}"]}}}}"#,
+        ids[0]
+    );
+    let issue_resp = parse_json(&handle_rpc_line(&mut engine, &tok, &issue_req).unwrap()).unwrap();
+    let cert_hex = issue_resp
+        .get("result")
+        .and_then(|r| r.get("certificate_hex"))
+        .and_then(JsonVal::as_str)
+        .expect("expected certificate_hex")
+        .to_string();
+
+    let verify_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_verify_proof","arguments":{"proof_path":"cert.bproof","bsrc_path":"store.bsrc"}}}"#;
+    let verify_resp = parse_json(&handle_rpc_line(&mut engine, &tok, verify_req).unwrap()).unwrap();
+    let sc = verify_resp
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .unwrap();
+    assert_eq!(sc.get("valid").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(sc.get("verified_spans").and_then(JsonVal::as_u64), Some(1));
+
+    // Tombstone the fact via standard MCP tool, then re-verify the proof: must report fact_revoked.
+    let tomb_req = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"babelea/tombstone","params":{{"fact_id":"{}"}}}}"#,
+        ids[0]
+    );
+    let _ = handle_rpc_line(&mut engine, &tok, &tomb_req).unwrap();
+
+    let reverify_req = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"babelea/verify_proof","params":{{"certificate_hex":"{cert_hex}","bsrc_path":"store.bsrc"}}}}"#
+    );
+    let reverify_resp =
+        parse_json(&handle_rpc_line(&mut engine, &tok, &reverify_req).unwrap()).unwrap();
+    let rev_res = reverify_resp.get("result").unwrap();
+    assert_eq!(rev_res.get("valid").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        rev_res.get("failure_code").and_then(JsonVal::as_str),
+        Some("fact_revoked")
+    );
+
+    // 5. babelea_sigma_bench RPC smoke call succeeds.
+    let bench_resp = parse_json(
+        &handle_rpc_line(
+            &mut engine,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":6,"method":"babelea/sigma_bench","params":{"seed":20261216}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bench_resp
+            .get("result")
+            .and_then(|r| r.get("all_passed"))
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+}

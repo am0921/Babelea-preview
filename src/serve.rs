@@ -1835,9 +1835,13 @@ fn dispatch_tool<T: Tokenizer>(
                 ("memory_shards", JsonVal::Num(engine.num_memory_shards() as f64)),
             ]))
         }
-        other => Err(DispatchError::UnknownTool(format!(
-            "unknown tool '{other}'"
-        ))),
+        other => match sigma_rpc::try_dispatch_sigma_tool(engine, tokenizer, other, args) {
+            Some(Ok(val)) => Ok(val),
+            Some(Err(msg)) => Err(DispatchError::InvalidParams(msg)),
+            None => Err(DispatchError::UnknownTool(format!(
+                "unknown tool '{other}'"
+            ))),
+        },
     }
 }
 
@@ -2064,11 +2068,13 @@ pub fn handle_rpc_line<T: Tokenizer>(
                 ),
             }
         }
-        m if m.starts_with("babelea/") => match dispatch_tool(engine, tokenizer, m, &params) {
-            Ok(payload) => ok_response(id_val, payload),
-            Err(DispatchError::UnknownTool(msg)) => err_response(id_val, -32601, &msg),
-            Err(DispatchError::InvalidParams(msg)) => err_response(id_val, -32602, &msg),
-        },
+        m if m.starts_with("babelea/") || sigma_rpc::is_sigma_rpc_method(m) => {
+            match dispatch_tool(engine, tokenizer, m, &params) {
+                Ok(payload) => ok_response(id_val, payload),
+                Err(DispatchError::UnknownTool(msg)) => err_response(id_val, -32601, &msg),
+                Err(DispatchError::InvalidParams(msg)) => err_response(id_val, -32602, &msg),
+            }
+        }
         other => err_response(id_val, -32601, &format!("method not found: {other}")),
     };
 
@@ -2386,3 +2392,4 @@ mod tests {
 }
 
 pub mod bproof;
+pub mod sigma_rpc;
