@@ -2,13 +2,13 @@
 //! zero-network 7-Dimensional Babelea Sigma Benchmark Suite (`sigma-bench`).
 //!
 //! Evaluates end-to-end across [`Bpack`] + [`BsrcStore`] + [`OverlayEngine`] + [`BproofCertificate`]:
-//! 1. Budget 100 / 250 / 500 Token Answer-in-Context & Scope Survival
-//! 2. Multilingual & Synthetic-DSL Exact Recall (EN / JA / ZH / Code)
-//! 3. Temporal Update & Contradiction Detection Accuracy
-//! 4. Prefix Stability & Multi-Turn Delta Efficiency
-//! 5. Multi-Source Independence & Summary-Drift Immunity
-//! 6. Snapshot Diff & Merge Determinism
-//! 7. Sub-100µs `Bproof` Offline Audit Latency & Tamper Rejection (`100%`)
+//! 1. Budget 100 / 250 / 500 Token Answer-in-Context & Scope Survival (`.bsrc`-exclusive marker verified)
+//! 2. Multilingual & Synthetic-DSL Exact Recall (EN / JA / ZH / Code, fact-ID bound)
+//! 3. Temporal Update & Contradiction Detection Accuracy (fact-ID supersession & revocation bound)
+//! 4. Prefix Stability & Multi-Turn Delta Efficiency (novel-word rephrase fact-level suppression)
+//! 5. Multi-Source Independence & Summary-Drift Immunity (distinct `"lab_a"` / `"lab_b"` packs + duplicate dedup)
+//! 6. Snapshot Diff & Merge Determinism (exact `FactId` set equality + bit-exact digest)
+//! 7. Sub-100µs `Bproof` Offline Audit Latency & Tamper Rejection (`30/30` = `100%`)
 
 use super::bproof::{
     hash256, hex_encode_32, verify_bproof_offline, BproofCertificate, BproofIssueParams,
@@ -22,7 +22,7 @@ use crate::bpack::{
 use crate::fact::{fnv1a, FactId};
 use crate::index::Index;
 use crate::ingest::{ingest_raw_facts, RawFact};
-use crate::overlay::OverlayEngine;
+use crate::overlay::{OverlayEngine, OverlaySource};
 use crate::store::Store;
 use crate::text_norm::DEFAULT_DEDUP_THRESHOLD;
 use crate::tokenizer::{O200kTokenizer, Tokenizer};
@@ -39,7 +39,7 @@ fn bench_tokenizer() -> &'static O200kTokenizer {
 }
 
 // ---------------------------------------------------------------------------
-// SplitMix64 procedural contamination-free generator
+// SplitMix64 procedural contamination-free generator (overflow-safe & 32/64-bit invariant)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -77,13 +77,14 @@ impl ProceduralRng {
         const CORES: [&str; 8] = [
             "Mesh", "Vault", "Core", "Relay", "Fabric", "Node", "Gate", "Pulse",
         ];
-        let p = PREFIXES[(self.next_u64() as usize) % PREFIXES.len()];
-        let c = CORES[(self.next_u64() as usize) % CORES.len()];
+        let p = PREFIXES[(self.next_u64() % (PREFIXES.len() as u64)) as usize];
+        let c = CORES[(self.next_u64() % (CORES.len() as u64)) as usize];
         let tag = self.range_u32(100, 999);
-        format!("{p}{c}{idx}x{tag}")
+        format!("{p}{idx}x{tag}{c}")
     }
 
-    /// Synthesize a deterministic `( ASCII_Phonetic_Name, Katakana_Name )` pair for cross-script JA evaluation.
+    /// Synthesize a deterministic `(ASCII_Phonetic_Name, Katakana_Name)` pair for cross-script JA evaluation.
+    /// Uses `u64` modulo reduction prior to addition to avoid debug-build `usize` overflow and pointer-width drift.
     fn synth_en_katakana_pair(&mut self, idx: usize) -> (String, String) {
         const PAIRS: [(&str, &str); 6] = [
             ("Kestrel", "ケストレル"),
@@ -93,8 +94,9 @@ impl ProceduralRng {
             ("Vortex", "ボルテックス"),
             ("Chronos", "クロノス"),
         ];
-        let (en, ja) = PAIRS[(idx + (self.next_u64() as usize)) % PAIRS.len()];
-        let code = self.range_u32(11, 89);
+        let offset = (self.next_u64() % (PAIRS.len() as u64)) as usize;
+        let (en, ja) = PAIRS[(idx % PAIRS.len() + offset) % PAIRS.len()];
+        let code = ((idx % 5_000) as u32) * 17 + self.range_u32(11, 25);
         (format!("{en}{code}"), format!("{ja}{code}"))
     }
 }
@@ -223,9 +225,7 @@ impl SigmaBenchReport {
         md.push_str(
             "| # | Dimension | Score | Threshold | Primary Metric | Latency (us) | Status |\n",
         );
-        md.push_str(
-            "| --- | --- | --- | --- | --- | --- | --- |\n",
-        );
+        md.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
         for d in &self.dimensions {
             md.push_str(&format!(
                 "| {} | {} | {:.1}% | {:.1}% | {}: {} | {:.1} | {} |\n",
@@ -258,6 +258,15 @@ fn detail_map(pairs: Vec<(&str, JsonVal)>) -> BTreeMap<String, JsonVal> {
     m
 }
 
+struct Dim1TargetSpec {
+    raw_prod_idx: usize,
+    entity: String,
+    scope_env: String,
+    prod_port: String,
+    stage_port: String,
+    bsrc_only_marker: String,
+}
+
 // ---------------------------------------------------------------------------
 // Dimension 1: Budget 100 / 250 / 500 Token Answer-in-Context & Scope Survival
 // ---------------------------------------------------------------------------
@@ -272,21 +281,30 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
     let mut index = Index::new();
     let mut source_buf = String::with_capacity(8192);
     let mut raws = Vec::new();
-    let mut targets: Vec<(String, String, String, String)> = Vec::new(); // (entity, scope_env, answer_val, wrong_val)
+    let mut targets: Vec<Dim1TargetSpec> = Vec::new();
 
     for i in 0..10 {
         let ent = rng.synth_entity(i);
-        let prod_port = rng.range_u32(7100, 7999).to_string();
-        let stage_port = rng.range_u32(8100, 8999).to_string();
-        let s_prod = format!(
+        // Disjoint port allocations across all entities and distractors prevent cross-entity false hits.
+        let prod_port = (7100 + (i as u32) * 73 + rng.range_u32(1, 59)).to_string();
+        let stage_port = (8100 + (i as u32) * 73 + rng.range_u32(1, 59)).to_string();
+        let pin_code = rng.range_u32(1000, 9999);
+        let bsrc_marker = format!("[bsrc-seal:D1-{i}-{pin_code}]");
+
+        let compact_prod = format!(
             "{ent} production ingress listens on port {prod_port} with strict mTLS scope."
         );
+        // `.bsrc` carries an exclusive verbatim provenance seal absent from the indexed `TokenArena`.
+        let verbatim_prod = format!(
+            "{ent} production ingress listens on port {prod_port} with strict mTLS scope {bsrc_marker}."
+        );
         let start1 = source_buf.len();
-        source_buf.push_str(&s_prod);
+        source_buf.push_str(&verbatim_prod);
         source_buf.push('\n');
+        let raw_prod_idx = raws.len();
         raws.push(RawFact {
-            statement: s_prod,
-            source_span: (start1, start1 + source_buf[start1..].trim_end().len()),
+            statement: compact_prod,
+            source_span: (start1, start1 + verbatim_prod.len()),
             aliases: vec![],
             title: Some(format!("{ent}:prod")),
         });
@@ -298,18 +316,25 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
         source_buf.push_str(&s_stage);
         source_buf.push('\n');
         raws.push(RawFact {
-            statement: s_stage,
-            source_span: (start2, start2 + source_buf[start2..].trim_end().len()),
+            statement: s_stage.clone(),
+            source_span: (start2, start2 + s_stage.len()),
             aliases: vec![],
             title: Some(format!("{ent}:staging")),
         });
 
-        targets.push((ent, "production ingress".to_string(), prod_port, stage_port));
+        targets.push(Dim1TargetSpec {
+            raw_prod_idx,
+            entity: ent,
+            scope_env: "production ingress".to_string(),
+            prod_port,
+            stage_port,
+            bsrc_only_marker: bsrc_marker,
+        });
     }
 
-    // Add 24 shared-vocabulary distractors to stress tight 100-token budgets.
+    // Add 24 shared-vocabulary distractors in disjoint 9100..9999 port range to stress 100-token budgets.
     for d in 0..24 {
-        let noise_port = rng.range_u32(9100, 9899);
+        let noise_port = 9100 + (d as u32) * 31 + rng.range_u32(1, 23);
         let stmt = format!(
             "BackgroundMonitor{d} diagnostic telemetry probe reports auxiliary port {noise_port} under nominal load."
         );
@@ -317,8 +342,8 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
         source_buf.push_str(&stmt);
         source_buf.push('\n');
         raws.push(RawFact {
-            statement: stmt,
-            source_span: (st, st + source_buf[st..].trim_end().len()),
+            statement: stmt.clone(),
+            source_span: (st, st + stmt.len()),
             aliases: vec![],
             title: Some(format!("bg:{d}")),
         });
@@ -326,7 +351,7 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
 
     digest_acc.extend_from_slice(source_buf.as_bytes());
     let bsrc = build_in_memory_bsrc(&source_buf);
-    ingest_raw_facts(&mut store, &mut index, tok, &raws, "dim1", 20_800);
+    let dim1_ids = ingest_raw_facts(&mut store, &mut index, tok, &raws, "dim1", 20_800);
     let bpack = Bpack::from_bytes(compile_to_bytes(
         &store,
         &index,
@@ -342,10 +367,12 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
     let mut budget_compliant = 0usize;
     let total_trials = targets.len() * budgets.len();
     let mut verbatim_promotions_ok = 0usize;
+    let mut negative_no_sidecar_clean = 0usize;
 
-    for (ent, scope, gold_port, _other_port) in &targets {
-        let q = format!("{ent} {scope} port");
-        let (hits, stats) = engine.search(tok, &q, std::slice::from_ref(ent), None, 16);
+    for t in &targets {
+        let expected_fid = dim1_ids[t.raw_prod_idx];
+        let q = format!("{} {} port", t.entity, t.scope_env);
+        let (hits, stats) = engine.search(tok, &q, std::slice::from_ref(&t.entity), None, 16);
         for (b_idx, &budget) in budgets.iter().enumerate() {
             let packed = engine.pack_hits_dedup(
                 tok,
@@ -358,20 +385,45 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
             if packed.total_tokens <= budget {
                 budget_compliant += 1;
             }
-            if packed.text.contains(gold_port.as_str()) {
-                hits_by_budget[b_idx] += 1;
-                if packed.text.contains(ent.as_str()) && packed.text.contains("production") {
-                    scope_survived += 1;
+            // Verify the exact expected FactId was packed and decode that specific fact's tokens!
+            if let Some(target_hit) = packed.hits.iter().find(|h| h.fact_id == expected_fid) {
+                let target_txt = tok.decode(&engine.hit_tokens(target_hit));
+                if target_txt.contains(t.prod_port.as_str()) {
+                    hits_by_budget[b_idx] += 1;
+                    if target_txt.contains(t.entity.as_str())
+                        && target_txt.contains("production")
+                        && !target_txt.contains(t.stage_port.as_str())
+                    {
+                        scope_survived += 1;
+                    }
                 }
             }
         }
+
         let wand_q = tok.encode_text(&q);
         let (bhits, _) = engine.base().search_block_max_wand(&wand_q, None, None, 8);
-        let promoted = engine
-            .base()
-            .pack_with_verbatim_promotion(tok, &bhits, 100, Some(&bsrc), 1);
+        // Positive trial WITH `.bsrc` sidecar: must recover `.bsrc`-exclusive marker within 100 tokens.
+        let promoted =
+            engine
+                .base()
+                .pack_with_verbatim_promotion(tok, &bhits, 100, Some(&bsrc), 1);
         let promoted_txt = tok.decode(&promoted);
-        if promoted.len() <= 100 && promoted_txt.contains(gold_port.as_str()) {
+        // Negative control WITHOUT `.bsrc` sidecar: token fallback must NOT contain `.bsrc`-exclusive marker.
+        let fallback_only =
+            engine
+                .base()
+                .pack_with_verbatim_promotion(tok, &bhits, 100, None, 1);
+        let fallback_txt = tok.decode(&fallback_only);
+        let no_sidecar_lacks_marker = !fallback_txt.contains(t.bsrc_only_marker.as_str());
+        if no_sidecar_lacks_marker {
+            negative_no_sidecar_clean += 1;
+        }
+        if promoted.len() <= 100
+            && promoted_txt.contains(t.entity.as_str())
+            && promoted_txt.contains(t.prod_port.as_str())
+            && promoted_txt.contains(t.bsrc_only_marker.as_str())
+            && no_sidecar_lacks_marker
+        {
             verbatim_promotions_ok += 1;
         }
     }
@@ -382,6 +434,7 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
     let scope_rate = (scope_survived as f64) / (total_trials as f64);
     let compliance_rate = (budget_compliant as f64) / (total_trials as f64);
     let verbatim_rate = (verbatim_promotions_ok as f64) / (targets.len() as f64);
+    let no_sidecar_reject_rate = (negative_no_sidecar_clean as f64) / (targets.len() as f64);
     let score = (r100 + r250 + r500 + scope_rate + compliance_rate + verbatim_rate) / 6.0;
     let threshold = 0.90;
 
@@ -391,7 +444,7 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
         title: "Budget 100/250/500 Tok Answer & Scope Survival",
         score,
         target_threshold: threshold,
-        passed: score >= threshold && compliance_rate == 1.0,
+        passed: score >= threshold && compliance_rate == 1.0 && no_sidecar_reject_rate == 1.0,
         elapsed_us: t0.elapsed().as_nanos() as f64 / 1_000.0,
         primary_metric_label: "100/250/500-Tok Recall",
         primary_metric_display: format!(
@@ -410,8 +463,20 @@ fn eval_dim1_budget_and_scope<T: Tokenizer>(
                 JsonVal::Num(round4(compliance_rate)),
             ),
             ("bsrc_verbatim_100tok_rate", JsonVal::Num(round4(verbatim_rate))),
+            (
+                "no_sidecar_negative_control",
+                JsonVal::Num(round4(no_sidecar_reject_rate)),
+            ),
         ]),
     }
+}
+
+struct Dim2ProbeSpec {
+    raw_idx: usize,
+    query: String,
+    expected_entity: String,
+    expected_val: String,
+    modality_idx: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -427,27 +492,35 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
     let mut store = Store::new();
     let mut index = Index::new();
     let mut raws = Vec::new();
-
-    // (query, expected_token_substring, modality_idx: 0=EN, 1=JA, 2=ZH, 3=DSL/Code)
-    let mut probes: Vec<(String, String, usize)> = Vec::new();
+    let mut probes: Vec<Dim2ProbeSpec> = Vec::new();
 
     for i in 0..4 {
-        // 0: English technical prose
+        let step = i as u32;
+
+        // 0: English technical prose (strictly disjoint values across trials)
         let en_ent = rng.synth_entity(100 + i);
-        let en_val = format!("{}ms", rng.range_u32(12, 95));
+        let en_val = format!("{}ms", 12 + step * 21 + rng.range_u32(0, 15));
         let en_stmt = format!("{en_ent} consensus heartbeat timeout is {en_val} under quorum.");
+        let en_idx = raws.len();
         raws.push(RawFact {
             statement: en_stmt.clone(),
             source_span: (0, en_stmt.len()),
             aliases: vec![],
             title: Some(format!("en:{i}")),
         });
-        probes.push((format!("{en_ent} heartbeat timeout"), en_val, 0));
+        probes.push(Dim2ProbeSpec {
+            raw_idx: en_idx,
+            query: format!("{en_ent} heartbeat timeout"),
+            expected_entity: en_ent,
+            expected_val: en_val,
+            modality_idx: 0,
+        });
 
-        // 1: Japanese (Kanji + Katakana + cross-script ASCII->Katakana phonetic recall)
+        // 1: Japanese (Kanji + Katakana + cross-script ASCII->Katakana phonetic recall; unique MPa values!)
         let (ascii_name, kata_name) = rng.synth_en_katakana_pair(i);
-        let ja_val = format!("{}MPa", rng.range_u32(14, 48));
+        let ja_val = format!("{}MPa", 14 + step * 11 + rng.range_u32(0, 8));
         let ja_stmt = format!("{kata_name}冷却系の定格圧力上限は{ja_val}に設定されている。");
+        let ja_idx = raws.len();
         raws.push(RawFact {
             statement: ja_stmt.clone(),
             source_span: (0, ja_stmt.len()),
@@ -459,35 +532,55 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
         } else {
             format!("{ascii_name} 定格圧力上限")
         };
-        probes.push((ja_query, ja_val, 1));
+        probes.push(Dim2ProbeSpec {
+            raw_idx: ja_idx,
+            query: ja_query,
+            expected_entity: kata_name,
+            expected_val: ja_val,
+            modality_idx: 1,
+        });
 
-        // 2: Chinese (ZH) technical specification
-        let zh_tag = rng.range_u32(200, 999);
+        // 2: Chinese (ZH) technical specification (strictly disjoint node counts)
+        let zh_tag = 200 + step * 180 + rng.range_u32(1, 150);
         let zh_ent = format!("星枢引擎{zh_tag}");
-        let zh_val = format!("{}节点", rng.range_u32(5, 29));
+        let zh_val = format!("{}节点", 5 + step * 9 + rng.range_u32(0, 6));
         let zh_stmt = format!("{zh_ent}分布式仲裁集群的最小法定人数为{zh_val}。");
+        let zh_idx = raws.len();
         raws.push(RawFact {
             statement: zh_stmt.clone(),
             source_span: (0, zh_stmt.len()),
             aliases: vec![],
             title: Some(format!("zh:{i}")),
         });
-        probes.push((format!("{zh_ent} 仲裁集群 法定人数"), zh_val, 2));
+        probes.push(Dim2ProbeSpec {
+            raw_idx: zh_idx,
+            query: format!("{zh_ent} 仲裁集群 法定人数"),
+            expected_entity: zh_ent,
+            expected_val: zh_val,
+            modality_idx: 2,
+        });
 
-        // 3: Synthetic DSL & Rust Code symbol contract
-        let fn_tag = rng.range_u32(300, 999);
+        // 3: Synthetic DSL & Rust Code symbol contract (strictly disjoint error codes)
+        let fn_tag = 300 + step * 150 + rng.range_u32(1, 120);
         let fn_name = format!("verify_sigma_frame_{i}_{fn_tag}");
-        let err_code = format!("E_SIGMA_{}", rng.range_u32(4000, 4999));
+        let err_code = format!("E_SIGMA_{}", 4000 + step * 220 + rng.range_u32(1, 199));
         let dsl_stmt = format!(
             "rule {fn_name}(hdr: BproofHeader, tier >= 2) -> Result<Frame, {err_code}> in src/kernel_{i}.rs"
         );
+        let dsl_idx = raws.len();
         raws.push(RawFact {
             statement: dsl_stmt.clone(),
             source_span: (0, dsl_stmt.len()),
             aliases: vec![],
             title: Some(format!("dsl:{i}")),
         });
-        probes.push((format!("{fn_name} BproofHeader"), err_code, 3));
+        probes.push(Dim2ProbeSpec {
+            raw_idx: dsl_idx,
+            query: format!("{fn_name} BproofHeader"),
+            expected_entity: fn_name,
+            expected_val: err_code,
+            modality_idx: 3,
+        });
     }
 
     // Multilingual distractors
@@ -506,7 +599,7 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
     for r in &raws {
         digest_acc.extend_from_slice(r.statement.as_bytes());
     }
-    ingest_raw_facts(&mut store, &mut index, tok, &raws, "dim2", 20_800);
+    let dim2_ids = ingest_raw_facts(&mut store, &mut index, tok, &raws, "dim2", 20_800);
     let bpack = Bpack::from_bytes(compile_to_bytes(
         &store,
         &index,
@@ -519,12 +612,19 @@ fn eval_dim2_multilingual_and_dsl<T: Tokenizer>(
     let mut per_mod_hits = [0usize; 4];
     let mut per_mod_tot = [0usize; 4];
 
-    for (q, expected_val, m_idx) in &probes {
-        per_mod_tot[*m_idx] += 1;
-        let (hits, stats) = engine.search(tok, q, &[], None, 12);
+    for p in &probes {
+        per_mod_tot[p.modality_idx] += 1;
+        let expected_fid = dim2_ids[p.raw_idx];
+        let (hits, stats) = engine.search(tok, &p.query, &[], None, 12);
         let packed = engine.pack_hits(tok, &hits, 180, 0.0, stats);
-        if packed.text.contains(expected_val.as_str()) {
-            per_mod_hits[*m_idx] += 1;
+        // Require the exact expected FactId to be packed AND carry both its entity and expected value!
+        if let Some(target_hit) = packed.hits.iter().find(|h| h.fact_id == expected_fid) {
+            let hit_txt = tok.decode(&engine.hit_tokens(target_hit));
+            if hit_txt.contains(p.expected_entity.as_str())
+                && hit_txt.contains(p.expected_val.as_str())
+            {
+                per_mod_hits[p.modality_idx] += 1;
+            }
         }
     }
 
@@ -574,12 +674,12 @@ fn eval_dim3_temporal_and_contradiction<T: Tokenizer>(
     let mut index = Index::new();
     let mut source_buf = String::with_capacity(4096);
     let mut raws = Vec::new();
-    let mut updates: Vec<(String, u32, u32, usize, usize)> = Vec::new();
+    let mut updates: Vec<(String, u32, u32)> = Vec::new();
 
     for i in 0..8 {
         let ent = rng.synth_entity(200 + i);
-        let old_limit = rng.range_u32(100, 299);
-        let new_limit = rng.range_u32(400, 699);
+        let old_limit = 100 + (i as u32) * 25 + rng.range_u32(0, 19);
+        let new_limit = 400 + (i as u32) * 35 + rng.range_u32(0, 29);
         let old_stmt = format!("{ent} rate limit is {old_limit} req/s on 2026-03-10.");
         let st = source_buf.len();
         source_buf.push_str(&old_stmt);
@@ -590,7 +690,7 @@ fn eval_dim3_temporal_and_contradiction<T: Tokenizer>(
             aliases: vec![],
             title: Some(format!("rate:{i}")),
         });
-        updates.push((ent, old_limit, new_limit, st, old_stmt.len()));
+        updates.push((ent, old_limit, new_limit));
     }
 
     digest_acc.extend_from_slice(source_buf.as_bytes());
@@ -605,7 +705,6 @@ fn eval_dim3_temporal_and_contradiction<T: Tokenizer>(
     let mut engine = OverlayEngine::from_bpack(bpack);
     let tree = BsrcMerkleTree::build(source_buf.as_bytes());
 
-    // Issue certificates sealing the pre-update facts BEFORE supersession.
     let mut pre_update_certs = Vec::with_capacity(updates.len());
     for (i, &fid) in base_ids.iter().enumerate() {
         let cert = BproofCertificate::issue_from_engine(
@@ -623,26 +722,37 @@ fn eval_dim3_temporal_and_contradiction<T: Tokenizer>(
         pre_update_certs.push(cert);
     }
 
-    // Apply temporal supersession updates into live OverlayEngine delta.
     let mut active_recall_ok = 0usize;
     let mut stale_contradiction_caught = 0usize;
 
-    for (i, (ent, old_v, new_v, _, _)) in updates.iter().enumerate() {
+    for (i, (ent, old_v, new_v)) in updates.iter().enumerate() {
+        let old_fid = base_ids[i];
         let new_stmt = format!("{ent} rate limit is {new_v} req/s on 2026-11-20.");
-        let (_new_ids, superseded) = engine
+        let (new_ids, superseded) = engine
             .upsert_fact_auto_supersede(tok, &new_stmt, "policy", None, Vec::new())
             .expect("temporal upsert");
 
         let q = format!("{ent} rate limit");
         let (hits, stats) = engine.search(tok, &q, std::slice::from_ref(ent), None, 8);
         let packed = engine.pack_hits(tok, &hits, 128, 0.0, stats);
-        let has_new = packed.text.contains(&new_v.to_string());
-        let leaked_old = packed.text.contains(&format!(" {old_v} "));
-        if has_new && !leaked_old && !superseded.is_empty() {
+
+        let superseded_exact = superseded.contains(&old_fid);
+        let old_excluded = !packed.hits.iter().any(|h| h.fact_id == old_fid);
+        let new_hit_valid = packed
+            .hits
+            .iter()
+            .find(|h| new_ids.contains(&h.fact_id))
+            .is_some_and(|h| {
+                let txt = tok.decode(&engine.hit_tokens(h));
+                txt.contains(ent.as_str())
+                    && txt.contains(&new_v.to_string())
+                    && !txt.contains(&format!(" {old_v} "))
+            });
+        if superseded_exact && old_excluded && new_hit_valid && !packed.text.contains(&format!(" {old_v} "))
+        {
             active_recall_ok += 1;
         }
 
-        // Auditing the stale pre-update certificate against the live engine must reject it as revoked!
         let ctx = BproofVerifyContext {
             engine: Some(&engine),
             required_min_trust_tier: TRUST_TIER_L1_CORROBORATED,
@@ -650,10 +760,7 @@ fn eval_dim3_temporal_and_contradiction<T: Tokenizer>(
         };
         let audit = verify_bproof_offline(&pre_update_certs[i], source_buf.as_bytes(), &ctx);
         if !audit.valid
-            && matches!(
-                audit.reject_reason,
-                Some(BproofRejectReason::FactRevoked { .. })
-            )
+            && audit.reject_reason == Some(BproofRejectReason::FactRevoked { fact_id: old_fid })
         {
             stale_contradiction_caught += 1;
         }
@@ -697,13 +804,14 @@ fn eval_dim4_prefix_stability_and_delta<T: Tokenizer>(
     let mut store = Store::new();
     let mut index = Index::new();
     let mut raws = Vec::new();
-    let mut entities = Vec::new();
+    let mut specs: Vec<(String, u32, String)> = Vec::new();
 
     for i in 0..8 {
         let ent = rng.synth_entity(300 + i);
-        let cap = rng.range_u32(64, 512);
+        let cap = 64 + (i as u32) * 48 + rng.range_u32(1, 31);
+        let chan_tag = format!("Subchan{i}v{}", rng.range_u32(10, 99));
         let stmt = format!(
-            "{ent} persistent KV ring buffer capacity is {cap} MiB with zero-copy pinning."
+            "{ent} persistent KV ring buffer capacity is {cap} MiB on {chan_tag}."
         );
         digest_acc.extend_from_slice(stmt.as_bytes());
         raws.push(RawFact {
@@ -712,7 +820,7 @@ fn eval_dim4_prefix_stability_and_delta<T: Tokenizer>(
             aliases: vec![],
             title: Some(format!("kv:{i}")),
         });
-        entities.push(ent);
+        specs.push((ent, cap, chan_tag));
     }
 
     let dim4_ids = ingest_raw_facts(&mut store, &mut index, tok, &raws, "session", 20_800);
@@ -732,7 +840,7 @@ fn eval_dim4_prefix_stability_and_delta<T: Tokenizer>(
     let total_turns = turn_schedule.len();
 
     for (turn_idx, &ent_idx) in turn_schedule.iter().enumerate() {
-        let ent = &entities[ent_idx];
+        let (ref ent, _, _) = specs[ent_idx];
         let q = format!("Inspect {ent} persistent KV ring buffer capacity");
         let res = engine.session_turn(tok, "sigma-bench-sess", &q, 384, 0.65, 16);
         if turn_idx == 0 {
@@ -749,35 +857,67 @@ fn eval_dim4_prefix_stability_and_delta<T: Tokenizer>(
         prev_prefix = res.resident_prefix_tokens;
     }
 
-    // Multi-turn preconscious delta efficiency: unseen entity fires compact delta; immediate repeat emits 0 redundant tokens.
-    let unseen_ent = &entities[6];
-    let first_delta = engine.preconscious_delta_repack(
-        tok,
-        "sigma-bench-pre",
-        &format!("Checking {unseen_ent} ring buffer"),
-        None,
-        128,
-        12,
-    );
-    let repeat_delta = engine.preconscious_delta_repack(
-        tok,
-        "sigma-bench-pre",
-        &format!("Checking {unseen_ent} ring buffer"),
-        None,
-        128,
-        12,
-    );
-    let delta_eff = if first_delta.triggered
-        && first_delta.delta_tokens > 0
-        && first_delta.delta_tokens <= 128
-        && !repeat_delta.triggered
-        && repeat_delta.delta_tokens == 0
-    {
-        1.0
-    } else {
-        0.0
-    };
+    // Multi-turn preconscious delta efficiency across 3 unseen entities:
+    // 1. Turn 1 MUST retrieve the exact target entity + capacity MiB within budget.
+    // 2. Turn 2 issues a REPHRASED query containing brand-new query words (`Audit`, `{chan_tag}`, `allocation`)
+    //    so `novel_triggers` is non-empty and search runs, proving fact-level `emitted_facts` delta suppression!
+    // 3. Turn 3 exact-repeat query also emits 0 redundant delta tokens.
+    let probe_indices = [5usize, 6, 7];
+    let mut delta_trials_ok = 0usize;
+    let mut first_novel_tokens_sample = 0usize;
 
+    for &p_idx in &probe_indices {
+        let (ref unseen_ent, expected_cap, ref chan_tag) = specs[p_idx];
+        let sess_name = format!("sigma-bench-pre-{p_idx}");
+
+        let first_delta = engine.preconscious_delta_repack(
+            tok,
+            &sess_name,
+            &format!("Checking {unseen_ent} ring buffer"),
+            None,
+            128,
+            12,
+        );
+        if p_idx == 6 {
+            first_novel_tokens_sample = first_delta.delta_tokens;
+        }
+        let turn1_has_target = first_delta.triggered
+            && first_delta.delta_tokens > 0
+            && first_delta.delta_tokens <= 128
+            && first_delta.delta_premise.contains(unseen_ent.as_str())
+            && first_delta
+                .delta_premise
+                .contains(&format!("{expected_cap} MiB"));
+
+        let rephrased_delta = engine.preconscious_delta_repack(
+            tok,
+            &sess_name,
+            &format!("Audit {unseen_ent} {chan_tag} allocation"),
+            None,
+            128,
+            12,
+        );
+        let turn2_rephrase_suppressed = !rephrased_delta.novel_triggers.is_empty()
+            && !rephrased_delta.triggered
+            && rephrased_delta.delta_tokens == 0
+            && !rephrased_delta.delta_premise.contains(unseen_ent.as_str());
+
+        let exact_repeat = engine.preconscious_delta_repack(
+            tok,
+            &sess_name,
+            &format!("Checking {unseen_ent} ring buffer"),
+            None,
+            128,
+            12,
+        );
+        let turn3_repeat_zero = !exact_repeat.triggered && exact_repeat.delta_tokens == 0;
+
+        if turn1_has_target && turn2_rephrase_suppressed && turn3_repeat_zero {
+            delta_trials_ok += 1;
+        }
+    }
+
+    let delta_eff = (delta_trials_ok as f64) / (probe_indices.len() as f64);
     let prefix_rate = (monotonic_turns as f64) / (total_turns as f64);
     let score = 0.65 * prefix_rate + 0.35 * delta_eff;
     let threshold = 0.95;
@@ -790,29 +930,56 @@ fn eval_dim4_prefix_stability_and_delta<T: Tokenizer>(
         target_threshold: threshold,
         passed: score >= threshold,
         elapsed_us: t0.elapsed().as_nanos() as f64 / 1_000.0,
-        primary_metric_label: "KV Monotonic / Repeat-0",
+        primary_metric_label: "KV Monotonic / Delta-Suppr",
         primary_metric_display: format!("{:.0}% / {:.0}%", prefix_rate * 100.0, delta_eff * 100.0),
         details: detail_map(vec![
             (
                 "monotonic_prefix_stability",
                 JsonVal::Num(round4(prefix_rate)),
             ),
-            ("zero_redundant_repeat_delta", JsonVal::Num(round4(delta_eff))),
+            (
+                "rephrased_fact_delta_suppression",
+                JsonVal::Num(round4(delta_eff)),
+            ),
             (
                 "final_resident_prefix_tokens",
                 JsonVal::UInt(prev_prefix.len() as u64),
             ),
             (
                 "first_novel_delta_tokens",
-                JsonVal::UInt(first_delta.delta_tokens as u64),
+                JsonVal::UInt(first_novel_tokens_sample as u64),
             ),
         ]),
     }
 }
 
+struct Dim5CaseSpec {
+    entity: String,
+    exact_tag_a: String,
+    val_a: String,
+    val_b: String,
+    id_lab_a_primary: FactId,
+    id_lab_a_duplicate: FactId,
+    id_lab_b_conflict: FactId,
+}
+
 // ---------------------------------------------------------------------------
 // Dimension 5: Multi-Source Independence & Summary-Drift Immunity
 // ---------------------------------------------------------------------------
+
+fn hit_pack_name(engine: &OverlayEngine, source: OverlaySource) -> Option<&str> {
+    match source {
+        OverlaySource::Base { dense_id } => engine.base().fact_pack_name(dense_id),
+        OverlaySource::Shard {
+            shard_idx,
+            dense_id,
+        } => engine
+            .shards()
+            .get(shard_idx as usize)
+            .and_then(|s| s.bpack.fact_pack_name(dense_id)),
+        OverlaySource::Delta => None,
+    }
+}
 
 fn eval_dim5_multisource_and_drift_immunity<T: Tokenizer>(
     rng: &mut ProceduralRng,
@@ -822,48 +989,83 @@ fn eval_dim5_multisource_and_drift_immunity<T: Tokenizer>(
     let t0 = Instant::now();
     let mut store = Store::new();
     let mut index = Index::new();
-    let mut source_buf = String::with_capacity(4096);
-    let mut raws = Vec::new();
-    let mut cases: Vec<(String, String, String, String)> = Vec::new(); // (entity, exact_verbatim_clause, v_source_a, v_source_b)
+    let mut source_buf = String::with_capacity(6144);
+    let mut raws_lab_a_primary = Vec::new();
+    let mut raws_lab_a_dup = Vec::new();
+    let mut raws_lab_b = Vec::new();
+    let mut raw_specs: Vec<(String, String, String, String)> = Vec::new();
 
     for i in 0..6 {
         let ent = rng.synth_entity(400 + i);
-        let whole = rng.range_u32(11, 89);
-        let dec = rng.range_u32(101, 997);
+        let whole = 12 + (i as u32) * 12 + rng.range_u32(0, 7);
+        let dec = 101 + (i as u32) * 131 + rng.range_u32(0, 97);
         let exact_val = format!("{whole}.{dec}");
-        let alt_val = format!("{}.{}", whole + 3, dec);
+        let alt_val = format!("{}.{}", whole + 4, dec);
+        let tag_a = format!("[calibrated: ISO-17025-LabA-{i}]");
+        let tag_b = format!("[calibrated: ISO-17025-LabB-{i}]");
 
-        // Source A carries an exact high-precision verbatim clause in .bsrc;
-        // Source B carries an independent conflicting measurement;
-        // Source A's duplicate paraphrase must be deduped while Source B's distinct number MUST survive dedup!
         let verbatim_a = format!(
-            "{ent} primary sensor calibration constant is {exact_val} mV/K [calibrated: ISO-17025-LabA]."
+            "{ent} primary sensor calibration constant is {exact_val} mV/K {tag_a}."
         );
         let st_a = source_buf.len();
         source_buf.push_str(&verbatim_a);
         source_buf.push('\n');
 
+        let verbatim_b = format!(
+            "{ent} primary sensor calibration constant is {alt_val} mV/K {tag_b}."
+        );
+        let st_b = source_buf.len();
+        source_buf.push_str(&verbatim_b);
+        source_buf.push('\n');
+
         let compact_a = format!("{ent} primary sensor calibration constant is {exact_val} mV/K.");
+        // Near-identical duplicate paraphrase from Lab A (distinct FactId, identical stems & numeric reading).
+        let duplicate_a =
+            format!("Primary sensor calibration constant for {ent} is {exact_val} mV/K.");
         let conflict_b = format!("{ent} primary sensor calibration constant is {alt_val} mV/K.");
 
-        raws.push(RawFact {
+        raws_lab_a_primary.push(RawFact {
             statement: compact_a,
             source_span: (st_a, st_a + verbatim_a.len()),
             aliases: vec![],
-            title: Some(format!("labA:{i}")),
+            title: Some(format!("labA-primary:{i}")),
         });
-        raws.push(RawFact {
+        raws_lab_a_dup.push(RawFact {
+            statement: duplicate_a,
+            source_span: (st_a, st_a + verbatim_a.len()),
+            aliases: vec![],
+            title: Some(format!("labA-dup:{i}")),
+        });
+        raws_lab_b.push(RawFact {
             statement: conflict_b,
-            source_span: (0, 0),
+            source_span: (st_b, st_b + verbatim_b.len()),
             aliases: vec![],
             title: Some(format!("labB:{i}")),
         });
-        cases.push((ent, "[calibrated: ISO-17025-LabA]".to_string(), exact_val, alt_val));
+        raw_specs.push((ent, tag_a, exact_val, alt_val));
     }
 
     digest_acc.extend_from_slice(source_buf.as_bytes());
     let bsrc = build_in_memory_bsrc(&source_buf);
-    ingest_raw_facts(&mut store, &mut index, tok, &raws, "sensors", 20_800);
+    // Ingest under distinct `source_pack` names `"lab_a"` and `"lab_b"`!
+    let ids_a1 = ingest_raw_facts(&mut store, &mut index, tok, &raws_lab_a_primary, "lab_a", 20_800);
+    let ids_a_dup = ingest_raw_facts(&mut store, &mut index, tok, &raws_lab_a_dup, "lab_a", 20_800);
+    let ids_b = ingest_raw_facts(&mut store, &mut index, tok, &raws_lab_b, "lab_b", 20_800);
+
+    let cases: Vec<Dim5CaseSpec> = raw_specs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (entity, exact_tag_a, val_a, val_b))| Dim5CaseSpec {
+            entity,
+            exact_tag_a,
+            val_a,
+            val_b,
+            id_lab_a_primary: ids_a1[i],
+            id_lab_a_duplicate: ids_a_dup[i],
+            id_lab_b_conflict: ids_b[i],
+        })
+        .collect();
+
     let bpack = Bpack::from_bytes(compile_to_bytes(
         &store,
         &index,
@@ -873,32 +1075,80 @@ fn eval_dim5_multisource_and_drift_immunity<T: Tokenizer>(
     .expect("dim5 bpack");
     let engine = OverlayEngine::from_bpack(bpack);
 
-    let mut conflict_preserved = 0usize;
+    let mut conflict_and_dedup_ok = 0usize;
     let mut drift_immune_verbatim = 0usize;
 
-    for (ent, exact_tag, val_a, val_b) in &cases {
-        let q = format!("{ent} sensor calibration constant");
-        let (hits, stats) = engine.search(tok, &q, std::slice::from_ref(ent), None, 12);
-        // Conflict-safe DedupSignature must preserve BOTH independent numeric readings (val_a and val_b).
+    for c in &cases {
+        if c.id_lab_a_primary == c.id_lab_a_duplicate {
+            continue;
+        }
+        let q = format!("{} sensor calibration constant", c.entity);
+        let (hits, stats) = engine.search(tok, &q, std::slice::from_ref(&c.entity), None, 12);
+
+        // Verify all 3 distinct facts (Lab A primary, Lab A duplicate, Lab B conflict) exist in raw hits.
+        let raw_has_all_3 = hits.iter().any(|h| h.fact_id == c.id_lab_a_primary)
+            && hits.iter().any(|h| h.fact_id == c.id_lab_a_duplicate)
+            && hits.iter().any(|h| h.fact_id == c.id_lab_b_conflict);
+
         let dedup_pack =
             engine.pack_hits_dedup(tok, &hits, 250, 0.0, DEFAULT_DEDUP_THRESHOLD, stats);
-        if dedup_pack.text.contains(val_a.as_str()) && dedup_pack.text.contains(val_b.as_str()) {
-            conflict_preserved += 1;
+
+        let mut lab_a_surviving = 0usize;
+        let mut lab_a_val_ok = false;
+        let mut lab_b_surviving = 0usize;
+        let mut lab_b_val_ok = false;
+
+        for h in &dedup_pack.hits {
+            let p_name = hit_pack_name(&engine, h.source);
+            let txt = tok.decode(&engine.hit_tokens(h));
+            if h.fact_id == c.id_lab_a_primary || h.fact_id == c.id_lab_a_duplicate {
+                if p_name == Some("lab_a") {
+                    lab_a_surviving += 1;
+                    if txt.contains(c.entity.as_str()) && txt.contains(c.val_a.as_str()) {
+                        lab_a_val_ok = true;
+                    }
+                }
+            } else if h.fact_id == c.id_lab_b_conflict && p_name == Some("lab_b") {
+                lab_b_surviving += 1;
+                if txt.contains(c.entity.as_str()) && txt.contains(c.val_b.as_str()) {
+                    lab_b_val_ok = true;
+                }
+            }
         }
 
-        // Verbatim promotion from .bsrc recovers exact provenance qualifier + unrounded decimals (0% summary drift).
+        // Both distinct sources ("lab_a" and "lab_b") MUST survive, while Lab A's duplicate MUST be deduplicated to 1!
+        if raw_has_all_3
+            && lab_a_surviving == 1
+            && lab_a_val_ok
+            && lab_b_surviving == 1
+            && lab_b_val_ok
+        {
+            conflict_and_dedup_ok += 1;
+        }
+
+        // Verbatim promotion from .bsrc recovers exact ISO-17025 qualifier + unrounded decimals (absent without .bsrc).
         let q_toks = tok.encode_text(&q);
         let (bhits, _) = engine.base().search_block_max_wand(&q_toks, None, None, 8);
-        let promoted = engine
-            .base()
-            .pack_with_verbatim_promotion(tok, &bhits, 250, Some(&bsrc), 2);
+        let promoted =
+            engine
+                .base()
+                .pack_with_verbatim_promotion(tok, &bhits, 250, Some(&bsrc), 3);
         let promoted_txt = tok.decode(&promoted);
-        if promoted_txt.contains(val_a.as_str()) && promoted_txt.contains(exact_tag.as_str()) {
+        let without_bsrc =
+            engine
+                .base()
+                .pack_with_verbatim_promotion(tok, &bhits, 250, None, 3);
+        let without_bsrc_txt = tok.decode(&without_bsrc);
+        if promoted_txt.contains(c.entity.as_str())
+            && promoted_txt.contains(c.val_a.as_str())
+            && promoted_txt.contains(c.exact_tag_a.as_str())
+            && !without_bsrc_txt.contains(c.exact_tag_a.as_str())
+        {
             drift_immune_verbatim += 1;
         }
     }
 
-    let indep_rate = (conflict_preserved as f64) / (cases.len() as f64);
+    let indep_rate = (conflict_and_dedup_ok as f64) / (cases.len() as f64);
     let drift_immunity = (drift_immune_verbatim as f64) / (cases.len() as f64);
     let score = 0.5 * indep_rate + 0.5 * drift_immunity;
     let threshold = 0.95;
@@ -911,7 +1161,7 @@ fn eval_dim5_multisource_and_drift_immunity<T: Tokenizer>(
         target_threshold: threshold,
         passed: score >= threshold,
         elapsed_us: t0.elapsed().as_nanos() as f64 / 1_000.0,
-        primary_metric_label: "Conflict-Safe / Zero-Drift",
+        primary_metric_label: "Multi-Pack+Dedup / Zero-Drift",
         primary_metric_display: format!(
             "{:.0}% / {:.0}%",
             indep_rate * 100.0,
@@ -934,28 +1184,29 @@ fn eval_dim5_multisource_and_drift_immunity<T: Tokenizer>(
 // Dimension 6: Snapshot Diff & Merge Determinism
 // ---------------------------------------------------------------------------
 
+fn live_fact_id_set(bp: &Bpack, tb: Option<&Tombstone>) -> BTreeSet<FactId> {
+    let mut s = BTreeSet::new();
+    for d in 0..bp.num_facts() {
+        if tb.is_some_and(|t| t.is_dead(d)) {
+            continue;
+        }
+        if let Some(m) = bp.fact_meta(d) {
+            if !m.is_superseded() {
+                s.insert(m.fact_id_hash);
+            }
+        }
+    }
+    s
+}
+
 fn compute_snapshot_diff(
     snap_a: &Bpack,
     tomb_a: Option<&Tombstone>,
     snap_b: &Bpack,
     tomb_b: Option<&Tombstone>,
 ) -> (BTreeSet<FactId>, BTreeSet<FactId>, BTreeSet<FactId>) {
-    let live_ids = |bp: &Bpack, tb: Option<&Tombstone>| -> BTreeSet<FactId> {
-        let mut s = BTreeSet::new();
-        for d in 0..bp.num_facts() {
-            if tb.is_some_and(|t| t.is_dead(d)) {
-                continue;
-            }
-            if let Some(m) = bp.fact_meta(d) {
-                if !m.is_superseded() {
-                    s.insert(m.fact_id_hash);
-                }
-            }
-        }
-        s
-    };
-    let set_a = live_ids(snap_a, tomb_a);
-    let set_b = live_ids(snap_b, tomb_b);
+    let set_a = live_fact_id_set(snap_a, tomb_a);
+    let set_b = live_fact_id_set(snap_b, tomb_b);
     let added: BTreeSet<FactId> = set_b.difference(&set_a).copied().collect();
     let removed: BTreeSet<FactId> = set_a.difference(&set_b).copied().collect();
     let unchanged: BTreeSet<FactId> = set_a.intersection(&set_b).copied().collect();
@@ -977,7 +1228,7 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
     let mut branch_b_only = Vec::new();
     for i in 0..8 {
         let ent = rng.synth_entity(500 + i);
-        let v = rng.range_u32(10, 99);
+        let v = 10 + (i as u32) * 11 + rng.range_u32(0, 7);
         let stmt = format!("{ent} invariant epoch counter is {v}.");
         digest_acc.extend_from_slice(stmt.as_bytes());
         shared_raws.push(RawFact {
@@ -989,7 +1240,7 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
     }
     for i in 0..4 {
         let ent = rng.synth_entity(550 + i);
-        let v = rng.range_u32(100, 999);
+        let v = 100 + (i as u32) * 150 + rng.range_u32(0, 99);
         let stmt = format!("{ent} newly merged capability vector is {v}.");
         digest_acc.extend_from_slice(stmt.as_bytes());
         branch_b_only.push(RawFact {
@@ -1020,29 +1271,37 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
     ))
     .expect("pack_b");
 
-    // Tombstone 2 shared facts in snapshot B to simulate deletion + addition diff.
+    // Tombstone 2 specific shared facts in snapshot B (`ids_a[0]` and `ids_a[1]`).
+    let expected_removed: BTreeSet<FactId> = [ids_a[0], ids_a[1]].into_iter().collect();
+    let expected_unchanged: BTreeSet<FactId> = ids_a[2..].iter().copied().collect();
+    let expected_added: BTreeSet<FactId> = ids_b_new.iter().copied().collect();
+    let expected_merged: BTreeSet<FactId> = expected_unchanged
+        .union(&expected_added)
+        .copied()
+        .collect();
+
     let mut tomb_b = Tombstone::new(pack_b.num_facts());
     let mut killed = 0usize;
     for d in 0..pack_b.num_facts() {
         if let Some(m) = pack_b.fact_meta(d) {
-            if m.fact_id_hash == ids_a[0] || m.fact_id_hash == ids_a[1] {
+            if expected_removed.contains(&m.fact_id_hash) {
                 tomb_b.mark_dead(d);
                 killed += 1;
             }
         }
     }
 
+    // Compare exact `BTreeSet<FactId>` membership across added, removed, and retained sets!
     let (added, removed, unchanged) = compute_snapshot_diff(&pack_a, None, &pack_b, Some(&tomb_b));
     let diff_exact = killed == 2
-        && added.len() == ids_b_new.len()
-        && removed.len() == 2
-        && unchanged.len() == (ids_a.len() - 2);
+        && added == expected_added
+        && removed == expected_removed
+        && unchanged == expected_unchanged;
 
-    // Zero-retokenize binary merge determinism: two independent merge executions must yield identical SHA-256 digests.
     let mut tomb_a_for_merge = Tombstone::new(pack_a.num_facts());
     for d in 0..pack_a.num_facts() {
         if let Some(m) = pack_a.fact_meta(d) {
-            if m.fact_id_hash == ids_a[0] || m.fact_id_hash == ids_a[1] {
+            if expected_removed.contains(&m.fact_id_hash) {
                 tomb_a_for_merge.mark_dead(d);
             }
         }
@@ -1058,9 +1317,12 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
     let h1 = hash256(&merged_bytes_1);
     let h2 = hash256(&merged_bytes_2);
     let merged_pack = Bpack::from_bytes(merged_bytes_1).expect("merged bpack");
+    let actual_merged_ids = live_fact_id_set(&merged_pack, None);
+
     let merge_deterministic = h1 == h2
         && merged_pack.verify_integrity().is_ok()
-        && merged_pack.num_facts() as usize == (ids_a.len() - 2 + ids_b_new.len());
+        && merged_pack.num_facts() as usize == expected_merged.len()
+        && actual_merged_ids == expected_merged;
 
     let score = 0.5 * f64::from(u8::from(diff_exact))
         + 0.5 * f64::from(u8::from(merge_deterministic));
@@ -1073,10 +1335,14 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
         target_threshold: 1.0,
         passed: score == 1.0,
         elapsed_us: t0.elapsed().as_nanos() as f64 / 1_000.0,
-        primary_metric_label: "Bit-Exact Digest",
+        primary_metric_label: "Exact Set + Digest",
         primary_metric_display: format!(
             "{} (+{} / -{})",
-            if merge_deterministic { "MATCH" } else { "DRIFT" },
+            if diff_exact && merge_deterministic {
+                "MATCH"
+            } else {
+                "DRIFT"
+            },
             added.len(),
             removed.len()
         ),
@@ -1084,8 +1350,8 @@ fn eval_dim6_snapshot_diff_and_merge<T: Tokenizer>(
             ("diff_added", JsonVal::UInt(added.len() as u64)),
             ("diff_removed", JsonVal::UInt(removed.len() as u64)),
             ("diff_unchanged", JsonVal::UInt(unchanged.len() as u64)),
-            ("diff_exact", JsonVal::Bool(diff_exact)),
-            ("merge_bit_identical", JsonVal::Bool(merge_deterministic)),
+            ("diff_exact_sets", JsonVal::Bool(diff_exact)),
+            ("merge_exact_sets_and_digest", JsonVal::Bool(merge_deterministic)),
             ("merged_bpack_sha256", JsonVal::Str(hex_encode_32(&h1))),
         ]),
     }
@@ -1107,7 +1373,6 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
     let mut raws = Vec::new();
     let mut span_coords = Vec::new();
 
-    // Build a > 18 KiB (5-page) procedural .bsrc corpus with 10 facts spread across pages.
     for i in 0..10 {
         let ent = rng.synth_entity(600 + i);
         let checksum_val = rng.range_u32(10_000, 99_999);
@@ -1124,7 +1389,6 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
             title: Some(format!("proof:{i}")),
         });
         span_coords.push((st, stmt.len()));
-        // Pad ~1.8 KiB between facts so spans distribute across multiple 4 KiB pages.
         for p in 0..24 {
             source_buf.push_str(&format!(
                 "PagePaddingBlock-{i}-{p}: deterministic verifiable sidecar filler bytes.\n"
@@ -1147,8 +1411,6 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
     .expect("dim7 bpack");
     let mut engine = OverlayEngine::from_bpack(bpack);
 
-    // Issue a 64B-header BproofCertificate sealing 2 spans on Page 0 for sub-100us SLA audit,
-    // plus a multi-page certificate for 30 adversarial tamper trials.
     let sla_cert = BproofCertificate::issue_from_engine(
         &engine,
         &tree,
@@ -1169,6 +1431,7 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
 
     let valid_ctx = BproofVerifyContext {
         expected_merkle_root: Some(tree.root()),
+        expected_commitment_digest: None,
         expected_manifest_gen: Some(engine.manifest_generation()),
         required_as_of_day: Some(20_804),
         required_min_trust_tier: TRUST_TIER_L1_CORROBORATED,
@@ -1177,7 +1440,9 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
         engine: Some(&engine),
         revoked_fact_ids: &[],
         live_trust_tiers: &[],
+        expected_fact_spans: &[],
         enforce_bitemporal_window: true,
+        full_source_audit: false,
     };
 
     let _warm = verify_bproof_offline(&sla_cert, bsrc_bytes, &valid_ctx);
@@ -1193,10 +1458,6 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
     samples_ns.sort_unstable();
     let median_us = (samples_ns[samples_ns.len() / 2] as f64) / 1_000.0;
 
-    // 30 adversarial tamper trials:
-    // - 10 random 1-byte .bsrc modifications across distinct pages/spans
-    // - 10 trust-tier demotion / policy mismatch attacks
-    // - 10 fact revocation / tombstone attacks
     let mut tamper_rejected = 0usize;
     let total_tamper_trials = 30usize;
 
@@ -1215,7 +1476,7 @@ fn eval_dim7_bproof_audit_and_tamper<T: Tokenizer>(
         // (A) 1-byte .bsrc bit-flip inside span i
         let (st, len) = span_coords[i];
         let mut tampered_bsrc = bsrc_bytes.to_vec();
-        let flip_idx = st + ((rng.next_u64() as usize) % len);
+        let flip_idx = st + ((rng.next_u64() % (len as u64)) as usize);
         tampered_bsrc[flip_idx] ^= 0x01;
         let rep_byte =
             verify_bproof_offline(&cert_i, &tampered_bsrc, &BproofVerifyContext::default());
@@ -1366,5 +1627,16 @@ mod tests {
         let e3 = r3.synth_entity(0);
         assert_eq!(e1, e2);
         assert_ne!(e1, e3);
+    }
+
+    #[test]
+    fn synth_en_katakana_pair_never_overflows_on_extreme_indices_or_seeds() {
+        // Test usize::MAX index and extreme seeds in debug mode (with overflow checks active).
+        for seed in [0u64, 1, u64::MAX, 0x9E37_79B9_7F4A_7C15, 20_261_216] {
+            let mut rng = ProceduralRng::new(seed);
+            let (en, ja) = rng.synth_en_katakana_pair(usize::MAX);
+            assert!(!en.is_empty());
+            assert!(!ja.is_empty());
+        }
     }
 }

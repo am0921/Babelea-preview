@@ -2,13 +2,14 @@
 //! and optional `Babelea-Minidora` L3 `AssociativeCoprocessor` integration trait.
 //!
 //! Preserves 100% compatibility with the 16 existing MCP tools in `src/serve.rs`
-//! and enforces strict bound-directory path confinement on any `.bsrc` / `.bproof`
-//! sidecar filesystem access.
+//! and enforces strict bound-directory path confinement (including symlink rejection
+//! on both explicit and default sidecar paths) plus atomic `.bproof` writes.
 
 use super::bproof::{
-    hex_decode, hex_decode_32, hex_encode, hex_encode_32, verify_bproof_offline, BproofCertificate,
-    BproofIssueParams, BproofSpanInput, BproofVerifyContext, BsrcMerkleTree, BPROOF_HEADER_BYTES,
-    BPROOF_PAGE_SIZE, BPROOF_SPAN_BYTES, TRUST_TIER_L1_CORROBORATED,
+    check_fact_bitemporal_window, hex_decode, hex_decode_32, hex_encode, hex_encode_32,
+    lookup_engine_fact_span, verify_bproof_offline, BproofCertificate, BproofIssueParams,
+    BproofSpanInput, BproofVerifyContext, BsrcMerkleTree, BPROOF_HEADER_BYTES, BPROOF_PAGE_SIZE,
+    BPROOF_SPAN_BYTES, TRUST_TIER_L1_CORROBORATED, TRUST_TIER_L3_SOVEREIGN,
 };
 use super::{
     current_utc_day, normalize_for_compare, obj, parse_fact_id_val, parse_optional_day_arg,
@@ -26,6 +27,9 @@ pub const MINIDORA_L3_FOOTPRINT_BYTES: usize = 7_916_748;
 
 /// Default deterministic seed for `babelea_sigma_bench` when `seed` is omitted.
 pub const DEFAULT_SIGMA_BENCH_SEED: u64 = 0x516A_2026;
+
+/// Maximum batch size for `spans`, `fact_ids`, `revoked_fact_ids`, and `live_trust_tiers` in RPC calls.
+pub const MAX_RPC_PROOF_BATCH: usize = 4096;
 
 const BSRC_FILE_MAGIC: [u8; 8] = *b"BSRC\x00\x01\x00\x00";
 
@@ -372,8 +376,8 @@ fn contains_traversal_or_nul(raw: &str) -> bool {
 }
 
 /// Resolve a requested sidecar path (`bsrc_path` or `proof_path`), strictly confining
-/// all filesystem reads/writes to the canonical parent directory of the engine's bound `.bpack`
-/// and enforcing the expected file extension (`expected_ext`, e.g. `"bsrc"` or `"bproof"`).
+/// all filesystem reads/writes to the canonical parent directory of the engine's bound `.bpack`,
+/// rejecting symlink sidecars (both live and dangling), and enforcing `expected_ext`.
 pub fn resolve_bound_sidecar_path(
     engine: &OverlayEngine,
     raw_path: &str,
@@ -402,6 +406,14 @@ pub fn resolve_bound_sidecar_path(
     } else {
         bound_dir.join(trimmed)
     };
+    if let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) {
+        if sym_meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing '{field_name}': symlink sidecar paths are forbidden"
+            ));
+        }
+    }
+
     let normalized = normalize_for_compare(&candidate)
         .ok_or_else(|| format!("refusing '{field_name}': unable to normalize target path"))?;
 
@@ -410,6 +422,13 @@ pub fn resolve_bound_sidecar_path(
             "refusing '{field_name}' outside server's bound directory ({})",
             bound_dir.display()
         ));
+    }
+    if let Ok(norm_meta) = std::fs::symlink_metadata(&normalized) {
+        if norm_meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing '{field_name}': symlink sidecar paths are forbidden"
+            ));
+        }
     }
     let ext_ok = normalized
         .extension()
@@ -423,39 +442,64 @@ pub fn resolve_bound_sidecar_path(
     Ok(normalized)
 }
 
-fn load_bsrc_bytes_from_args(engine: &OverlayEngine, args: &JsonVal) -> Result<Vec<u8>, String> {
-    if let Some(txt) = args.get("bsrc_text").and_then(JsonVal::as_str) {
-        return Ok(txt.as_bytes().to_vec());
+fn decode_bsrc_file_bytes(raw_bytes: Vec<u8>, label: &str) -> Result<Vec<u8>, String> {
+    if raw_bytes.len() >= BSRC_FILE_MAGIC.len() && raw_bytes[..8] == BSRC_FILE_MAGIC {
+        let store =
+            BsrcStore::from_bytes(raw_bytes).map_err(|e| format!("corrupt {label} .bsrc: {e}"))?;
+        return Ok(store.as_str().as_bytes().to_vec());
     }
-    if let Some(hex_s) = args.get("bsrc_hex").and_then(JsonVal::as_str) {
-        return hex_decode(hex_s).map_err(|e| format!("invalid 'bsrc_hex': {e}"));
+    Ok(raw_bytes)
+}
+
+fn load_bsrc_bytes_from_args(engine: &OverlayEngine, args: &JsonVal) -> Result<Vec<u8>, String> {
+    if let Some(txt_val) = args.get("bsrc_text") {
+        if !matches!(txt_val, JsonVal::Null) {
+            let txt = txt_val
+                .as_str()
+                .ok_or_else(|| "field 'bsrc_text' must be a string".to_string())?;
+            return Ok(txt.as_bytes().to_vec());
+        }
+    }
+    if let Some(hex_val) = args.get("bsrc_hex") {
+        if !matches!(hex_val, JsonVal::Null) {
+            let hex_s = hex_val
+                .as_str()
+                .ok_or_else(|| "field 'bsrc_hex' must be a hex string".to_string())?;
+            return hex_decode(hex_s).map_err(|e| format!("invalid 'bsrc_hex': {e}"));
+        }
     }
     if let Some(raw_p) = args.get("bsrc_path") {
-        let Some(p_str) = raw_p.as_str() else {
-            return Err("field 'bsrc_path' must be a string".to_string());
-        };
-        let path = resolve_bound_sidecar_path(engine, p_str, "bsrc_path", "bsrc")?;
-        let raw_bytes =
-            std::fs::read(&path).map_err(|e| format!("failed to read bound .bsrc: {e}"))?;
-        if raw_bytes.len() >= BSRC_FILE_MAGIC.len() && raw_bytes[..8] == BSRC_FILE_MAGIC {
-            let store = BsrcStore::from_bytes(raw_bytes)
-                .map_err(|e| format!("corrupt .bsrc sidecar: {e}"))?;
-            return Ok(store.as_str().as_bytes().to_vec());
+        if !matches!(raw_p, JsonVal::Null) {
+            let Some(p_str) = raw_p.as_str() else {
+                return Err("field 'bsrc_path' must be a string".to_string());
+            };
+            let path = resolve_bound_sidecar_path(engine, p_str, "bsrc_path", "bsrc")?;
+            let raw_bytes =
+                std::fs::read(&path).map_err(|e| format!("failed to read bound .bsrc: {e}"))?;
+            return decode_bsrc_file_bytes(raw_bytes, "bound");
         }
-        return Ok(raw_bytes);
     }
-    // Fallback to sibling `<bound_stem>.bsrc` inside the bound directory if present.
+    // SEC_0001: Confine & canonicalize even the default sibling `<bound_stem>.bsrc` against
+    // the bound directory so a symlinked default `<pack>.bsrc` can never escape the workspace.
     if let Some(bound_bpack) = engine.bpack_path() {
         let default_bsrc = bound_bpack.with_extension("bsrc");
-        if default_bsrc.is_file() {
-            let raw_bytes = std::fs::read(&default_bsrc)
-                .map_err(|e| format!("failed to read sibling .bsrc: {e}"))?;
-            if raw_bytes.len() >= BSRC_FILE_MAGIC.len() && raw_bytes[..8] == BSRC_FILE_MAGIC {
-                let store = BsrcStore::from_bytes(raw_bytes)
-                    .map_err(|e| format!("corrupt sibling .bsrc sidecar: {e}"))?;
-                return Ok(store.as_str().as_bytes().to_vec());
+        if let Ok(sym_meta) = std::fs::symlink_metadata(&default_bsrc) {
+            if sym_meta.file_type().is_symlink() {
+                return Err(
+                    "refusing default sibling .bsrc: symlink sidecar paths are forbidden"
+                        .to_string(),
+                );
             }
-            return Ok(raw_bytes);
+            let Some(fname) = default_bsrc.file_name().and_then(|n| n.to_str()) else {
+                return Err("invalid default sibling .bsrc filename".to_string());
+            };
+            let confined_path =
+                resolve_bound_sidecar_path(engine, fname, "default_bsrc_path", "bsrc")?;
+            if confined_path.is_file() {
+                let raw_bytes = std::fs::read(&confined_path)
+                    .map_err(|e| format!("failed to read sibling .bsrc: {e}"))?;
+                return decode_bsrc_file_bytes(raw_bytes, "sibling");
+            }
         }
     }
     Err("missing .bsrc payload: provide 'bsrc_text', 'bsrc_hex', or a bound 'bsrc_path'".to_string())
@@ -474,6 +518,27 @@ fn parse_u8_field(args: &JsonVal, field: &str, default: u8) -> Result<u8, String
     u8::try_from(u).map_err(|_| format!("invalid '{field}': value {u} exceeds 0..=255"))
 }
 
+fn parse_trust_tier_field(args: &JsonVal, field: &str, default: u8) -> Result<u8, String> {
+    let tier = parse_u8_field(args, field, default)?;
+    if tier > TRUST_TIER_L3_SOVEREIGN {
+        return Err(format!(
+            "invalid '{field}': trust tier {tier} exceeds valid Biba range 0..={TRUST_TIER_L3_SOVEREIGN}"
+        ));
+    }
+    Ok(tier)
+}
+
+fn parse_bool_field(args: &JsonVal, field: &str, default: bool) -> Result<bool, String> {
+    let Some(v) = args.get(field) else {
+        return Ok(default);
+    };
+    if matches!(v, JsonVal::Null) {
+        return Ok(default);
+    }
+    v.as_bool()
+        .ok_or_else(|| format!("invalid '{field}': expected boolean"))
+}
+
 // ---------------------------------------------------------------------------
 // Sigma MCP tool schemas & method routing
 // ---------------------------------------------------------------------------
@@ -487,11 +552,11 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
             vec![
                 ("bsrc_text", "string", "Inline UTF-8 verbatim .bsrc source text."),
                 ("bsrc_path", "string", "Optional .bsrc filename inside the server's bound .bpack directory."),
-                ("query", "string", "Optional query to retrieve and seal matching live facts."),
-                ("fact_ids", "array", "Optional list of 64-bit decimal FactId strings to seal."),
+                ("query", "string", "Optional query to retrieve and seal matching live .bsrc-backed facts."),
+                ("fact_ids", "array", "Optional non-empty list of 64-bit decimal FactId strings to seal (max 4096)."),
                 ("as_of_day", "integer", "Optional Unix day anchor (defaults to current UTC day)."),
                 ("min_trust_tier", "integer", "Minimum Biba trust tier (0..=4, default 2 = L1)."),
-                ("default_span_trust_tier", "integer", "Default span trust tier when sealing fact_ids/query hits (default 2 = L1)."),
+                ("default_span_trust_tier", "integer", "Default span trust tier when sealing fact_ids/query hits (0..=4, default 2 = L1)."),
                 ("modality", "integer", "Modality tag (0..=255, default 0)."),
                 ("conformal_alpha_q8", "integer", "Conformal risk alpha in Q0.8 (0..=255, default 13)."),
                 ("unsat_checked", "boolean", "Whether MUC/constraint UNSAT gate passed (default true)."),
@@ -500,18 +565,20 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
         ),
         tool_schema(
             "babelea_verify_proof",
-            "Verify a 64-byte BproofCertificate offline in under 100us against .bsrc bytes, bound OverlayEngine tombstones, Biba trust-tier floors, and bitemporal policy.",
+            "Verify a 64-byte BproofCertificate offline against .bsrc bytes, bound OverlayEngine tombstones and span bindings, Biba trust-tier floors, and bitemporal policy.",
             vec![
                 ("certificate_hex", "string", "Hex-encoded BproofCertificate wire bytes."),
                 ("proof_path", "string", "Optional .bproof filename inside the server's bound .bpack directory."),
                 ("bsrc_text", "string", "Inline UTF-8 verbatim .bsrc source text."),
                 ("bsrc_path", "string", "Optional .bsrc filename inside the server's bound .bpack directory."),
                 ("expected_merkle_root_hex", "string", "Optional 64-char hex expected 256-bit Merkle root."),
+                ("expected_commitment_hex", "string", "Optional 64-char hex expected 256-bit envelope commitment digest."),
                 ("expected_manifest_gen", "integer", "Optional expected manifest generation."),
                 ("required_as_of_day", "integer", "Optional required bitemporal Unix day."),
                 ("required_min_trust_tier", "integer", "Minimum required Biba trust tier (0..=4, default 0)."),
-                ("require_unsat_checked", "boolean", "Require unsat_checked == 1 in header (default false)."),
-                ("check_engine_liveness", "boolean", "Check live tombstone/supersession state in resident OverlayEngine (default true)."),
+                ("require_unsat_checked", "boolean", "Require authenticated unsat_checked == 1 (default false)."),
+                ("check_engine_liveness", "boolean", "Check live tombstone/supersession/span-binding state in resident OverlayEngine (default true)."),
+                ("full_source_audit", "boolean", "Audit all 4KiB pages of .bsrc (default true; set false for O(k log N) page-inclusion mode)."),
             ],
             &[],
         ),
@@ -602,9 +669,9 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             let as_of_day = i32::try_from(day64)
                 .map_err(|_| format!("'as_of_day' {day64} exceeds i32 bounds"))?;
             let min_trust_tier =
-                parse_u8_field(args, "min_trust_tier", TRUST_TIER_L1_CORROBORATED)?;
+                parse_trust_tier_field(args, "min_trust_tier", TRUST_TIER_L1_CORROBORATED)?;
             let default_span_tier =
-                parse_u8_field(args, "default_span_trust_tier", min_trust_tier)?;
+                parse_trust_tier_field(args, "default_span_trust_tier", min_trust_tier)?;
             let modality = parse_u8_field(args, "modality", 0)?;
             let conformal_alpha_q8 = if effective_toggles.conformal_packing {
                 parse_u8_field(args, "conformal_alpha_q8", 13)?
@@ -612,16 +679,17 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 0
             };
             let unsat_checked = if effective_toggles.unsat_gate {
-                args.get("unsat_checked")
-                    .and_then(JsonVal::as_bool)
-                    .unwrap_or(true)
+                parse_bool_field(args, "unsat_checked", true)?
             } else {
                 false
             };
-            let manifest_gen = args
-                .get("manifest_gen")
-                .and_then(JsonVal::as_u64)
-                .unwrap_or_else(|| engine.manifest_generation());
+            let manifest_gen = match args.get("manifest_gen") {
+                None | Some(JsonVal::Null) => engine.manifest_generation(),
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| "invalid 'manifest_gen': expected unsigned integer".to_string())?,
+            };
+            let bind_engine_spans = parse_bool_field(args, "check_engine_liveness", true)?;
 
             let params = BproofIssueParams {
                 manifest_gen,
@@ -633,9 +701,20 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
             };
 
             let mut coproc_hints_used: Vec<String> = Vec::new();
-            let cert = if let Some(spans_arr) = args.get("spans").and_then(JsonVal::as_arr) {
-                if spans_arr.len() > 4096 {
-                    return Err("'spans' exceeds maximum batch size 4096".to_string());
+            let cert = if let Some(spans_val) =
+                args.get("spans").filter(|v| !matches!(v, JsonVal::Null))
+            {
+                let spans_arr = spans_val
+                    .as_arr()
+                    .ok_or_else(|| "field 'spans' must be an array".to_string())?;
+                if spans_arr.is_empty() {
+                    return Err("field 'spans' must not be empty".to_string());
+                }
+                if spans_arr.len() > MAX_RPC_PROOF_BATCH {
+                    return Err(format!(
+                        "'spans' length {} exceeds maximum batch size {MAX_RPC_PROOF_BATCH}",
+                        spans_arr.len()
+                    ));
                 }
                 let mut inputs = Vec::with_capacity(spans_arr.len());
                 for item in spans_arr {
@@ -651,7 +730,36 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                         .get("byte_len")
                         .and_then(JsonVal::as_usize)
                         .ok_or_else(|| "each span entry requires integer 'byte_len'".to_string())?;
-                    let trust_tier = parse_u8_field(item, "trust_tier", default_span_tier)?;
+                    if byte_len == 0 {
+                        return Err(format!(
+                            "span for fact_id {fact_id} has zero 'byte_len'; empty spans are forbidden"
+                        ));
+                    }
+                    let trust_tier =
+                        parse_trust_tier_field(item, "trust_tier", default_span_tier)?;
+                    if bind_engine_spans {
+                        if !engine.is_fact_alive(fact_id) {
+                            return Err(format!(
+                                "fact_id {fact_id} not found or already revoked in engine"
+                            ));
+                        }
+                        let (eng_s, eng_e) =
+                            lookup_engine_fact_span(engine, fact_id).ok_or_else(|| {
+                                format!(
+                                    "fact_id {fact_id} has no verbatim .bsrc provenance span"
+                                )
+                            })?;
+                        if eng_s != byte_start || (eng_e - eng_s) != byte_len {
+                            return Err(format!(
+                                "span ({byte_start}..+{byte_len}) does not match engine provenance span ({eng_s}..{eng_e}) for fact_id {fact_id}"
+                            ));
+                        }
+                        if !check_fact_bitemporal_window(engine, fact_id, as_of_day) {
+                            return Err(format!(
+                                "fact_id {fact_id} is outside bitemporal validity window at as_of_day {as_of_day}"
+                            ));
+                        }
+                    }
                     inputs.push(BproofSpanInput {
                         fact_id,
                         byte_start,
@@ -660,9 +768,21 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     });
                 }
                 BproofCertificate::issue(&tree, params, &inputs).map_err(|e| e.to_string())?
-            } else if let Some(fid_arr) = args.get("fact_ids").and_then(JsonVal::as_arr) {
-                if fid_arr.len() > 4096 {
-                    return Err("'fact_ids' exceeds maximum batch size 4096".to_string());
+            } else if let Some(fid_val) = args
+                .get("fact_ids")
+                .filter(|v| !matches!(v, JsonVal::Null))
+            {
+                let fid_arr = fid_val
+                    .as_arr()
+                    .ok_or_else(|| "field 'fact_ids' must be an array".to_string())?;
+                if fid_arr.is_empty() {
+                    return Err("field 'fact_ids' must not be empty".to_string());
+                }
+                if fid_arr.len() > MAX_RPC_PROOF_BATCH {
+                    return Err(format!(
+                        "'fact_ids' length {} exceeds maximum batch size {MAX_RPC_PROOF_BATCH}",
+                        fid_arr.len()
+                    ));
                 }
                 let mut fact_tiers = Vec::with_capacity(fid_arr.len());
                 for fv in fid_arr {
@@ -671,17 +791,31 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 }
                 BproofCertificate::issue_from_engine(engine, &tree, params, &fact_tiers)
                     .map_err(|e| e.to_string())?
-            } else if let Some(query) = args.get("query").and_then(JsonVal::as_str) {
-                let top_k = args
-                    .get("top_k")
-                    .and_then(JsonVal::as_usize)
-                    .unwrap_or(16)
-                    .min(MAX_TOP_K);
-                let budget = args
-                    .get("budget_tokens")
-                    .and_then(JsonVal::as_usize)
-                    .unwrap_or(256)
-                    .min(MAX_BUDGET_TOKENS);
+            } else if let Some(q_val) =
+                args.get("query").filter(|v| !matches!(v, JsonVal::Null))
+            {
+                let query = q_val
+                    .as_str()
+                    .ok_or_else(|| "field 'query' must be a string".to_string())?;
+                if query.trim().is_empty() {
+                    return Err("field 'query' must not be empty".to_string());
+                }
+                let top_k = match args.get("top_k") {
+                    None | Some(JsonVal::Null) => 16,
+                    Some(v) => v
+                        .as_usize()
+                        .ok_or_else(|| "invalid 'top_k': expected positive integer".to_string())?
+                        .clamp(1, MAX_TOP_K),
+                };
+                let budget = match args.get("budget_tokens") {
+                    None | Some(JsonVal::Null) => 256,
+                    Some(v) => v
+                        .as_usize()
+                        .ok_or_else(|| {
+                            "invalid 'budget_tokens': expected positive integer".to_string()
+                        })?
+                        .clamp(1, MAX_BUDGET_TOKENS),
+                };
                 let mut anchors = str_list(args.get("anchors"));
                 if effective_toggles.associative_coprocessor && coprocessor.is_attached() {
                     for hint in coprocessor.suggest_seeds(query, 8) {
@@ -698,7 +832,20 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 };
                 let (hits, stats) =
                     engine.search(tokenizer, &effective_query, &anchors, None, top_k);
-                let packed = engine.pack_hits(tokenizer, &hits, budget, 0.0, stats);
+                let eligible_hits: Vec<_> = hits
+                    .into_iter()
+                    .filter(|h| {
+                        check_fact_bitemporal_window(engine, h.fact_id, as_of_day)
+                            && lookup_engine_fact_span(engine, h.fact_id)
+                                .is_some_and(|(s, e)| e > s && e <= bsrc_bytes.len())
+                    })
+                    .collect();
+                let packed = engine.pack_hits(tokenizer, &eligible_hits, budget, 0.0, stats);
+                if packed.hits.is_empty() {
+                    return Err(format!(
+                        "no .bsrc-backed live facts matched query within as_of_day {as_of_day} validity window; refusing to issue empty proof"
+                    ));
+                }
                 let fact_tiers: Vec<(FactId, u8)> = packed
                     .hits
                     .iter()
@@ -707,22 +854,30 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 BproofCertificate::issue_from_engine(engine, &tree, params, &fact_tiers)
                     .map_err(|e| e.to_string())?
             } else {
-                BproofCertificate::issue(&tree, params, &[]).map_err(|e| e.to_string())?
+                return Err(
+                    "missing proof target: provide non-empty 'fact_ids', 'query', or 'spans'"
+                        .to_string(),
+                );
             };
 
             let wire_bytes = cert.to_bytes();
-            if let Some(out_raw) = args.get("out_proof_path") {
+            let commitment_hex = hex_encode_32(&cert.commitment_digest());
+            if let Some(out_raw) = args
+                .get("out_proof_path")
+                .filter(|v| !matches!(v, JsonVal::Null))
+            {
                 let Some(out_s) = out_raw.as_str() else {
                     return Err("field 'out_proof_path' must be a string".to_string());
                 };
                 let out_path =
                     resolve_bound_sidecar_path(engine, out_s, "out_proof_path", "bproof")?;
-                std::fs::write(&out_path, &wire_bytes)
+                crate::bpack::write_atomic_bytes(&out_path, &wire_bytes)
                     .map_err(|e| format!("failed to write bound .bproof: {e}"))?;
             }
 
             Ok(obj(vec![
                 ("certificate_hex", JsonVal::Str(hex_encode(&wire_bytes))),
+                ("commitment_digest_hex", JsonVal::Str(commitment_hex)),
                 ("header_bytes", JsonVal::UInt(BPROOF_HEADER_BYTES as u64)),
                 ("total_bytes", JsonVal::UInt(wire_bytes.len() as u64)),
                 (
@@ -748,11 +903,18 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     "Sigma feature 'bproof_verifier' is disabled by feature toggles".to_string(),
                 );
             }
-            let cert_bytes = if let Some(hex_s) =
-                args.get("certificate_hex").and_then(JsonVal::as_str)
+            let cert_bytes = if let Some(cert_val) = args
+                .get("certificate_hex")
+                .filter(|v| !matches!(v, JsonVal::Null))
             {
+                let hex_s = cert_val
+                    .as_str()
+                    .ok_or_else(|| "field 'certificate_hex' must be a hex string".to_string())?;
                 hex_decode(hex_s).map_err(|e| format!("invalid 'certificate_hex': {e}"))?
-            } else if let Some(raw_p) = args.get("proof_path") {
+            } else if let Some(raw_p) = args
+                .get("proof_path")
+                .filter(|v| !matches!(v, JsonVal::Null))
+            {
                 let Some(p_str) = raw_p.as_str() else {
                     return Err("field 'proof_path' must be a string".to_string());
                 };
@@ -780,6 +942,17 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     return Err("'expected_merkle_root_hex' must be a hex string".to_string())
                 }
             };
+            let expected_commitment_digest = match args.get("expected_commitment_hex") {
+                None | Some(JsonVal::Null) => None,
+                Some(JsonVal::Str(s)) if s.trim().is_empty() => None,
+                Some(JsonVal::Str(s)) => Some(
+                    hex_decode_32(s)
+                        .map_err(|e| format!("invalid 'expected_commitment_hex': {e}"))?,
+                ),
+                Some(_) => {
+                    return Err("'expected_commitment_hex' must be a hex string".to_string())
+                }
+            };
 
             let expected_manifest_gen = match args.get("expected_manifest_gen") {
                 None | Some(JsonVal::Null) => None,
@@ -795,32 +968,54 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 ),
                 None => None,
             };
-            let required_min_trust_tier = parse_u8_field(args, "required_min_trust_tier", 0)?;
-            let require_unsat_checked = args
-                .get("require_unsat_checked")
-                .and_then(JsonVal::as_bool)
-                .unwrap_or(false);
+            let required_min_trust_tier =
+                parse_trust_tier_field(args, "required_min_trust_tier", 0)?;
+            let require_unsat_checked =
+                parse_bool_field(args, "require_unsat_checked", false)?;
             let max_conformal_alpha_q8 = match args.get("max_conformal_alpha_q8") {
                 None | Some(JsonVal::Null) => None,
                 Some(_) => Some(parse_u8_field(args, "max_conformal_alpha_q8", 255)?),
             };
-            let check_liveness = args
-                .get("check_engine_liveness")
-                .and_then(JsonVal::as_bool)
-                .unwrap_or(true);
-            let enforce_bitemporal_window = args
-                .get("enforce_bitemporal_window")
-                .and_then(JsonVal::as_bool)
-                .unwrap_or(false);
+            let check_liveness = parse_bool_field(args, "check_engine_liveness", true)?;
+            let enforce_bitemporal_window =
+                parse_bool_field(args, "enforce_bitemporal_window", check_liveness)?;
+            let full_source_audit = parse_bool_field(args, "full_source_audit", true)?;
 
             let mut revoked_ids = Vec::new();
-            if let Some(arr) = args.get("revoked_fact_ids").and_then(JsonVal::as_arr) {
-                for item in arr.iter().take(4096) {
+            if let Some(rev_val) = args
+                .get("revoked_fact_ids")
+                .filter(|v| !matches!(v, JsonVal::Null))
+            {
+                let arr = rev_val
+                    .as_arr()
+                    .ok_or_else(|| "field 'revoked_fact_ids' must be an array".to_string())?;
+                if arr.len() > MAX_RPC_PROOF_BATCH {
+                    return Err(format!(
+                        "'revoked_fact_ids' length {} exceeds maximum list size {MAX_RPC_PROOF_BATCH}",
+                        arr.len()
+                    ));
+                }
+                revoked_ids.reserve(arr.len());
+                for item in arr {
                     revoked_ids.push(parse_fact_id_val(item, "revoked_fact_ids")?);
                 }
             }
+
             let mut live_tiers = Vec::new();
-            if let Some(map) = args.get("live_trust_tiers").and_then(JsonVal::as_obj) {
+            if let Some(tiers_val) = args
+                .get("live_trust_tiers")
+                .filter(|v| !matches!(v, JsonVal::Null))
+            {
+                let map = tiers_val
+                    .as_obj()
+                    .ok_or_else(|| "field 'live_trust_tiers' must be a JSON object".to_string())?;
+                if map.len() > MAX_RPC_PROOF_BATCH {
+                    return Err(format!(
+                        "'live_trust_tiers' length {} exceeds maximum map size {MAX_RPC_PROOF_BATCH}",
+                        map.len()
+                    ));
+                }
+                live_tiers.reserve(map.len());
                 for (k, v) in map {
                     let fid: u64 = k
                         .parse()
@@ -830,12 +1025,18 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                     })?;
                     let tier = u8::try_from(tier_u64)
                         .map_err(|_| format!("trust tier {tier_u64} exceeds u8"))?;
+                    if tier > TRUST_TIER_L3_SOVEREIGN {
+                        return Err(format!(
+                            "trust tier {tier} for FactId '{k}' exceeds valid Biba range 0..={TRUST_TIER_L3_SOVEREIGN}"
+                        ));
+                    }
                     live_tiers.push((fid, tier));
                 }
             }
 
             let verify_ctx = BproofVerifyContext {
                 expected_merkle_root,
+                expected_commitment_digest,
                 expected_manifest_gen,
                 required_as_of_day,
                 required_min_trust_tier,
@@ -844,7 +1045,9 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 engine: if check_liveness { Some(engine) } else { None },
                 revoked_fact_ids: &revoked_ids,
                 live_trust_tiers: &live_tiers,
+                expected_fact_spans: &[],
                 enforce_bitemporal_window,
+                full_source_audit,
             };
 
             let report = verify_bproof_offline(&cert, &bsrc_bytes, &verify_ctx);
@@ -867,6 +1070,10 @@ pub fn handle_sigma_rpc_method_with<T: Tokenizer, C: AssociativeCoprocessor>(
                 (
                     "bsrc_merkle_root_hex",
                     JsonVal::Str(hex_encode_32(&cert.header.bsrc_merkle_root)),
+                ),
+                (
+                    "commitment_digest_hex",
+                    JsonVal::Str(hex_encode_32(&cert.commitment_digest())),
                 ),
             ]))
         }
