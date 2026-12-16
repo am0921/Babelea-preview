@@ -151,3 +151,4 @@ mod tests {
 pub mod bfmi;
 pub mod bwt_mem;
 pub mod span_scope;
+pub mod verbatim_proj;

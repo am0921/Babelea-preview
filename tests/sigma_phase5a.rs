@@ -652,3 +652,277 @@ fn issue_12_bpack_write_open_and_merge_persists_and_remaps_tag_span_scope() {
     }
     assert!(saw_interlock && saw_v1);
 }
+
+#[test]
+fn issue_13_discontiguous_verbatim_projection_over_150_tokens_zero_guard_drop() {
+    use babelea::atomize::span_scope::{
+        extract_span_scope, SCOPE_CONDITIONAL, SCOPE_NEGATED, SCOPE_TEMPORAL_BOUND,
+    };
+    use babelea::atomize::verbatim_proj::{
+        project_discontiguous_verbatim, DISCONTIGUOUS_JOINER,
+    };
+
+    let tok = O200kTokenizer::new();
+
+    // Case 1: >150-token English conditional/negated/temporal specification with front guard + tail core.
+    let long_en_stmt = concat!(
+        "Unless emergency containment override latch L-77 is manually engaged prior to 2027-03-01, ",
+        "primary molten-salt circulation loop P-12 must never disable neutron flux trip relay R-804, ",
+        "even while secondary heat-exchanger telemetry collectors, ultrasonic flow-meter multiplexers, ",
+        "redundant thermocouple calibration sweeps, axial vibration spectrum analyzers, ",
+        "graphite moderator creep monitors, off-gas krypton scintillation counters, ",
+        "auxiliary freeze-valve current regulators, harmonic power-factor compensators, ",
+        "distributed Modbus-TCP diagnostic ring buffers, asynchronous audit ring writers, ",
+        "periodic hash-chain checkpoint verifiers, Hastelloy-N corrosion coupon impedance analyzers, ",
+        "helium cover-gas mass-flow controllers, primary pump shaft orbit proximity probes, ",
+        "emergency drain-tank freeze-plug heaters, and tertiary containment sump leakage detectors ",
+        "continuously record 250 Hz diagnostic frames across sixteen isolated instrument cabinets, ",
+        "maintaining nominal core outlet temperature at 648.5 C with 0.03 MPa loop pressure."
+    );
+
+    // Case 2: >150-token English sentence with TAIL-positioned negation/exception guard + front/mid core.
+    let tail_guard_stmt = concat!(
+        "Autonomous geo-replicated consensus coordinator RaftGrid-9 commits cross-region state snapshots ",
+        "at 99.995% durability with p99 commit latency of 4.18 ms across Tokyo, Frankfurt, and Virginia ",
+        "availability zones while background compaction workers, bloom-filter rebuild threads, ",
+        "erasure-coded segment scrubbers, adaptive congestion window estimators, TLS session ticket rotators, ",
+        "incremental Merkle tree verifiers, gossip heartbeat coalescers, write-ahead log segment preallocators, ",
+        "snapshot streaming throttlers, read-index batch multiplexers, deterministic lease-clock drift monitors, ",
+        "asymmetric network partition probes, CRC64 page checksum scrubbers, dynamic quorum weight balancers, ",
+        "cross-rack RDMA ring allocators, and asynchronous follower catch-up replication pipelines ",
+        "operate concurrently on NVMe storage pools, ",
+        "except when split-brain quorum fencing is triggered or witness lease renewal fails."
+    );
+
+    // Case 3: >150-token Japanese conditional/prohibition policy sentence.
+    let long_ja_stmt = concat!(
+        "ただし緊急縮退運転モードが発令された2026年以前の旧型制御基板を除く通常稼働環境においては、",
+        "高圧水素供給バルブV-302の自動遮断インターロックを決して解除してはならないものとし、",
+        "付随する配管歪みゲージの周期サンプリング処理や赤外線分光リーク監視テレメトリの集約キュー、",
+        "多段コンプレッサ軸受温度の移動平均フィルタ、冗長系CANバス通信フレームの巡回冗長検査ログ、",
+        "蓄圧タンク圧力脈動の高速フーリエ変換スペクトル記録、冷却水導電率センサの自動ゼロ点補正処理、",
+        "非常用バッテリセル電圧バランサの診断パケット送信、液体窒素予冷熱交換器の差圧トレンド収集、",
+        "防爆エリア内水素濃度触媒センサの二重化投票ロジック検証、および遠隔監視コンソール向け暗号化監査証跡の非同期書込が",
+        "毎秒500フレームで並列実行されている状況下であっても定格供給圧力は70.2MPaに厳密制御される。"
+    );
+
+    let full_doc = format!(
+        "## Section 4.1 Molten-Salt Loop Safety\n{long_en_stmt}\n\
+         ## Section 5.3 Distributed Consensus SLA\n{tail_guard_stmt}\n\
+         ## 第8条 水素供給インターロック規定\n{long_ja_stmt}"
+    );
+
+    let en1_s = full_doc.find(long_en_stmt).unwrap();
+    let en1_span = (en1_s, en1_s + long_en_stmt.len());
+    let en2_s = full_doc.find(tail_guard_stmt).unwrap();
+    let en2_span = (en2_s, en2_s + tail_guard_stmt.len());
+    let ja_s = full_doc.find(long_ja_stmt).unwrap();
+    let ja_span = (ja_s, ja_s + long_ja_stmt.len());
+
+    // Confirm all three source sentences exceed 150 BPE tokens in o200k_base.
+    assert!(
+        tok.encode_text(long_en_stmt).len() > 150,
+        "en1 tokens = {}",
+        tok.encode_text(long_en_stmt).len()
+    );
+    assert!(
+        tok.encode_text(tail_guard_stmt).len() > 150,
+        "en2 tokens = {}",
+        tok.encode_text(tail_guard_stmt).len()
+    );
+    assert!(
+        tok.encode_text(long_ja_stmt).len() > 150,
+        "ja tokens = {}",
+        tok.encode_text(long_ja_stmt).len()
+    );
+
+    let tmp = TempDir::new("issue13_vproj");
+    let bsrc_path = tmp.0.join("long_policy.bsrc");
+    BsrcStore::write(&bsrc_path, &full_doc).unwrap();
+    let bsrc = BsrcStore::open(&bsrc_path).unwrap();
+
+    // Verify budgets across 35..=50 tokens preserve 100% of mandatory guards (0.0% drop rate)
+    // and 100% verbatim `.bsrc` slice fidelity.
+    for budget in [35usize, 42, 50] {
+        // --- Case 1 ---
+        let scope1 = extract_span_scope(&full_doc, en1_span, None);
+        assert_ne!(scope1.scope_flags & SCOPE_CONDITIONAL, 0);
+        assert_ne!(scope1.scope_flags & SCOPE_NEGATED, 0);
+        assert_ne!(scope1.scope_flags & SCOPE_TEMPORAL_BOUND, 0);
+
+        let q1 = tok.encode_text("nominal core outlet temperature 648.5 C");
+        let p1 =
+            project_discontiguous_verbatim(&bsrc, en1_span, &scope1, &q1, &tok, budget).unwrap();
+        let p1_toks = tok.encode_text(&p1).len();
+        assert!(p1_toks <= budget, "Case 1 exceeded {budget}: {p1_toks} ({p1})");
+        // EVERY mandatory guard clause (Clause 1 `Unless` + `prior to` AND Clause 2 `never`) must survive!
+        assert!(
+            p1.contains("Unless"),
+            "Case 1 dropped conditional guard at budget {budget}: {p1}"
+        );
+        assert!(
+            p1.contains("prior to"),
+            "Case 1 dropped temporal bound at budget {budget}: {p1}"
+        );
+        assert!(
+            p1.contains("never"),
+            "Case 1 dropped prohibition guard at budget {budget}: {p1}"
+        );
+        assert!(
+            p1.contains("648.5 C"),
+            "Case 1 missed queried core at budget {budget}: {p1}"
+        );
+        for seg in p1.split(DISCONTIGUOUS_JOINER) {
+            assert!(
+                full_doc.contains(seg),
+                "Case 1 non-verbatim segment: {seg:?}"
+            );
+        }
+
+        // --- Case 2 ---
+        let scope2 = extract_span_scope(&full_doc, en2_span, None);
+        assert_ne!(scope2.scope_flags & SCOPE_CONDITIONAL, 0);
+        let q2 = tok.encode_text("p99 commit latency 4.18 ms");
+        let p2 =
+            project_discontiguous_verbatim(&bsrc, en2_span, &scope2, &q2, &tok, budget).unwrap();
+        let p2_toks = tok.encode_text(&p2).len();
+        assert!(p2_toks <= budget, "Case 2 exceeded {budget}: {p2_toks} ({p2})");
+        assert!(
+            p2.contains("except when"),
+            "Case 2 dropped tail conditional guard at budget {budget}: {p2}"
+        );
+        assert!(
+            p2.contains("4.18 ms"),
+            "Case 2 missed queried core at budget {budget}: {p2}"
+        );
+        for seg in p2.split(DISCONTIGUOUS_JOINER) {
+            assert!(
+                full_doc.contains(seg),
+                "Case 2 non-verbatim segment: {seg:?}"
+            );
+        }
+
+        // --- Case 3 ---
+        let scope3 = extract_span_scope(&full_doc, ja_span, None);
+        assert_ne!(scope3.scope_flags & (SCOPE_NEGATED | SCOPE_CONDITIONAL), 0);
+        let q3 = tok.encode_text("定格供給圧力 70.2MPa");
+        let p3 =
+            project_discontiguous_verbatim(&bsrc, ja_span, &scope3, &q3, &tok, budget).unwrap();
+        let p3_toks = tok.encode_text(&p3).len();
+        assert!(p3_toks <= budget, "Case 3 exceeded {budget}: {p3_toks} ({p3})");
+        // EVERY Japanese mandatory guard clause (`ただし`, `以前`, `除く`, AND `してはならない`) must survive!
+        assert!(
+            p3.contains("ただし") && p3.contains("除く"),
+            "Case 3 dropped Japanese conditional guard at budget {budget}: {p3}"
+        );
+        assert!(
+            p3.contains("以前"),
+            "Case 3 dropped Japanese temporal bound at budget {budget}: {p3}"
+        );
+        assert!(
+            p3.contains("してはならない"),
+            "Case 3 dropped Japanese prohibition guard at budget {budget}: {p3}"
+        );
+        assert!(
+            p3.contains("70.2MPa"),
+            "Case 3 missed Japanese queried core at budget {budget}: {p3}"
+        );
+        for seg in p3.split(DISCONTIGUOUS_JOINER) {
+            assert!(
+                full_doc.contains(seg),
+                "Case 3 non-verbatim segment: {seg:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_13_multi_prohibition_unpunctuated_fallback_and_fail_closed() {
+    use babelea::atomize::span_scope::extract_span_scope;
+    use babelea::atomize::verbatim_proj::{
+        project_discontiguous_verbatim, DISCONTIGUOUS_JOINER,
+    };
+
+    let tok = O200kTokenizer::new();
+
+    // 1. Two separate prohibition clauses (`must not` + `must never`) + >150-token filler + tail metric.
+    let double_neg = concat!(
+        "Operators must not open relief valve V-101, ",
+        "and field technicians must never disable emergency trip relay R-804, ",
+        "even while background ultrasonic flow multiplexers, redundant thermocouple calibration sweeps, ",
+        "axial vibration spectrum analyzers, graphite moderator creep monitors, off-gas scintillation counters, ",
+        "auxiliary freeze-valve current regulators, harmonic power-factor compensators, ",
+        "distributed Modbus-TCP diagnostic ring buffers, asynchronous audit ring writers, ",
+        "periodic hash-chain checkpoint verifiers, Hastelloy-N corrosion coupon impedance analyzers, ",
+        "helium cover-gas mass-flow controllers, primary pump shaft orbit proximity probes, ",
+        "and tertiary containment sump leakage detectors record 250 Hz diagnostic frames across sixteen cabinets, ",
+        "maintaining nominal core outlet temperature at 648.5 C."
+    );
+
+    // 2. Completely unpunctuated (>150-token, zero commas `、`) Japanese sentence where
+    // `SpanScopeRecord::requires_full_span_guard_fallback()` is true (`guard_span == None`).
+    let unpunct_ja = concat!(
+        "ただし緊急縮退運転モードが発令された2026年以前の旧型制御基板を除く通常稼働環境下において",
+        "付随する配管歪みゲージの周期サンプリング処理や赤外線分光リーク監視テレメトリの集約キューおよび",
+        "多段コンプレッサ軸受温度の移動平均フィルタならびに冗長系CANバス通信フレームの巡回冗長検査ログと",
+        "蓄圧タンク圧力脈動の高速フーリエ変換スペクトル記録と冷却水導電率センサの自動ゼロ点補正処理と",
+        "非常用バッテリセル電圧バランサの診断パケット送信と液体窒素予冷熱交換器の差圧トレンド収集が",
+        "並列実行中であっても高圧水素バルブV-302は決して解除してはならない上に定格圧力は70.2MPaに制御される。"
+    );
+
+    // 3. Short statement that already fits in budget while `[long heading + statement]` exceeds budget.
+    let short_stmt = "Unless override key K-1 is active, valve V-9 must never open.";
+
+    let doc = format!(
+        "## Section 9.1 Multi-Clause Safety Prohibitions\n{double_neg}\n         ## 第12条 無句読点長文インターロック規定\n{unpunct_ja}\n         ## Comprehensive Long Cryogenic Sub-Assembly Operational Safety Architecture Heading\n{short_stmt}"
+    );
+
+    let tmp = TempDir::new("issue13_adv");
+    let bsrc_path = tmp.0.join("adv.bsrc");
+    BsrcStore::write(&bsrc_path, &doc).unwrap();
+    let bsrc = BsrcStore::open(&bsrc_path).unwrap();
+
+    // Verify 1: Double prohibition preserves BOTH clauses + tail metric, and fails closed at tiny budget.
+    let dn_s = doc.find(double_neg).unwrap();
+    let dn_span = (dn_s, dn_s + double_neg.len());
+    let dn_scope = extract_span_scope(&doc, dn_span, None);
+    let q_temp = tok.encode_text("nominal core outlet temperature 648.5 C");
+    let p_dn = project_discontiguous_verbatim(&bsrc, dn_span, &dn_scope, &q_temp, &tok, 38).unwrap();
+    assert!(tok.encode_text(&p_dn).len() <= 38);
+    assert!(p_dn.contains("not"), "dropped first prohibition: {p_dn}");
+    assert!(p_dn.contains("never"), "dropped second prohibition: {p_dn}");
+    assert!(p_dn.contains("648.5 C"), "dropped queried core: {p_dn}");
+    for seg in p_dn.split(DISCONTIGUOUS_JOINER) {
+        assert!(doc.contains(seg));
+    }
+    assert_eq!(
+        project_discontiguous_verbatim(&bsrc, dn_span, &dn_scope, &q_temp, &tok, 3),
+        None,
+        "must fail closed when budget cannot fit all mandatory guard clauses"
+    );
+
+    // Verify 2: Unpunctuated >96B Japanese fallback (`guard_span == None`) preserves all dispersed markers + core.
+    let uj_s = doc.find(unpunct_ja).unwrap();
+    let uj_span = (uj_s, uj_s + unpunct_ja.len());
+    let uj_scope = extract_span_scope(&doc, uj_span, None);
+    assert!(uj_scope.requires_full_span_guard_fallback());
+    assert_eq!(uj_scope.guard_span(uj_span), None);
+    let q_ja = tok.encode_text("定格圧力 70.2MPa");
+    let p_uj = project_discontiguous_verbatim(&bsrc, uj_span, &uj_scope, &q_ja, &tok, 42).unwrap();
+    assert!(tok.encode_text(&p_uj).len() <= 42);
+    assert!(p_uj.contains("ただし") && p_uj.contains("以前") && p_uj.contains("除く") && p_uj.contains("してはならない"));
+    assert!(p_uj.contains("70.2MPa"));
+    for seg in p_uj.split(DISCONTIGUOUS_JOINER) {
+        assert!(doc.contains(seg));
+    }
+
+    // Verify 3: Fast-path statement that fits in budget with an oversized heading keeps 100% uncut statement.
+    let sh_s = doc.find(short_stmt).unwrap();
+    let sh_span = (sh_s, sh_s + short_stmt.len());
+    let sh_scope = extract_span_scope(&doc, sh_span, None);
+    let sh_toks = tok.encode_text(short_stmt).len();
+    let q_sh = tok.encode_text("valve V-9");
+    let p_sh =
+        project_discontiguous_verbatim(&bsrc, sh_span, &sh_scope, &q_sh, &tok, sh_toks + 2).unwrap();
+    assert!(p_sh.contains(short_stmt), "fast path must keep uncut statement: {p_sh}");
+}
