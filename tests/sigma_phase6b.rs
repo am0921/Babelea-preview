@@ -234,3 +234,175 @@ fn issue_21_reflex_latency_under_200_microseconds() {
         "reflex short-circuit exceeded 200us budget: avg {avg_us:.2}us"
     );
 }
+
+// ============================================================================
+// Sub-Issue #22: CHASE Bottleneck DP & Split-Conformal Pruning Integration Tests
+// ============================================================================
+
+use babelea::bpack::CompactRelationEdge;
+use babelea::repack::chase_dp::{
+    calibrate_split_conformal_quantile, conformal_pruned_dp, unpruned_bottleneck_dp,
+    ChaseCandidate, ChaseCsrGraph, ChaseEdgeInput, ChaseEdgeKind, ChaseSeed, PathCost,
+};
+
+fn build_synthetic_chase_csr(num_nodes: usize, degree: usize) -> ChaseCsrGraph {
+    let mut edges = Vec::with_capacity(num_nodes * degree);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let mut fact_id = 1u32;
+    for u in 0..num_nodes {
+        for d in 0..degree {
+            let v = ((next_u64() as usize) % num_nodes) as u32;
+            if v == u as u32 {
+                continue;
+            }
+            // Nonconformity scores distributed across [0.02, 1.02].
+            let psi = 0.02 + ((next_u64() % 10_000) as f64) / 10_000.0;
+            let kind = if d % 2 == 0 {
+                ChaseEdgeKind::Relation {
+                    rel_kind: (d % 8) as u8,
+                }
+            } else {
+                ChaseEdgeKind::AssociativePpmi
+            };
+            edges.push(ChaseEdgeInput {
+                src: u as u32,
+                dst: v,
+                fact_dense_id: fact_id,
+                psi,
+                kind,
+            });
+            fact_id += 1;
+        }
+    }
+    ChaseCsrGraph::from_edges(num_nodes, &edges)
+}
+
+#[test]
+fn issue_22_conformal_pruned_dp_100_percent_exact_equality_with_unpruned() {
+    let graph = build_synthetic_chase_csr(240, 12);
+    let seeds = [
+        ChaseSeed::exact(0),
+        ChaseSeed {
+            node: 7,
+            initial_psi: 0.08,
+            seed_fact_id: Some(900_001),
+        },
+        ChaseSeed::exact(19),
+    ];
+
+    // Calibrate split-conformal quantile from synthetic held-out calibration scores.
+    let cal_scores: Vec<f64> = (1..=99).map(|k| (k as f64) * 0.01).collect();
+    for alpha in [0.05, 0.15, 0.35, 0.60, 0.80] {
+        let q_hat = calibrate_split_conformal_quantile(&cal_scores, alpha);
+        let unpruned = unpruned_bottleneck_dp(&seeds, &graph);
+        let expected_below_q: Vec<ChaseCandidate> = unpruned
+            .into_iter()
+            .filter(|c| c.cost.bottleneck <= q_hat)
+            .collect();
+        assert!(
+            !expected_below_q.is_empty(),
+            "expected non-empty sublevel set at alpha={alpha}, q_hat={q_hat}"
+        );
+
+        let pruned = conformal_pruned_dp(&seeds, &graph, q_hat);
+        assert_eq!(
+            pruned, expected_below_q,
+            "100% exact output set + PathCost equality violated at alpha={alpha} (q_hat={q_hat})"
+        );
+        assert!(pruned.iter().all(|c| c.hops <= 3 && !c.via_safety_floor));
+    }
+}
+
+#[test]
+fn issue_22_hit_at_1_safety_floor_and_compact_relation_interop() {
+    let compact_edges = [
+        (
+            CompactRelationEdge {
+                src_entity_hash: 0xaa01,
+                dst_entity_hash: 0xbb02,
+                fact_dense_id: 501,
+                rel_kind: 3,
+                direction: 0,
+                pad: 0,
+            },
+            0.44,
+        ),
+        (
+            CompactRelationEdge {
+                src_entity_hash: 0xbb02,
+                dst_entity_hash: 0xcc03,
+                fact_dense_id: 502,
+                rel_kind: 4,
+                direction: 0,
+                pad: 0,
+            },
+            0.39,
+        ),
+        (
+            CompactRelationEdge {
+                src_entity_hash: 0xaa01,
+                dst_entity_hash: 0xdd04,
+                fact_dense_id: 503,
+                rel_kind: 1,
+                direction: 0,
+                pad: 0,
+            },
+            0.71,
+        ),
+    ];
+
+    let (graph, node_map) = ChaseCsrGraph::from_compact_relation_edges(&compact_edges);
+    let seed = ChaseSeed::exact(node_map[&0xaa01]);
+
+    // Tight quantile 0.05 prunes every edge, so Hit@1 safety floor must return the globally
+    // lowest-nonconformity reachable fact (fact 501 with cost (0.44, 0.44)).
+    let floor_res = conformal_pruned_dp(&[seed], &graph, 0.05);
+    assert_eq!(floor_res.len(), 1);
+    assert_eq!(floor_res[0].fact_dense_id, 501);
+    assert_eq!(floor_res[0].cost, PathCost::new(0.44, 0.44));
+    assert!(floor_res[0].via_safety_floor);
+
+    // At q_quantile = 0.45, both 1-hop 501 (0.44, 0.44) and 2-hop 502 (max(0.44,0.39)=0.44, 0.83)
+    // survive, while 503 (0.71) is pruned.
+    let res_045 = conformal_pruned_dp(&[seed], &graph, 0.45);
+    let ids: Vec<u32> = res_045.iter().map(|c| c.fact_dense_id).collect();
+    assert_eq!(ids, vec![501, 502]);
+}
+
+#[test]
+fn issue_22_3hop_conformal_dp_latency_under_2_milliseconds() {
+    // 512 nodes, ~16 outgoing CSR edges per node (~8,192 edges), 4 seeds, 3-hop conformal search.
+    let graph = build_synthetic_chase_csr(512, 16);
+    let seeds = [
+        ChaseSeed::exact(0),
+        ChaseSeed::exact(17),
+        ChaseSeed::exact(63),
+        ChaseSeed::exact(129),
+    ];
+    let cal_scores: Vec<f64> = (1..=199).map(|i| (i as f64) * 0.005).collect();
+    // 80% pruning quantile (q_hat ~= 0.20) representing calibrated high-precision 3-hop expansion.
+    let q_hat = calibrate_split_conformal_quantile(&cal_scores, 0.80);
+
+    let warmup = conformal_pruned_dp(&seeds, &graph, q_hat);
+    assert!(!warmup.is_empty());
+
+    let iterations = 50u32;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let out = conformal_pruned_dp(&seeds, &graph, q_hat);
+        assert!(!out.is_empty());
+    }
+    let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / (iterations as f64);
+    assert!(
+        avg_ms < 2.0,
+        "CHASE 3-hop conformal DP exceeded 2ms budget: avg {avg_ms:.3}ms"
+    );
+}
