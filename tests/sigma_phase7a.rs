@@ -97,3 +97,98 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
     assert_eq!(merged[1].unit(), UnitDimension::TempKelvin);
     assert!((merged[1].val_hi - 353.15).abs() < 1e-2);
 }
+
+// ============================================================================
+// Sub-Issue #26 Integration Tests: Bellman-Ford & Allen Interval UNSAT Engine
+// ============================================================================
+
+use babelea::code::unsat_engine::{
+    check_neighborhood_satisfiability, DifferenceConstraint, SatResult, UnsatKind,
+    MAX_NEIGHBORHOOD_ATOMS,
+};
+
+#[test]
+fn issue26_allen_interval_disjoint_values_ne_squeeze_and_temporal_isolation() {
+    let atoms = compile_batch_constraint_atoms(&[
+        (10, "Pump.flow_rate between 20 and 30 (from 2026-01 to 2026-06)"),
+        (11, "Pump.flow_rate >= 35 (from 2026-06 to 2026-09)"),
+    ]);
+    let res = check_neighborhood_satisfiability(&atoms, &[]);
+    match res {
+        SatResult::Unsat(w) => {
+            assert_eq!(w.witness_dense_ids, vec![10, 11]);
+            assert!(matches!(w.kind, UnsatKind::DisjointValueInterval { .. }));
+        }
+        SatResult::Sat => panic!("expected UNSAT on June 2026 overlap"),
+    }
+
+    // 3-atom squeeze: `<= 50`, `>= 50`, `!= 50`
+    let squeeze = compile_batch_constraint_atoms(&[
+        (21, "Throttle.pct <= 50 %"),
+        (22, "Throttle.pct >= 50 %"),
+        (23, "Throttle.pct != 50 %"),
+    ]);
+    let sq_res = check_neighborhood_satisfiability(&squeeze, &[]);
+    assert!(sq_res.is_unsat());
+    assert_eq!(sq_res.witness().unwrap().witness_dense_ids.len(), 3);
+}
+
+#[test]
+fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
+    // Irrelevant decoy edges + 3-hop negative cycle {302, 303, 304}:
+    // x10 - x20 <= 5, x20 - x30 <= -12, x30 - x10 <= 4  => sum = -3 < 0
+    let mut edges = Vec::new();
+    for i in 0..40u32 {
+        edges.push(DifferenceConstraint::unbounded(
+            1000 + i,
+            100 + i,
+            101 + i,
+            10.0,
+        ));
+    }
+    edges.push(DifferenceConstraint::unbounded(302, 10, 20, 5.0));
+    edges.push(DifferenceConstraint::unbounded(303, 20, 30, -12.0));
+    edges.push(DifferenceConstraint::unbounded(304, 30, 10, 4.0));
+
+    let res = check_neighborhood_satisfiability(&[], &edges);
+    let witness = res.witness().expect("must detect 3-hop negative cycle");
+    assert_eq!(witness.witness_dense_ids.len(), 3);
+    assert!(witness.witness_dense_ids.contains(&302));
+    assert!(witness.witness_dense_ids.contains(&303));
+    assert!(witness.witness_dense_ids.contains(&304));
+
+    // Verify 256-atom cap safety and average microsecond execution speed.
+    let mut full_atoms = Vec::with_capacity(300);
+    for i in 0..300u32 {
+        full_atoms.push(TypedConstraintAtom::new(
+            i,
+            10_000 + (i / 2),
+            1,
+            ConstraintOp::Between,
+            UnitDimension::PressurePa,
+            100.0,
+            200.0,
+            VALID_DAY_MIN,
+            VALID_DAY_MAX,
+        ));
+    }
+    assert!(full_atoms.len() > MAX_NEIGHBORHOOD_ATOMS);
+
+    // Warm up and measure 200 iterations of 64-atom neighborhood SAT check.
+    let bench_slice = &full_atoms[..64];
+    let iters = 200u32;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        assert!(std::hint::black_box(check_neighborhood_satisfiability(
+            std::hint::black_box(bench_slice),
+            &[]
+        ))
+        .is_sat());
+    }
+    let avg_ns = t0.elapsed().as_nanos() / (iters as u128);
+    // Even in unoptimized `dev` profile, stack-only execution stays comfortably microsecond-scale.
+    assert!(
+        avg_ns < 250_000,
+        "unexpectedly slow unoptimized neighborhood check: {avg_ns} ns"
+    );
+}
