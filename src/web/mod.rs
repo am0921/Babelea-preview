@@ -4,9 +4,15 @@
 //! using [`std::net::TcpStream`] and Babelea's built-in JSON parser (`crate::serve::parse_json`),
 //! maintaining MIT license isolation and zero additional external crate dependencies.
 
+pub mod cache_pack;
 pub mod quarantine;
 pub mod rustxng_client;
 
+pub use cache_pack::{
+    cache_key_for_request, current_epoch_secs, verify_packed_bproof, PackedWebSpan, WebCacheConfig,
+    WebCacheError, WebCachePacker, WebSearchPackedResult, DEFAULT_WEB_BUDGET_TOKENS,
+    DEFAULT_WEB_CACHE_TTL_SECS,
+};
 pub use quarantine::{
     sanitize_web_text, QuarantineConfig, QuarantineReport, QuarantinedClaim, WebQuarantinePipeline,
 };
