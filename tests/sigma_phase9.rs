@@ -1,6 +1,7 @@
 //! Phase 9 integration tests for Babelea Sigma:
 //! - Sub-Issue #39: 4,096-byte `.bsrc` Page Merkle Tree, 64-byte `BproofCertificate`,
 //!   and sub-100µs zero-LLM offline verifier (`babelea::serve::bproof`).
+//! - Sub-Issue #40: Sigma JSON-RPC methods, `AssociativeCoprocessor`, and bound path confinement.
 
 use babelea::bpack::{compile_to_bytes, write_bpack, Bpack, BsrcStore, BuildOptions};
 use babelea::index::Index;
@@ -8,12 +9,18 @@ use babelea::ingest::{ingest_raw_facts, RawFact};
 use babelea::overlay::OverlayEngine;
 use babelea::serve::bproof::{
     hash256, hex_decode_32, hex_encode_32, lookup_engine_fact_span, verify_bproof_excerpt_pages,
-    verify_bproof_full_source, verify_bproof_offline, BproofCertificate, BproofError, BproofHeader, BproofIssueParams,
-    BproofRejectReason, BproofSpanDescriptor, BproofSpanInput, BproofVerifyContext,
-    BsrcMerkleTree, Hasher256, BPROOF_HEADER_BYTES, BPROOF_MAGIC, BPROOF_PAGE_SIZE,
-    BPROOF_SPAN_BYTES, TRUST_TIER_COLD_ARCHIVE, TRUST_TIER_L0_UNTRUSTED,
+    verify_bproof_full_source, verify_bproof_offline, BproofCertificate, BproofError,
+    BproofHeader, BproofIssueParams, BproofRejectReason, BproofSpanDescriptor, BproofSpanInput,
+    BproofVerifyContext, BsrcMerkleTree, Hasher256, BPROOF_HEADER_BYTES, BPROOF_MAGIC,
+    BPROOF_PAGE_SIZE, BPROOF_SPAN_BYTES, TRUST_TIER_COLD_ARCHIVE, TRUST_TIER_L0_UNTRUSTED,
     TRUST_TIER_L1_CORROBORATED, TRUST_TIER_L2_VERIFIED, TRUST_TIER_L3_SOVEREIGN,
 };
+use babelea::serve::sigma_rpc::{
+    handle_sigma_rpc_method, handle_sigma_rpc_method_with, sigma_tool_schemas,
+    AssociativeCoprocessor, L3AssociativeAdapter, NullCoprocessor, SigmaFeatureToggles,
+    MAX_RPC_PROOF_BATCH, MINIDORA_L3_FOOTPRINT_BYTES,
+};
+use babelea::serve::{handle_rpc_line, parse_json, JsonVal};
 use babelea::store::Store;
 use babelea::tokenizer::NaiveTokenizer;
 
@@ -34,7 +41,6 @@ fn issue_39_pure_rust_256bit_hash_matches_nist_vectors_and_streaming_chunks() {
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
     );
 
-    // 10,000-byte payload hashed in irregular chunk sizes equals one-shot hash256.
     let payload: Vec<u8> = (0..10_000).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
     let expected = hash256(&payload);
     let mut streaming = Hasher256::new();
@@ -52,13 +58,11 @@ fn issue_39_pure_rust_256bit_hash_matches_nist_vectors_and_streaming_chunks() {
 
 #[test]
 fn issue_39_merkle_tree_handles_empty_odd_even_and_cross_page_spans() {
-    // Empty source has 1 leaf page.
     let empty_tree = BsrcMerkleTree::build(b"");
     assert_eq!(empty_tree.num_pages(), 1);
     let empty_proof = empty_tree.prove_span(0, 0).unwrap();
     assert!(empty_proof.verify_against_source(b"", &empty_tree.root()));
 
-    // Odd 5-page corpus (20,000 bytes) with single-page and cross-4KiB-boundary spans.
     let source: Vec<u8> = (0..20_000)
         .map(|i| b'a' + ((i * 31 + 5) % 26) as u8)
         .collect();
@@ -67,10 +71,10 @@ fn issue_39_merkle_tree_handles_empty_odd_even_and_cross_page_spans() {
 
     let spans = [
         (0usize, 128usize),
-        (BPROOF_PAGE_SIZE - 16, 48), // Straddles page 0 -> page 1
+        (BPROOF_PAGE_SIZE - 16, 48),
         (BPROOF_PAGE_SIZE * 2 + 100, 300),
-        (BPROOF_PAGE_SIZE * 3 - 8, BPROOF_PAGE_SIZE + 24), // Straddles pages 2, 3, 4
-        (19_900, 100),                                     // Tail odd page 4
+        (BPROOF_PAGE_SIZE * 3 - 8, BPROOF_PAGE_SIZE + 24),
+        (19_900, 100),
     ];
 
     for (start, len) in spans {
@@ -80,7 +84,6 @@ fn issue_39_merkle_tree_handles_empty_odd_even_and_cross_page_spans() {
             "valid proof failed for ({start}, {len})"
         );
 
-        // Flipping any byte inside the span must break verification 100% of the time.
         let mut tampered = source.clone();
         tampered[start + len / 2] ^= 0x01;
         assert!(
@@ -103,7 +106,7 @@ fn issue_39_64b_bproof_header_wire_format_and_structural_guards() {
         BPROOF_SPAN_BYTES
     );
 
-    let source_text = "Vault-Alpha primary port is 9443.\n".repeat(300); // > 10 KiB (3 pages)
+    let source_text = "Vault-Alpha primary port is 9443.\n".repeat(300);
     let dir = std::env::temp_dir().join(format!("bproof_sidecar_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let bsrc_path = dir.join("corpus.bsrc");
@@ -153,7 +156,6 @@ fn issue_39_64b_bproof_header_wire_format_and_structural_guards() {
     assert_eq!(parsed.header.unsat_checked, 1);
     assert_eq!(parsed.header.num_spans, 2);
 
-    // Non-zero reserved field must be rejected.
     let mut bad_reserved = raw.clone();
     bad_reserved[26] = 1;
     assert!(matches!(
@@ -161,7 +163,6 @@ fn issue_39_64b_bproof_header_wire_format_and_structural_guards() {
         Err(BproofError::NonZeroReserved(1))
     ));
 
-    // Trailing garbage byte must be rejected.
     let mut trailing = raw.clone();
     trailing.push(0xff);
     assert!(matches!(
@@ -223,7 +224,6 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
     let tree = BsrcMerkleTree::build(src_bytes);
     assert!(tree.num_pages() >= 4);
 
-    // 1. Sub-100us offline audit SLA across a multi-page .bsrc Merkle tree (2 sealed spans).
     let sla_cert = BproofCertificate::issue_from_engine(
         &engine,
         &tree,
@@ -270,7 +270,6 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
         "expected < 100us offline verification latency, got median {median_us:.2}us"
     );
 
-    // 2. Multi-page certificate (Page 0 + Page 2): 100% detection across 32 distinct 1-byte .bsrc modifications.
     let multi_cert = BproofCertificate::issue_from_engine(
         &engine,
         &tree,
@@ -313,7 +312,6 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
         ));
     }
 
-    // 3. 100% detection of trust-tier mismatches (policy elevation & live demotion).
     let elevated_policy = BproofVerifyContext {
         required_min_trust_tier: TRUST_TIER_L2_VERIFIED,
         ..unpinned_ctx.clone()
@@ -363,7 +361,6 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
         Some(BproofRejectReason::TrustTierMismatch { .. })
     ));
 
-    // 4. 100% detection of tombstoned fact revocation in OverlayEngine (.btomb).
     assert!(engine.tombstone_fact(ids[2]).unwrap());
     let post_tomb_ctx = BproofVerifyContext {
         engine: Some(&engine),
@@ -411,7 +408,6 @@ fn issue_39_rejects_spanless_appended_facts_before_and_after_shard_flush_and_emp
         Some((0, base_stmt.len()))
     );
 
-    // Append a runtime note with no .bsrc span ((0, 0) in delta store).
     let appended_ids = engine
         .upsert_fact(
             &tok,
@@ -424,34 +420,29 @@ fn issue_39_rejects_spanless_appended_facts_before_and_after_shard_flush_and_emp
         .unwrap();
     let appended_id = appended_ids[0];
 
-    // Before shard flush: must have None span and fail with MissingSourceSpan.
     assert_eq!(lookup_engine_fact_span(&engine, appended_id), None);
-    let err_pre_flush = BproofCertificate::issue_from_engine(
-        &engine,
-        &tree,
-        BproofIssueParams::default(),
-        &[(appended_id, TRUST_TIER_L1_CORROBORATED)],
-    );
     assert_eq!(
-        err_pre_flush,
+        BproofCertificate::issue_from_engine(
+            &engine,
+            &tree,
+            BproofIssueParams::default(),
+            &[(appended_id, TRUST_TIER_L1_CORROBORATED)],
+        ),
         Err(BproofError::MissingSourceSpan(appended_id))
     );
 
-    // Flush delta store to an immutable .bpack shard on disk, then re-test: must still fail with MissingSourceSpan!
     engine.flush_delta_shard(&tok).unwrap();
     assert_eq!(lookup_engine_fact_span(&engine, appended_id), None);
-    let err_post_flush = BproofCertificate::issue_from_engine(
-        &engine,
-        &tree,
-        BproofIssueParams::default(),
-        &[(appended_id, TRUST_TIER_L1_CORROBORATED)],
-    );
     assert_eq!(
-        err_post_flush,
+        BproofCertificate::issue_from_engine(
+            &engine,
+            &tree,
+            BproofIssueParams::default(),
+            &[(appended_id, TRUST_TIER_L1_CORROBORATED)],
+        ),
         Err(BproofError::MissingSourceSpan(appended_id))
     );
 
-    // Empty span batch and zero-length span input must also be rejected at issuance.
     assert_eq!(
         BproofCertificate::issue(&tree, BproofIssueParams::default(), &[]),
         Err(BproofError::EmptySpanBatch)
@@ -525,8 +516,6 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
     let tree = BsrcMerkleTree::build(src_bytes);
     assert!(tree.num_pages() >= 4);
 
-    // SEC_0001: Attacker constructs a certificate binding live FactId ids[1] (which lives on Page 2)
-    // to FactId ids[0]'s valid Page 0 byte span under the genuine pinned Merkle root!
     let swapped_span_cert = BproofCertificate::issue(
         &tree,
         BproofIssueParams {
@@ -556,7 +545,6 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
         Some(BproofRejectReason::FactSpanMismatch { fact_id, .. }) if fact_id == ids[1]
     ));
 
-    // Genuine certificate for Page 0 fact ids[0].
     let genuine_cert = BproofCertificate::issue_from_engine(
         &engine,
         &tree,
@@ -573,20 +561,17 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
     .unwrap();
     let pinned_commit = genuine_cert.commitment_digest();
 
-    // SEC_0002: Tampering with a NON-TARGET page (e.g. Page 3 byte) in full-source audit mode
-    // with pinned expected_merkle_root MUST fail with RootMismatch!
     let mut non_target_tampered = src_bytes.to_vec();
     let page3_off = BPROOF_PAGE_SIZE * 3 + 42;
     non_target_tampered[page3_off] ^= 0x01;
-    let rep_non_target = verify_bproof_full_source(&genuine_cert, &non_target_tampered, &engine_ctx);
+    let rep_non_target =
+        verify_bproof_full_source(&genuine_cert, &non_target_tampered, &engine_ctx);
     assert!(!rep_non_target.valid);
     assert_eq!(
         rep_non_target.reject_reason,
         Some(BproofRejectReason::RootMismatch)
     );
 
-    // Light-client slice-only verification (`verify_bproof_excerpt_pages`) verifies Page 0 alone in O(k log N)
-    // against the pinned commitment & Merkle root without needing Pages 1..N.
     let page0_slice = &src_bytes[..BPROOF_PAGE_SIZE];
     let light_ctx = BproofVerifyContext {
         expected_merkle_root: Some(tree.root()),
@@ -598,10 +583,11 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
         ..BproofVerifyContext::default()
     };
     let rep_light = verify_bproof_excerpt_pages(&genuine_cert, &[(0, page0_slice)], &light_ctx);
-    assert!(rep_light.valid, "light-client excerpt proof failed: {rep_light:?}");
+    assert!(
+        rep_light.valid,
+        "light-client excerpt proof failed: {rep_light:?}"
+    );
 
-    // SEC_0003: Offline policy check on `require_unsat_checked` or `max_conformal_alpha_q8` WITHOUT
-    // either `expected_commitment_digest` or `engine` must fail with UnauthenticatedPolicyMetadata!
     let unauth_policy_ctx = BproofVerifyContext {
         expected_merkle_root: Some(tree.root()),
         require_unsat_checked: true,
@@ -614,13 +600,12 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
         Some(BproofRejectReason::UnauthenticatedPolicyMetadata)
     );
 
-    // Forging conformal_alpha_q8=2 on an L0_UNTRUSTED span must be caught by engine recomputation!
     let forged_low_alpha = BproofCertificate::issue(
         &tree,
         BproofIssueParams {
             manifest_gen: engine.manifest_generation(),
             as_of_day: 20_804,
-            conformal_alpha_q8: 2, // Under-reported! L0 floor is 64.
+            conformal_alpha_q8: 2,
             min_trust_tier: TRUST_TIER_L0_UNTRUSTED,
             unsat_checked: true,
             ..BproofIssueParams::default()
@@ -651,7 +636,6 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
 
 #[test]
 fn issue_39_large_contiguous_multipage_span_verifies_in_linear_time() {
-    // 2 MiB (512 pages) contiguous span proof verifies rapidly without O(P^2) page-cache scan.
     let big_len = 512 * BPROOF_PAGE_SIZE;
     let big_source: Vec<u8> = (0..big_len).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
     let tree = BsrcMerkleTree::build(&big_source);
@@ -659,4 +643,464 @@ fn issue_39_large_contiguous_multipage_span_verifies_in_linear_time() {
     let span_proof = tree.prove_span(128, big_len - 256).unwrap();
     assert_eq!(span_proof.page_count, 512);
     assert!(span_proof.verify_against_source(&big_source, &tree.root()));
+}
+
+// ===========================================================================
+// Sub-Issue #40: Sigma JSON-RPC, AssociativeCoprocessor & Bound Confinement
+// ===========================================================================
+
+#[test]
+fn issue_40_associative_coprocessor_and_feature_toggles_contract() {
+    let tok = babelea::tokenizer::O200kTokenizer::new();
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let f_direct = "Gateway-Nord listens on port 7070.";
+    let f_assoc = "ZephyrVault uses mTLS rotation interval 900s.";
+    let f_bg1 = "Telemetry collector flushes metrics every 60s.";
+    let f_bg2 = "Storage pool allocates 4KiB aligned extents.";
+    let f_bg3 = "Audit daemon writes daily checkpoints at midnight.";
+    let source = format!("{f_direct}\n{f_assoc}\n{f_bg1}\n{f_bg2}\n{f_bg3}\n");
+    let off2 = f_direct.len() + 1;
+    let off3 = off2 + f_assoc.len() + 1;
+    let off4 = off3 + f_bg1.len() + 1;
+    let off5 = off4 + f_bg2.len() + 1;
+    let raws = [
+        RawFact {
+            statement: f_direct.to_string(),
+            source_span: (0, f_direct.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_assoc.to_string(),
+            source_span: (off2, off2 + f_assoc.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_bg1.to_string(),
+            source_span: (off3, off3 + f_bg1.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_bg2.to_string(),
+            source_span: (off4, off4 + f_bg2.len()),
+            aliases: vec![],
+            title: None,
+        },
+        RawFact {
+            statement: f_bg3.to_string(),
+            source_span: (off5, off5 + f_bg3.len()),
+            aliases: vec![],
+            title: None,
+        },
+    ];
+    ingest_raw_facts(&mut store, &mut index, &tok, &raws, "net", 20_800);
+    let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let mut engine = OverlayEngine::from_bpack(Bpack::from_bytes(bytes).unwrap());
+
+    let mut minidora = L3AssociativeAdapter::default();
+    assert_eq!(minidora.resident_bytes(), MINIDORA_L3_FOOTPRINT_BYTES);
+    assert!(minidora.is_attached());
+    minidora.register_association("gateway-nord", "ZephyrVault", 2.5, 0.82);
+
+    let initial_surprise = minidora.score_surprise("ZephyrVault rotation interval");
+    minidora.observe_feedback("gateway-nord", &[f_assoc.to_string()]);
+    let post_feedback_surprise = minidora.score_surprise("ZephyrVault rotation interval");
+    assert!(
+        post_feedback_surprise < initial_surprise,
+        "online feedback should lower surprise ({post_feedback_surprise} < {initial_surprise})"
+    );
+
+    let toggles = SigmaFeatureToggles::default();
+    let caps = handle_sigma_rpc_method_with(
+        &mut engine,
+        &tok,
+        &minidora,
+        &toggles,
+        "babelea_sigma_capabilities",
+        &parse_json(r#"{"probe_query":"Check Gateway-Nord TLS"}"#).unwrap(),
+    )
+    .unwrap();
+    let coproc_obj = caps.get("coprocessor").unwrap();
+    assert_eq!(
+        coproc_obj.get("name").and_then(JsonVal::as_str),
+        Some("babelea-minidora-l3")
+    );
+    assert_eq!(
+        coproc_obj.get("resident_bytes").and_then(JsonVal::as_u64),
+        Some(MINIDORA_L3_FOOTPRINT_BYTES as u64)
+    );
+    assert_eq!(
+        coproc_obj
+            .get("probe_hints")
+            .and_then(JsonVal::as_arr)
+            .map(|a| a.len()),
+        Some(1)
+    );
+
+    let issue_args = parse_json(&format!(
+        r#"{{"query":"Gateway-Nord","as_of_day":20804,"bsrc_text":"{}"}}"#,
+        source.replace('\n', "\\n")
+    ))
+    .unwrap();
+    let issued = handle_sigma_rpc_method_with(
+        &mut engine,
+        &tok,
+        &minidora,
+        &toggles,
+        "babelea_issue_proof",
+        &issue_args,
+    )
+    .unwrap();
+    let hints_used = issued
+        .get("coprocessor_hints_used")
+        .and_then(JsonVal::as_arr)
+        .unwrap();
+    assert_eq!(hints_used.len(), 1);
+    assert_eq!(hints_used[0].as_str(), Some("ZephyrVault"));
+    assert_eq!(issued.get("num_spans").and_then(JsonVal::as_u64), Some(2));
+
+    let disabled = SigmaFeatureToggles {
+        bproof_verifier: false,
+        ..SigmaFeatureToggles::default()
+    };
+    assert!(handle_sigma_rpc_method_with(
+        &mut engine,
+        &tok,
+        &NullCoprocessor,
+        &disabled,
+        "babelea_issue_proof",
+        &issue_args,
+    )
+    .is_err());
+
+    for schema in sigma_tool_schemas() {
+        if let Some(props) = schema
+            .get("inputSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(JsonVal::as_obj)
+        {
+            for p in props.values() {
+                if p.get("type").and_then(JsonVal::as_str) == Some("array") {
+                    assert_eq!(
+                        p.get("items")
+                            .and_then(|i| i.get("type"))
+                            .and_then(JsonVal::as_str),
+                        Some("string")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_40_jsonrpc_stdio_preserves_16_mcp_tools_and_enforces_bound_path_confinement() {
+    let tok = NaiveTokenizer;
+    let base_dir = std::env::temp_dir().join(format!("sigma_rpc_bound_{}", std::process::id()));
+    let outside_dir =
+        std::env::temp_dir().join(format!("sigma_rpc_outside_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let stmt = "ChronosCluster quorum size is 5 nodes on 2026-12-10.";
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let ids = ingest_raw_facts(
+        &mut store,
+        &mut index,
+        &tok,
+        &[RawFact {
+            statement: stmt.to_string(),
+            source_span: (0, stmt.len()),
+            aliases: vec![],
+            title: Some("cluster".to_string()),
+        }],
+        "infra",
+        20_800,
+    );
+
+    let bpack_path = base_dir.join("store.bpack");
+    let bsrc_path = base_dir.join("store.bsrc");
+    let outside_bsrc = outside_dir.join("escape.bsrc");
+    write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    BsrcStore::write(&bsrc_path, stmt).unwrap();
+    BsrcStore::write(&outside_bsrc, stmt).unwrap();
+
+    let mut unbound = OverlayEngine::from_bpack(Bpack::open(&bpack_path).unwrap());
+    let unbound_err = handle_sigma_rpc_method(
+        &mut unbound,
+        &tok,
+        "babelea_issue_proof",
+        &parse_json(&format!(
+            r#"{{"bsrc_path":"{}","fact_ids":["{}"]}}"#,
+            bsrc_path.to_string_lossy().replace('\\', "\\\\"),
+            ids[0]
+        ))
+        .unwrap(),
+    );
+    assert!(unbound_err.is_err(), "unbound engine must reject bsrc_path");
+
+    let mut engine = OverlayEngine::open(&bpack_path, None).unwrap();
+    let list_json = parse_json(
+        &handle_rpc_line(
+            &mut engine,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        list_json
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(JsonVal::as_arr)
+            .map(|a| a.len()),
+        Some(16),
+        "tools/list must preserve exact 16 baseline MCP tools"
+    );
+
+    for bad_path in [
+        "../escape.bsrc".to_string(),
+        outside_bsrc.to_string_lossy().into_owned(),
+        base_dir.join("wrong_ext.txt").to_string_lossy().into_owned(),
+    ] {
+        let escaped = bad_path.replace('\\', "\\\\");
+        let res = handle_sigma_rpc_method(
+            &mut engine,
+            &tok,
+            "babelea_issue_proof",
+            &parse_json(&format!(r#"{{"bsrc_path":"{escaped}","fact_ids":["{}"]}}"#, ids[0]))
+                .unwrap(),
+        );
+        assert!(res.is_err(), "expected confinement rejection for {bad_path}");
+    }
+
+    let issue_req = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"babelea/issue_proof","params":{{"bsrc_path":"store.bsrc","out_proof_path":"cert.bproof","as_of_day":20804,"fact_ids":["{}"]}}}}"#,
+        ids[0]
+    );
+    let issue_resp = parse_json(&handle_rpc_line(&mut engine, &tok, &issue_req).unwrap()).unwrap();
+    let cert_hex = issue_resp
+        .get("result")
+        .and_then(|r| r.get("certificate_hex"))
+        .and_then(JsonVal::as_str)
+        .expect("expected certificate_hex")
+        .to_string();
+
+    let verify_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"babelea_verify_proof","arguments":{"proof_path":"cert.bproof","bsrc_path":"store.bsrc"}}}"#;
+    let verify_resp = parse_json(&handle_rpc_line(&mut engine, &tok, verify_req).unwrap()).unwrap();
+    let sc = verify_resp
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .unwrap();
+    assert_eq!(sc.get("valid").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(sc.get("verified_spans").and_then(JsonVal::as_u64), Some(1));
+
+    let tomb_req = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"babelea/tombstone","params":{{"fact_id":"{}"}}}}"#,
+        ids[0]
+    );
+    let _ = handle_rpc_line(&mut engine, &tok, &tomb_req).unwrap();
+
+    let reverify_req = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"babelea/verify_proof","params":{{"certificate_hex":"{cert_hex}","bsrc_path":"store.bsrc"}}}}"#
+    );
+    let reverify_resp =
+        parse_json(&handle_rpc_line(&mut engine, &tok, &reverify_req).unwrap()).unwrap();
+    let rev_res = reverify_resp.get("result").unwrap();
+    assert_eq!(rev_res.get("valid").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        rev_res.get("failure_code").and_then(JsonVal::as_str),
+        Some("fact_revoked")
+    );
+
+    let bench_resp = parse_json(
+        &handle_rpc_line(
+            &mut engine,
+            &tok,
+            r#"{"jsonrpc":"2.0","id":6,"method":"babelea/sigma_bench","params":{"seed":20261216}}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bench_resp
+            .get("result")
+            .and_then(|r| r.get("all_passed"))
+            .and_then(JsonVal::as_bool),
+        Some(true)
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
+fn issue_40_adversarial_rpc_bitemporal_spanless_symlink_empty_and_4096_cap_guards() {
+    let tok = NaiveTokenizer;
+    let base_dir = std::env::temp_dir().join(format!("sigma_rpc_adv_{}", std::process::id()));
+    let outside_dir =
+        std::env::temp_dir().join(format!("sigma_rpc_adv_ext_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let stmt = "HeliosVault primary frequency is 440 Hz on 2026-12-10.";
+    let mut store = Store::new();
+    let mut index = Index::new();
+    let ids = ingest_raw_facts(
+        &mut store,
+        &mut index,
+        &tok,
+        &[RawFact {
+            statement: stmt.to_string(),
+            source_span: (0, stmt.len()),
+            aliases: vec![],
+            title: None,
+        }],
+        "acoustics",
+        20_800,
+    );
+    let bpack_path = base_dir.join("pack.bpack");
+    let bsrc_path = base_dir.join("pack.bsrc");
+    let outside_secret = outside_dir.join("secret.bsrc");
+    write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
+    BsrcStore::write(&bsrc_path, stmt).unwrap();
+    BsrcStore::write(&outside_secret, "TOP_SECRET_OUTSIDE_WORKSPACE_PAYLOAD").unwrap();
+
+    let mut engine = OverlayEngine::open(&bpack_path, None).unwrap();
+
+    // (1) BUG_0001: Appended spanless fact must be rejected by babelea_issue_proof with a clear error.
+    let appended = engine
+        .upsert_fact(
+            &tok,
+            "Runtime appended fact with no .bsrc span.",
+            "notes",
+            None,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+    let err_spanless = handle_sigma_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_issue_proof",
+        &parse_json(&format!(
+            r#"{{"bsrc_path":"pack.bsrc","as_of_day":20804,"fact_ids":["{}"]}}"#,
+            appended[0]
+        ))
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err_spanless.contains("provenance span"),
+        "unexpected error for spanless fact: {err_spanless}"
+    );
+
+    // (2) BUG_0002: Fact recorded on day 20800 must be rejected at issue_proof when as_of_day is 20799
+    // (both via explicit fact_ids and via query filtering).
+    let err_past_id = handle_sigma_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_issue_proof",
+        &parse_json(&format!(
+            r#"{{"bsrc_path":"pack.bsrc","as_of_day":20799,"fact_ids":["{}"]}}"#,
+            ids[0]
+        ))
+        .unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err_past_id.contains("bitemporal validity window"),
+        "expected bitemporal rejection, got: {err_past_id}"
+    );
+
+    let err_past_query = handle_sigma_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_issue_proof",
+        &parse_json(r#"{"bsrc_path":"pack.bsrc","as_of_day":20799,"query":"HeliosVault frequency"}"#)
+            .unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        err_past_query.contains("as_of_day 20799"),
+        "expected empty query window rejection, got: {err_past_query}"
+    );
+
+    // (3) SEC_0002: Omitting all of fact_ids / query / spans (empty bundle) must fail closed.
+    let err_empty_target = handle_sigma_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_issue_proof",
+        &parse_json(r#"{"bsrc_path":"pack.bsrc","as_of_day":20804}"#).unwrap(),
+    )
+    .unwrap_err();
+    assert!(err_empty_target.contains("missing proof target"));
+
+    // Issue a valid certificate on day 20804 for subsequent cap & symlink tests.
+    let valid_issue = handle_sigma_rpc_method(
+        &mut engine,
+        &tok,
+        "babelea_issue_proof",
+        &parse_json(&format!(
+            r#"{{"bsrc_path":"pack.bsrc","out_proof_path":"valid.bproof","as_of_day":20804,"fact_ids":["{}"]}}"#,
+            ids[0]
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let cert_hex = valid_issue
+        .get("certificate_hex")
+        .and_then(JsonVal::as_str)
+        .unwrap()
+        .to_string();
+
+    // (4) SEC_0003: Passing > 4096 items in `revoked_fact_ids` (with target at index 4096) must NOT
+    // silently truncate via `.take(4096)` — it must return an explicit validation error!
+    let mut big_list: Vec<String> = (1..=MAX_RPC_PROOF_BATCH)
+        .map(|i| format!("\"{}\"", (i as u64) + 9_000_000))
+        .collect();
+    big_list.push(format!("\"{}\"", ids[0])); // 4,097th item!
+    let over_cap_json = parse_json(&format!(
+        r#"{{"certificate_hex":"{cert_hex}","bsrc_path":"pack.bsrc","revoked_fact_ids":[{}]}}"#,
+        big_list.join(",")
+    ))
+    .unwrap();
+    let err_over_cap =
+        handle_sigma_rpc_method(&mut engine, &tok, "babelea_verify_proof", &over_cap_json)
+            .unwrap_err();
+    assert!(
+        err_over_cap.contains("exceeds maximum list size 4096"),
+        "expected 4096 cap error, got: {err_over_cap}"
+    );
+
+    // (5) SEC_0001: Replace default `<pack>.bsrc` with a symlink escaping to `outside_secret`
+    // and omit `bsrc_path` — default sidecar fallback MUST detect & reject the symlink escape!
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&bsrc_path).unwrap();
+        std::os::unix::fs::symlink(&outside_secret, &bsrc_path).unwrap();
+        let err_default_symlink = handle_sigma_rpc_method(
+            &mut engine,
+            &tok,
+            "babelea_issue_proof",
+            &parse_json(&format!(r#"{{"as_of_day":20804,"fact_ids":["{}"]}}"#, ids[0])).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            err_default_symlink.contains("symlink"),
+            "expected default .bsrc symlink rejection, got: {err_default_symlink}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
 }
