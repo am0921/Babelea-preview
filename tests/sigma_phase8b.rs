@@ -161,3 +161,234 @@ fn bvocab_cl100k_mode_parity_and_sparse_high_ranks_and_corruption_guards() {
         Err(BvocabError::PayloadChecksumMismatch { .. })
     ));
 }
+
+// ============================================================================
+// Sub-Issue #37: Exhaustive SIMD == Scalar Bit-Exact Equivalence Tests (1,000+ Cases)
+// ============================================================================
+
+use babelea::tokenizer::simd_kernels::{
+    active_simd_backend, batch_bloom40_marginal_gains, batch_bloom40_marginal_gains_scalar,
+    batch_rank_popcnt_64b, batch_rank_popcnt_64b_scalar, gallop_skip_u32, gallop_skip_u32_scalar,
+    rank_bit_512, rank_bit_512_scalar, rank_popcnt_64b, rank_popcnt_64b_scalar, BLOOM40_MASK,
+};
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+#[test]
+fn simd_rank_popcnt_64b_and_batch_wavelet_bitplane_equivalence_over_1500_cases() {
+    let _backend = active_simd_backend();
+    let mut rng = SplitMix64(0x2026_1216_0037_0001);
+
+    let mut patterns: Vec<[u8; 64]> = Vec::with_capacity(32);
+    patterns.push([0x00; 64]);
+    patterns.push([0xFF; 64]);
+    patterns.push([0xAA; 64]);
+    patterns.push([0x55; 64]);
+    patterns.push([0x80; 64]);
+    patterns.push([0x01; 64]);
+    for _ in 0..26 {
+        let mut blk = [0u8; 64];
+        for chunk in blk.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
+        }
+        patterns.push(blk);
+    }
+
+    let mut cases_checked = 0usize;
+    for blk in &patterns {
+        // Test every byte_limit 0..=80 (32 * 81 = 2,592 cases)
+        for byte_limit in 0..=80 {
+            let got = rank_popcnt_64b(blk, byte_limit);
+            let exp = rank_popcnt_64b_scalar(blk, byte_limit);
+            assert_eq!(
+                got, exp,
+                "rank_popcnt_64b mismatch at byte_limit={byte_limit}"
+            );
+            cases_checked += 1;
+        }
+        // Test sub-byte Wavelet Matrix bit_limit 0..=528
+        for bit_limit in (0..=528).step_by(3) {
+            assert_eq!(
+                rank_bit_512(blk, bit_limit),
+                rank_bit_512_scalar(blk, bit_limit),
+                "rank_bit_512 mismatch at bit_limit={bit_limit}"
+            );
+            cases_checked += 1;
+        }
+    }
+
+    // Batch bitplane Wavelet Matrix sweep across varying batch lengths 0..=64
+    let limits: Vec<usize> = (0..patterns.len()).map(|i| (i * 7) % 70).collect();
+    for len in 0..=patterns.len() {
+        let mut got = vec![0u32; len];
+        let mut exp = vec![0u32; len];
+        batch_rank_popcnt_64b(&patterns[..len], &limits[..len], &mut got);
+        batch_rank_popcnt_64b_scalar(&patterns[..len], &limits[..len], &mut exp);
+        assert_eq!(got, exp, "batch_rank_popcnt_64b mismatch at batch len={len}");
+        cases_checked += 1;
+    }
+    assert!(cases_checked >= 5_000);
+}
+
+#[test]
+fn simd_batch_bloom40_marginal_gains_equivalence_across_lengths_and_alignments() {
+    let mut rng = SplitMix64(0x2026_1216_0037_0002);
+    // Oversized backing buffer so we slice across unaligned offsets 0..=15
+    let mut arena = vec![0u64; 320];
+    for slot in &mut arena {
+        // Deliberately include arbitrary noisy bits in upper 24 bits (40..64) to verify 40-bit masking
+        *slot = rng.next_u64();
+    }
+
+    let masks: &[u64] = &[
+        0,
+        1,
+        1u64 << 39,
+        BLOOM40_MASK,
+        u64::MAX, // upper 24 bits set: must still clamp to 40-bit Bloom domain (max count <= 40)
+        0xDEAD_BEEF_CAFE_BABE,
+        0x0000_00AA_55AA_55AA,
+        0xFFFF_FF80_0000_0001,
+    ];
+
+    let mut total_cases = 0usize;
+    let mut got_buf = [0xEEu8; 320];
+    let mut exp_buf = [0xEEu8; 320];
+
+    for &mask in masks {
+        for align in 0..8usize {
+            for len in 0..=137usize {
+                let cands = &arena[align..align + len];
+                let got = &mut got_buf[align..align + len];
+                let exp = &mut exp_buf[align..align + len];
+                got.fill(0xCC);
+                exp.fill(0xCC);
+
+                batch_bloom40_marginal_gains(mask, cands, got);
+                batch_bloom40_marginal_gains_scalar(mask, cands, exp);
+
+                assert_eq!(
+                    got, exp,
+                    "bloom40 mismatch at mask=0x{mask:016x}, align={align}, len={len}"
+                );
+                assert!(got.iter().all(|&v| v <= 40));
+                total_cases += 1;
+            }
+        }
+    }
+    assert!(total_cases >= 8_000);
+}
+
+#[test]
+fn simd_gallop_skip_u32_equivalence_across_1000_plus_lengths_alignments_and_unsigned_edges() {
+    let mut rng = SplitMix64(0x2026_1216_0037_0003);
+
+    // 1. Unsigned 32-bit MSB sign-bit boundary regression array (0x7FFF_FFFF -> 0x8000_0000 -> u32::MAX)
+    let boundary_docs: &[u32] = &[
+        0,
+        0,
+        1,
+        2,
+        15,
+        16,
+        17,
+        255,
+        0x7FFF_FFFE,
+        0x7FFF_FFFF,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x8000_0000,
+        0x8000_0001,
+        0xFFFF_FFFE,
+        u32::MAX,
+    ];
+    let probe_targets: &[u32] = &[
+        0,
+        1,
+        2,
+        3,
+        15,
+        16,
+        17,
+        18,
+        0x7FFF_FFFE,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0x8000_0001,
+        0x8000_0002,
+        0xFFFF_FFFE,
+        u32::MAX,
+    ];
+    for start in 0..=boundary_docs.len() {
+        for end in start..=boundary_docs.len() {
+            let sub = &boundary_docs[start..end];
+            for &t in probe_targets {
+                let got = gallop_skip_u32(sub, t);
+                let exp = gallop_skip_u32_scalar(sub, t);
+                let std_pp = sub.partition_point(|&d| d < t);
+                assert_eq!(got, exp, "boundary mismatch on sub={sub:?}, target=0x{t:08x}");
+                assert_eq!(got, std_pp);
+            }
+        }
+    }
+
+    // 2. Exhaustive lengths (0..=265) and alignments (0..8) with duplicates + full u32 spectrum
+    let mut arena = vec![0u32; 600];
+    let mut acc = 0u64;
+    for slot in &mut arena {
+        // Step spans full 32-bit unsigned space including >= 0x8000_0000 and occasional 0-step duplicates
+        let delta = match rng.next_u64() & 7 {
+            0 => 0,
+            1..=4 => (rng.next_u64() % 37) + 1,
+            _ => (rng.next_u64() % 14_000_000) + 1,
+        };
+        acc = (acc + delta).min(u32::MAX as u64);
+        *slot = acc as u32;
+    }
+
+    let mut total_queries = 0usize;
+    for align in 0..8usize {
+        for len in [
+            0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 47, 48, 63, 64, 65, 95,
+            127, 128, 129, 191, 255, 256, 257, 384, 511, 512, 513,
+        ] {
+            let slice = &arena[align..align + len];
+            // Probe below min, exact hits, mid-gaps, and above max
+            for k in 0..16usize {
+                let target = if len == 0 {
+                    (k as u32) * 100
+                } else if k == 0 {
+                    slice[0].saturating_sub(1)
+                } else if k == 15 {
+                    slice[len - 1].saturating_add(1)
+                } else {
+                    let idx = ((rng.next_u64() as usize) % len).min(len - 1);
+                    match k & 3 {
+                        0 => slice[idx],
+                        1 => slice[idx].saturating_sub(1),
+                        2 => slice[idx].saturating_add(1),
+                        _ => rng.next_u64() as u32,
+                    }
+                };
+                let got = gallop_skip_u32(slice, target);
+                let exp = gallop_skip_u32_scalar(slice, target);
+                assert_eq!(
+                    got, exp,
+                    "gallop_skip_u32 mismatch at align={align}, len={len}, target={target}"
+                );
+                total_queries += 1;
+            }
+        }
+    }
+    assert!(total_queries >= 4_000);
+}
