@@ -659,7 +659,7 @@ fn issue_23_128_candidate_submodular_pack_latency_under_100_microseconds() {
 // ============================================================================
 
 use babelea::repack::kv_delta::{
-    KvDeltaCandidate, KvDeltaConfig, KvMonotonicSessionLedger,
+    EmittedTier, KvDeltaCandidate, KvDeltaConfig, KvMonotonicSessionLedger,
 };
 
 fn make_kv_candidate(
@@ -910,7 +910,7 @@ fn phase6b_end_to_end_pipeline_reflex_chase_modal_and_kv_delta() {
             },
         ],
     );
-    let cal = [0.08, 0.11, 0.14, 0.19, 0.22, 0.25, 0.88, 0.94, 0.97];
+    let cal = [0.08, 0.11, 0.14, 0.19, 0.22, 0.25, 0.85, 0.88, 0.97];
     let q_hat = calibrate_split_conformal_quantile(&cal, 0.30);
     let chase_hits = conformal_pruned_dp(&[ChaseSeed::exact(0)], &csr, q_hat);
     assert_eq!(chase_hits.len(), 2);
@@ -936,4 +936,104 @@ fn phase6b_end_to_end_pipeline_reflex_chase_modal_and_kv_delta() {
     assert_eq!(turn2.turn, 2);
     assert_eq!(turn2.delta_tokens, 0);
     assert!(turn2.prefix_byte_identical);
+}
+
+#[test]
+fn issue_24_bloom_collision_survival_skeleton_upgrade_and_19digit_patch_budget() {
+    let tok = default_o200k_tokenizer();
+    let cfg = KvDeltaConfig {
+        turn1_prefix_budget: 100,
+        delta_budget: 64,
+        ..KvDeltaConfig::default()
+    };
+
+    // 1. Turn 1 pins full verbatim #1 (`Gateway -> Router`) + truncated skeleton #2 (`WorkerPool -> production-w`).
+    let s_gw_to_rt = "Gateway forwards requests to Router.";
+    let s_rt_to_gw = "Router forwards requests to Gateway.";
+    let bloom_shared = compute_content_bloom40_mask(s_gw_to_rt);
+    assert_eq!(bloom_shared, compute_content_bloom40_mask(s_rt_to_gw));
+
+    let f_gw = KvDeltaCandidate {
+        fact_id: 1,
+        version_serial: 1,
+        relevance: 8.5,
+        bloom40: bloom_shared,
+        verbatim_tokens: 76,
+        skeleton_tokens: None,
+        tier: 3,
+        source_id: 1,
+        subject: "Gateway".to_string(),
+        attribute_key: "forwards".to_string(),
+        value: "Router".to_string(),
+        verbatim_span: s_gw_to_rt.to_string(),
+        year_month: "2026-12".to_string(),
+        valid_from_year: Some(2026),
+        valid_to_year: None,
+        is_superseded: false,
+        supersedes_fact_id: None,
+    };
+
+    let mut f_worker = KvDeltaCandidate {
+        fact_id: 2,
+        version_serial: 1,
+        relevance: 6.0,
+        bloom40: compute_content_bloom40_mask("WorkerPool primary_node production-worker-east-2"),
+        verbatim_tokens: 90,
+        skeleton_tokens: None,
+        tier: 3,
+        source_id: 2,
+        subject: "WorkerPool".to_string(),
+        attribute_key: "primary_node".to_string(),
+        value: "production-worker-east-2".to_string(),
+        verbatim_span: "WorkerPool primary_node is production-worker-east-2.".to_string(),
+        year_month: "2026-12".to_string(),
+        valid_from_year: Some(2026),
+        valid_to_year: None,
+        is_superseded: false,
+        supersedes_fact_id: None,
+    };
+
+    let mut ledger = KvMonotonicSessionLedger::new();
+    let t1 = ledger.advance_turn(
+        "Summarize Gateway forwarding and WorkerPool.",
+        &[f_gw.clone(), f_worker.clone()],
+        &cfg,
+    );
+    assert_eq!(t1.turn, 1);
+    let frozen_prefix = ledger.pinned_prefix_bytes.clone();
+    assert!(tok.encode_text(std::str::from_utf8(&frozen_prefix).unwrap()).len() <= 100);
+    assert_eq!(ledger.emitted_record(1), Some((1, EmittedTier::FullVerbatim)));
+    assert_eq!(ledger.emitted_record(2), Some((1, EmittedTier::Skeleton)));
+
+    // 2. Turn 2 retrieves unsent #3 (`Router -> Gateway`) with IDENTICAL 40-bit Bloom bits -> MUST emit!
+    let f_rt = KvDeltaCandidate {
+        fact_id: 3,
+        subject: "Router".to_string(),
+        value: "Gateway".to_string(),
+        verbatim_span: s_rt_to_gw.to_string(),
+        verbatim_tokens: 12,
+        ..f_gw.clone()
+    };
+    let t2 = ledger.advance_turn(
+        "Does Router forward requests to Gateway?",
+        &[f_gw.clone(), f_rt.clone()],
+        &cfg,
+    );
+    assert_eq!(t2.newly_emitted_fact_ids, vec![3]);
+    assert!(t2.tail_delta_payload.contains(s_rt_to_gw));
+    assert!(tok.encode_text(&t2.tail_delta_payload).len() <= 64);
+    assert_eq!(ledger.pinned_prefix_bytes, frozen_prefix);
+
+    // 3. Turn 3 asks for full WorkerPool primary_node -> upgrades #2 from Skeleton to FullVerbatim!
+    f_worker.verbatim_tokens = 14;
+    let t3 = ledger.advance_turn(
+        "What is the exact primary_node of WorkerPool?",
+        &[f_gw, f_rt, f_worker],
+        &cfg,
+    );
+    assert_eq!(t3.newly_emitted_fact_ids, vec![2]);
+    assert!(t3.tail_delta_payload.contains("production-worker-east-2"));
+    assert_eq!(ledger.emitted_record(2), Some((1, EmittedTier::FullVerbatim)));
+    assert!(tok.encode_text(&t3.tail_delta_payload).len() <= 64);
+    assert_eq!(ledger.pinned_prefix_bytes, frozen_prefix);
 }

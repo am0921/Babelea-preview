@@ -4,26 +4,43 @@
 //! packed frame inside [`KvMonotonicSessionLedger::pinned_prefix_bytes`] (`100%`
 //! byte-identical across all turns $t \ge 2$) while maintaining:
 //! - `pinned_fact_ids`: ordered ledger of all facts injected in $S_{1..t-1}$,
-//! - `pinned_bloom40_union`: cumulative 40-bit Content Bloom union across prior turns,
-//! - `fact_version_serials`: per-fact monotonic version serials + slot transition map.
+//! - `pinned_bloom40_union`: cumulative 40-bit Content Bloom union across actually
+//!   emitted representations in prior turns,
+//! - `fact_version_serials`: per-fact monotonic version serials + slot transition map,
+//! - `fact_emitted_tiers`: per-fact [`EmittedTier`] (`Skeleton` vs `FullVerbatim`) so
+//!   truncated 12-char skeletons can be promoted to full verbatim on follow-up queries.
 //!
-//! On Turn $t \ge 2$, [`KvMonotonicSessionLedger::advance_turn`] evaluates
-//! conditional marginal gain $\Delta F(s \mid S_{1..t-1})$ against
-//! `pinned_bloom40_union` and emits **only** genuinely uncovered spans plus
-//! append-only state-transition patches (`[PATCH #s12->#s42]`) bounded within
-//! `delta_budget` (`30–80` tokens, or a `0`-token empty delta when prior turns
-//! already cover the query).
+//! On Turn $t \ge 2$, [`KvMonotonicSessionLedger::advance_turn`] verifies every
+//! prospective frame string against the active [`Tokenizer`] (default [`crate::tokenizer::O200kTokenizer`])
+//! before committing items to the ledger, guaranteeing strict `<= turn1_prefix_budget`
+//! and `<= delta_budget` compliance with zero Bloom-collision false drops.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::fact::{fnv1a, FactId};
 use crate::repack::modal_packer::{
-    classify_query_modality, compute_content_bloom40_mask, pack_modal_submodular, ModalCandidate,
-    ModalPackerConfig, TypedVerbatimSkeleton, BLOOM40_MASK,
+    classify_query_modality, compute_content_bloom40_mask, default_o200k_tokenizer,
+    pack_modal_submodular_with_tokenizer, ModalCandidate, ModalPackerConfig,
+    TypedVerbatimSkeleton, BLOOM40_MASK,
 };
+use crate::tokenizer::Tokenizer;
 
-/// Token overhead charged for the `[PATCH #s{old}->#s{new}] ` prefix header.
+/// Minimum nominal token overhead baseline for a `[PATCH #s{old}->#s{new}] ` header
+/// (actual cost is always measured via [`Tokenizer::encode_text`] before admission).
 pub const PATCH_HEADER_TOKENS: usize = 6;
+
+/// Representation fidelity at which a `(FactId, version_serial)` has been emitted
+/// into the session KV context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EmittedTier {
+    /// Compact `@s{id}[L{tier},{ym}]: {Subj12}->{Val12}` summary (omits `attribute_key`
+    /// and truncates `subject`/`value` beyond 12 characters). Eligible for promotion to
+    /// [`EmittedTier::FullVerbatim`] on a subsequent query targeting this fact.
+    Skeleton,
+    /// Complete verbatim span text (`verbatim_span`). Never redundantly re-emitted for
+    /// the same `(fact_id, version_serial)`.
+    FullVerbatim,
+}
 
 /// Candidate fact evaluated by [`KvMonotonicSessionLedger`] on Turn 1 or Turn $t \ge 2$.
 #[derive(Clone, Debug)]
@@ -102,14 +119,14 @@ pub struct KvDeltaConfig {
     /// Turn-$t \ge 2$ tail Δ-Frame token budget ($\Delta B \in [30, 80]$, default `64`).
     pub delta_budget: usize,
     /// Minimum conditional marginal gain $\Delta F(s \mid S_{1..t-1})$ required to admit a
-    /// non-patch span on Turn $t \ge 2$. Queries already covered by `pinned_bloom40_union`
+    /// non-patch span on Turn $t \ge 2$. Queries already covered by `FullVerbatim` facts
     /// fall below this threshold and emit a `0`-token empty delta.
     pub min_conditional_gain: f64,
     /// Weight per uncovered query 40-bit Bloom feature bit in $\Delta F(s \mid S_{1..t-1})$.
     pub weight_new_query_bits: f64,
     /// Weight per uncovered global 40-bit Bloom feature bit in $\Delta F(s \mid S_{1..t-1})$.
     pub weight_new_global_bits: f64,
-    /// Weight on base relevance for genuinely uncovered facts (`new_bits > 0`).
+    /// Weight on base relevance for unemitted or skeleton-upgradable facts.
     pub weight_novel_relevance: f64,
 }
 
@@ -151,11 +168,11 @@ pub struct KvTurnFrame {
     pub turn: u32,
     /// `true` iff `pinned_prefix_bytes` remained 100% byte-identical to Turn 1 (`0` invalidations).
     pub prefix_byte_identical: bool,
-    /// Token count of the Turn-1 frozen prefix.
+    /// Token count of the Turn-1 frozen prefix (`<= turn1_prefix_budget`).
     pub prefix_tokens: usize,
     /// Appended tail Δ-Frame token count (`0` on Turn 1 or when already covered; `<= delta_budget` on Turn 2+).
     pub delta_tokens: usize,
-    /// Fact IDs newly injected in this turn (prefix facts on Turn 1; delta/patch facts on Turn 2+).
+    /// Fact IDs newly injected or upgraded to full verbatim in this turn.
     pub newly_emitted_fact_ids: Vec<FactId>,
     /// State-transition patches emitted in this turn's tail Δ-Frame.
     pub patches: Vec<StateTransitionPatch>,
@@ -170,10 +187,13 @@ pub struct KvMonotonicSessionLedger {
     pub pinned_prefix_bytes: Vec<u8>,
     /// Ordered list of all `FactId`s injected into the session context across turns $1 \dots t$.
     pub pinned_fact_ids: Vec<FactId>,
-    /// Cumulative 40-bit Content Bloom union across all facts injected in turns $1 \dots t$.
+    /// Cumulative 40-bit Content Bloom union across actually sent representations in turns $1 \dots t$.
     pub pinned_bloom40_union: u64,
     /// Per-fact monotonic version serials recorded across turns $1 \dots t$.
     pub fact_version_serials: HashMap<FactId, u64>,
+    /// Per-fact highest representation fidelity ([`EmittedTier::Skeleton`] vs [`EmittedTier::FullVerbatim`])
+    /// emitted for the recorded `version_serial`.
+    pub fact_emitted_tiers: HashMap<FactId, EmittedTier>,
     /// Number of facts belonging strictly to the frozen Turn-1 prefix.
     pub frozen_prefix_fact_count: usize,
     /// Token count consumed by the frozen Turn-1 prefix.
@@ -214,14 +234,38 @@ impl KvMonotonicSessionLedger {
         }
     }
 
-    /// Evaluates conditional marginal gain $\Delta F(s \mid S_{1..t-1})$ against `union_bloom40`
-    /// and already-pinned `fact_version_serials`.
+    /// Returns the currently recorded `(version_serial, EmittedTier)` for `fact_id`, if any.
+    #[inline]
+    pub fn emitted_record(&self, fact_id: FactId) -> Option<(u64, EmittedTier)> {
+        let &ser = self.fact_version_serials.get(&fact_id)?;
+        let tier = self
+            .fact_emitted_tiers
+            .get(&fact_id)
+            .copied()
+            .unwrap_or(EmittedTier::FullVerbatim);
+        Some((ser, tier))
+    }
+
+    /// Evaluates conditional marginal gain $\Delta F(s \mid S_{1..t-1})$ using `(fact_id, version_serial, EmittedTier)`
+    /// as the authoritative emission check and 40-bit Content Bloom novelty strictly as an additive ranking signal.
     ///
-    /// Already-injected facts (with `version_serial <= recorded_serial`) and candidates that
-    /// uncover zero new 40-bit Content Bloom bits yield `0.0` conditional gain, preventing
-    /// redundant re-injection across multi-turn dialogues.
+    /// - Facts already emitted at [`EmittedTier::FullVerbatim`] for `version_serial <= recorded_serial` return `0.0`.
+    /// - Unemitted facts (and [`EmittedTier::Skeleton`] facts matching `query_mask40`) retain positive query-grounded
+    ///   gain even when `new_global_bits == 0` (e.g. `"Gateway forwards requests to Router."` vs
+    ///   `"Router forwards requests to Gateway."`, or 40-bit Bloom saturation in long sessions).
     pub fn conditional_marginal_gain(
         &self,
+        cand: &KvDeltaCandidate,
+        working_bloom40: u64,
+        query_mask40: u64,
+        cfg: &KvDeltaConfig,
+    ) -> f64 {
+        self.conditional_marginal_gain_for_query(None, cand, working_bloom40, query_mask40, cfg)
+    }
+
+    fn conditional_marginal_gain_for_query(
+        &self,
+        query_opt: Option<&str>,
         cand: &KvDeltaCandidate,
         working_bloom40: u64,
         query_mask40: u64,
@@ -230,49 +274,95 @@ impl KvMonotonicSessionLedger {
         if cand.is_superseded {
             return 0.0;
         }
-        if let Some(&prev_serial) = self.fact_version_serials.get(&cand.fact_id) {
+
+        let mut is_skeleton_upgrade = false;
+        if let Some((prev_serial, prev_tier)) = self.emitted_record(cand.fact_id) {
             if cand.version_serial <= prev_serial {
-                return 0.0;
+                match prev_tier {
+                    EmittedTier::FullVerbatim => return 0.0,
+                    EmittedTier::Skeleton => {
+                        if !skeleton_omitted_details(cand) {
+                            return 0.0;
+                        }
+                        is_skeleton_upgrade = true;
+                    }
+                }
             }
         }
 
-        let cand_bloom = cand.bloom40 & BLOOM40_MASK;
+        let cand_bloom = effective_full_bloom40(cand);
         let uncovered_global = (!working_bloom40) & cand_bloom;
         let new_global_bits = uncovered_global.count_ones();
-        if new_global_bits == 0 {
-            return 0.0;
-        }
         let new_query_bits = (uncovered_global & query_mask40).count_ones();
 
-        (cfg.weight_new_query_bits * (new_query_bits as f64))
+        let query_grounded = matches_current_query(query_opt, query_mask40, cand, cand_bloom);
+
+        // A skeleton upgrade is only triggered when the follow-up query actually asks about this fact!
+        if is_skeleton_upgrade && !query_grounded {
+            return 0.0;
+        }
+
+        if new_global_bits > 0 && !is_skeleton_upgrade {
+            return (cfg.weight_new_query_bits * (new_query_bits as f64))
+                + (cfg.weight_new_global_bits * (new_global_bits as f64))
+                + (cfg.weight_novel_relevance * cand.relevance.max(0.0));
+        }
+
+        // Either `new_global_bits == 0` on an UNSENT fact (unordered Bloom collision / saturated 40-bit union)
+        // OR `is_skeleton_upgrade == true` on a query-targeted skeleton: admit whenever grounded in the query!
+        if !query_grounded {
+            return 0.0;
+        }
+
+        let matched_q_bits = if query_mask40 != 0 && query_mask40 != BLOOM40_MASK {
+            (cand_bloom & query_mask40).count_ones().clamp(1, 4)
+        } else {
+            1
+        };
+
+        (cfg.weight_novel_relevance * cand.relevance.max(0.0))
+            + (cfg.weight_new_query_bits * (new_query_bits as f64))
             + (cfg.weight_new_global_bits * (new_global_bits as f64))
-            + (cfg.weight_novel_relevance * cand.relevance.max(0.0))
+            + (0.55 * cfg.weight_new_query_bits * (matched_q_bits as f64))
     }
 
-    /// Advances the multi-turn session by one turn:
-    /// - **Turn 1**: Packs the initial frame within `cfg.turn1_prefix_budget` and seals
+    /// Advances the multi-turn session by one turn verified against the default [`crate::tokenizer::O200kTokenizer`]:
+    /// - **Turn 1**: Packs the initial frame strictly within `cfg.turn1_prefix_budget` and seals
     ///   `pinned_prefix_bytes` permanently.
     /// - **Turn $t \ge 2$**: Preserves `pinned_prefix_bytes` untouched (`0` KV invalidations)
-    ///   and packs only state-transition patches (`[PATCH #s12->#s42]`) plus genuinely new
-    ///   high-gain spans within `cfg.delta_budget` (`30–80` tokens, or `0` tokens if covered).
+    ///   and packs state-transition patches (`[PATCH #s12->#s42]`), skeleton-to-verbatim promotions,
+    ///   and genuinely unemitted spans strictly within `cfg.delta_budget`.
     pub fn advance_turn(
         &mut self,
         query: &str,
         candidates: &[KvDeltaCandidate],
         cfg: &KvDeltaConfig,
     ) -> KvTurnFrame {
-        if self.turn_count == 0 {
-            self.establish_turn1_prefix(query, candidates, cfg)
-        } else {
-            self.emit_tail_delta_turn(query, candidates, cfg)
-        }
+        self.advance_turn_with_tokenizer(query, candidates, cfg, default_o200k_tokenizer())
     }
 
-    fn establish_turn1_prefix(
+    /// Same as [`KvMonotonicSessionLedger::advance_turn`], measuring all Turn-1 prefix and
+    /// Turn-2+ tail `Δ-Frame` strings directly against `tokenizer` before committing to the ledger.
+    pub fn advance_turn_with_tokenizer<T: Tokenizer + ?Sized>(
         &mut self,
         query: &str,
         candidates: &[KvDeltaCandidate],
         cfg: &KvDeltaConfig,
+        tokenizer: &T,
+    ) -> KvTurnFrame {
+        if self.turn_count == 0 {
+            self.establish_turn1_prefix(query, candidates, cfg, tokenizer)
+        } else {
+            self.emit_tail_delta_turn(query, candidates, cfg, tokenizer)
+        }
+    }
+
+    fn establish_turn1_prefix<T: Tokenizer + ?Sized>(
+        &mut self,
+        query: &str,
+        candidates: &[KvDeltaCandidate],
+        cfg: &KvDeltaConfig,
+        tokenizer: &T,
     ) -> KvTurnFrame {
         let modal_cands: Vec<ModalCandidate> =
             candidates.iter().map(KvDeltaCandidate::to_modal).collect();
@@ -286,30 +376,42 @@ impl KvMonotonicSessionLedger {
             }
         };
         let pack_cfg = ModalPackerConfig::with_budget(cfg.turn1_prefix_budget);
-        let packed = pack_modal_submodular(modality, mask40, &modal_cands, &pack_cfg);
+        let packed =
+            pack_modal_submodular_with_tokenizer(modality, mask40, &modal_cands, &pack_cfg, tokenizer);
         let rendered = packed.render_frame(&modal_cands);
+        let real_prefix_tokens = if rendered.is_empty() {
+            0
+        } else {
+            tokenizer.encode_text(&rendered).len()
+        };
+        debug_assert!(real_prefix_tokens <= cfg.turn1_prefix_budget);
 
         self.pinned_prefix_bytes = rendered.into_bytes();
         self.pinned_prefix_digest = fnv1a(&self.pinned_prefix_bytes);
-        self.pinned_prefix_tokens = packed.total_tokens;
+        self.pinned_prefix_tokens = packed.total_tokens.max(real_prefix_tokens);
         self.turn_count = 1;
 
-        let mut emitted = Vec::with_capacity(packed.verbatim_fact_ids.len() + packed.skeletons.len());
+        let mut emitted =
+            Vec::with_capacity(packed.verbatim_fact_ids.len() + packed.skeletons.len());
+
         for &fid in &packed.verbatim_fact_ids {
             emitted.push(fid);
+            if let Some(orig) = candidates.iter().find(|c| c.fact_id == fid) {
+                let full_bloom = effective_full_bloom40(orig);
+                self.record_injected_candidate(orig, EmittedTier::FullVerbatim, full_bloom);
+            }
         }
         for sk in &packed.skeletons {
             if !emitted.contains(&sk.fact_id) {
                 emitted.push(sk.fact_id);
+                if let Some(orig) = candidates.iter().find(|c| c.fact_id == sk.fact_id) {
+                    // Record ONLY the truncated skeleton's actually sent Bloom bits so omitted
+                    // attributes/values remain uncovered for follow-up promotion!
+                    let sk_bloom = compute_content_bloom40_mask(&sk.rendered);
+                    self.record_injected_candidate(orig, EmittedTier::Skeleton, sk_bloom);
+                }
             }
         }
-
-        for &fid in &emitted {
-            if let Some(orig) = candidates.iter().find(|c| c.fact_id == fid) {
-                self.record_injected_candidate(orig);
-            }
-        }
-        self.pinned_bloom40_union |= packed.covered_bloom40 & BLOOM40_MASK;
         self.frozen_prefix_fact_count = self.pinned_fact_ids.len();
 
         KvTurnFrame {
@@ -323,13 +425,13 @@ impl KvMonotonicSessionLedger {
         }
     }
 
-    fn emit_tail_delta_turn(
+    fn emit_tail_delta_turn<T: Tokenizer + ?Sized>(
         &mut self,
         query: &str,
         candidates: &[KvDeltaCandidate],
         cfg: &KvDeltaConfig,
+        tokenizer: &T,
     ) -> KvTurnFrame {
-        // Verify frozen prefix immutability BEFORE and AFTER turn processing.
         let intact_before = self.verify_prefix_integrity();
         if !intact_before {
             self.prefix_kv_invalidations += 1;
@@ -349,152 +451,279 @@ impl KvMonotonicSessionLedger {
             };
         }
 
-        let query_mask40 = {
-            let m = compute_content_bloom40_mask(query);
-            if m == 0 {
-                BLOOM40_MASK
-            } else {
-                m
-            }
+        let raw_query_mask40 = compute_content_bloom40_mask(query);
+        let query_mask40 = if raw_query_mask40 == 0 {
+            BLOOM40_MASK
+        } else {
+            raw_query_mask40
         };
 
         let mut working_bloom40 = self.pinned_bloom40_union;
-        let mut used_tokens = 0usize;
+        let mut used_declared_tokens = 0usize;
+        let mut verified_payload = String::new();
+        let mut verified_tokens = 0usize;
         let mut emitted_ids: Vec<FactId> = Vec::new();
         let mut patches: Vec<StateTransitionPatch> = Vec::new();
-        let mut lines: Vec<String> = Vec::new();
         let mut handled = vec![false; candidates.len()];
 
         // ====================================================================
         // Phase A: State-Transition Patches (`[PATCH #s12->#s42]`)
-        // Detect candidates superseding any already-pinned fact without touching
-        // `pinned_prefix_bytes`!
+        // Deduplicate per superseded `old_id` / slot keeping the newest serial,
+        // and tokenize the joined payload BEFORE committing to the ledger!
         // ====================================================================
-        let mut patch_candidates: Vec<(usize, FactId)> = Vec::new();
+        let mut raw_patches: Vec<(usize, FactId)> = Vec::new();
         for (idx, c) in candidates.iter().enumerate() {
             if c.is_superseded {
+                handled[idx] = true;
                 continue;
             }
-            if let Some(&recorded_ser) = self.fact_version_serials.get(&c.fact_id) {
-                if c.version_serial <= recorded_ser {
+            if let Some((recorded_ser, recorded_tier)) = self.emitted_record(c.fact_id) {
+                if c.version_serial <= recorded_ser && recorded_tier == EmittedTier::FullVerbatim {
                     handled[idx] = true;
+                    continue;
+                }
+                if c.version_serial <= recorded_ser {
+                    // Same serial at `EmittedTier::Skeleton` is handled in Phase B promotion, not Phase A patch.
                     continue;
                 }
             }
             if let Some(old_id) = self.detect_superseded_pinned_fact(c) {
-                patch_candidates.push((idx, old_id));
+                raw_patches.push((idx, old_id));
             }
         }
-        // Rank patches by descending relevance.
-        patch_candidates.sort_unstable_by(|&(ia, _), &(ib, _)| {
+
+        // Order by descending `version_serial`, then descending `relevance`, tie-breaking by `fact_id`.
+        raw_patches.sort_unstable_by(|&(ia, _), &(ib, _)| {
             candidates[ib]
-                .relevance
-                .total_cmp(&candidates[ia].relevance)
+                .version_serial
+                .cmp(&candidates[ia].version_serial)
+                .then_with(|| candidates[ib].relevance.total_cmp(&candidates[ia].relevance))
                 .then_with(|| candidates[ia].fact_id.cmp(&candidates[ib].fact_id))
         });
 
-        for (idx, old_id) in patch_candidates {
-            let rem = delta_budget.saturating_sub(used_tokens);
+        let mut patched_old_ids: HashSet<FactId> = HashSet::new();
+        let mut patched_slots: HashSet<u64> = HashSet::new();
+
+        for (idx, old_id) in raw_patches {
             let c = &candidates[idx];
+            if !patched_old_ids.insert(old_id) {
+                handled[idx] = true;
+                continue;
+            }
+            if !c.subject.is_empty() && !c.attribute_key.is_empty() {
+                let sl = slot_key_hash(&c.subject, &c.attribute_key);
+                if !patched_slots.insert(sl) {
+                    handled[idx] = true;
+                    continue;
+                }
+            }
+
             let modal_view = c.to_modal();
-            let sk = TypedVerbatimSkeleton::from_candidate(&modal_view);
+            let sk = TypedVerbatimSkeleton::from_candidate_with_tokenizer(&modal_view, tokenizer);
 
-            let full_patch_cost = PATCH_HEADER_TOKENS + c.verbatim_tokens.max(1);
-            let compact_patch_cost = PATCH_HEADER_TOKENS + sk.token_cost;
-
-            let (rendered_patch, patch_cost) = if full_patch_cost <= rem && full_patch_cost <= 36 {
-                (
-                    format!(
-                        "[PATCH #s{}->#s{}] {}",
-                        old_id, c.fact_id, c.verbatim_span
-                    ),
-                    full_patch_cost,
-                )
-            } else if compact_patch_cost <= rem {
-                (
-                    format!("[PATCH #s{}->#s{}] {}", old_id, c.fact_id, sk.rendered),
-                    compact_patch_cost,
-                )
+            let full_line = format!("[PATCH #s{}->#s{}] {}", old_id, c.fact_id, c.verbatim_span);
+            let full_header = format!("[PATCH #s{}->#s{}] ", old_id, c.fact_id);
+            let full_header_toks = tokenizer.encode_text(&full_header).len().max(PATCH_HEADER_TOKENS);
+            let span_real_toks = if c.verbatim_span.is_empty() {
+                0
             } else {
+                tokenizer.encode_text(&c.verbatim_span).len()
+            };
+            let full_line_charge = full_header_toks + c.verbatim_tokens.max(span_real_toks).max(1);
+
+            let compact_line = format!("[PATCH #s{}->#s{}] {}", old_id, c.fact_id, sk.rendered);
+            let compact_line_real = tokenizer.encode_text(&compact_line).len();
+            let compact_line_charge = compact_line_real.max(PATCH_HEADER_TOKENS + sk.token_cost);
+
+            // Try full-verbatim patch first (when reasonably compact <= 42 tokens and fits delta_budget),
+            // otherwise try compact-skeleton patch, verifying the joined payload against `tokenizer`!
+            let mut committed: Option<(String, usize, usize, String, EmittedTier, u64)> = None;
+
+            if full_line_charge <= 42 {
+                if let Some((next_payload, next_total, line_cost)) = try_append_verified_line(
+                    &verified_payload,
+                    used_declared_tokens,
+                    &full_line,
+                    full_line_charge,
+                    delta_budget,
+                    tokenizer,
+                ) {
+                    committed = Some((
+                        next_payload,
+                        next_total,
+                        line_cost,
+                        full_line,
+                        EmittedTier::FullVerbatim,
+                        effective_full_bloom40(c),
+                    ));
+                }
+            }
+
+            if committed.is_none() {
+                if let Some((next_payload, next_total, line_cost)) = try_append_verified_line(
+                    &verified_payload,
+                    used_declared_tokens,
+                    &compact_line,
+                    compact_line_charge,
+                    delta_budget,
+                    tokenizer,
+                ) {
+                    let sk_bloom = compute_content_bloom40_mask(&sk.rendered);
+                    committed = Some((
+                        next_payload,
+                        next_total,
+                        line_cost,
+                        compact_line,
+                        EmittedTier::Skeleton,
+                        sk_bloom,
+                    ));
+                }
+            }
+
+            let Some((next_payload, next_total, line_cost, patch_line, tier, added_bloom)) =
+                committed
+            else {
+                // Does NOT fit in this turn's `delta_budget`: leave uncommitted in ledger so a
+                // future turn can still emit it!
+                patched_old_ids.remove(&old_id);
+                if !c.subject.is_empty() && !c.attribute_key.is_empty() {
+                    patched_slots.remove(&slot_key_hash(&c.subject, &c.attribute_key));
+                }
                 continue;
             };
 
-            used_tokens += patch_cost;
-            working_bloom40 |= c.bloom40 & BLOOM40_MASK;
+            verified_payload = next_payload;
+            used_declared_tokens = next_total;
+            verified_tokens = next_total;
+            working_bloom40 |= added_bloom & BLOOM40_MASK;
             handled[idx] = true;
             emitted_ids.push(c.fact_id);
-            lines.push(rendered_patch.clone());
             patches.push(StateTransitionPatch {
                 old_fact_id: old_id,
                 new_fact_id: c.fact_id,
                 new_version_serial: c.version_serial,
-                rendered: rendered_patch,
-                token_cost: patch_cost,
+                rendered: patch_line,
+                token_cost: line_cost,
             });
-            self.record_injected_candidate(c);
+            self.record_injected_candidate(c, tier, added_bloom);
         }
 
         // ====================================================================
-        // Phase B: Conditional Submodular Greedy over Genuinely Uncovered Spans
+        // Phase B: Conditional Greedy over Unemitted Facts & Skeleton->Verbatim Promotions
         // ====================================================================
         loop {
-            let rem = delta_budget.saturating_sub(used_tokens);
-            if rem < 6 {
+            let rem = delta_budget.saturating_sub(verified_tokens);
+            if rem == 0 {
                 break;
             }
 
-            let mut best_choice: Option<(usize, bool, usize, f64)> = None;
+            let mut best_choice: Option<(usize, EmittedTier, String, String, usize, u64)> = None;
             let mut best_ratio = 0.0f64;
 
             for (idx, c) in candidates.iter().enumerate() {
                 if handled[idx] || c.is_superseded {
                     continue;
                 }
-                let gain = self.conditional_marginal_gain(c, working_bloom40, query_mask40, cfg);
+
+                let already_skeleton = matches!(
+                    self.emitted_record(c.fact_id),
+                    Some((ser, EmittedTier::Skeleton)) if c.version_serial <= ser
+                );
+
+                let gain = self.conditional_marginal_gain_for_query(
+                    Some(query),
+                    c,
+                    working_bloom40,
+                    query_mask40,
+                    cfg,
+                );
                 if gain < cfg.min_conditional_gain {
                     continue;
                 }
 
-                let v_cost = c.verbatim_tokens.max(1);
-                if v_cost <= rem {
-                    let ratio = gain / (v_cost as f64);
-                    if ratio > best_ratio {
-                        best_ratio = ratio;
-                        best_choice = Some((idx, true, v_cost, gain));
-                    }
+                // 1. Evaluate FullVerbatim admission (mandatory for Skeleton->FullVerbatim upgrades!).
+                let span_real = if c.verbatim_span.is_empty() {
+                    0
                 } else {
-                    // When full verbatim exceeds remaining tight delta_budget (30-80 tok),
-                    // fall back cleanly to a 6-8 token TypedVerbatimSkeleton if it fits!
-                    let sk = TypedVerbatimSkeleton::from_candidate(&c.to_modal());
+                    tokenizer.encode_text(&c.verbatim_span).len()
+                };
+                let v_charge = c.verbatim_tokens.max(span_real).max(1);
+                if v_charge <= rem {
+                    if let Some((next_payload, next_total, step_cost)) = try_append_verified_line(
+                        &verified_payload,
+                        used_declared_tokens,
+                        &c.verbatim_span,
+                        v_charge,
+                        delta_budget,
+                        tokenizer,
+                    ) {
+                        let ratio = gain / (step_cost.max(1) as f64);
+                        if ratio > best_ratio {
+                            best_ratio = ratio;
+                            best_choice = Some((
+                                idx,
+                                EmittedTier::FullVerbatim,
+                                c.verbatim_span.clone(),
+                                next_payload,
+                                next_total,
+                                effective_full_bloom40(c),
+                            ));
+                        }
+                        continue;
+                    }
+                }
+
+                // 2. Fallback to compact TypedVerbatimSkeleton ONLY for genuinely unemitted facts
+                //    (never re-emit a duplicate skeleton for an already-emitted skeleton!).
+                if !already_skeleton {
+                    let sk =
+                        TypedVerbatimSkeleton::from_candidate_with_tokenizer(&c.to_modal(), tokenizer);
                     if sk.token_cost <= rem {
                         let sk_gain = gain * 0.85;
                         if sk_gain >= cfg.min_conditional_gain {
-                            let ratio = sk_gain / (sk.token_cost as f64);
-                            if ratio > best_ratio {
-                                best_ratio = ratio;
-                                best_choice = Some((idx, false, sk.token_cost, sk_gain));
+                            if let Some((next_payload, next_total, step_cost)) =
+                                try_append_verified_line(
+                                    &verified_payload,
+                                    used_declared_tokens,
+                                    &sk.rendered,
+                                    sk.token_cost,
+                                    delta_budget,
+                                    tokenizer,
+                                )
+                            {
+                                let ratio = sk_gain / (step_cost.max(1) as f64);
+                                if ratio > best_ratio {
+                                    let sk_bloom = compute_content_bloom40_mask(&sk.rendered);
+                                    best_ratio = ratio;
+                                    best_choice = Some((
+                                        idx,
+                                        EmittedTier::Skeleton,
+                                        sk.rendered,
+                                        next_payload,
+                                        next_total,
+                                        sk_bloom,
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
 
-            let Some((chosen_idx, as_verbatim, step_cost, _gain)) = best_choice else {
+            let Some((chosen_idx, tier, _line, next_payload, next_total, added_bloom)) =
+                best_choice
+            else {
                 break;
             };
 
             let c = &candidates[chosen_idx];
-            if as_verbatim {
-                lines.push(c.verbatim_span.clone());
-            } else {
-                let sk = TypedVerbatimSkeleton::from_candidate(&c.to_modal());
-                lines.push(sk.rendered);
-            }
-            used_tokens += step_cost;
-            working_bloom40 |= c.bloom40 & BLOOM40_MASK;
+            verified_payload = next_payload;
+            used_declared_tokens = next_total;
+            verified_tokens = next_total;
+            working_bloom40 |= added_bloom & BLOOM40_MASK;
             handled[chosen_idx] = true;
             emitted_ids.push(c.fact_id);
-            self.record_injected_candidate(c);
+            self.record_injected_candidate(c, tier, added_bloom);
         }
 
         self.pinned_bloom40_union = working_bloom40 & BLOOM40_MASK;
@@ -507,10 +736,10 @@ impl KvMonotonicSessionLedger {
             turn: self.turn_count,
             prefix_byte_identical: intact_before && intact_after,
             prefix_tokens: self.pinned_prefix_tokens,
-            delta_tokens: used_tokens,
+            delta_tokens: verified_tokens,
             newly_emitted_fact_ids: emitted_ids,
             patches,
-            tail_delta_payload: lines.join("\n"),
+            tail_delta_payload: verified_payload,
         }
     }
 
@@ -531,13 +760,27 @@ impl KvMonotonicSessionLedger {
         None
     }
 
-    fn record_injected_candidate(&mut self, cand: &KvDeltaCandidate) {
+    fn record_injected_candidate(
+        &mut self,
+        cand: &KvDeltaCandidate,
+        emitted_tier: EmittedTier,
+        emitted_bloom40: u64,
+    ) {
         if !self.fact_version_serials.contains_key(&cand.fact_id) {
             self.pinned_fact_ids.push(cand.fact_id);
         }
+
+        let next_tier = match self.emitted_record(cand.fact_id) {
+            Some((prev_ser, prev_tier)) if cand.version_serial == prev_ser => {
+                prev_tier.max(emitted_tier)
+            }
+            _ => emitted_tier,
+        };
+
         self.fact_version_serials
             .insert(cand.fact_id, cand.version_serial);
-        self.pinned_bloom40_union |= cand.bloom40 & BLOOM40_MASK;
+        self.fact_emitted_tiers.insert(cand.fact_id, next_tier);
+        self.pinned_bloom40_union |= emitted_bloom40 & BLOOM40_MASK;
 
         if !cand.subject.is_empty() && !cand.attribute_key.is_empty() && !cand.is_superseded {
             let slot = slot_key_hash(&cand.subject, &cand.attribute_key);
@@ -550,6 +793,87 @@ impl KvMonotonicSessionLedger {
                     .insert(slot, (cand.fact_id, cand.version_serial));
             }
         }
+    }
+}
+
+/// Appends `new_line` (with `\n` separator when `current_payload` is non-empty), tokenizes the
+/// exact combined payload with `tokenizer`, and returns `Some((combined, next_total, step_cost))`
+/// ONLY if BOTH `real_combined_tokens <= budget` and `next_declared_total <= budget`.
+fn try_append_verified_line<T: Tokenizer + ?Sized>(
+    current_payload: &str,
+    current_declared_total: usize,
+    new_line: &str,
+    line_declared_charge: usize,
+    budget: usize,
+    tokenizer: &T,
+) -> Option<(String, usize, usize)> {
+    let combined = if current_payload.is_empty() {
+        new_line.to_string()
+    } else {
+        let mut s = String::with_capacity(current_payload.len() + 1 + new_line.len());
+        s.push_str(current_payload);
+        s.push('\n');
+        s.push_str(new_line);
+        s
+    };
+    let real_combined_tokens = if combined.is_empty() {
+        0
+    } else {
+        tokenizer.encode_text(&combined).len()
+    };
+    if real_combined_tokens > budget {
+        return None;
+    }
+    let next_total = (current_declared_total + line_declared_charge).max(real_combined_tokens);
+    if next_total > budget {
+        return None;
+    }
+    let step_cost = next_total.saturating_sub(current_declared_total).max(1);
+    Some((combined, next_total, step_cost))
+}
+
+fn effective_full_bloom40(cand: &KvDeltaCandidate) -> u64 {
+    let explicit = cand.bloom40 & BLOOM40_MASK;
+    if explicit != 0 {
+        explicit
+    } else {
+        compute_content_bloom40_mask(&cand.verbatim_span)
+    }
+}
+
+fn skeleton_omitted_details(cand: &KvDeltaCandidate) -> bool {
+    !cand.verbatim_span.trim().is_empty()
+        && (!cand.attribute_key.trim().is_empty()
+            || cand.subject.chars().filter(|c| !c.is_whitespace()).count() > 12
+            || cand.value.chars().filter(|c| !c.is_whitespace()).count() > 12
+            || cand.verbatim_span.len() > cand.subject.len() + cand.value.len() + 4)
+}
+
+fn matches_current_query(
+    query_opt: Option<&str>,
+    query_mask40: u64,
+    cand: &KvDeltaCandidate,
+    cand_bloom: u64,
+) -> bool {
+    if let Some(q) = query_opt {
+        if crate::reasoning::fact_has_content_match(q, &cand.verbatim_span) {
+            return true;
+        }
+        let mut combined_fields = String::with_capacity(
+            cand.subject.len() + cand.attribute_key.len() + cand.value.len() + 3,
+        );
+        combined_fields.push_str(&cand.subject);
+        combined_fields.push(' ');
+        combined_fields.push_str(&cand.attribute_key);
+        combined_fields.push(' ');
+        combined_fields.push_str(&cand.value);
+        return crate::reasoning::fact_has_content_match(q, &combined_fields);
+    }
+
+    if query_mask40 != 0 && query_mask40 != BLOOM40_MASK {
+        (cand_bloom & query_mask40) != 0
+    } else {
+        cand.relevance > 0.0
     }
 }
 
@@ -603,6 +927,7 @@ mod tests {
     #[test]
     fn turn1_freezes_prefix_and_turn2_emits_zero_delta_when_covered_then_patch_on_transition() {
         let mut ledger = KvMonotonicSessionLedger::new();
+        let tok = default_o200k_tokenizer();
         let cfg = KvDeltaConfig {
             turn1_prefix_budget: 120,
             delta_budget: 60,
@@ -628,22 +953,28 @@ mod tests {
             None,
         );
 
-        // Turn 1: establishes frozen prefix
-        let t1 = ledger.advance_turn("What are the Gateway port and tls settings?", &[f12.clone(), f15.clone()], &cfg);
+        let t1 = ledger.advance_turn(
+            "What are the Gateway port and tls settings?",
+            &[f12.clone(), f15.clone()],
+            &cfg,
+        );
         assert_eq!(t1.turn, 1);
         assert!(t1.prefix_byte_identical);
         assert_eq!(t1.delta_tokens, 0);
         let turn1_prefix_snapshot = ledger.pinned_prefix_bytes.clone();
         assert!(!turn1_prefix_snapshot.is_empty());
+        assert!(
+            tok.encode_text(std::str::from_utf8(&turn1_prefix_snapshot).unwrap())
+                .len()
+                <= cfg.turn1_prefix_budget
+        );
 
-        // Turn 2: asks about already-covered facts -> 0-token empty delta, prefix 100% identical!
         let t2 = ledger.advance_turn("Confirm Gateway port and mTLS.", &[f12, f15.clone()], &cfg);
         assert_eq!(t2.turn, 2);
         assert_eq!(t2.delta_tokens, 0);
         assert!(t2.tail_delta_payload.is_empty());
         assert_eq!(ledger.pinned_prefix_bytes, turn1_prefix_snapshot);
 
-        // Turn 3: state transition #s12 -> #s42 + one genuinely new span #s50 within delta_budget=60
         let f42 = mk_cand(
             42,
             2,
@@ -672,9 +1003,196 @@ mod tests {
         assert_eq!(ledger.pinned_prefix_bytes, turn1_prefix_snapshot);
         assert_eq!(ledger.prefix_kv_invalidations, 0);
         assert!(t3.delta_tokens > 0 && t3.delta_tokens <= 60);
+        assert!(tok.encode_text(&t3.tail_delta_payload).len() <= 60);
         assert_eq!(t3.patches.len(), 1);
         assert!(t3.tail_delta_payload.contains("[PATCH #s12->#s42]"));
         assert!(t3.newly_emitted_fact_ids.contains(&42));
         assert!(t3.newly_emitted_fact_ids.contains(&50));
+    }
+
+    #[test]
+    fn enforces_strict_o200k_budget_on_19_digit_id_patches_without_corrupting_ledger() {
+        // Regression test for Devin #54-1: four 19-digit ID patches (~43 o200k tokens each)
+        // under default `delta_budget = 64` must NEVER exceed 64 real O200k tokens, and
+        // unemitted overflow patches must remain uncommitted so Turn 3 can emit the next patch!
+        let mut ledger = KvMonotonicSessionLedger::new();
+        let tok = default_o200k_tokenizer();
+        let cfg = KvDeltaConfig {
+            turn1_prefix_budget: 180,
+            delta_budget: 64,
+            ..KvDeltaConfig::default()
+        };
+
+        let mut turn1_cands = Vec::new();
+        for k in 0..4u64 {
+            let old_id = 1_000_000_000_000_000_001 + k;
+            let span = format!("Shard{k} uses endpoint port {}.", 7000 + k);
+            turn1_cands.push(mk_cand(
+                old_id,
+                1,
+                (&format!("Shard{k}"), "port", &format!("{}", 7000 + k)),
+                &span,
+                compute_content_bloom40_mask(&span),
+                tok.encode_text(&span).len(),
+                None,
+            ));
+        }
+        let t1 = ledger.advance_turn("Summarize all Shard ports.", &turn1_cands, &cfg);
+        assert!(
+            tok.encode_text(std::str::from_utf8(&ledger.pinned_prefix_bytes).unwrap())
+                .len()
+                <= 180
+        );
+        assert_eq!(t1.newly_emitted_fact_ids.len(), 4);
+
+        let mut turn2_patches = Vec::new();
+        for k in 0..4u64 {
+            let old_id = 1_000_000_000_000_000_001 + k;
+            let new_id = 2_000_000_000_000_000_001 + k;
+            let span = format!(
+                "Shard{k} migrated to high-throughput encrypted endpoint port {} across primary cluster.",
+                8000 + k
+            );
+            turn2_patches.push(mk_cand(
+                new_id,
+                2,
+                (&format!("Shard{k}"), "port", &format!("{}", 8000 + k)),
+                &span,
+                compute_content_bloom40_mask(&span),
+                45,
+                Some(old_id),
+            ));
+        }
+
+        let t2 = ledger.advance_turn("What changed across Shard ports?", &turn2_patches, &cfg);
+        let t2_real_toks = tok.encode_text(&t2.tail_delta_payload).len();
+        assert!(
+            t2_real_toks <= 64,
+            "Turn 2 tail_delta_payload exceeded 64 tokens: got {t2_real_toks}:\n{}",
+            t2.tail_delta_payload
+        );
+        assert!(t2.delta_tokens <= 64);
+        assert_eq!(t2.patches.len(), 1);
+
+        // Unfitted patches were NOT falsely committed to `fact_version_serials`, so Turn 3 emits the next one!
+        let t3 = ledger.advance_turn("Continue Shard port updates.", &turn2_patches, &cfg);
+        assert_eq!(t3.patches.len(), 1);
+        assert_ne!(t3.patches[0].new_fact_id, t2.patches[0].new_fact_id);
+        assert!(tok.encode_text(&t3.tail_delta_payload).len() <= 64);
+    }
+
+    #[test]
+    fn emits_unsent_fact_even_when_unordered_bloom40_bits_match_prior_turn() {
+        // Regression test for Devin #54-2:
+        // Turn 1 pins `"Gateway forwards requests to Router."`
+        // Turn 2 retrieves `"Router forwards requests to Gateway."` (identical unordered 40-bit Bloom!).
+        let mut ledger = KvMonotonicSessionLedger::new();
+        let cfg = KvDeltaConfig::default();
+
+        let s1 = "Gateway forwards requests to Router.";
+        let s2 = "Router forwards requests to Gateway.";
+        let b1 = compute_content_bloom40_mask(s1);
+        let b2 = compute_content_bloom40_mask(s2);
+        assert_eq!(b1, b2, "unordered 40-bit Bloom masks intentionally collide");
+
+        let f1 = mk_cand(101, 1, ("Gateway", "forwards_to", "Router"), s1, b1, 10, None);
+        let f2 = mk_cand(102, 1, ("Router", "forwards_to", "Gateway"), s2, b2, 10, None);
+
+        let t1 = ledger.advance_turn("Where does Gateway forward requests?", std::slice::from_ref(&f1), &cfg);
+        assert_eq!(t1.newly_emitted_fact_ids, vec![101]);
+
+        let t2 = ledger.advance_turn(
+            "Where does Router forward requests?",
+            &[f1.clone(), f2.clone()],
+            &cfg,
+        );
+        assert_eq!(
+            t2.newly_emitted_fact_ids,
+            vec![102],
+            "unsent fact #102 with colliding Bloom bits must NOT be dropped!"
+        );
+        assert!(t2.tail_delta_payload.contains(s2));
+
+        // Turn 3: now BOTH #101 and #102 are emitted at FullVerbatim -> 0-token empty delta!
+        let t3 = ledger.advance_turn("Where does Router forward requests?", &[f1, f2], &cfg);
+        assert_eq!(t3.delta_tokens, 0);
+        assert!(t3.tail_delta_payload.is_empty());
+    }
+
+    #[test]
+    fn upgrades_turn1_truncated_skeleton_to_full_verbatim_on_followup_query() {
+        // Regression test for Devin #54-3:
+        // Fact #20 has value `"production-worker-east-2"` (truncated to `"production-w"` in Turn-1 skeleton
+        // and omitting `attribute_key = "primary_node"`). Follow-up query must upgrade #20 to FullVerbatim!
+        let mut ledger = KvMonotonicSessionLedger::new();
+        let cfg = KvDeltaConfig {
+            turn1_prefix_budget: 100,
+            delta_budget: 64,
+            ..KvDeltaConfig::default()
+        };
+
+        let anchor = mk_cand(
+            1,
+            1,
+            ("ClusterSpec", "overview", "v3"),
+            "ClusterSpec overview v3 defines primary quorum durability rules.",
+            compute_content_bloom40_mask("ClusterSpec overview quorum durability"),
+            78,
+            None,
+        );
+        let mut worker = mk_cand(
+            20,
+            1,
+            ("WorkerPool", "primary_node", "production-worker-east-2"),
+            "WorkerPool primary_node is production-worker-east-2.",
+            compute_content_bloom40_mask("WorkerPool primary_node production-worker-east-2"),
+            90, // Too large for Turn-1 verbatim_budget=82, so packed as Skeleton on Turn 1!
+            None,
+        );
+        worker.relevance = 5.5;
+
+        let t1 = ledger.advance_turn(
+            "Summarize ClusterSpec overview and WorkerPool.",
+            &[anchor.clone(), worker.clone()],
+            &cfg,
+        );
+        assert_eq!(ledger.emitted_record(1), Some((1, EmittedTier::FullVerbatim)));
+        assert_eq!(ledger.emitted_record(20), Some((1, EmittedTier::Skeleton)));
+        let prefix_str = std::str::from_utf8(&ledger.pinned_prefix_bytes).unwrap();
+        assert!(prefix_str.contains("production-w"));
+        assert!(!prefix_str.contains("production-worker-east-2"));
+        let _ = t1;
+
+        // Unrelated Turn-2 query about already-full ClusterSpec must still emit 0 tokens!
+        worker.verbatim_tokens = 14;
+        let t2 = ledger.advance_turn(
+            "Confirm ClusterSpec quorum durability overview.",
+            &[anchor.clone(), worker.clone()],
+            &cfg,
+        );
+        assert_eq!(t2.delta_tokens, 0);
+
+        // Turn-3 query asking for the full WorkerPool primary_node name upgrades #20 to FullVerbatim!
+        let t3 = ledger.advance_turn(
+            "What is the full primary_node name of WorkerPool?",
+            &[anchor.clone(), worker.clone()],
+            &cfg,
+        );
+        assert_eq!(t3.newly_emitted_fact_ids, vec![20]);
+        assert!(t3
+            .tail_delta_payload
+            .contains("WorkerPool primary_node is production-worker-east-2."));
+        assert_eq!(
+            ledger.emitted_record(20),
+            Some((1, EmittedTier::FullVerbatim))
+        );
+
+        // Turn-4 repeat query on WorkerPool now emits 0 tokens!
+        let t4 = ledger.advance_turn(
+            "What is the full primary_node name of WorkerPool?",
+            &[anchor, worker],
+            &cfg,
+        );
+        assert_eq!(t4.delta_tokens, 0);
     }
 }
