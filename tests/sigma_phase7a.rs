@@ -87,7 +87,6 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
         (1, "Gamma.temp <= 80 °C"),
     ]);
 
-    // Tombstone s0[0] -> None, s0[1] -> Some(10), s1[0] -> Some(3), s1[1] -> Some(7).
     let remap0 = [None, Some(10u32)];
     let remap1 = [Some(3u32), Some(7u32)];
 
@@ -96,6 +95,34 @@ fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
     assert_eq!(ids, vec![3, 7, 10]);
     assert_eq!(merged[1].unit(), UnitDimension::TempKelvin);
     assert!((merged[1].val_hi - 353.15).abs() < 1e-2);
+}
+
+#[test]
+fn issue25_review_audit_regressions() {
+    let a_ge = compile_constraint_atoms(100, "pressure is no less than 5 MPa")[0];
+    let a_ref = compile_constraint_atoms(101, "pressure >= 5 MPa")[0];
+    assert_eq!(a_ge.op(), ConstraintOp::Ge);
+    assert!(!a_ge.is_strict_lo());
+    assert_eq!(a_ge.subj_hash32, a_ref.subj_hash32);
+    assert_eq!(a_ge.prop_id, a_ref.prop_id);
+
+    let l_verbal = compile_constraint_atoms(102, "latency is at most 5 ms")[0];
+    let l_sym = compile_constraint_atoms(103, "latency <= 5 ms")[0];
+    assert_eq!(l_verbal.subj_hash32, l_sym.subj_hash32);
+    assert_eq!(l_verbal.prop_id, l_sym.prop_id);
+
+    let rng = compile_constraint_atoms(104, "timeout = 2000..2100 ms");
+    assert_eq!(rng.len(), 1);
+    assert_eq!(rng[0].op(), ConstraintOp::Between);
+    assert!((rng[0].val_lo - 2.0).abs() < 1e-6);
+    assert!((rng[0].val_hi - 2.1).abs() < 1e-6);
+
+    let diff_c = compile_constraint_atoms(105, "probe - ambient <= 5 °C")[0];
+    assert_eq!(diff_c.val_hi, 5.0);
+    let strict_diff = compile_constraint_atoms(106, "a - b < 1 s")[0];
+    assert_eq!(strict_diff.val_hi, 1.0);
+    assert!(strict_diff.is_strict_hi());
+    assert!(compile_constraint_atoms(107, "pressure <= 10 psi").is_empty());
 }
 
 // ============================================================================
@@ -122,7 +149,6 @@ fn issue26_allen_interval_disjoint_values_ne_squeeze_and_temporal_isolation() {
         SatResult::Sat => panic!("expected UNSAT on June 2026 overlap"),
     }
 
-    // 3-atom squeeze: `<= 50`, `>= 50`, `!= 50`
     let squeeze = compile_batch_constraint_atoms(&[
         (21, "Throttle.pct <= 50 %"),
         (22, "Throttle.pct >= 50 %"),
@@ -135,8 +161,6 @@ fn issue26_allen_interval_disjoint_values_ne_squeeze_and_temporal_isolation() {
 
 #[test]
 fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
-    // Irrelevant decoy edges + 3-hop negative cycle {302, 303, 304}:
-    // x10 - x20 <= 5, x20 - x30 <= -12, x30 - x10 <= 4  => sum = -3 < 0
     let mut edges = Vec::new();
     for i in 0..40u32 {
         edges.push(DifferenceConstraint::unbounded(
@@ -157,7 +181,6 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
     assert!(witness.witness_dense_ids.contains(&303));
     assert!(witness.witness_dense_ids.contains(&304));
 
-    // Verify 256-atom cap safety and average microsecond execution speed.
     let mut full_atoms = Vec::with_capacity(300);
     for i in 0..300u32 {
         full_atoms.push(TypedConstraintAtom::new(
@@ -174,7 +197,6 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
     }
     assert!(full_atoms.len() > MAX_NEIGHBORHOOD_ATOMS);
 
-    // Warm up and measure 200 iterations of 64-atom neighborhood SAT check.
     let bench_slice = &full_atoms[..64];
     let iters = 200u32;
     let t0 = std::time::Instant::now();
@@ -186,11 +208,54 @@ fn issue26_bellman_ford_3hop_negative_cycle_and_sub_10us_latency() {
         .is_sat());
     }
     let avg_ns = t0.elapsed().as_nanos() / (iters as u128);
-    // Even in unoptimized `dev` profile, stack-only execution stays comfortably microsecond-scale.
+    println!("[EPIC5_METRIC] check_neighborhood_satisfiability(64 atoms) avg_ns={avg_ns}");
     assert!(
         avg_ns < 250_000,
         "unexpectedly slow unoptimized neighborhood check: {avg_ns} ns"
     );
+}
+
+#[test]
+fn issue26_review_audit_regressions() {
+    let dotted_unsat = compile_batch_constraint_atoms(&[
+        (1, "timer.start >= 100 ms"),
+        (2, "timer.end <= 110 ms"),
+        (3, "timer.end - timer.start >= 25 ms"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&dotted_unsat, &[]).is_unsat());
+
+    let isolated_sat = compile_batch_constraint_atoms(&[
+        (4, "timer.delay <= 20 ms"),
+        (5, "timer >= 100 ms"),
+        (6, "timer - reference <= 10 ms"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&isolated_sat, &[]).is_sat());
+
+    let temp_sat = compile_batch_constraint_atoms(&[
+        (7, "hot == 30 °C"),
+        (8, "cold == 20 °C"),
+        (9, "hot - cold >= 5 °C"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&temp_sat, &[]).is_sat());
+
+    let temp_unsat = compile_batch_constraint_atoms(&[
+        (10, "hot == 30 °C"),
+        (11, "cold == 20 °C"),
+        (12, "hot - cold >= 15 °C"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&temp_unsat, &[]).is_unsat());
+
+    let exact_pa_sat = compile_batch_constraint_atoms(&[
+        (13, "Valve.pressure > 14_820_000 Pa"),
+        (14, "Valve.pressure <= 14_820_001 Pa"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&exact_pa_sat, &[]).is_sat());
+
+    let exact_ne_sat = compile_batch_constraint_atoms(&[
+        (15, "Valve.pressure == 14_820_000 Pa"),
+        (16, "Valve.pressure != 14_820_001 Pa"),
+    ]);
+    assert!(check_neighborhood_satisfiability(&exact_ne_sat, &[]).is_sat());
 }
 
 // ============================================================================
@@ -204,12 +269,14 @@ use babelea::code::muc_trace::{
 
 #[test]
 fn issue27_muc_extractor_verifies_subset_minimality_across_2_3_and_4_atom_cores() {
-    // 1) 2-atom interval clash buried among 20 consistent decoy atoms
     let mut records: Vec<(u32, String)> = (0..20u32)
         .map(|i| (100 + i, format!("Sensor{i}.limit <= 500 Pa")))
         .collect();
     records.push((14, "Reactor.pressure <= 14.82 MPa (in 2026)".to_string()));
-    records.push((88, "Reactor.pressure >= 15_000 kPa (from 2026-06 to 2026-08)".to_string()));
+    records.push((
+        88,
+        "Reactor.pressure >= 15_000 kPa (from 2026-06 to 2026-08)".to_string(),
+    ));
 
     let refs: Vec<(u32, &str)> = records.iter().map(|(id, s)| (*id, s.as_str())).collect();
     let atoms = compile_batch_constraint_atoms(&refs);
@@ -220,9 +287,6 @@ fn issue27_muc_extractor_verifies_subset_minimality_across_2_3_and_4_atom_cores(
     assert_eq!(muc2.format_trace(), "[UNSAT #s14 vs #s88]");
     assert!(verify_muc_minimality(&muc2.dense_ids, &atoms, &[]));
 
-    // 2) 3-atom cycle buried inside redundant chord + tail edges:
-    //    Core cycle: #s3 (1->2: -6), #s7 (2->3: -6), #s9 (3->1: +10) => -2 < 0
-    //    Weaker redundant parallel edge #s4 (1->2: +50) and tail #s1 (99->1: +5)
     let diffs = [
         DifferenceConstraint::unbounded(1, 1, 99, 5.0),
         DifferenceConstraint::unbounded(4, 2, 1, 50.0),
@@ -233,7 +297,10 @@ fn issue27_muc_extractor_verifies_subset_minimality_across_2_3_and_4_atom_cores(
     let muc3 = extract_minimal_unsat_core(&[], &diffs).expect("3-atom cycle MUC");
     assert!(muc3.verified_minimal);
     assert_eq!(muc3.dense_ids, vec![3, 7, 9]);
-    assert_eq!(format_unsat_trace(&muc3.dense_ids), "[UNSAT #s3 vs #s7 vs #s9]");
+    assert_eq!(
+        format_unsat_trace(&muc3.dense_ids),
+        "[UNSAT #s3 vs #s7 vs #s9]"
+    );
     assert!(verify_muc_minimality(&muc3.dense_ids, &[], &diffs));
 }
 
@@ -241,10 +308,6 @@ fn issue27_muc_extractor_verifies_subset_minimality_across_2_3_and_4_atom_cores(
 fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_store() {
     let mut gate = MucStagingGate::new();
 
-    // Split multi-record timing budget contradiction arriving over 3 separate turns:
-    // #s51: t_decode >= 40 ms
-    // #s52: t_pack - t_decode >= 35 ms
-    // #s53: t_pack <= 60 ms  (completes 40 + 35 <= 60 => 75 <= 60 UNSAT!)
     let a51 = compile_constraint_atoms(51, "t_decode >= 40 ms");
     let a52 = compile_constraint_atoms(52, "t_pack - t_decode >= 35 ms");
     let a53 = compile_constraint_atoms(53, "t_pack <= 60 ms");
@@ -263,14 +326,13 @@ fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_
     assert_eq!(staged.trace.as_deref(), Some("[UNSAT #s51 vs #s52 vs #s53]"));
     assert!(staged.muc.as_ref().unwrap().verified_minimal);
     assert_eq!(gate.staged_records.len(), 1);
+    assert_eq!(gate.staged_records[0].staged_atoms, a53);
 
-    // Next valid record (#s54: t_pack <= 90 ms) still commits cleanly!
     let a54 = compile_constraint_atoms(54, "t_pack <= 90 ms");
     let ok = route_incoming_with_muc(&gate.committed_atoms, &gate.committed_diffs, 54, &a54, &[]);
     assert_eq!(ok.route, WriteTierRoute::CommittedStore);
     assert!(ok.muc.is_none());
 
-    // Disjoint multi-MUC sweep finds two independent conflicts in one pass.
     let multi = compile_batch_constraint_atoms(&[
         (1, "A.x <= 10"),
         (2, "A.x >= 20"),
@@ -281,21 +343,52 @@ fn issue27_write_time_staging_isolates_split_contradictions_and_preserves_clean_
     assert_eq!(all_mucs.len(), 2);
 }
 
+#[test]
+fn issue27_review_audit_regressions() {
+    let mut gate = MucStagingGate::new();
+    for i in 1..=255u32 {
+        let a = compile_constraint_atoms(i, &format!("Unrelated{i}.cap <= 500 Pa"));
+        assert_eq!(
+            gate.ingest_record(i, &a, &[]).route,
+            WriteTierRoute::CommittedStore
+        );
+    }
+    let a256 = compile_constraint_atoms(256, "Reactor.pressure <= 10 Pa");
+    assert_eq!(
+        gate.ingest_record(256, &a256, &[]).route,
+        WriteTierRoute::CommittedStore
+    );
+
+    let d257 = {
+        let temp_a257 = compile_constraint_atoms(257, "Reactor.pressure >= 20 Pa");
+        gate.ingest_record(257, &temp_a257, &[])
+    };
+    assert_eq!(d257.route, WriteTierRoute::L0Staging);
+    assert_eq!(d257.trace.as_deref(), Some("[UNSAT #s256 vs #s257]"));
+    assert_eq!(gate.get_staged_record(257).unwrap().staged_atoms.len(), 1);
+
+    let pre = compile_batch_constraint_atoms(&[(1, "A.x <= 10"), (2, "A.x >= 20")]);
+    let inc = compile_constraint_atoms(3, "A.x >= 30");
+    let routed = route_incoming_with_muc(&pre, &[], 3, &inc, &[]);
+    assert_eq!(routed.route, WriteTierRoute::L0Staging);
+    assert_eq!(routed.trace.as_deref(), Some("[UNSAT #s1 vs #s3]"));
+}
+
 // ============================================================================
 // Sub-Issue #28 Integration Tests: Counterfactual What-If Blast-Radius Engine
 // ============================================================================
 
 use babelea::code::what_if::{
     analyze_counterfactual_what_if, analyze_counterfactual_what_if_with_tokenizer,
-    CounterfactualWorkspace, DecisionMemoryRecord, HypotheticalChange, SpecConstraintRecord,
-    SymbolMask512, WhatIfConfig, MAX_WHAT_IF_BUDGET_TOKENS, MIN_WHAT_IF_BUDGET_TOKENS,
+    is_signature_breaking_change, CounterfactualWorkspace, DecisionMemoryRecord,
+    HypotheticalChange, SpecConstraintRecord, SymbolMask512, WhatIfConfig,
+    MAX_WHAT_IF_BUDGET_TOKENS, MIN_WHAT_IF_BUDGET_TOKENS,
 };
 use babelea::code::{atomize_rust, CodeFactOptions};
 use babelea::tokenizer::{O200kTokenizer, Tokenizer};
 
 #[test]
 fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_150us() {
-    // 1) Verify `[u64; 8]` SymbolMask512 boundary bit operations across words 0..7.
     let mut m1 = SymbolMask512::empty();
     let mut m2 = SymbolMask512::empty();
     for bit in [0usize, 63, 64, 127, 255, 511] {
@@ -309,7 +402,6 @@ fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_15
     assert!(!diff.contains(64));
     assert!(diff.contains(511));
 
-    // 2) Build realistic multi-file Rust AST + SI Spec + Decision Memory workspace.
     let rust_sources = vec![
         (
             "src/valve.rs".to_string(),
@@ -381,7 +473,6 @@ fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_15
         include_direct_callees: true,
     };
 
-    // Measure average latency across 100 runs to verify ephemeral microsecond execution.
     let iters = 100u32;
     let bench_start = std::time::Instant::now();
     let mut last_report = analyze_counterfactual_what_if(&ws, &spec_change, &cfg);
@@ -393,7 +484,7 @@ fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_15
         ));
     }
     let avg_us = bench_start.elapsed().as_micros() / (iters as u128);
-    // In release `< 15µs`; even in unoptimized `dev` profile stays well under millisecond scale.
+    println!("[EPIC5_METRIC] analyze_counterfactual_what_if avg_us={avg_us}");
     assert!(
         avg_us < 1_000,
         "unexpectedly slow unoptimized what-if latency: {avg_us} µs"
@@ -406,8 +497,6 @@ fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_15
         last_report.violated_spec_spans[0].muc_trace,
         "[UNSAT #s14 vs #s901]"
     );
-    // 0-hop `check_seal_pressure` -> 1-hop `actuate_valve` -> 2-hop `regulate_cycle`
-    // -> 3-hop `emergency_orchestrator` -> 4-hop `orchestrator_stays_safe`
     assert_eq!(last_report.affected_symbols.len(), 5);
     assert_eq!(last_report.affected_decisions.len(), 2);
 
@@ -437,7 +526,7 @@ fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_15
         added_clash,
     );
     let over_cfg = WhatIfConfig {
-        budget_tokens: 9_999, // must clamp to MAX_WHAT_IF_BUDGET_TOKENS (500)
+        budget_tokens: 9_999,
         max_caller_hops: 3,
         include_direct_callees: true,
     };
@@ -447,7 +536,111 @@ fn issue28_bitset512_and_counterfactual_spec_and_signature_blast_radius_under_15
     assert!(sig_report.signature_breaking_change);
     assert_eq!(sig_report.violated_mucs.len(), 1);
     assert_eq!(sig_report.violated_mucs[0].dense_ids, vec![14, 902]);
-    // Includes hop-0 `actuate_valve`, direct callee `check_seal_pressure`, and upstream callers.
     assert_eq!(sig_report.affected_symbols.len(), 5);
     assert!(sig_report.summary_tokens <= MAX_WHAT_IF_BUDGET_TOKENS);
+}
+
+#[test]
+fn issue28_review_audit_regressions() {
+    // 1) Positional parameter rename in Rust fn signature is non-breaking
+    assert!(!is_signature_breaking_change(
+        "pub fn check(limit: u32) -> bool",
+        "pub fn check(max: u32) -> bool"
+    ));
+
+    let rust_sources = vec![(
+        "src/mod_a.rs".to_string(),
+        "pub fn f(limit: u32) -> bool { limit <= 60 }\n".to_string(),
+    )];
+    let mut ws = CounterfactualWorkspace::new();
+    ws.add_rust_code_facts(&atomize_rust(&rust_sources, CodeFactOptions::default()));
+
+    // 2) >256 unrelated specs + multi-premise MUC (`#s51` + `#s52` + `#s999`) + decision on `t_decode`
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        14,
+        "docs/seal.md",
+        (0, 32),
+        "Seal.max_pressure <= 14.82 MPa",
+        Vec::new(),
+    ));
+    for i in 0..260u32 {
+        ws.add_spec_record(SpecConstraintRecord::from_statement(
+            2000 + i,
+            "docs/decoy.md",
+            (0, 20),
+            format!("Noise{i}.bound <= 10 Pa"),
+            Vec::new(),
+        ));
+    }
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        51,
+        "docs/timing.md",
+        (0, 20),
+        "t_decode >= 40 ms",
+        Vec::new(),
+    ));
+    ws.add_spec_record(SpecConstraintRecord::from_statement(
+        52,
+        "docs/timing.md",
+        (21, 50),
+        "t_pack - t_decode >= 35 ms",
+        Vec::new(),
+    ));
+
+    let ticket_nums: String = (0..20)
+        .map(|i| format!("{}", 171_230_924_200u64 + i))
+        .collect::<Vec<_>>()
+        .join(" ");
+    ws.add_decision_record(DecisionMemoryRecord {
+        session_id: "s-tickets".to_string(),
+        turn_id: "t-tickets".to_string(),
+        day: 20_820,
+        verbatim_text: format!("t_decode budget tickets {ticket_nums}"),
+        linked_subjects: vec!["t_decode".to_string()],
+        linked_symbols: Vec::new(),
+    });
+
+    // Spec mutation conflict still detected past 260 decoys
+    let spec_rep = analyze_counterfactual_what_if(
+        &ws,
+        &HypotheticalChange::mutate_spec_statement(998, "Seal.max_pressure >= 15.5 MPa"),
+        &WhatIfConfig::default(),
+    );
+    assert_eq!(spec_rep.violated_mucs.len(), 1);
+    assert_eq!(spec_rep.violated_mucs[0].dense_ids, vec![14, 998]);
+
+    // Signature mutation with non-breaking rename + 3-premise MUC + 160-token exact o200k budget
+    let sig_rep = analyze_counterfactual_what_if(
+        &ws,
+        &HypotheticalChange::mutate_symbol_signature_with_constraints(
+            "mod_a::f",
+            "pub fn f(max: u32) -> bool",
+            compile_constraint_atoms(999, "t_pack <= 60 ms"),
+        ),
+        &WhatIfConfig {
+            budget_tokens: 160,
+            max_caller_hops: 2,
+            include_direct_callees: true,
+        },
+    );
+    assert!(!sig_rep.signature_breaking_change);
+    assert_eq!(sig_rep.violated_mucs.len(), 1);
+    assert_eq!(sig_rep.violated_mucs[0].dense_ids, vec![51, 52, 999]);
+    assert!(sig_rep
+        .violated_spec_spans
+        .iter()
+        .any(|s| s.dense_id == 51 && s.muc_trace == "[UNSAT #s51 vs #s52 vs #s999]"));
+    assert!(sig_rep
+        .violated_spec_spans
+        .iter()
+        .any(|s| s.dense_id == 52 && s.muc_trace == "[UNSAT #s51 vs #s52 vs #s999]"));
+    assert!(sig_rep
+        .affected_decisions
+        .iter()
+        .any(|d| d.turn_id == "t-tickets"));
+
+    let o200k = O200kTokenizer::new();
+    let actual_tokens = o200k.encode_text(&sig_rep.packed_impact_summary).len();
+    assert_eq!(sig_rep.summary_tokens, actual_tokens);
+    assert!(actual_tokens <= 160);
 }

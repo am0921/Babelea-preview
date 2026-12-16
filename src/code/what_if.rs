@@ -6,23 +6,27 @@
 //!    `atomize_rust` `CodeFacts` into 512-symbol `[u64; 8]` bit-parallel caller/callee
 //!    adjacency matrices ([`SymbolMask512`]).
 //! 2. [`TypedConstraintAtom`] and [`DifferenceConstraint`] spec invariants into ephemeral
-//!    stack-evaluated Minimal Unsatisfiable Core (MUC) clash checks.
+//!    connected-neighborhood Minimal Unsatisfiable Core (MUC) clash checks.
 //! 3. Conversational architectural [`DecisionMemoryRecord`] turns linked by subject hash
 //!    and symbol mention masks.
 //!
 //! Produces a [`BlastRadiusReport`] with violated MUC spec spans, hop-ranked transitive
 //! affected code symbols/spans, affected decision turns, and a fixed-budget `100..=500`
-//! token packed verbatim impact summary.
+//! token packed verbatim impact summary verified against a real [`Tokenizer`].
 
 use crate::code::constraint_atoms::{
-    canonical_subject_hash32, canonicalize_key, compile_constraint_atoms, TypedConstraintAtom,
+    canonical_subject_hash32, canonicalize_key, compile_constraint_atoms,
+    split_subject_and_property, TypedConstraintAtom,
 };
-use crate::code::muc_trace::{extract_mucs_for_target, MinimalUnsatCore};
+use crate::code::muc_trace::{
+    extract_mucs_for_target, select_relevant_neighborhood, MinimalUnsatCore,
+};
 use crate::code::unsat_engine::{difference_var_key, DifferenceConstraint};
 use crate::code::{CallEdge, CodeFacts, Symbol};
 use crate::fact::Day;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{O200kTokenizer, Tokenizer};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Bitset capacity (`8 * 64 = 512` code symbols evaluated bit-parallel on stack).
@@ -33,6 +37,39 @@ pub const MIN_WHAT_IF_BUDGET_TOKENS: usize = 100;
 
 /// Maximum token budget for [`BlastRadiusReport::packed_impact_summary`].
 pub const MAX_WHAT_IF_BUDGET_TOKENS: usize = 500;
+
+use std::sync::Mutex;
+
+static DEFAULT_O200K: OnceLock<O200kTokenizer> = OnceLock::new();
+static O200K_EXACT_MEMO: OnceLock<Mutex<Vec<(u64, String, usize)>>> = OnceLock::new();
+
+#[inline]
+fn default_o200k() -> &'static O200kTokenizer {
+    DEFAULT_O200K.get_or_init(O200kTokenizer::new)
+}
+
+fn count_default_o200k_exact(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let h = crate::fact::fnv1a(text.as_bytes());
+    let memo_lock = O200K_EXACT_MEMO.get_or_init(|| Mutex::new(Vec::with_capacity(64)));
+    if let Ok(guard) = memo_lock.lock() {
+        for (mh, ms, mlen) in guard.iter() {
+            if *mh == h && ms == text {
+                return *mlen;
+            }
+        }
+    }
+    let exact = default_o200k().encode_text(text).len();
+    if let Ok(mut guard) = memo_lock.lock() {
+        if guard.len() >= 64 {
+            guard.remove(0);
+        }
+        guard.push((h, text.to_string(), exact));
+    }
+    exact
+}
 
 /// Stack-resident 512-bit (`[u64; 8]`) bitset for sub-microsecond transitive reachability.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -329,7 +366,7 @@ struct IndexedSpec {
 }
 
 /// Pre-indexed Code AST × Spec × Decision Memory workspace supporting `< 150µs` ephemeral queries.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CounterfactualWorkspace {
     symbols: Vec<Symbol>,
     by_qualified: HashMap<String, usize>,
@@ -347,9 +384,30 @@ pub struct CounterfactualWorkspace {
     decisions: Vec<IndexedDecision>,
 }
 
+impl Default for CounterfactualWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CounterfactualWorkspace {
     pub fn new() -> Self {
-        Self::default()
+        // Pre-warm singleton `o200k_base` BPE ranks at workspace setup time so query-time
+        // `analyze_counterfactual_what_if` verifies exact BPE budgets in `< 150µs`.
+        let _ = default_o200k();
+        Self {
+            symbols: Vec::new(),
+            by_qualified: HashMap::new(),
+            by_bare_name: HashMap::new(),
+            callers_adj: Vec::new(),
+            callees_adj: Vec::new(),
+            subject_to_symbols: HashMap::new(),
+            specs: Vec::new(),
+            dense_id_to_spec_idx: HashMap::new(),
+            all_atoms: Vec::new(),
+            all_diffs: Vec::new(),
+            decisions: Vec::new(),
+        }
     }
 
     pub fn symbol_count(&self) -> usize {
@@ -402,13 +460,12 @@ impl CounterfactualWorkspace {
         if let Some(indices) = self.by_bare_name.get(trimmed) {
             return indices.clone();
         }
-        // Suffix match for module-qualified paths (e.g. `valve::check_pressure` vs `check_pressure`).
+        // Suffix match for module-qualified or crate-prefixed paths
+        // (e.g. `valve::check_pressure`, `crate::valve::check_pressure`, `check_pressure`).
         let suffix = format!("::{trimmed}");
         let mut out = Vec::new();
         for (qual, &idx) in &self.by_qualified {
-            if qual.ends_with(&suffix) || trimmed.ends_with(&format!("::{}", self.symbols[idx].name))
-                && qual == trimmed
-            {
+            if qual.ends_with(&suffix) || trimmed.ends_with(&format!("::{qual}")) {
                 out.push(idx);
             }
         }
@@ -479,27 +536,17 @@ impl CounterfactualWorkspace {
 
         let mut subject_hashes = Vec::new();
         for atom in &record.atoms {
-            if !subject_hashes.contains(&atom.subj_hash32) {
-                subject_hashes.push(atom.subj_hash32);
-            }
+            push_unique_u32(&mut subject_hashes, atom.subj_hash32);
             if let Some(rhs) = atom.diff_rhs_var_hash32() {
-                if !subject_hashes.contains(&rhs) {
-                    subject_hashes.push(rhs);
-                }
+                push_unique_u32(&mut subject_hashes, rhs);
             }
             let diff_key = difference_var_key(atom.subj_hash32, atom.prop_id);
-            if !subject_hashes.contains(&diff_key) {
-                subject_hashes.push(diff_key);
-            }
+            push_unique_u32(&mut subject_hashes, diff_key);
             self.all_atoms.push(*atom);
         }
         for d in &record.diff_edges {
-            if !subject_hashes.contains(&d.var_u) {
-                subject_hashes.push(d.var_u);
-            }
-            if !subject_hashes.contains(&d.var_v) {
-                subject_hashes.push(d.var_v);
-            }
+            push_unique_u32(&mut subject_hashes, d.var_u);
+            push_unique_u32(&mut subject_hashes, d.var_v);
             self.all_diffs.push(*d);
         }
 
@@ -543,23 +590,17 @@ impl CounterfactualWorkspace {
 
         let mut subject_hashes = Vec::new();
         for subj in &record.linked_subjects {
-            let h = canonical_subject_hash32(subj);
-            if !subject_hashes.contains(&h) {
-                subject_hashes.push(h);
-            }
+            push_unique_u32(&mut subject_hashes, canonical_subject_hash32(subj));
+            let (sh, pid) = split_subject_and_property(subj);
+            push_unique_u32(&mut subject_hashes, sh);
+            push_unique_u32(&mut subject_hashes, difference_var_key(sh, pid));
             if let Some((s_part, _p_part)) = subj.split_once('.') {
-                let sh = canonical_subject_hash32(s_part);
-                if !subject_hashes.contains(&sh) {
-                    subject_hashes.push(sh);
-                }
+                push_unique_u32(&mut subject_hashes, canonical_subject_hash32(s_part));
             }
         }
         for tok in split_identifier_parts(&record.verbatim_text) {
             if tok.len() >= 3 {
-                let h = canonical_subject_hash32(&tok);
-                if !subject_hashes.contains(&h) {
-                    subject_hashes.push(h);
-                }
+                push_unique_u32(&mut subject_hashes, canonical_subject_hash32(&tok));
             }
         }
 
@@ -622,6 +663,13 @@ impl CounterfactualWorkspace {
     }
 }
 
+#[inline]
+fn push_unique_u32(vec: &mut Vec<u32>, val: u32) {
+    if !vec.contains(&val) {
+        vec.push(val);
+    }
+}
+
 fn split_identifier_parts(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
@@ -666,28 +714,76 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
 }
 
 /// Fast zero-allocation upper-bound BPE token estimator calibrated to `o200k_base`
-/// (ASCII words/numbers + punctuation splits + CJK 1–2 tokens per character) so
-/// `analyze_counterfactual_what_if` runs in `< 150µs` with zero cold BPE table load.
+/// (`\p{N}{1,3}` max-3-digit numeric chunks, `_` word boundaries, punctuation splits,
+/// and UTF-8 byte ceiling for non-ASCII characters).
 #[inline]
 pub fn estimate_bpe_tokens_fast(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
     let mut tokens = 0usize;
-    let mut ascii_run = 0usize;
+    let mut alpha_run = 0usize;
+    let mut digit_run = 0usize;
+    let mut punct_run = 0usize;
     for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            ascii_run += 1;
-        } else {
-            if ascii_run > 0 {
-                // Conservatively charge 1 token per ~4 ASCII ident chars.
-                tokens += ascii_run.div_ceil(4);
-                ascii_run = 0;
+        if ch.is_ascii_alphabetic() {
+            if digit_run > 0 {
+                tokens += digit_run.div_ceil(3);
+                digit_run = 0;
             }
-            if !ch.is_ascii_whitespace() {
-                tokens += if ch.is_ascii() { 1 } else { 2 };
+            // In `o200k_base`, a single leading punctuation/underscore char before a word
+            // merges into `[^\r\n\p{L}\p{N}]?[\p{L}]+`.
+            if punct_run > 1 {
+                tokens += (punct_run - 1).div_ceil(2);
+            }
+            punct_run = 0;
+            alpha_run += 1;
+        } else if ch.is_ascii_digit() {
+            if alpha_run > 0 {
+                tokens += alpha_run.div_ceil(5);
+                alpha_run = 0;
+            }
+            if punct_run > 0 {
+                tokens += punct_run.div_ceil(2);
+                punct_run = 0;
+            }
+            digit_run += 1;
+        } else {
+            if alpha_run > 0 {
+                tokens += alpha_run.div_ceil(5);
+                alpha_run = 0;
+            }
+            if digit_run > 0 {
+                tokens += digit_run.div_ceil(3);
+                digit_run = 0;
+            }
+            if ch.is_ascii_whitespace() {
+                if punct_run > 0 {
+                    tokens += punct_run.div_ceil(2);
+                    punct_run = 0;
+                }
+                if ch == '\n' {
+                    tokens += 1;
+                }
+            } else if ch.is_ascii() {
+                punct_run += 1;
+            } else {
+                if punct_run > 0 {
+                    tokens += punct_run.div_ceil(2);
+                    punct_run = 0;
+                }
+                tokens += ch.len_utf8().div_ceil(2);
             }
         }
     }
-    if ascii_run > 0 {
-        tokens += ascii_run.div_ceil(4);
+    if alpha_run > 0 {
+        tokens += alpha_run.div_ceil(5);
+    }
+    if digit_run > 0 {
+        tokens += digit_run.div_ceil(3);
+    }
+    if punct_run > 0 {
+        tokens += punct_run.div_ceil(2);
     }
     tokens.max(1)
 }
@@ -696,14 +792,467 @@ fn normalize_sig_skeleton(sig: &str) -> String {
     sig.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+#[inline]
+fn is_rust_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\''
+}
+
+/// Canonicalize Rust type/qualifier token spacing (`Result< T , E >` -> `Result<T,E>`,
+/// `& 'a mut [u8]` -> `&'a mut[u8]`) while keeping spaces between adjacent identifiers
+/// and preserving string literals (`extern "C"`).
+fn normalize_rust_tokens(raw: &str) -> String {
+    let s = raw.trim();
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut pending_ws = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            if pending_ws && out.chars().next_back().is_some_and(is_rust_word_char) {
+                out.push(' ');
+            }
+            pending_ws = false;
+            out.push('"');
+            for c2 in chars.by_ref() {
+                out.push(c2);
+                if c2 == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_ws = true;
+            continue;
+        }
+        if pending_ws {
+            if let Some(prev) = out.chars().next_back() {
+                if (is_rust_word_char(prev) || prev == '"') && is_rust_word_char(ch) {
+                    out.push(' ');
+                }
+            }
+            pending_ws = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_balanced(s: &str, open: u8, close: u8) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first().copied() != Some(open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip `->` and `=>` arrows so `<T: Fn(u32) -> bool>` does not miscount `>` as closing `<`.
+        if open == b'<' && i + 1 < bytes.len() && (b == b'-' || b == b'=') && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[1..i], &s[i + 1..]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut da = 0usize;
+    let mut dc = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if i + 1 < bytes.len() && (b == b'-' || b == b'=') && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'(' => dp += 1,
+            b')' => dp = dp.saturating_sub(1),
+            b'[' => db += 1,
+            b']' => db = db.saturating_sub(1),
+            b'<' => da += 1,
+            b'>' => da = da.saturating_sub(1),
+            b'{' => dc += 1,
+            b'}' => dc = dc.saturating_sub(1),
+            b',' if dp == 0 && db == 0 && da == 0 && dc == 0 => {
+                let seg = s[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn find_top_level_single_colon(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut da = 0usize;
+    let mut dc = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if i + 1 < bytes.len() && (b == b'-' || b == b'=') && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        if b == b':' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                i += 2;
+                continue;
+            }
+            if dp == 0 && db == 0 && da == 0 && dc == 0 {
+                return Some(i);
+            }
+        }
+        match b {
+            b'(' => dp += 1,
+            b')' => dp = dp.saturating_sub(1),
+            b'[' => db += 1,
+            b']' => db = db.saturating_sub(1),
+            b'<' => da += 1,
+            b'>' => da = da.saturating_sub(1),
+            b'{' => dc += 1,
+            b'}' => dc = dc.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_top_level_keyword(s: &str, kw: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut da = 0usize;
+    let mut dc = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && (b == b'-' || b == b'=') && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        if dp == 0
+            && db == 0
+            && da == 0
+            && dc == 0
+            && i + kw_bytes.len() <= bytes.len()
+            && &bytes[i..i + kw_bytes.len()] == kw_bytes
+        {
+            let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let next_ok = i + kw_bytes.len() == bytes.len()
+                || (!bytes[i + kw_bytes.len()].is_ascii_alphanumeric()
+                    && bytes[i + kw_bytes.len()] != b'_');
+            if prev_ok && next_ok {
+                return Some(i);
+            }
+        }
+        match b {
+            b'(' => dp += 1,
+            b')' => dp = dp.saturating_sub(1),
+            b'[' => db += 1,
+            b']' => db = db.saturating_sub(1),
+            b'<' => da += 1,
+            b'>' => da = da.saturating_sub(1),
+            b'{' => dc += 1,
+            b'}' => dc = dc.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_leading_param_attrs(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            let after_hash = after_hash.trim_start();
+            if let Some((_, rest)) = extract_balanced(after_hash, b'[', b']') {
+                s = rest;
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+fn is_ref_self_receiver(p: &str) -> bool {
+    let norm = normalize_rust_tokens(p);
+    let Some(rest) = norm.strip_prefix('&') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = if let Some(after_lt) = rest.strip_prefix('\'') {
+        let lt_len = after_lt
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if lt_len == 0 {
+            return false;
+        }
+        after_lt[lt_len..].trim_start()
+    } else {
+        rest
+    };
+    rest == "self" || rest == "mut self"
+}
+
+/// Parse a Rust `fn` declaration into a caller-ABI canonical skeleton that strips local
+/// positional parameter binding names (`limit: u32` vs `max: u32`, `mut x: T` vs `x: T`,
+/// `mut self` vs `self`, explicit `-> ()` vs omitted return type) while preserving
+/// visibility, qualifiers (`const`/`async`/`unsafe`/`extern`), function name, generics,
+/// receiver kind, positional parameter types, return type, and `where` bounds.
+fn rust_fn_abi_skeleton(sig: &str) -> Option<String> {
+    let trimmed = sig.trim().trim_end_matches(['{', '}', ';']).trim();
+    let fn_pos = find_top_level_keyword(trimmed, "fn")?;
+    let qualifiers = normalize_rust_tokens(&trimmed[..fn_pos]);
+
+    let after_fn = trimmed[fn_pos + 2..].trim_start();
+    let name_part = after_fn.strip_prefix("r#").unwrap_or(after_fn);
+    let raw_prefix_len = after_fn.len() - name_part.len();
+    let ident_len: usize = name_part
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum();
+    if ident_len == 0 {
+        return None;
+    }
+    let fn_name = &after_fn[..raw_prefix_len + ident_len];
+    let mut cursor = after_fn[raw_prefix_len + ident_len..].trim_start();
+
+    let generics = if cursor.starts_with('<') {
+        let (gen_inner, rest) = extract_balanced(cursor, b'<', b'>')?;
+        cursor = rest.trim_start();
+        normalize_rust_tokens(gen_inner.trim().trim_end_matches(','))
+    } else {
+        String::new()
+    };
+
+    let (params_inner, after_params_raw) = extract_balanced(cursor, b'(', b')')?;
+    let mut canonical_params = Vec::new();
+    for raw_param in split_top_level_commas(params_inner) {
+        let p = strip_leading_param_attrs(raw_param);
+        if let Some(colon_idx) = find_top_level_single_colon(p) {
+            let pat = normalize_rust_tokens(&p[..colon_idx]);
+            let ty = normalize_rust_tokens(&p[colon_idx + 1..]);
+            if ty.is_empty() {
+                return None;
+            }
+            if pat == "self" || pat == "mut self" {
+                canonical_params.push(format!("self_ty:{ty}"));
+            } else {
+                canonical_params.push(format!("param:{ty}"));
+            }
+        } else {
+            let norm_p = normalize_rust_tokens(p);
+            if norm_p == "self" || norm_p == "mut self" {
+                canonical_params.push("self:Self".to_string());
+            } else if is_ref_self_receiver(p) {
+                canonical_params.push(format!("self:{norm_p}"));
+            } else if norm_p == "..." {
+                canonical_params.push("variadic:...".to_string());
+            } else {
+                return None;
+            }
+        }
+    }
+
+    let after_params = after_params_raw.trim();
+    let (ret_part, where_part) = if let Some(w_pos) = find_top_level_keyword(after_params, "where")
+    {
+        (
+            after_params[..w_pos].trim(),
+            after_params[w_pos + "where".len()..].trim(),
+        )
+    } else {
+        (after_params, "")
+    };
+
+    let ret_norm = if ret_part.is_empty() {
+        "()".to_string()
+    } else {
+        let after_arrow = ret_part.strip_prefix("->")?;
+        let r = normalize_rust_tokens(after_arrow);
+        if r.is_empty() {
+            return None;
+        }
+        r
+    };
+
+    let where_norm = normalize_rust_tokens(where_part.trim().trim_end_matches(','));
+    Some(format!(
+        "fn|{qualifiers}|{fn_name}|<{generics}>|({})|->{ret_norm}|where:{where_norm}",
+        canonical_params.join(",")
+    ))
+}
+
+/// Determine whether mutating `old_sig` to `new_sig` breaks Rust callers structurally
+/// (ignoring non-breaking positional parameter renames, local `mut` bindings, and whitespace).
+pub fn is_signature_breaking_change(old_sig: &str, new_sig: &str) -> bool {
+    if let (Some(old_abi), Some(new_abi)) =
+        (rust_fn_abi_skeleton(old_sig), rust_fn_abi_skeleton(new_sig))
+    {
+        old_abi != new_abi
+    } else {
+        normalize_sig_skeleton(old_sig) != normalize_sig_skeleton(new_sig)
+    }
+}
+
+fn collect_atom_subjects(
+    atoms: &[TypedConstraintAtom],
+    diffs: &[DifferenceConstraint],
+    active_subjects: &mut Vec<u32>,
+) {
+    for a in atoms {
+        push_unique_u32(active_subjects, a.subj_hash32);
+        if let Some(rhs) = a.diff_rhs_var_hash32() {
+            push_unique_u32(active_subjects, rhs);
+        }
+        push_unique_u32(active_subjects, difference_var_key(a.subj_hash32, a.prop_id));
+    }
+    for d in diffs {
+        push_unique_u32(active_subjects, d.var_u);
+        push_unique_u32(active_subjects, d.var_v);
+    }
+}
+
+fn evaluate_hypothetical_mucs(
+    workspace: &CounterfactualWorkspace,
+    hyp_id: u32,
+    hyp_atoms: &[TypedConstraintAtom],
+    hyp_diffs: &[DifferenceConstraint],
+) -> Vec<MinimalUnsatCore> {
+    if hyp_atoms.is_empty() && hyp_diffs.is_empty() {
+        return Vec::new();
+    }
+    // Reserve slots for hypothetical constraints FIRST and pre-filter existing constraints
+    // to the connected relevant neighborhood so 256+ unrelated specs never truncate `hyp_atoms`.
+    let (rel_atoms, rel_diffs, _) = select_relevant_neighborhood(
+        hyp_atoms,
+        hyp_diffs,
+        &workspace.all_atoms,
+        &workspace.all_diffs,
+    );
+    let mut eph_atoms = Vec::with_capacity(hyp_atoms.len() + rel_atoms.len());
+    eph_atoms.extend_from_slice(hyp_atoms);
+    eph_atoms.extend_from_slice(&rel_atoms);
+
+    let mut eph_diffs = Vec::with_capacity(hyp_diffs.len() + rel_diffs.len());
+    eph_diffs.extend_from_slice(hyp_diffs);
+    eph_diffs.extend_from_slice(&rel_diffs);
+
+    extract_mucs_for_target(&eph_atoms, &eph_diffs, Some(hyp_id), 8)
+}
+
+fn harvest_muc_conflicts(
+    workspace: &CounterfactualWorkspace,
+    violated_mucs: &[MinimalUnsatCore],
+    excluded_hyp_id: u32,
+    propagate_spec_symbols: bool,
+    seed_symbols: &mut SymbolMask512,
+    active_subjects: &mut Vec<u32>,
+    violated_spec_spans: &mut Vec<ImpactedSpecSpan>,
+) {
+    let mut seen_spec_ids = Vec::new();
+    for muc in violated_mucs {
+        let trace = muc.format_trace();
+        for &did in &muc.dense_ids {
+            if did == excluded_hyp_id || seen_spec_ids.contains(&did) {
+                continue;
+            }
+            seen_spec_ids.push(did);
+            if let Some(&spec_idx) = workspace.dense_id_to_spec_idx.get(&did) {
+                let indexed = &workspace.specs[spec_idx];
+                if propagate_spec_symbols {
+                    seed_symbols.union_assign(&indexed.symbol_mask);
+                }
+                for &sh in &indexed.subject_hashes {
+                    push_unique_u32(active_subjects, sh);
+                }
+                violated_spec_spans.push(ImpactedSpecSpan {
+                    dense_id: indexed.record.dense_id,
+                    doc_title: indexed.record.doc_title.clone(),
+                    byte_span: indexed.record.byte_span,
+                    verbatim_text: indexed.record.verbatim_text.clone(),
+                    muc_trace: trace.clone(),
+                });
+            }
+        }
+    }
+}
+
 /// Execute `< 150µs` ephemeral counterfactual blast-radius analysis across Code AST,
-/// Spec `TypedConstraintAtom`s, and Decision Memory turns using fast deterministic token budgeting.
+/// Spec `TypedConstraintAtom`s, and Decision Memory turns with exact `o200k_base` BPE
+/// budget enforcement (`summary_tokens <= budget_tokens`).
 pub fn analyze_counterfactual_what_if(
     workspace: &CounterfactualWorkspace,
     change: &HypotheticalChange,
     cfg: &WhatIfConfig,
 ) -> BlastRadiusReport {
-    analyze_counterfactual_inner(workspace, change, cfg, estimate_bpe_tokens_fast)
+    analyze_counterfactual_inner(workspace, change, cfg, count_default_o200k_exact)
 }
 
 /// Execute counterfactual blast-radius analysis counting summary tokens with an explicit [`Tokenizer`].
@@ -742,10 +1291,8 @@ where
             explicit_atoms,
             explicit_diffs,
         } => {
-            mutation_headline = format!(
-                "[WHAT-IF SPEC #s{hypothetical_dense_id}] {statement}"
-            );
-            let hyp_atoms = if explicit_atoms.is_empty() {
+            mutation_headline = format!("[WHAT-IF SPEC #s{hypothetical_dense_id}] {statement}");
+            let hyp_atoms: Vec<TypedConstraintAtom> = if explicit_atoms.is_empty() {
                 compile_constraint_atoms(*hypothetical_dense_id, statement)
             } else {
                 explicit_atoms
@@ -766,71 +1313,22 @@ where
                 })
                 .collect();
 
-            for a in &hyp_atoms {
-                if !active_subjects.contains(&a.subj_hash32) {
-                    active_subjects.push(a.subj_hash32);
-                }
-                if let Some(rhs) = a.diff_rhs_var_hash32() {
-                    if !active_subjects.contains(&rhs) {
-                        active_subjects.push(rhs);
-                    }
-                }
-                let dk = difference_var_key(a.subj_hash32, a.prop_id);
-                if !active_subjects.contains(&dk) {
-                    active_subjects.push(dk);
-                }
-            }
-            for d in &hyp_diffs {
-                if !active_subjects.contains(&d.var_u) {
-                    active_subjects.push(d.var_u);
-                }
-                if !active_subjects.contains(&d.var_v) {
-                    active_subjects.push(d.var_v);
-                }
-            }
-
-            // Ephemeral stack/buffer union: filter to relevant neighborhood + hypothetical atoms.
-            let mut eph_atoms = Vec::with_capacity(workspace.all_atoms.len() + hyp_atoms.len());
-            eph_atoms.extend_from_slice(&workspace.all_atoms);
-            eph_atoms.extend_from_slice(&hyp_atoms);
-
-            let mut eph_diffs = Vec::with_capacity(workspace.all_diffs.len() + hyp_diffs.len());
-            eph_diffs.extend_from_slice(&workspace.all_diffs);
-            eph_diffs.extend_from_slice(&hyp_diffs);
-
-            violated_mucs = extract_mucs_for_target(
-                &eph_atoms,
-                &eph_diffs,
-                Some(*hypothetical_dense_id),
-                8,
+            collect_atom_subjects(&hyp_atoms, &hyp_diffs, &mut active_subjects);
+            violated_mucs = evaluate_hypothetical_mucs(
+                workspace,
+                *hypothetical_dense_id,
+                &hyp_atoms,
+                &hyp_diffs,
             );
-
-            let mut seen_spec_ids = Vec::new();
-            for muc in &violated_mucs {
-                let trace = muc.format_trace();
-                for &did in &muc.dense_ids {
-                    if did == *hypothetical_dense_id || seen_spec_ids.contains(&did) {
-                        continue;
-                    }
-                    seen_spec_ids.push(did);
-                    if let Some(&spec_idx) = workspace.dense_id_to_spec_idx.get(&did) {
-                        let indexed = &workspace.specs[spec_idx];
-                        seed_symbols.union_assign(&indexed.symbol_mask);
-                        for &sh in &indexed.subject_hashes {
-                            if !active_subjects.contains(&sh) {
-                                active_subjects.push(sh);
-                            }
-                        }
-                        violated_spec_spans.push(ImpactedSpecSpan {
-                            dense_id: indexed.record.dense_id,
-                            doc_title: indexed.record.doc_title.clone(),
-                            byte_span: indexed.record.byte_span,
-                            verbatim_text: indexed.record.verbatim_text.clone(),
-                            muc_trace: trace.clone(),
-                        });
-                    }
-                }
-            }
+            harvest_muc_conflicts(
+                workspace,
+                &violated_mucs,
+                *hypothetical_dense_id,
+                true,
+                &mut seed_symbols,
+                &mut active_subjects,
+                &mut violated_spec_spans,
+            );
 
             for &sh in &active_subjects {
                 if let Some(mask) = workspace.subject_to_symbols.get(&sh) {
@@ -846,19 +1344,17 @@ where
             let target_indices = workspace.resolve_symbol_indices(symbol);
             for &idx in &target_indices {
                 seed_symbols.set(idx);
-                let old_sig = normalize_sig_skeleton(&workspace.symbols[idx].signature);
-                let next_sig = normalize_sig_skeleton(new_signature);
-                if old_sig != next_sig {
+                if is_signature_breaking_change(&workspace.symbols[idx].signature, new_signature) {
                     signature_breaking_change = true;
                 }
-                let sh = canonical_subject_hash32(&workspace.symbols[idx].qualified);
-                if !active_subjects.contains(&sh) {
-                    active_subjects.push(sh);
-                }
-                let bare_h = canonical_subject_hash32(&workspace.symbols[idx].name);
-                if !active_subjects.contains(&bare_h) {
-                    active_subjects.push(bare_h);
-                }
+                push_unique_u32(
+                    &mut active_subjects,
+                    canonical_subject_hash32(&workspace.symbols[idx].qualified),
+                );
+                push_unique_u32(
+                    &mut active_subjects,
+                    canonical_subject_hash32(&workspace.symbols[idx].name),
+                );
             }
             mutation_headline = format!(
                 "[WHAT-IF SIG {symbol}] -> {new_signature} (breaking={signature_breaking_change})"
@@ -866,39 +1362,25 @@ where
 
             if !added_spec_atoms.is_empty() {
                 let hyp_id = added_spec_atoms[0].dense_id;
-                let mut eph_atoms =
-                    Vec::with_capacity(workspace.all_atoms.len() + added_spec_atoms.len());
-                eph_atoms.extend_from_slice(&workspace.all_atoms);
-                for mut a in added_spec_atoms.iter().copied() {
-                    a.dense_id = hyp_id;
-                    if !active_subjects.contains(&a.subj_hash32) {
-                        active_subjects.push(a.subj_hash32);
-                    }
-                    eph_atoms.push(a);
-                }
-                violated_mucs =
-                    extract_mucs_for_target(&eph_atoms, &workspace.all_diffs, Some(hyp_id), 8);
-                let mut seen_spec_ids = Vec::new();
-                for muc in &violated_mucs {
-                    let trace = muc.format_trace();
-                    for &did in &muc.dense_ids {
-                        if did == hyp_id || seen_spec_ids.contains(&did) {
-                            continue;
-                        }
-                        seen_spec_ids.push(did);
-                        if let Some(&spec_idx) = workspace.dense_id_to_spec_idx.get(&did) {
-                            let indexed = &workspace.specs[spec_idx];
-                            violated_spec_spans.push(ImpactedSpecSpan {
-                                dense_id: indexed.record.dense_id,
-                                doc_title: indexed.record.doc_title.clone(),
-                                byte_span: indexed.record.byte_span,
-                                verbatim_text: indexed.record.verbatim_text.clone(),
-                                muc_trace: trace,
-                            });
-                            break;
-                        }
-                    }
-                }
+                let hyp_atoms: Vec<TypedConstraintAtom> = added_spec_atoms
+                    .iter()
+                    .copied()
+                    .map(|mut a| {
+                        a.dense_id = hyp_id;
+                        a
+                    })
+                    .collect();
+                collect_atom_subjects(&hyp_atoms, &[], &mut active_subjects);
+                violated_mucs = evaluate_hypothetical_mucs(workspace, hyp_id, &hyp_atoms, &[]);
+                harvest_muc_conflicts(
+                    workspace,
+                    &violated_mucs,
+                    hyp_id,
+                    false,
+                    &mut seed_symbols,
+                    &mut active_subjects,
+                    &mut violated_spec_spans,
+                );
             }
         }
     }
@@ -907,11 +1389,12 @@ where
     let (reached_mask, hop_dist) = workspace.transitive_reachability(
         seed_symbols,
         cfg.max_caller_hops,
-        cfg.include_direct_callees && matches!(change, HypotheticalChange::MutateSymbolSignature { .. }),
+        cfg.include_direct_callees
+            && matches!(change, HypotheticalChange::MutateSymbolSignature { .. }),
     );
 
-    // If a signature mutation did not explicitly pass conflicting atoms, surface specs bound
-    // directly to the affected call chain as contract-governed spans when not already added.
+    // Surface specs bound directly to the affected call chain as contract-governed spans
+    // when not already recorded as MUC-conflicted spans.
     if matches!(change, HypotheticalChange::MutateSymbolSignature { .. }) {
         for indexed in &workspace.specs {
             if indexed.symbol_mask.intersects(&reached_mask)
@@ -920,9 +1403,7 @@ where
                     .any(|s| s.dense_id == indexed.record.dense_id)
             {
                 for &sh in &indexed.subject_hashes {
-                    if !active_subjects.contains(&sh) {
-                        active_subjects.push(sh);
-                    }
+                    push_unique_u32(&mut active_subjects, sh);
                 }
                 violated_spec_spans.push(ImpactedSpecSpan {
                     dense_id: indexed.record.dense_id,
@@ -940,9 +1421,9 @@ where
     reached_mask.for_each_one(|idx| {
         let sym = &workspace.symbols[idx];
         let signature = match change {
-            HypotheticalChange::MutateSymbolSignature {
-                new_signature, ..
-            } if seed_symbols.contains(idx) => {
+            HypotheticalChange::MutateSymbolSignature { new_signature, .. }
+                if seed_symbols.contains(idx) =>
+            {
                 format!("{} => {}", sym.signature, new_signature)
             }
             _ => sym.signature.clone(),
@@ -1030,49 +1511,96 @@ where
         ));
     }
 
-    let mut summary = String::new();
-    let mut used_tokens = 0usize;
-    let sep_cost = count_tokens("\n").max(1);
+    // Fast O(bytes) pre-selection avoids invoking regex BPE per candidate line, followed by
+    // exact whole-summary `count_tokens(&summary)` verification, top-up, and strict trimming.
+    let mut selected_lines: Vec<&str> = Vec::with_capacity(candidates.len());
+    let mut est_used = 0usize;
+    let mut next_idx = 0usize;
 
-    for line in &candidates {
-        let line_tokens = count_tokens(line);
-        let extra = if summary.is_empty() {
-            line_tokens
+    while next_idx < candidates.len() {
+        let line = candidates[next_idx].as_str();
+        let line_est = estimate_bpe_tokens_fast(line);
+        let extra = if selected_lines.is_empty() {
+            line_est
         } else {
-            sep_cost + line_tokens
+            1 + line_est
         };
-        if used_tokens + extra <= budget {
-            if !summary.is_empty() {
-                summary.push('\n');
-            }
-            summary.push_str(line);
-            used_tokens += extra;
-        } else if summary.is_empty() {
-            // Single oversized line: truncate cleanly on UTF-8 char boundary to fit budget.
-            let mut end = line.len();
-            while end > 0 {
-                if line.is_char_boundary(end) {
-                    let prefix = &line[..end];
-                    let t = count_tokens(prefix);
-                    if t <= budget {
-                        summary.push_str(prefix);
-                        used_tokens = t;
-                        break;
-                    }
-                }
-                end -= 1;
-            }
+        if est_used + extra <= budget {
+            selected_lines.push(line);
+            est_used += extra;
+            next_idx += 1;
+        } else if selected_lines.is_empty() {
+            selected_lines.push(line);
+            next_idx = candidates.len();
+            break;
+        } else {
             break;
         }
     }
 
-    // Re-measure whole summary once to report exact token count under `count_tokens`.
-    let exact_tokens = if summary.is_empty() {
+    let mut summary = selected_lines.join("\n");
+    let mut actual_tokens = if summary.is_empty() {
         0
     } else {
-        count_tokens(&summary).min(budget)
+        count_tokens(&summary)
     };
-    let _ = used_tokens;
+
+    // Top up remaining budget if conservative pre-selection left room for the next priority line.
+    while actual_tokens < budget && next_idx < candidates.len() {
+        let cand_line = candidates[next_idx].as_str();
+        let optimistic_est = estimate_bpe_tokens_fast(cand_line) / 2;
+        if actual_tokens + optimistic_est > budget {
+            break;
+        }
+        let mut trial = String::with_capacity(summary.len() + 1 + cand_line.len());
+        if !summary.is_empty() {
+            trial.push_str(&summary);
+            trial.push('\n');
+        }
+        trial.push_str(cand_line);
+        let trial_tokens = count_tokens(&trial);
+        if trial_tokens <= budget {
+            selected_lines.push(cand_line);
+            summary = trial;
+            actual_tokens = trial_tokens;
+            next_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Strict budget enforcement: drop trailing lines until actual tokenizer count <= budget.
+    while actual_tokens > budget && selected_lines.len() > 1 {
+        selected_lines.pop();
+        summary = selected_lines.join("\n");
+        actual_tokens = count_tokens(&summary);
+    }
+
+    if actual_tokens > budget {
+        let first_line = selected_lines.first().copied().unwrap_or("");
+        let char_ends: Vec<usize> = first_line
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .collect();
+        let mut lo = 0usize;
+        let mut hi = char_ends.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let prefix = &first_line[..char_ends[mid - 1]];
+            if count_tokens(prefix) <= budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo == 0 {
+            summary.clear();
+            actual_tokens = 0;
+        } else {
+            summary = first_line[..char_ends[lo - 1]].to_string();
+            actual_tokens = count_tokens(&summary);
+        }
+    }
 
     let elapsed_micros = t0.elapsed().as_micros() as u64;
 
@@ -1082,7 +1610,7 @@ where
         affected_symbols,
         affected_decisions,
         packed_impact_summary: summary,
-        summary_tokens: exact_tokens,
+        summary_tokens: actual_tokens,
         budget_tokens: budget,
         signature_breaking_change,
         elapsed_micros,
@@ -1133,7 +1661,9 @@ mod tests {
             session_id: "arch-review-42".to_string(),
             turn_id: "turn-19".to_string(),
             day: 20_800,
-            verbatim_text: "Capped chamber.max_pressure at 14.82 MPa in reactor::enforce_chamber_pressure due to seal fatigue.".to_string(),
+            verbatim_text:
+                "Capped chamber.max_pressure at 14.82 MPa in reactor::enforce_chamber_pressure due to seal fatigue."
+                    .to_string(),
             linked_subjects: vec!["chamber.max_pressure".to_string()],
             linked_symbols: vec!["reactor::enforce_chamber_pressure".to_string()],
         });
@@ -1198,5 +1728,114 @@ mod tests {
         assert_eq!(report.violated_spec_spans[0].dense_id, 14);
         assert_eq!(report.violated_spec_spans[1].dense_id, 15);
         assert_eq!(report.affected_decisions.len(), 1);
+    }
+
+    #[test]
+    fn review_audit_256_specs_bpe_ticket_budget_multipremise_sig_muc_and_nonbreaking_param_rename()
+    {
+        // 1) PR #55 Comment 5: positional parameter rename is NOT breaking; type/visibility change IS breaking.
+        assert!(!is_signature_breaking_change(
+            "pub fn check(limit: u32) -> bool",
+            "pub fn check(max: u32) -> bool"
+        ));
+        assert!(!is_signature_breaking_change(
+            "pub fn check(limit: u32, cb: Box<dyn Fn(u32) -> bool>) -> ()",
+            "pub fn check(mut max: u32, handler: Box<dyn Fn(u32) -> bool>)"
+        ));
+        assert!(is_signature_breaking_change(
+            "pub fn check(limit: u32) -> bool",
+            "pub fn check(max: u64) -> bool"
+        ));
+        assert!(is_signature_breaking_change(
+            "pub fn check(&self, limit: u32) -> bool",
+            "pub fn check(&mut self, limit: u32) -> bool"
+        ));
+
+        let mut ws = build_demo_workspace();
+
+        // 2) PR #55 Comment 1: 260 unrelated existing specs must not push hypothetical atoms past 256 cap.
+        for i in 0..260u32 {
+            ws.add_spec_record(SpecConstraintRecord::from_statement(
+                1000 + i,
+                "specs/decoys.md",
+                (0, 20),
+                format!("DecoySensor{i}.limit <= 500 Pa"),
+                Vec::new(),
+            ));
+        }
+
+        // 3) PR #55 Comments 3 & 4: multi-premise MUC (`#s51` + `#s52` + signature contract `t_pack <= 60 ms`)
+        //    with unlinked `#s51` (`t_decode`) and a decision tied ONLY to `t_decode` (carrying 20 12-digit ticket IDs).
+        ws.add_spec_record(SpecConstraintRecord::from_statement(
+            51,
+            "specs/codec.md",
+            (0, 20),
+            "t_decode >= 40 ms",
+            Vec::new(),
+        ));
+        ws.add_spec_record(SpecConstraintRecord::from_statement(
+            52,
+            "specs/codec.md",
+            (21, 48),
+            "t_pack - t_decode >= 35 ms",
+            Vec::new(),
+        ));
+
+        let tickets: String = (0..20)
+            .map(|i| format!("{}", 171_230_924_200u64 + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        ws.add_decision_record(DecisionMemoryRecord {
+            session_id: "codec-audit".to_string(),
+            turn_id: "turn-decode".to_string(),
+            day: 20_810,
+            verbatim_text: format!("Pinned t_decode floor across tickets: {tickets}"),
+            linked_subjects: vec!["t_decode".to_string()],
+            linked_symbols: Vec::new(),
+        });
+
+        let sig_change = HypotheticalChange::mutate_symbol_signature_with_constraints(
+            "reactor::enforce_chamber_pressure",
+            "pub fn enforce_chamber_pressure(max_kpa: u32) -> bool",
+            compile_constraint_atoms(9500, "t_pack <= 60 ms"),
+        );
+        let cfg = WhatIfConfig {
+            budget_tokens: 160,
+            max_caller_hops: 2,
+            include_direct_callees: true,
+        };
+        let report = analyze_counterfactual_what_if(&ws, &sig_change, &cfg);
+
+        // Parameter rename `kpa` -> `max_kpa` is non-breaking!
+        assert!(!report.signature_breaking_change);
+
+        // Multi-premise MUC `#s51 vs #s52 vs #s9500` found despite >260 existing specs!
+        assert_eq!(report.violated_mucs.len(), 1);
+        assert_eq!(report.violated_mucs[0].dense_ids, vec![51, 52, 9500]);
+
+        // BOTH `#s51` and `#s52` appear in `violated_spec_spans` with the MUC trace!
+        let muc_span_ids: Vec<u32> = report
+            .violated_spec_spans
+            .iter()
+            .filter(|s| s.muc_trace == "[UNSAT #s51 vs #s52 vs #s9500]")
+            .map(|s| s.dense_id)
+            .collect();
+        assert_eq!(muc_span_ids, vec![51, 52]);
+
+        // Decision tied ONLY to `t_decode` (`turn-decode`) is surfaced!
+        assert!(report
+            .affected_decisions
+            .iter()
+            .any(|d| d.turn_id == "turn-decode"));
+
+        // PR #55 Comment 2: Exact `O200kTokenizer` token count of `packed_impact_summary`
+        // equals `report.summary_tokens` and never exceeds `budget_tokens` (160)!
+        let o200k = O200kTokenizer::new();
+        let exact_o200k_len = o200k.encode_text(&report.packed_impact_summary).len();
+        assert_eq!(report.summary_tokens, exact_o200k_len);
+        assert!(
+            exact_o200k_len <= 160,
+            "summary exceeded 160 o200k tokens: {exact_o200k_len}"
+        );
     }
 }

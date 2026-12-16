@@ -181,6 +181,21 @@ pub fn unpack_op_and_unit(raw: u16) -> Result<(ConstraintOp, UnitDimension, u16)
     Ok((op, unit, raw & KNOWN_FLAGS_MASK))
 }
 
+/// Derive a canonical 30-bit difference-logic variable key for `(subj_hash32, prop_id)`.
+/// When `prop_id == 0`, preserves `subj_hash32 & SAFE_HASH30_MASK` directly so bare
+/// variable names and property-qualified variable names (`timer.start`) share an
+/// identical canonical key across unary [`TypedConstraintAtom`]s and binary `DiffLe` atoms.
+#[inline]
+pub const fn difference_var_key(subj_hash32: u32, prop_id: u16) -> u32 {
+    let base = subj_hash32 & SAFE_HASH30_MASK;
+    if prop_id == 0 {
+        if base == 0 { 1 } else { base }
+    } else {
+        let mixed = (base ^ ((prop_id as u32).wrapping_mul(0x9E37_79B1))) & SAFE_HASH30_MASK;
+        if mixed == 0 { 1 } else { mixed }
+    }
+}
+
 /// Fixed 24-byte compiled numeric/temporal constraint atom stored in `TAG_CONSTRAINT_ATOMS = 18`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -540,22 +555,85 @@ pub fn merge_remap_constraint_atoms(
 // Deterministic Zero-LLM Text-to-Atom Compiler (SI/Binary Units + Allen Dates)
 // ============================================================================
 
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    if s.len() >= prefix_lower.len()
+        && s.is_char_boundary(prefix_lower.len())
+        && s[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower)
+    {
+        Some(&s[prefix_lower.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_ascii_suffix_ci<'a>(s: &'a str, suffix_lower: &str) -> Option<&'a str> {
+    if s.len() >= suffix_lower.len() {
+        let split = s.len() - suffix_lower.len();
+        if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix_lower) {
+            return Some(&s[..split]);
+        }
+    }
+    None
+}
+
+/// Strip leading articles/spec markers and trailing English copulas/modals (`is`, `are`,
+/// `was`, `were`, `must be`, `shall be`, `should be`, `has to be`, `have to be`) while
+/// preserving structural `.` and `::` property separators.
+fn clean_lhs_phrase(raw: &str) -> &str {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, ':' | ',' | ';'));
+
+    for prefix in ["the ", "a ", "an ", "spec ", "parameter "] {
+        if let Some(rest) = strip_ascii_prefix_ci(s, prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                s = trimmed;
+                break;
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for suffix in [
+            " must be",
+            " shall be",
+            " should be",
+            " has to be",
+            " have to be",
+            " ought to be",
+            " is",
+            " are",
+            " was",
+            " were",
+            " be",
+            " ==",
+            " =",
+        ] {
+            if let Some(rest) = strip_ascii_suffix_ci(s, suffix) {
+                let trimmed = rest
+                    .trim()
+                    .trim_matches(|c: char| matches!(c, ':' | ',' | ';'));
+                if !trimmed.is_empty() {
+                    s = trimmed;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    s
+}
+
 /// Canonicalize an identifier / entity name by trimming articles/particles, collapsing
 /// separators (`_`, `-`, `.`, whitespace) to single `_`, and lowercasing ASCII.
 pub fn canonicalize_key(raw: &str) -> String {
-    let mut s = raw.trim();
-    for prefix in [
-        "the ", "The ", "a ", "A ", "an ", "An ", "spec ", "Spec ", "parameter ", "Parameter ",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim();
-        }
-    }
-    for suffix in [" is", " are", " must be", " shall be", " should be", " ==", " ="] {
-        if let Some(rest) = s.strip_suffix(suffix) {
-            s = rest.trim();
-        }
-    }
+    let mut s = clean_lhs_phrase(raw);
     s = s.trim_matches(|c: char| {
         c.is_whitespace() || matches!(c, ':' | ';' | ',' | '"' | '\'' | '`' | '(' | ')')
     });
@@ -609,10 +687,10 @@ pub fn canonical_prop_id(property: &str) -> u16 {
 }
 
 /// Split a left-hand target phrase into `(subject, property)` so forms like
-/// `"ValveA.max_pressure"`, `"ValveA max_pressure"`, `"max_pressure of ValveA"`, and
-/// `"バルブAの最大圧力"` map deterministically to `(subj_hash32, prop_id)`.
+/// `"ValveA.max_pressure"`, `"ValveA max_pressure"`, `"max_pressure of ValveA"`,
+/// `"latency is"`, and `"バルブAの最大圧力"` map deterministically to `(subj_hash32, prop_id)`.
 pub fn split_subject_and_property(lhs: &str) -> (u32, u16) {
-    let cleaned = lhs.trim().trim_matches(|c: char| matches!(c, ':' | ',' | ';'));
+    let cleaned = clean_lhs_phrase(lhs);
     if let Some((prop, subj)) = cleaned.split_once(" of ") {
         let p = canonicalize_key(prop);
         let s = canonicalize_key(subj);
@@ -661,9 +739,10 @@ pub fn split_subject_and_property(lhs: &str) -> (u32, u16) {
     (canonical_subject_hash32(cleaned), 0)
 }
 
-/// Convert a `(value, unit_token)` pair into canonical base SI/binary `(f32, UnitDimension)`
-/// using `f64` intermediate arithmetic so `14.82 MPa`, `14_820 kPa`, and `14_820_000 Pa`
-/// converge to the exact bit-identical `14_820_000.0_f32`.
+/// Convert an absolute `(value, unit_token)` pair into canonical base SI/binary
+/// `(f32, UnitDimension)` using `f64` intermediate arithmetic so `14.82 MPa`,
+/// `14_820 kPa`, and `14_820_000 Pa` converge to bit-identical `14_820_000.0_f32`
+/// and absolute temperatures (`°C`, `°F`) convert affinely to Kelvin (`K`).
 pub fn normalize_unit_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDimension)> {
     let u = unit_raw.trim().trim_end_matches('.');
     if u.is_empty() {
@@ -714,7 +793,7 @@ pub fn normalize_unit_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDime
         "bps" => Some((value * 0.01, UnitDimension::RatioPct)),
         "ppm" => Some((value * 0.0001, UnitDimension::RatioPct)),
 
-        // Temperature -> Kelvin
+        // Absolute Temperature -> Kelvin
         "K" | "kelvin" | "Kelvin" => Some((value, UnitDimension::TempKelvin)),
         "°C" | "℃" | "degC" | "C" => Some((value + 273.15, UnitDimension::TempKelvin)),
         "°F" | "℉" | "degF" => {
@@ -743,6 +822,7 @@ pub fn normalize_unit_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDime
         "mib" => Some((value * 1_048_576.0, UnitDimension::Bytes)),
         "kib" => Some((value * 1_024.0, UnitDimension::Bytes)),
         "tib" => Some((value * 1_099_511_627_776.0, UnitDimension::Bytes)),
+        "nanosecond" | "nanoseconds" => Some((value * 1e-9, UnitDimension::DurationSec)),
         "millisecond" | "milliseconds" => Some((value * 1e-3, UnitDimension::DurationSec)),
         "microsecond" | "microseconds" => Some((value * 1e-6, UnitDimension::DurationSec)),
         "second" | "seconds" => Some((value, UnitDimension::DurationSec)),
@@ -755,6 +835,28 @@ pub fn normalize_unit_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDime
         _ => None,
     };
     ci.map(|(scaled, dim)| (scaled as f32, dim))
+}
+
+/// Convert a difference / delta `(value, unit_token)` pair into canonical base SI/binary
+/// `(f32, UnitDimension)`. Unlike [`normalize_unit_value`], temperature differences
+/// (`x - y <= 5 °C` or `9 °F`) apply scale-only conversion (`1 °C = 1 K`, `1 °F = 5/9 K`)
+/// without adding the `+273.15 K` absolute zero offset.
+pub fn normalize_unit_delta_value(value: f64, unit_raw: &str) -> Option<(f32, UnitDimension)> {
+    let u = unit_raw.trim().trim_end_matches('.');
+    match u {
+        "K" | "kelvin" | "Kelvin" | "°C" | "℃" | "degC" | "C" => {
+            return Some((value as f32, UnitDimension::TempKelvin));
+        }
+        "°F" | "℉" | "degF" => {
+            return Some(((value * (5.0 / 9.0)) as f32, UnitDimension::TempKelvin));
+        }
+        _ => {}
+    }
+    match u.to_ascii_lowercase().as_str() {
+        "kelvin" | "celsius" => Some((value as f32, UnitDimension::TempKelvin)),
+        "fahrenheit" => Some(((value * (5.0 / 9.0)) as f32, UnitDimension::TempKelvin)),
+        _ => normalize_unit_value(value, unit_raw),
+    }
 }
 
 #[inline]
@@ -857,68 +959,50 @@ pub fn parse_date_bounds_i16(token: &str) -> Option<(i16, i16)> {
     None
 }
 
-/// Extract an optional Allen temporal interval `(valid_from_day, valid_to_day)` and return
-/// `(stripped_statement_core, valid_from_day, valid_to_day)`.
-fn extract_temporal_window(statement: &str) -> (String, i16, i16) {
-    let trimmed = statement.trim();
-
-    // 1. Standard Babelea `ValidityClause` parenthetical at statement tail: `(from 2026-01 to 2026-06)`.
-    if let Some(vc) = parse_validity_clause(trimmed) {
-        let from = vc.valid_from.map_or(VALID_DAY_MIN, clamp_day_i16);
-        let to = vc.valid_to.map_or(VALID_DAY_MAX, clamp_day_i16);
-        let mut core = String::with_capacity(trimmed.len());
-        core.push_str(&trimmed[..vc.span.0]);
-        core.push_str(&trimmed[vc.span.1..]);
-        return (core.trim().to_string(), from, to);
+/// True iff `tok` carries explicit calendar or Japanese date markers so standalone
+/// unbracketed numeric ranges like `2000..2100` or `2000から2100` are never mistaken for years.
+fn has_explicit_unbracketed_date_cue(tok: &str) -> bool {
+    let e = tok.trim().trim_end_matches(['.', '。', '、', ',']);
+    if e.contains('年') {
+        return true;
     }
-
-    // 2. Bracketed or parenthesized tail date window `[2026-01-01..2026-06-30]`, `[2026-01-01, 2026-06-30]`,
-    //    `(2026-01-01..2026-06-30)`, `(2026年1月1日〜2026年6月30日)`.
-    let no_dot = trimmed.strip_suffix('.').unwrap_or(trimmed).trim_end();
-    for (open_ch, close_ch) in [('[', ']'), ('(', ')')] {
-        if no_dot.ends_with(close_ch) {
-            if let Some(open_pos) = no_dot.rfind(open_ch) {
-                let inner = no_dot[open_pos + 1..no_dot.len() - 1].trim();
-                if let Some((from, to)) = parse_inline_date_expression(inner) {
-                    return (no_dot[..open_pos].trim().to_string(), from, to);
-                }
+    if let Some(base) = e.strip_suffix("以降").or_else(|| e.strip_suffix("まで")) {
+        let b = base.trim();
+        return b.contains('-')
+            || b.contains('/')
+            || b.contains('年')
+            || (b.len() == 4 && b.bytes().all(|c| c.is_ascii_digit()));
+    }
+    for sep in ["から", "〜", "~", "..=", ".."] {
+        if let Some((a, b_raw)) = e.split_once(sep) {
+            let b = b_raw.trim().strip_suffix("まで").unwrap_or(b_raw.trim());
+            let structured_a = a.contains('-') || a.contains('/') || a.contains('年');
+            let structured_b = b.contains('-') || b.contains('/') || b.contains('年');
+            if structured_a && structured_b {
+                return true;
             }
         }
     }
+    false
+}
 
-    // 3. Inline temporal prepositional suffixes:
-    //    `from YYYY-MM-DD to YYYY-MM-DD`, `between YYYY-MM-DD and YYYY-MM-DD`,
-    //    `since YYYY-MM-DD`, `until YYYY-MM-DD`, `during YYYY`, `in YYYY`,
-    //    `YYYY年M月D日からYYYY年M月D日`, `YYYY-MM-DD以降`, `YYYY-MM-DDまで`.
-    for marker in [" from ", " between ", " since ", " until ", " through ", " during ", " in "] {
-        if let Some(pos) = no_dot.rfind(marker) {
-            let tail = no_dot[pos + 1..].trim();
-            if let Some((from, to)) = parse_inline_date_expression(tail) {
-                return (no_dot[..pos].trim().to_string(), from, to);
-            }
-        }
+fn parse_unbracketed_date_token(tok: &str) -> Option<(i16, i16)> {
+    if !has_explicit_unbracketed_date_cue(tok) {
+        return None;
     }
-
-    // Japanese leading or trailing temporal qualifiers (`2026年1月1日から2026年6月30日まで`, `2026-03-01以降`, etc.)
-    for (tok_idx, tok) in no_dot.split_whitespace().enumerate() {
-        if let Some((from, to)) = parse_inline_date_expression(tok) {
-            let parts: Vec<&str> = no_dot.split_whitespace().collect();
-            let mut kept = Vec::with_capacity(parts.len());
-            for (i, p) in parts.iter().enumerate() {
-                if i != tok_idx {
-                    kept.push(*p);
-                }
-            }
-            return (kept.join(" "), from, to);
+    let e = tok.trim().trim_end_matches(['.', '。', '、', ',']);
+    parse_inline_date_expression(e).or_else(|| {
+        if e.contains('年') {
+            parse_date_bounds_i16(e)
+        } else {
+            None
         }
-    }
-
-    (no_dot.to_string(), VALID_DAY_MIN, VALID_DAY_MAX)
+    })
 }
 
 fn parse_inline_date_expression(expr: &str) -> Option<(i16, i16)> {
     let e = expr.trim().trim_end_matches(['.', '。', '、', ',']);
-    if let Some(rest) = e.strip_prefix("from ") {
+    if let Some(rest) = strip_ascii_prefix_ci(e, "from ") {
         if let Some((a, b)) = rest.split_once(" to ") {
             let (from, _) = parse_date_bounds_i16(a)?;
             let (_, to) = parse_date_bounds_i16(b)?;
@@ -927,25 +1011,26 @@ fn parse_inline_date_expression(expr: &str) -> Option<(i16, i16)> {
         let (from, _) = parse_date_bounds_i16(rest)?;
         return Some((from, VALID_DAY_MAX));
     }
-    if let Some(rest) = e.strip_prefix("between ") {
+    if let Some(rest) = strip_ascii_prefix_ci(e, "between ") {
         if let Some((a, b)) = rest.split_once(" and ") {
             let (from, _) = parse_date_bounds_i16(a)?;
             let (_, to) = parse_date_bounds_i16(b)?;
             return Some((from.min(to), from.max(to)));
         }
     }
-    if let Some(rest) = e.strip_prefix("since ") {
+    if let Some(rest) = strip_ascii_prefix_ci(e, "since ") {
         let (from, _) = parse_date_bounds_i16(rest)?;
         return Some((from, VALID_DAY_MAX));
     }
-    if let Some(rest) = e
-        .strip_prefix("until ")
-        .or_else(|| e.strip_prefix("through "))
+    if let Some(rest) = strip_ascii_prefix_ci(e, "until ")
+        .or_else(|| strip_ascii_prefix_ci(e, "through "))
     {
         let (_, to) = parse_date_bounds_i16(rest)?;
         return Some((VALID_DAY_MIN, to));
     }
-    if let Some(rest) = e.strip_prefix("during ").or_else(|| e.strip_prefix("in ")) {
+    if let Some(rest) =
+        strip_ascii_prefix_ci(e, "during ").or_else(|| strip_ascii_prefix_ci(e, "in "))
+    {
         return parse_date_bounds_i16(rest);
     }
 
@@ -980,6 +1065,10 @@ struct ParsedQuantity {
 
 /// Parse a leading numeric literal (supporting `_` and `,` thousand separators, sign, decimal,
 /// scientific notation, and leading `$` currency symbol) plus an optional adjacent unit token.
+///
+/// Rejects unrecognized alphabetic/unit suffixes (e.g. `10 psi`) instead of silently dropping
+/// the unit token and coercing the value to `UnitDimension::Dimensionless`, while leaving range
+/// connectors (`and`, `to`) intact for binary range parsers.
 fn parse_quantity_at(s: &str) -> Option<ParsedQuantity> {
     let trimmed = s.trim_start();
     let lead_ws = s.len() - trimmed.len();
@@ -1018,7 +1107,11 @@ fn parse_quantity_at(s: &str) -> Option<ParsedQuantity> {
             && bytes[i + 1].is_ascii_digit()
         {
             i += 1;
-        } else if b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() && !num_buf.contains('.') {
+        } else if b == b'.'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && !num_buf.contains('.')
+        {
             num_buf.push('.');
             i += 1;
         } else {
@@ -1089,19 +1182,60 @@ fn parse_quantity_at(s: &str) -> Option<ParsedQuantity> {
     }
 
     let candidate_unit = &tail_trimmed[..unit_end];
-    if !candidate_unit.is_empty() && normalize_unit_value(raw_val, candidate_unit).is_some() {
+    if candidate_unit.is_empty() {
+        return Some(ParsedQuantity {
+            raw_val,
+            unit_token: String::new(),
+            byte_end: lead_ws + curr_len + i,
+        });
+    }
+
+    // Range connectors (`and`, `to`) belong to the outer range grammar, not the unit slot.
+    if candidate_unit.eq_ignore_ascii_case("and") || candidate_unit.eq_ignore_ascii_case("to") {
+        return Some(ParsedQuantity {
+            raw_val,
+            unit_token: String::new(),
+            byte_end: lead_ws + curr_len + i,
+        });
+    }
+
+    if normalize_unit_value(raw_val, candidate_unit).is_some() {
         Some(ParsedQuantity {
             raw_val,
             unit_token: candidate_unit.to_string(),
             byte_end: lead_ws + curr_len + i + ws_after_num + unit_end,
         })
     } else {
-        Some(ParsedQuantity {
-            raw_val,
-            unit_token: String::new(),
-            byte_end: lead_ws + curr_len + i,
-        })
+        // Explicit unrecognized unit token (e.g. `psi`, `kg`, `Hz`) -> reject rather than
+        // silently emitting a bogus dimensionless atom.
+        None
     }
+}
+
+#[inline]
+fn is_clean_clause_tail(tail: &str) -> bool {
+    tail.trim()
+        .trim_end_matches(['.', ',', '。', '、'])
+        .trim()
+        .is_empty()
+}
+
+fn parse_jp_postpositional_comparator(after: &str) -> Option<(ConstraintOp, u16, &str)> {
+    let trimmed = after.trim_start();
+    for (kw, op, flags) in [
+        ("より小さい", ConstraintOp::Le, OP_FLAG_STRICT_HI),
+        ("より大きい", ConstraintOp::Ge, OP_FLAG_STRICT_LO),
+        ("未満", ConstraintOp::Le, OP_FLAG_STRICT_HI),
+        ("以下", ConstraintOp::Le, 0),
+        ("以内", ConstraintOp::Le, 0),
+        ("以上", ConstraintOp::Ge, 0),
+        ("超", ConstraintOp::Ge, OP_FLAG_STRICT_LO),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(kw) {
+            return Some((op, flags, rest));
+        }
+    }
+    None
 }
 
 fn resolve_pair_quantities(
@@ -1159,20 +1293,22 @@ fn try_compile_diff_clause(
         return None;
     }
     let q = parse_quantity_at(rhs)?;
-    let (bound, unit) = normalize_unit_value(q.raw_val, &q.unit_token)?;
-
-    let hash_a = canonical_subject_hash32(var_a_raw);
-    let hash_b = canonical_subject_hash32(var_b_raw);
-    // `a - b >= c` <=> `b - a <= -c`
-    let (u, v, mut max_diff) = if is_ge {
-        (hash_b, hash_a, -bound)
-    } else {
-        (hash_a, hash_b, bound)
-    };
-    if strict {
-        let step = (max_diff.abs() * 1e-6).max(1e-6);
-        max_diff -= step;
+    if !is_clean_clause_tail(&rhs[q.byte_end..]) {
+        return None;
     }
+    let (bound, unit) = normalize_unit_delta_value(q.raw_val, &q.unit_token)?;
+
+    let (subj_a, prop_a) = split_subject_and_property(var_a_raw);
+    let (subj_b, prop_b) = split_subject_and_property(var_b_raw);
+    let key_a = difference_var_key(subj_a, prop_a);
+    let key_b = difference_var_key(subj_b, prop_b);
+
+    // `a - b >= c` <=> `b - a <= -c` (strictness carried via `OP_FLAG_STRICT_HI`).
+    let (u, v, max_diff) = if is_ge {
+        (key_b, key_a, -bound)
+    } else {
+        (key_a, key_b, bound)
+    };
     let mut atom =
         TypedConstraintAtom::new_diff_le(dense_id, u, v, 0, unit, max_diff, valid_from, valid_to);
     if strict {
@@ -1181,18 +1317,19 @@ fn try_compile_diff_clause(
     Some(atom)
 }
 
-fn compile_single_clause(dense_id: u32, raw_clause: &str) -> Option<TypedConstraintAtom> {
-    let trimmed = raw_clause.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (clause, valid_from, valid_to) = extract_temporal_window(trimmed);
+fn compile_clause_core(
+    dense_id: u32,
+    clause: &str,
+    valid_from: i16,
+    valid_to: i16,
+) -> Option<TypedConstraintAtom> {
+    let clause = clause.trim();
     if clause.is_empty() {
         return None;
     }
 
     // 1. Difference-logic clause: `var_u - var_v <= c [unit]`
-    if let Some(diff_atom) = try_compile_diff_clause(dense_id, &clause, valid_from, valid_to) {
+    if let Some(diff_atom) = try_compile_diff_clause(dense_id, clause, valid_from, valid_to) {
         return Some(diff_atom);
     }
 
@@ -1203,55 +1340,68 @@ fn compile_single_clause(dense_id: u32, raw_clause: &str) -> Option<TypedConstra
         let rhs = &clause[bw_pos + " between ".len()..];
         if let Some(q1) = parse_quantity_at(rhs) {
             let after_q1 = rhs[q1.byte_end..].trim_start();
-            if let Some(after_and) = after_q1
-                .strip_prefix("and ")
-                .or_else(|| after_q1.strip_prefix("to "))
+            if let Some(after_and) = strip_ascii_prefix_ci(after_q1, "and ")
+                .or_else(|| strip_ascii_prefix_ci(after_q1, "to "))
             {
                 if let Some(q2) = parse_quantity_at(after_and) {
-                    let (v1, v2, dim) = resolve_pair_quantities(&q1, &q2)?;
-                    let (subj, prop) = split_subject_and_property(lhs);
-                    return Some(TypedConstraintAtom::new(
-                        dense_id,
-                        subj,
-                        prop,
-                        ConstraintOp::Between,
-                        dim,
-                        v1.min(v2),
-                        v1.max(v2),
-                        valid_from,
-                        valid_to,
-                    ));
+                    if is_clean_clause_tail(&after_and[q2.byte_end..]) {
+                        let (v1, v2, dim) = resolve_pair_quantities(&q1, &q2)?;
+                        let (subj, prop) = split_subject_and_property(lhs);
+                        return Some(TypedConstraintAtom::new(
+                            dense_id,
+                            subj,
+                            prop,
+                            ConstraintOp::Between,
+                            dim,
+                            v1.min(v2),
+                            v1.max(v2),
+                            valid_from,
+                            valid_to,
+                        ));
+                    }
                 }
             }
         }
     }
 
-    // 3.Symbolic / verbal operator table (ordered longest-first to avoid `<` matching `<=`).
+    // 3. Symbolic / verbal operator table (ordered longest-first / negated-first so
+    //    `no less than` matches before `less than` and `not greater than` before `greater than`).
     const OPS: &[(&str, ConstraintOp, u16)] = &[
         ("!=", ConstraintOp::Ne, 0),
         ("≠", ConstraintOp::Ne, 0),
+        (" not equal to ", ConstraintOp::Ne, 0),
         ("not equal to ", ConstraintOp::Ne, 0),
+        (" must not equal ", ConstraintOp::Ne, 0),
         ("must not equal ", ConstraintOp::Ne, 0),
+        (" must not exceed ", ConstraintOp::Le, 0),
+        (" does not exceed ", ConstraintOp::Le, 0),
+        (" not exceed ", ConstraintOp::Le, 0),
         ("<=", ConstraintOp::Le, 0),
         ("≤", ConstraintOp::Le, 0),
         (">=", ConstraintOp::Ge, 0),
         ("≥", ConstraintOp::Ge, 0),
         ("==", ConstraintOp::Eq, 0),
-        (" at most ", ConstraintOp::Le, 0),
-        (" no more than ", ConstraintOp::Le, 0),
-        (" max ", ConstraintOp::Le, 0),
         (" less than or equal to ", ConstraintOp::Le, 0),
+        (" greater than or equal to ", ConstraintOp::Ge, 0),
+        (" no less than ", ConstraintOp::Ge, 0),
+        (" not less than ", ConstraintOp::Ge, 0),
+        (" no more than ", ConstraintOp::Le, 0),
+        (" not more than ", ConstraintOp::Le, 0),
+        (" no greater than ", ConstraintOp::Le, 0),
+        (" not greater than ", ConstraintOp::Le, 0),
+        (" at most ", ConstraintOp::Le, 0),
+        (" max ", ConstraintOp::Le, 0),
         (" less than ", ConstraintOp::Le, OP_FLAG_STRICT_HI),
         (" under ", ConstraintOp::Le, OP_FLAG_STRICT_HI),
         (" below ", ConstraintOp::Le, OP_FLAG_STRICT_HI),
         (" at least ", ConstraintOp::Ge, 0),
-        (" no less than ", ConstraintOp::Ge, 0),
         (" min ", ConstraintOp::Ge, 0),
-        (" greater than or equal to ", ConstraintOp::Ge, 0),
         (" greater than ", ConstraintOp::Ge, OP_FLAG_STRICT_LO),
+        (" more than ", ConstraintOp::Ge, OP_FLAG_STRICT_LO),
         (" exceeds ", ConstraintOp::Ge, OP_FLAG_STRICT_LO),
         (" above ", ConstraintOp::Ge, OP_FLAG_STRICT_LO),
         (" over ", ConstraintOp::Ge, OP_FLAG_STRICT_LO),
+        (" is not ", ConstraintOp::Ne, 0),
         (" equals ", ConstraintOp::Eq, 0),
         (" equal to ", ConstraintOp::Eq, 0),
         ("<", ConstraintOp::Le, OP_FLAG_STRICT_HI),
@@ -1282,37 +1432,45 @@ fn compile_single_clause(dense_id: u32, raw_clause: &str) -> Option<TypedConstra
         let after_q1 = rhs[q1.byte_end..].trim();
 
         // Range on RHS: `x = 10..20 MPa`, `x: 10〜20 ms`, `圧力は 10 MPa から 15 MPa`
-        for rsep in ["..=", "..", "〜", "~", " to ", "から"] {
-            if let Some(after_sep) = after_q1.strip_prefix(rsep.trim()) {
+        for rsep in ["..=", "..", "〜", "~", "to ", "から"] {
+            let after_sep_opt = if rsep == "to " {
+                strip_ascii_prefix_ci(after_q1, "to ")
+            } else {
+                after_q1.strip_prefix(rsep)
+            };
+            if let Some(after_sep) = after_sep_opt {
                 if let Some(q2) = parse_quantity_at(after_sep) {
-                    let (v1, v2, dim) = resolve_pair_quantities(&q1, &q2)?;
-                    let (subj, prop) = split_subject_and_property(lhs);
-                    return Some(TypedConstraintAtom::new(
-                        dense_id,
-                        subj,
-                        prop,
-                        ConstraintOp::Between,
-                        dim,
-                        v1.min(v2),
-                        v1.max(v2),
-                        valid_from,
-                        valid_to,
-                    ));
+                    if is_clean_clause_tail(&after_sep[q2.byte_end..]) {
+                        let (v1, v2, dim) = resolve_pair_quantities(&q1, &q2)?;
+                        let (subj, prop) = split_subject_and_property(lhs);
+                        return Some(TypedConstraintAtom::new(
+                            dense_id,
+                            subj,
+                            prop,
+                            ConstraintOp::Between,
+                            dim,
+                            v1.min(v2),
+                            v1.max(v2),
+                            valid_from,
+                            valid_to,
+                        ));
+                    }
                 }
             }
         }
 
         // Japanese postpositional comparators after quantity: `以下`, `未満`, `以上`, `超`, `より大きい`, `より小さい`
-        let (op, extra_flags) = if after_q1.starts_with("未満") || after_q1.starts_with("より小さい") {
-            (ConstraintOp::Le, OP_FLAG_STRICT_HI)
-        } else if after_q1.starts_with("以下") || after_q1.starts_with("以内") {
-            (ConstraintOp::Le, 0)
-        } else if after_q1.starts_with("超") || after_q1.starts_with("より大きい") {
-            (ConstraintOp::Ge, OP_FLAG_STRICT_LO)
-        } else if after_q1.starts_with("以上") {
-            (ConstraintOp::Ge, 0)
-        } else {
+        let (op, extra_flags) = if let Some((jp_op, jp_flags, rest_tail)) =
+            parse_jp_postpositional_comparator(after_q1)
+        {
+            if !is_clean_clause_tail(rest_tail) {
+                continue;
+            }
+            (jp_op, jp_flags)
+        } else if is_clean_clause_tail(after_q1) {
             (base_op, base_flags)
+        } else {
+            continue;
         };
 
         let (val, unit) = normalize_unit_value(q1.raw_val, &q1.unit_token)?;
@@ -1353,17 +1511,13 @@ fn compile_single_clause(dense_id: u32, raw_clause: &str) -> Option<TypedConstra
             continue;
         };
         let after_q1 = rhs[q1.byte_end..].trim();
-        let (op, extra_flags) = if after_q1.starts_with("未満") || after_q1.starts_with("より小さい") {
-            (ConstraintOp::Le, OP_FLAG_STRICT_HI)
-        } else if after_q1.starts_with("以下") || after_q1.starts_with("以内") {
-            (ConstraintOp::Le, 0)
-        } else if after_q1.starts_with("超") || after_q1.starts_with("より大きい") {
-            (ConstraintOp::Ge, OP_FLAG_STRICT_LO)
-        } else if after_q1.starts_with("以上") {
-            (ConstraintOp::Ge, 0)
-        } else {
+        let Some((op, extra_flags, rest_tail)) = parse_jp_postpositional_comparator(after_q1)
+        else {
             continue;
         };
+        if !is_clean_clause_tail(rest_tail) {
+            continue;
+        }
         let (val, unit) = normalize_unit_value(q1.raw_val, &q1.unit_token)?;
         let (subj, prop) = split_subject_and_property(lhs);
         let (val_lo, val_hi) = match op {
@@ -1386,6 +1540,87 @@ fn compile_single_clause(dense_id: u32, raw_clause: &str) -> Option<TypedConstra
     }
 
     None
+}
+
+fn compile_single_clause(dense_id: u32, raw_clause: &str) -> Option<TypedConstraintAtom> {
+    let trimmed = raw_clause.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Standard Babelea `ValidityClause` parenthetical at statement tail: `(from 2026-01 to 2026-06)`.
+    if let Some(vc) = parse_validity_clause(trimmed) {
+        let from = vc.valid_from.map_or(VALID_DAY_MIN, clamp_day_i16);
+        let to = vc.valid_to.map_or(VALID_DAY_MAX, clamp_day_i16);
+        let mut core = String::with_capacity(trimmed.len());
+        core.push_str(&trimmed[..vc.span.0]);
+        core.push_str(&trimmed[vc.span.1..]);
+        if let Some(atom) = compile_clause_core(dense_id, core.trim(), from, to) {
+            return Some(atom);
+        }
+    }
+
+    // 2. Bracketed or parenthesized tail date window `[2026-01-01..2026-06-30]`, `[2026-01-01, 2026-06-30]`,
+    //    `(2026-01-01..2026-06-30)`, `(2026年1月1日〜2026年6月30日)`.
+    let no_dot = trimmed.strip_suffix('.').unwrap_or(trimmed).trim_end();
+    for (open_ch, close_ch) in [('[', ']'), ('(', ')')] {
+        if no_dot.ends_with(close_ch) {
+            if let Some(open_pos) = no_dot.rfind(open_ch) {
+                let inner = no_dot[open_pos + 1..no_dot.len() - 1].trim();
+                if let Some((from, to)) = parse_inline_date_expression(inner) {
+                    if let Some(atom) =
+                        compile_clause_core(dense_id, no_dot[..open_pos].trim(), from, to)
+                    {
+                        return Some(atom);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Inline temporal prepositional suffixes (accepted only when the preceding prefix
+    //    already forms a complete constraint clause so numeric `between 2000 and 2020` is preserved):
+    for marker in [
+        " from ",
+        " between ",
+        " since ",
+        " until ",
+        " through ",
+        " during ",
+        " in ",
+    ] {
+        if let Some(pos) = no_dot.to_ascii_lowercase().rfind(marker) {
+            let tail = no_dot[pos + 1..].trim();
+            if let Some((from, to)) = parse_inline_date_expression(tail) {
+                if let Some(atom) = compile_clause_core(dense_id, no_dot[..pos].trim(), from, to) {
+                    return Some(atom);
+                }
+            }
+        }
+    }
+
+    // 4. Japanese leading or trailing unbracketed temporal qualifiers carrying explicit date cues
+    //    (`2026年1月1日から2026年6月30日まで`, `2026-03-01以降`, `2026年`, etc. — never bare `2000..2100`).
+    let parts: Vec<&str> = no_dot.split_whitespace().collect();
+    if parts.len() >= 2 {
+        for (tok_idx, &tok) in parts.iter().enumerate() {
+            if let Some((from, to)) = parse_unbracketed_date_token(tok) {
+                let mut kept = Vec::with_capacity(parts.len() - 1);
+                for (i, &p) in parts.iter().enumerate() {
+                    if i != tok_idx {
+                        kept.push(p);
+                    }
+                }
+                let candidate_core = kept.join(" ");
+                if let Some(atom) = compile_clause_core(dense_id, &candidate_core, from, to) {
+                    return Some(atom);
+                }
+            }
+        }
+    }
+
+    // 5. Temporally unbounded clause.
+    compile_clause_core(dense_id, no_dot, VALID_DAY_MIN, VALID_DAY_MAX)
 }
 
 /// Deterministic zero-LLM text-to-atom compiler normalizing SI/binary units (`MPa`/`kPa`/`Pa`,
@@ -1423,7 +1658,10 @@ mod tests {
         assert_eq!(core::mem::size_of::<TypedConstraintAtom>(), 24);
         assert_eq!(TAG_CONSTRAINT_ATOMS, 18);
 
-        let a1 = compile_constraint_atoms(7, "ValveA.max_pressure <= 14.82 MPa (from 2026-01 to 2026-06)")[0];
+        let a1 = compile_constraint_atoms(
+            7,
+            "ValveA.max_pressure <= 14.82 MPa (from 2026-01 to 2026-06)",
+        )[0];
         let a2 = compile_constraint_atoms(9, "cache_limit >= 2.5 GiB")[0];
         let bytes = encode_constraint_atoms_section(&[a1, a2]);
         assert_eq!(bytes.len(), 48);
@@ -1457,7 +1695,10 @@ mod tests {
 
     #[test]
     fn japanese_comparators_and_k_way_merge_remap() {
-        let jp_lt = compile_constraint_atoms(10, "バルブAの最大圧力は 14.82 MPa 未満 2026年1月1日から2026年6月30日")[0];
+        let jp_lt = compile_constraint_atoms(
+            10,
+            "バルブAの最大圧力は 14.82 MPa 未満 2026年1月1日から2026年6月30日",
+        )[0];
         let jp_ge = compile_constraint_atoms(11, "バルブAの最大圧力は 14820 kPa 以上 2026-03-01以降")[0];
         assert_eq!(jp_lt.op(), ConstraintOp::Le);
         assert!(jp_lt.is_strict_hi());
@@ -1480,5 +1721,105 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].dense_id, 0);
         assert_eq!(merged[1].dense_id, 2);
+    }
+
+    #[test]
+    fn english_negated_comparators_and_copula_stripping_preserve_subject_and_op() {
+        let sym_ge = compile_constraint_atoms(1, "pressure >= 5 MPa")[0];
+        let verbal_ge = compile_constraint_atoms(2, "pressure is no less than 5 MPa")[0];
+        let verbal_ge2 = compile_constraint_atoms(3, "the pressure must be not less than 5 MPa")[0];
+        assert_eq!(verbal_ge.op(), ConstraintOp::Ge);
+        assert!(!verbal_ge.is_strict_lo());
+        assert_eq!(verbal_ge.val_lo, 5_000_000.0);
+        assert_eq!(verbal_ge.subj_hash32, sym_ge.subj_hash32);
+        assert_eq!(verbal_ge.prop_id, sym_ge.prop_id);
+        assert_eq!(verbal_ge2.op(), ConstraintOp::Ge);
+        assert_eq!(verbal_ge2.subj_hash32, sym_ge.subj_hash32);
+        assert_eq!(verbal_ge2.prop_id, sym_ge.prop_id);
+
+        let sym_le = compile_constraint_atoms(4, "latency <= 5 ms")[0];
+        let verbal_le = compile_constraint_atoms(5, "latency is at most 5 ms")[0];
+        let verbal_ng = compile_constraint_atoms(6, "latency shall be not greater than 5 ms")[0];
+        assert_eq!(verbal_le.op(), ConstraintOp::Le);
+        assert_eq!(verbal_le.subj_hash32, sym_le.subj_hash32);
+        assert_eq!(verbal_le.prop_id, 0);
+        assert_eq!(verbal_le.prop_id, sym_le.prop_id);
+        assert_eq!(verbal_ng.op(), ConstraintOp::Le);
+        assert!(!verbal_ng.is_strict_hi());
+
+        let prop_dot = compile_constraint_atoms(7, "ValveA.latency <= 5 ms")[0];
+        let prop_verbal = compile_constraint_atoms(8, "ValveA.latency is at most 5 ms")[0];
+        let prop_space = compile_constraint_atoms(9, "ValveA latency must be at most 5 ms")[0];
+        assert_eq!(prop_dot.subj_hash32, prop_verbal.subj_hash32);
+        assert_eq!(prop_dot.prop_id, prop_verbal.prop_id);
+        assert_eq!(prop_dot.subj_hash32, prop_space.subj_hash32);
+        assert_eq!(prop_dot.prop_id, prop_space.prop_id);
+    }
+
+    #[test]
+    fn year_like_numeric_ranges_are_not_stripped_as_dates_and_date_windows_still_work() {
+        let r = compile_constraint_atoms(1, "timeout = 2000..2100 ms");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].op(), ConstraintOp::Between);
+        assert_eq!(r[0].unit(), UnitDimension::DurationSec);
+        assert!((r[0].val_lo - 2.0).abs() < 1e-6);
+        assert!((r[0].val_hi - 2.1).abs() < 1e-6);
+        assert_eq!(r[0].valid_from_day, VALID_DAY_MIN);
+        assert_eq!(r[0].valid_to_day, VALID_DAY_MAX);
+
+        let bw = compile_constraint_atoms(2, "port between 2000 and 2020");
+        assert_eq!(bw.len(), 1);
+        assert_eq!(bw[0].op(), ConstraintOp::Between);
+        assert_eq!(bw[0].val_lo, 2000.0);
+        assert_eq!(bw[0].val_hi, 2020.0);
+
+        let bracketed =
+            compile_constraint_atoms(3, "timeout = 2000..2100 ms [2026-01-01..2026-06-30]")[0];
+        assert_eq!(bracketed.op(), ConstraintOp::Between);
+        assert!((bracketed.val_lo - 2.0).abs() < 1e-6);
+        assert!(bracketed.valid_from_day > VALID_DAY_MIN);
+        assert!(bracketed.valid_to_day < VALID_DAY_MAX);
+    }
+
+    #[test]
+    fn diff_clause_uses_delta_temperature_exact_strict_bound_and_unknown_units_reject() {
+        let diff_c = compile_constraint_atoms(1, "probe - ambient <= 5 °C")[0];
+        let diff_k = compile_constraint_atoms(2, "probe - ambient <= 5 K")[0];
+        let diff_f = compile_constraint_atoms(3, "probe - ambient <= 9 °F")[0];
+        assert_eq!(diff_c.unit(), UnitDimension::TempKelvin);
+        assert_eq!(diff_c.val_hi, 5.0);
+        assert_eq!(diff_k.val_hi, 5.0);
+        assert!((diff_f.val_hi - 5.0).abs() < 1e-6);
+
+        // Absolute temperature conversion still adds +273.15 K.
+        let abs_c = compile_constraint_atoms(4, "probe <= 5 °C")[0];
+        assert!((abs_c.val_hi - 278.15).abs() < 1e-3);
+
+        // Strict `<` and `>` difference constraints preserve exact bound + OP_FLAG_STRICT_HI.
+        let strict_lt = compile_constraint_atoms(5, "a - b < 1 s")[0];
+        assert_eq!(strict_lt.val_hi, 1.0);
+        assert!(strict_lt.is_strict_hi());
+
+        let strict_gt = compile_constraint_atoms(6, "a - b > 1 s")[0];
+        assert_eq!(strict_gt.val_hi, -1.0);
+        assert!(strict_gt.is_strict_hi());
+
+        // Dotted property variables in DiffLe match `difference_var_key` of unary atoms.
+        let unary_start = compile_constraint_atoms(7, "timer.start >= 100 ms")[0];
+        let unary_end = compile_constraint_atoms(8, "timer.end <= 110 ms")[0];
+        let diff_timer = compile_constraint_atoms(9, "timer.end - timer.start >= 25 ms")[0];
+        assert_eq!(
+            diff_timer.subj_hash32,
+            difference_var_key(unary_start.subj_hash32, unary_start.prop_id)
+        );
+        assert_eq!(
+            diff_timer.diff_rhs_var_hash32(),
+            Some(difference_var_key(unary_end.subj_hash32, unary_end.prop_id))
+        );
+
+        // Unrecognized units must be rejected rather than coerced to dimensionless.
+        assert!(compile_constraint_atoms(10, "pressure <= 10 psi").is_empty());
+        assert!(compile_constraint_atoms(11, "a - b <= 10 psi").is_empty());
+        assert!(compile_constraint_atoms(12, "pressure between 5 and 10 psi").is_empty());
     }
 }
