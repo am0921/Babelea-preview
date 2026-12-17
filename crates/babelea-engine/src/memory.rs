@@ -3,7 +3,7 @@
 //! Designed for multi-session conversational logs (e.g., agent chat histories,
 //! LoCoMo, LongMemEval) under a strict token budget (e.g., 500 `o200k_base`
 //! tokens):
-//! 1. **Write-time**: normalizes dates (`normalize_text`), parses speaker roles
+//! 1. **Write-time**: grounds relative dates, parses speaker roles
 //!    (`Speaker: body`), indexes morphological content stems (2-pass stemming
 //!    with silent-`e` normalization, doubled-consonant collapse, irregular verb
 //!    lemmatization, and hyphen-joined compounds) + content bigrams + session
@@ -21,7 +21,7 @@
 //!    `budget_tokens` cap.
 
 use crate::fact::{Day, TokenId};
-use crate::normalize::normalize_text;
+use crate::normalize::resolve_relative_date_additive;
 use crate::resolve::civil_from_days;
 pub use crate::text_norm::content_stems;
 use crate::text_norm::{
@@ -128,6 +128,11 @@ pub struct MemoryIndex {
     lexicon: HashMap<String, Vec<String>>,
     katakana_phon_postings: HashMap<String, Vec<usize>>,
     ascii_phon_postings: HashMap<String, Vec<usize>>,
+}
+
+pub(crate) fn normalize_memory_turn(text: &str, day: Day) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    resolve_relative_date_additive(&collapsed, day)
 }
 
 impl Default for MemoryIndex {
@@ -251,7 +256,7 @@ impl MemoryIndex {
         day: Day,
         text: &str,
     ) -> usize {
-        let norm = normalize_text(text, day);
+        let norm = normalize_memory_turn(text, day);
         // Even identical re-appends move to the tail, just as after a shard flush.
         // Invalidate old rows without removing them from long posting lists.
         if !turn_id.is_empty() {

@@ -812,6 +812,17 @@ fn engine_proofs_check_constraints_trust_and_replaced_source() {
     assert!(verify());
     BsrcStore::write(&src, &statements.join(" ")).unwrap();
     assert!(!verify());
+    BsrcStore::write(&src, &statements.join("\n").replace("5 MPa", "6 MPa")).unwrap();
+    assert!(eng.proof_tree().is_err());
+    for (method, args) in [
+        (
+            "babelea_issue_proof",
+            parse_json(&format!(r#"{{"fact_ids":[{}]}}"#, ids[0])).unwrap(),
+        ),
+        ("babelea_verify_proof", args),
+    ] {
+        assert!(handle_sigma_rpc_method(&mut eng, tok(), method, &args).is_err());
+    }
 }
 
 #[test]
@@ -1362,8 +1373,9 @@ mod overlay_model {
             std::mem::take(&mut self.live[k])
         }
         fn append(&mut self, row: Row) {
-            if !row.2.is_empty() && self.turns.iter().any(|r| r.1 == row.1 && r.2 == row.2) {
-                return;
+            if !row.2.is_empty() {
+                self.turns
+                    .retain(|r| (r.1.as_str(), r.2.as_str()) != (row.1.as_str(), row.2.as_str()));
             }
             self.turns.push(row)
         }
@@ -1436,19 +1448,19 @@ mod overlay_model {
             return Err("search-live-set".into());
         }
         if e.total_memory_turns() != m.turns.len() {
-            return Err("physical-turn-count".into());
+            return Err("logical-turn-count".into());
         }
         let mut actual = Model::default();
         // Inspect physical rows independently of the engine's ranking.
         for sh in e.memory_shards() {
             for i in 0..sh.num_turns() {
                 let (day, sid, tid, txt) = sh.bmem.turn_view(i).unwrap();
-                actual.turns.push((day, sid.into(), tid.into(), txt.into()));
+                actual.append((day, sid.into(), tid.into(), txt.into()));
             }
         }
         for i in 0..e.memory().len() {
             if let Some((day, sid, tid, txt)) = e.memory().turn_view(i) {
-                actual.turns.push((day, sid.into(), tid.into(), txt.into()));
+                actual.append((day, sid.into(), tid.into(), txt.into()));
             }
         }
         if actual.turns != m.turns {
@@ -1588,6 +1600,9 @@ mod overlay_model {
                     } else {
                         c
                     });
+                    // An exact named retry is not a new event in the chronological log.
+                    let retry = !r.2.is_empty() && m.turns.contains(&r);
+                    let before = retry.then(|| fs::read(&wal).unwrap());
                     if matches!(c, 'u' | 'v') {
                         let mut sibling = open(l);
                         sibling
@@ -1597,7 +1612,11 @@ mod overlay_model {
                     } else {
                         e.append_memory_turn(t, &r.1, &r.2, r.0, &r.3).unwrap();
                     }
-                    m.append(r);
+                    if let Some(bytes) = before {
+                        assert_eq!(fs::read(&wal).unwrap(), bytes, "retry wrote WAL");
+                    } else {
+                        m.append(r);
+                    }
                 }
                 'm' => {
                     e.flush_memory_shard(t).unwrap();
@@ -1612,6 +1631,10 @@ mod overlay_model {
                 }
                 'r' | 'x' | 'y' => {
                     drop(e);
+                    // Torn record recovery requires a committed WAL header.
+                    if c != 'r' && !wal.exists() {
+                        fs::write(&wal, b"BWAL\0\x01\0\0").unwrap();
+                    }
                     let old = fs::metadata(&wal).map_or(0, |s| s.len());
                     if c != 'r' {
                         let mut f = OpenOptions::new()
@@ -2290,4 +2313,213 @@ fn verify_claims_respects_serialized_budget_and_citations() {
             assert_eq!(reply.get("valid").unwrap().as_bool(), Some(valid), "{info}");
         }
     }
+}
+
+#[test]
+fn only_torn_records_after_a_wal_header_can_be_repaired() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let wal = path.with_extension("bwal");
+    let open = || OverlayEngine::open_or_create_with_wal(&path, None, Some(&wal), tok());
+    let mut eng = open().unwrap();
+    for text in ["First fact.", "Second fact."] {
+        eng.upsert_fact(tok(), text, "test", None, vec![], None)
+            .unwrap();
+    }
+    let bytes = fs::read(&wal).unwrap();
+    let next = 8 + 13 + u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+    for off in (0..next).chain(bytes.len() - 8..bytes.len()) {
+        let mut bad = bytes.clone();
+        bad[off] ^= 0x80;
+        fs::write(&wal, &bad).unwrap();
+        assert!(
+            matches!(open(),Err(e) if e.kind()==std::io::ErrorKind::InvalidData),
+            "{off}"
+        );
+        assert_eq!(fs::read(&wal).unwrap(), bad);
+    }
+    // A checksum-valid frame can still contain an undecodable pack name.
+    let mut malformed = bytes.clone();
+    malformed[13 + 8 + 4] = 0xff;
+    let crc = fnv1a(&[&malformed[8..9], &malformed[13..next - 8]].concat());
+    malformed[next - 8..next].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&wal, &malformed).unwrap();
+    assert!(matches!(open(), Err(e) if e.kind() == std::io::ErrorKind::InvalidData));
+    assert_eq!(fs::read(&wal).unwrap(), malformed);
+    for cut in next..bytes.len() {
+        fs::write(&wal, &bytes[..cut]).unwrap();
+        assert_eq!(open().unwrap().stats().delta_facts, 1);
+        assert_eq!(fs::read(&wal).unwrap(), bytes[..next]);
+    }
+}
+
+#[test]
+fn failed_writes_are_invisible_and_wal_free_reload_keeps_both_logs() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let (base, ids) = build(&["Old durable record."]);
+    fs::write(&path, base.as_bytes()).unwrap();
+    let wal = dir.0.join("log/writes.bwal");
+    let mut eng = OverlayEngine::open_or_create_with_wal(&path, None, Some(&wal), tok()).unwrap();
+    fs::remove_dir(wal.parent().unwrap()).unwrap();
+    assert!(eng
+        .upsert_fact(
+            tok(),
+            "Replacement record.",
+            "test",
+            None,
+            vec![],
+            Some(ids[0])
+        )
+        .is_err());
+    assert!(eng
+        .upsert_fact(tok(), "New record.", "test", None, vec![], None)
+        .is_err());
+    assert!(eng.tombstone_fact_synced(tok(), ids[0]).is_err());
+    assert!(eng.is_fact_alive(ids[0]) && eng.delta_store().is_empty());
+    let tomb = path.with_extension("btomb");
+    fs::create_dir(&tomb).unwrap();
+    assert!(eng.tombstone_fact(ids[0]).is_err());
+    assert!(eng.is_fact_alive(ids[0]));
+    fs::remove_dir(&tomb).unwrap();
+    let custom = dir.0.join("bitmaps/base.btomb");
+    let mut eng =
+        OverlayEngine::open_or_create_with_wal(&path, Some(&custom), Some(&wal), tok()).unwrap();
+    eng.upsert_fact(tok(), "Prior pending fact.", "test", None, vec![], None)
+        .unwrap();
+    let before = fs::read(&wal).unwrap();
+    fs::remove_dir(custom.parent().unwrap()).unwrap();
+    fs::write(custom.parent().unwrap(), b"blocked").unwrap();
+    assert!(eng.tombstone_fact(ids[0]).is_err());
+    assert!(eng.is_fact_alive(ids[0]));
+    assert_eq!(fs::read(&wal).unwrap(), before);
+    let open = || OverlayEngine::open(&path, None).unwrap();
+    let mut local = open();
+    let local_id = local
+        .upsert_fact(tok(), "Local record.", "test", None, vec![], None)
+        .unwrap()[0];
+    local
+        .append_memory_turn(tok(), "s", "a", 12, "Local memory")
+        .unwrap();
+    let mut peer = open();
+    let other = peer
+        .upsert_fact(tok(), "Peer record.", "test", None, vec![], None)
+        .unwrap()[0];
+    peer.flush_delta_shard(tok()).unwrap();
+    assert!(local.sync_external_changes(tok()).unwrap());
+    let snapshot = OverlayEngine::from_bpack(local.snapshot(tok()).unwrap());
+    for engine in [&local, &snapshot] {
+        assert!(engine.is_fact_alive(local_id) && engine.is_fact_alive(other));
+    }
+    assert_eq!(
+        local.named_memory_turn("s", "a"),
+        Some((0, 12, "Local memory"))
+    );
+    local.compact_to_path(tok(), &path).unwrap();
+    let reopened = open();
+    assert!(reopened.is_fact_alive(local_id) && reopened.is_fact_alive(other));
+    assert!(reopened.named_memory_turn("s", "a").is_some());
+}
+
+#[test]
+fn resident_writes_reject_changed_wal_prefix_even_with_a_valid_suffix() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let wal = path.with_extension("bwal");
+    let open = || OverlayEngine::open_or_create_with_wal(&path, None, Some(&wal), tok()).unwrap();
+    let mut eng = open();
+    let id = eng
+        .upsert_fact(tok(), "Original.", "test", None, vec![], None)
+        .unwrap()[0];
+    for sibling in [false, true] {
+        if sibling {
+            open()
+                .append_memory_turn(tok(), "s", "other", 1, "Suffix")
+                .unwrap();
+        }
+        let bytes = fs::read(&wal).unwrap();
+        let mut damaged = bytes.clone();
+        damaged[13] ^= 1;
+        fs::write(&wal, &damaged).unwrap();
+        assert!(eng
+            .upsert_fact(tok(), "Next.", "test", None, vec![], None)
+            .is_err());
+        assert!(eng.tombstone_fact_synced(tok(), id).is_err());
+        assert!(eng.tombstone_fact(id).is_err());
+        assert!(eng.append_memory_turn(tok(), "s", "a", 2, "Next").is_err());
+        assert!(eng.is_fact_alive(id));
+        assert_eq!(eng.stats().delta_facts, 1);
+        assert_eq!(eng.total_memory_turns(), 0);
+        assert_eq!(fs::read(&wal).unwrap(), damaged);
+        fs::write(&wal, bytes).unwrap();
+    }
+    assert!(eng.sync_external_changes(tok()).unwrap());
+    assert_eq!(eng.total_memory_turns(), 1);
+}
+
+#[test]
+fn named_updates_count_once_across_shards_wal_and_local_reload() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let wal = path.with_extension("bwal");
+    let open = || OverlayEngine::open_or_create_with_wal(&path, None, Some(&wal), tok()).unwrap();
+    let mut eng = open();
+    eng.append_memory_turn(tok(), "s", "t", 1, "first").unwrap();
+    eng.append_memory_turn(tok(), "s", "", 1, "anonymous")
+        .unwrap();
+    eng.flush_memory_shard(tok()).unwrap();
+    let mut local = OverlayEngine::open(&path, None).unwrap();
+    local
+        .append_memory_turn(tok(), "s", "t", 4, "local")
+        .unwrap();
+    for (day, text) in [(1, "second"), (2, "second")] {
+        let before = fs::read(&wal).unwrap();
+        eng.append_memory_turn(tok(), "s", "t", day, text).unwrap();
+        assert_ne!(fs::read(&wal).unwrap(), before);
+        assert_eq!(eng.stats().memory_turns, 2);
+    }
+    eng.append_memory_turn(tok(), "s", "", 1, "anonymous")
+        .unwrap();
+    let check = || {
+        let bytes = fs::read(&wal).unwrap();
+        let ro = OverlayEngine::open_read_only(&path, tok()).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), bytes);
+        for e in [ro, open()] {
+            assert_eq!(e.stats().memory_turns, 3);
+            let (_, day, text) = e.named_memory_turn("s", "t").unwrap();
+            assert_eq!((day, text), (2, "second"));
+        }
+    };
+    check();
+    assert_eq!(eng.flush_memory_shard(tok()).unwrap().memory_turns, 3);
+    check();
+    assert!(local.sync_external_changes(tok()).unwrap());
+    assert_eq!(local.total_memory_turns(), 3);
+    assert_eq!(local.named_memory_turn("s", "t").unwrap().2, "local");
+    assert_eq!(eng.compact_to_path(tok(), &path).unwrap().memory_turns, 3);
+    check();
+}
+
+#[test]
+fn legacy_source_requires_a_verified_span_and_exact_document_end() {
+    let dir = Temp::new();
+    let path = dir.0.join("legacy.bpack");
+    let src = path.with_extension("bsrc");
+    let text = "Verified document.";
+    let (pack, _) = build(&[text]);
+    std::fs::write(&path, pack.as_bytes()).unwrap();
+    let mut engine = OverlayEngine::open(&path, None).unwrap();
+    BsrcStore::write(&src, &format!("{text} UNINDEXED CHANGES")).unwrap();
+    assert!(engine.proof_tree().is_err());
+    BsrcStore::write(&src, text).unwrap();
+    assert!(engine.proof_tree().is_ok());
+    engine.compact_to_path(tok(), &path).unwrap();
+    assert!(engine.base().has_source_digest());
+    engine.compact_to_path(tok(), &path).unwrap();
+    assert!(engine.base().has_source_digest());
+    assert!(!engine.base().source_digest_matches("Different document."));
 }

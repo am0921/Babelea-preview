@@ -466,19 +466,13 @@ impl From<String> for DispatchError {
     }
 }
 
-/// Resolve an optional `"facet"` filter argument fail-closed:
-/// - omitted / `null` / empty string `""` => `Ok(None)` (unfiltered)
-/// - known non-empty facet name => `Ok(Some(mask))`
-/// - unknown or uncompacted non-empty facet name => `Ok(Some(0))` (fail-closed: 0 hits)
-/// - non-string JSON value => `Err(DispatchError::InvalidParams(...))`
-fn resolve_facet_mask(
-    engine: &OverlayEngine,
-    args: &JsonVal,
-) -> Result<Option<u64>, DispatchError> {
+/// Keep the name until each shard can resolve its own source ID.
+fn resolve_facet(args: &JsonVal) -> Result<crate::bpack::FacetFilter<'_>, DispatchError> {
+    use crate::bpack::FacetFilter;
     match args.get("facet") {
-        None | Some(JsonVal::Null) => Ok(None),
-        Some(JsonVal::Str(f)) if f.is_empty() => Ok(None),
-        Some(JsonVal::Str(f)) => Ok(Some(engine.facet_mask_for_pack(f).unwrap_or(0))),
+        None | Some(JsonVal::Null) => Ok(FacetFilter::All),
+        Some(JsonVal::Str(f)) if f.is_empty() => Ok(FacetFilter::All),
+        Some(JsonVal::Str(f)) => Ok(FacetFilter::Named(f)),
         Some(_) => Err(DispatchError::InvalidParams(
             "optional field 'facet' must be a string".to_string(),
         )),
@@ -508,7 +502,7 @@ fn search_and_pack<T: Tokenizer>(
         .and_then(JsonVal::as_usize)
         .unwrap_or(256)
         .min(MAX_BUDGET_TOKENS);
-    let facet_mask = resolve_facet_mask(engine, args)?;
+    let facet = resolve_facet(args)?;
     let multihop = args
         .get("multihop")
         .and_then(JsonVal::as_bool)
@@ -518,9 +512,9 @@ fn search_and_pack<T: Tokenizer>(
         .and_then(JsonVal::as_f64)
         .unwrap_or(DEFAULT_DEDUP_THRESHOLD);
     let (hits, stats) = if multihop {
-        engine.search_multihop(tokenizer, query, anchors, facet_mask, top_k)
+        engine.search_multihop(tokenizer, query, anchors, facet, top_k)
     } else {
-        engine.search(tokenizer, query, anchors, facet_mask, top_k)
+        engine.search(tokenizer, query, anchors, facet, top_k)
     };
     let packed = if options.dedup {
         engine.pack_hits_dedup(tokenizer, &hits, budget, 0.0, dedup_threshold, stats)
@@ -930,7 +924,7 @@ fn dispatch_tool<T: Tokenizer>(
                 .and_then(JsonVal::as_usize)
                 .unwrap_or(32)
                 .min(MAX_TOP_K);
-            let facet_mask = resolve_facet_mask(engine, args)?;
+            let facet = resolve_facet(args)?;
 
             let req = RepackRequest {
                 original_request,
@@ -939,7 +933,7 @@ fn dispatch_tool<T: Tokenizer>(
                 next_task,
                 checkpoint,
             };
-            let packed = engine.repack(tokenizer, &req, budget, facet_mask, top_k);
+            let packed = engine.repack(tokenizer, &req, budget, facet, top_k);
 
             Ok(obj(vec![
                 ("passthrough", JsonVal::Bool(packed.gated_empty)),
@@ -1102,7 +1096,7 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("memory_ratio")
                 .and_then(JsonVal::as_f64)
                 .unwrap_or(0.5);
-            let facet_mask = resolve_facet_mask(engine, args)?;
+            let facet = resolve_facet(args)?;
             let anchors = str_list(args.get("anchors"));
             let dedup = args
                 .get("dedup")
@@ -1118,7 +1112,7 @@ fn dispatch_tool<T: Tokenizer>(
                     query,
                     query_day,
                     &anchors,
-                    facet_mask,
+                    facet,
                     budget,
                     memory_ratio,
                     dedup_threshold,
@@ -1129,7 +1123,7 @@ fn dispatch_tool<T: Tokenizer>(
                     query,
                     query_day,
                     &anchors,
-                    facet_mask,
+                    facet,
                     budget,
                     memory_ratio,
                 )

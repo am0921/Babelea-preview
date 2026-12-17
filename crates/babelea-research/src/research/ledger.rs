@@ -7,7 +7,7 @@ use crate::fs_lock::StoreLockGuard;
 use crate::json::{obj, parse_json, JsonVal};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -160,6 +160,7 @@ pub struct EvidenceLedger {
     refutations: HashMap<u64, std::collections::HashSet<Scope>>,
     states: HashMap<ClaimRevision, State>,
     disk: Option<(PathBuf, super::resident::Signature)>,
+    prefix: crate::crypto::Hasher256,
 }
 impl EvidenceLedger {
     pub fn epoch(&self) -> u64 {
@@ -469,23 +470,23 @@ impl EvidenceLedger {
             return Ok(());
         }
         let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-        // Writers are trusted to append under the lock. Verify the old boundary
-        // before accepting growth, replay replacements and same-size edits.
+        // Reuse parsed events only if every previously verified byte is intact.
         let mut offset = 0;
         if let Some(prev) = cached.filter(|old| old.same_file(&sig) && old.len < sig.len) {
-            if let Some(last) = self.events.last() {
-                let expected = last.json().to_json_string() + "\n";
-                let mut buf = vec![0; expected.len()];
-                file.seek(SeekFrom::Start(prev.len - expected.len() as u64))
-                    .and_then(|_| file.read_exact(&mut buf))
-                    .map_err(|e| e.to_string())?;
-                if buf == expected.as_bytes() {
-                    offset = prev.len;
-                } else {
-                    // Truncating and rewriting in place can preserve the inode
-                    // while growing the file. Verify the new chain from epoch 1.
-                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut hash = crate::crypto::Hasher256::new();
+            let mut buf = [0; 64 * 1024];
+            let mut prefix = Read::by_ref(&mut file).take(prev.len);
+            loop {
+                let n = prefix.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
                 }
+                hash.update(&buf[..n]);
+            }
+            if hash.finalize() == self.prefix.clone().finalize() {
+                offset = prev.len;
+            } else {
+                file.rewind().map_err(|e| e.to_string())?;
             }
         }
         if offset == 0 {
@@ -503,6 +504,7 @@ impl EvidenceLedger {
             if n == 0 {
                 break;
             }
+            self.prefix.update(line.as_bytes());
             self.replay(
                 line.strip_suffix('\n')
                     .ok_or("incomplete or oversized ledger line")?,
@@ -526,6 +528,7 @@ impl EvidenceLedger {
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
         let sig = super::resident::Signature::new(&file.metadata().map_err(|e| e.to_string())?)?;
+        self.prefix.update(line.as_bytes());
         let saved = self.commit(event).clone();
         self.disk = Some((path.to_owned(), sig));
         Ok(saved)

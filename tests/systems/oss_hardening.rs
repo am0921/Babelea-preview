@@ -1955,3 +1955,381 @@ fn hook_records_whole_turn_but_only_distills_user_statements() {
         "{episode}"
     );
 }
+
+#[test]
+fn complete_store_reads_match_before_and_after_flush() {
+    use std::fs;
+    let tmp = TempDirGuard::new("complete");
+    let dir = tmp.path();
+    let tok = super::token_fixture();
+    let run = |args: &[&str], input: &str| run_store_cli(dir, args, input, true);
+    run(&["init", "empty.bpack"], "");
+    let pack = dir.join("live.bpack");
+    let mut e = OverlayEngine::open_or_create_with_wal(
+        &pack,
+        None,
+        Some(&pack.with_extension("bwal")),
+        tok,
+    )
+    .unwrap();
+    let put = |e: &mut OverlayEngine, s: &str| {
+        e.upsert_fact(tok, s, "live", None, vec![], None).unwrap()[0]
+    };
+    let id = put(&mut e, "Retired quartz host port is 5555.");
+    e.flush_delta_shard(tok).unwrap();
+    e.tombstone_fact(id).unwrap();
+    put(&mut e, "Orion cobalt gateway port is 7777.");
+    put(&mut e, "Orion amber relay port is 1234.");
+    fs::write(dir.join("profile"), r#"{"top_k":1}"#).unwrap();
+    fs::write(dir.join("qa.jsonl"),"{\"query\":\"Orion cobalt gateway port\",\"gold\":\"7777\"}\n{\"query\":\"Retired quartz host\",\"expect_abstain\":true}\n").unwrap();
+    for flush in [false, true] {
+        if flush {
+            e.flush_delta_shard(tok).unwrap();
+        }
+        assert_eq!(e.base().num_facts(), 0);
+        for (args, expected) in [
+            (&["inspect", "live.bpack"][..], "num_facts: 2"),
+            (&["diff", "empty.bpack", "live.bpack"], "added=2"),
+            (
+                &[
+                    "merge",
+                    "empty.bpack",
+                    "live.bpack",
+                    "empty.bpack",
+                    "out.bpack",
+                ],
+                "facts=2",
+            ),
+            (
+                &[
+                    "query-pack",
+                    "live.bpack",
+                    "Orion",
+                    "--profile",
+                    "profile",
+                    "--show-pack",
+                ],
+                "Orion",
+            ),
+            (
+                &[
+                    "tune",
+                    "live.bpack",
+                    "--queries",
+                    "qa.jsonl",
+                    "--rounds",
+                    "1",
+                ],
+                "initial_score=1.0000",
+            ),
+        ] {
+            let out = run(args, "");
+            assert!(
+                out.contains(expected) && !out.contains("5555"),
+                "{args:?} {out}"
+            );
+        }
+        let resp = run(
+            &["pipe", "live.bpack", "--profile", "profile"],
+            "Orion port\n{\"query\":\"Orion port\",\"top_k\":32}\n{\"query\":\"Orion port\",\"top_k\":0}\n",
+        );
+        let hits: Vec<_> = resp
+            .lines()
+            .map(|s| {
+                parse_json(s)
+                    .unwrap()
+                    .get("hits")
+                    .unwrap()
+                    .as_usize()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(hits, [1, 2, 0]);
+        for bound in ["empty.bpack", "live.bpack"] {
+            let diff = run(
+                &["serve", bound],
+                r#"{"jsonrpc":"2.0","id":1,"method":"babelea_epistemic_diff","params":{"old_bpack_path":"empty.bpack","new_bpack_path":"live.bpack"}}"#,
+            );
+            assert!(
+                diff.contains(r#""added_count":2"#) && !diff.contains("5555"),
+                "{diff}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_facets_across_mask_collisions_and_shard_layouts() {
+    use babelea::bpack::FacetFilter;
+    let tmp = TempDirGuard::new("exact");
+    let dir = tmp.path();
+    let tok = super::token_fixture();
+    let bp = dir.join("p.bpack");
+    let mut engine =
+        OverlayEngine::open_or_create_with_wal(&bp, None, Some(&bp.with_extension("bwal")), tok)
+            .unwrap();
+    for i in 0..66 {
+        engine
+            .upsert_fact(
+                tok,
+                &format!("Mercury gateway marker Secret{i:02}."),
+                &format!("f{i:02}.rs"),
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+    }
+    for stage in 0..3 {
+        if stage == 1 {
+            engine.flush_delta_shard(tok).unwrap();
+        }
+        if stage == 2 {
+            engine.compact_to_path(tok, &bp).unwrap();
+        }
+        for i in [0, 1, 64, 65] {
+            let name = format!("f{i:02}.rs");
+            let hits = engine
+                .search(tok, "Mercury gateway", &[], FacetFilter::Named(&name), 1)
+                .0;
+            assert_eq!(hits.len(), 1);
+            assert!(engine
+                .hit_text(tok, &hits[0])
+                .contains(&format!("Secret{i:02}")));
+        }
+        let args = r#"{"query":"Mercury gateway","facet":"f64.rs"}"#;
+        for text in [
+            run_store_cli(
+                dir,
+                &[
+                    "query-pack",
+                    "p.bpack",
+                    "Mercury gateway",
+                    "--facet",
+                    "f64.rs",
+                    "--show-pack",
+                    "--multihop",
+                ],
+                "",
+                true,
+            ),
+            run_store_cli(dir, &["pipe", "p.bpack"], args, true),
+            handle_rpc_line(
+                &mut engine,
+                tok,
+                &format!(r#"{{"id":1,"jsonrpc":"2.0","method":"babelea_query","params":{args}}}"#),
+            )
+            .unwrap(),
+        ] {
+            assert!(
+                text.contains("Secret64") && !text.contains("Secret00"),
+                "{stage}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn research_generations_reject_mixed_inputs_and_generic_writes() {
+    use std::fs;
+    let tmp = TempDirGuard::new("research_binding");
+    let dir = tmp.path();
+    let run = |args: &[&str], ok| run_store_cli(dir, args, "", ok);
+    let bp = dir.join("p.bpack");
+    let src = dir.join("p.bsrc");
+    let ingest = ["research-ingest", "source.md", "p.bpack"];
+    fs::write(dir.join("source.md"), "Jupiter is blue.").unwrap();
+    run(&ingest, true);
+    let bytes = fs::read(&bp).unwrap();
+    let mut engine = OverlayEngine::open(&bp, None).unwrap();
+    let id = engine.base().fact_meta_v2(0).unwrap().fact_id_hash;
+    assert!(engine.proof_tree().is_ok());
+    let tok = super::token_fixture();
+    assert!(engine.tombstone_fact(id).unwrap());
+    assert!(!OverlayEngine::open(&bp, None).unwrap().is_fact_alive(id));
+    let issue = format!(
+        r#"{{"id":1,"jsonrpc":"2.0","method":"babelea_issue_proof","params":{{"fact_ids":["{id}"]}}}}"#
+    );
+    assert!(!run_store_cli(dir, &["serve", "p.bpack"], &issue, true).contains("certificate_hex"));
+    run(&ingest, true);
+    assert!(!bp.with_extension("btomb").exists());
+    assert!(OverlayEngine::open(&bp, None).unwrap().is_fact_alive(id));
+    for ext in ["bmanifest", "bwal"] {
+        let side = bp.with_extension(ext);
+        fs::write(&side, "bad").unwrap();
+        run(&ingest, false);
+        assert_eq!(fs::read(&bp).unwrap(), bytes);
+        assert_eq!(fs::read(&side).unwrap(), b"bad");
+        fs::remove_file(side).unwrap();
+    }
+    for cmd in ["research-witness", "research-check"] {
+        assert!(run(
+            &[cmd, "log.jsonl", "--pack", "p.bpack", "--occ", "1"],
+            false
+        )
+        .contains("unknown occurrence"));
+        assert!(!dir.join("log.jsonl").exists());
+    }
+    assert!(run(
+        &[
+            "hook",
+            "ingest",
+            "p.bpack",
+            "Another planet.",
+            "--wal",
+            "p.bwal"
+        ],
+        false
+    )
+    .contains("research"));
+    assert!(!bp.with_extension("bwal").exists());
+    fs::remove_file(bp.with_extension("bres")).unwrap();
+    assert!(engine
+        .upsert_fact(tok, "X", "a", None, vec![], None)
+        .is_err());
+    assert!(engine.compact_to_path(tok, &bp).is_err());
+    assert_eq!(fs::read(&bp).unwrap(), bytes);
+    // Even a change outside all indexed spans must fail for a bound pack.
+    BsrcStore::write(&src, "Jupiter is blue. Extra text.").unwrap();
+    assert!(engine.proof_tree().is_err());
+    let pipe = ["pipe", "p.bpack", "--bsrc", "p.bsrc"];
+    run(&pipe, false);
+    run(&["export", "source.md", "p.bpack"], true);
+    BsrcStore::write(&src, "Jupiter is pink.").unwrap();
+    run(&pipe, false);
+    assert!(OverlayEngine::open(&bp, None)
+        .unwrap()
+        .proof_tree()
+        .is_err());
+}
+
+#[test]
+fn reject_collisions_corrupt_payloads_and_invalid_cli_inputs() {
+    use std::fs;
+    let tmp = TempDirGuard::new("invalid_paths");
+    let dir = tmp.path();
+    let run = |args: &[&str]| run_store_cli(dir, args, "", false);
+    for (flag, side) in [
+        ("--wal", "p.bpack"),
+        ("--wal", "p.bmanifest"),
+        ("--wal", "p.bmem"),
+        ("--tombstone", "p.bwal"),
+        ("--mem-repo", "p.btomb"),
+        ("--mem-repo", "p.bpack"),
+    ] {
+        run(&["serve", "p.bpack", flag, side]);
+    }
+    run(&[
+        "hook",
+        "ingest",
+        "p.bpack",
+        "Sample text.",
+        "--wal",
+        "custom",
+        "--tombstone",
+        "./custom",
+    ]);
+    let bp = dir.join("p.bpack");
+    assert!(!bp.exists());
+    fs::write(&bp, "old").unwrap();
+    fs::hard_link(&bp, dir.join("alias")).unwrap();
+    run(&["export", "p.bpack", "./p.bpack"]);
+    run(&["export", "alias", "p.bpack"]);
+    assert_eq!(fs::read(&bp).unwrap(), b"old");
+    for cmd in ["mem-ingest", "mem-decay"] {
+        run(&[cmd, "repo", "--today", "2026-02-31"]);
+    }
+    for bad in ["{", "{}", "not-json", r#"{"query":null}"#] {
+        fs::write(
+            dir.join("q.jsonl"),
+            format!("{{\"query\":\"valid\"}}\n{bad}"),
+        )
+        .unwrap();
+        run(&[
+            "bench",
+            "--synthetic",
+            "5",
+            "--queries",
+            "q.jsonl",
+            "--iters",
+            "1",
+        ]);
+    }
+    fs::remove_file(&bp).unwrap();
+    run_store_cli(dir, &["init", "p.bpack"], "", true);
+    let mut damaged = fs::read(&bp).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&bp, &damaged).unwrap();
+    assert!(OverlayEngine::open(&bp, None).is_err());
+    run(&["query-pack", "p.bpack", "hello"]);
+    run(&["serve", "p.bpack"]);
+    assert_eq!(fs::read(&bp).unwrap(), damaged);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_escapes_paths_and_checks_destination_on_unchanged_input() {
+    use std::fs;
+    let tmp = TempDirGuard::new("sync_binding");
+    let dir = tmp.path();
+    let name = "src\\n\\\n\r\t.rs";
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src").join(name), "pub fn sample() {}").unwrap();
+    let sync = ["sync", "src", "p.bpack"];
+    run_store_cli(dir, &sync, "", true);
+    let manifest = dir.join("p.bpack.bsync");
+    let saved = fs::read(&manifest).unwrap();
+    let state = babelea::code::SyncManifest::load(&manifest).unwrap();
+    assert!(state.files.contains_key(name) && state.destination.unwrap().1 > 0);
+    assert!(run_store_cli(dir, &sync, "", true).contains("added=0 modified=0 deleted=0"));
+    let pack = dir.join("p.bpack");
+    let mut bad = fs::read(&pack).unwrap();
+    *bad.last_mut().unwrap() ^= 1;
+    run_store_cli(dir, &["init", "empty.bpack"], "", true);
+    for bytes in [bad, fs::read(dir.join("empty.bpack")).unwrap()] {
+        fs::write(&pack, &bytes).unwrap();
+        run_store_cli(dir, &sync, "", false);
+        assert_eq!(fs::read(&pack).unwrap(), bytes);
+        assert_eq!(fs::read(&manifest).unwrap(), saved);
+    }
+}
+
+#[test]
+fn sync_binds_supplied_source_and_rejects_unbound_symbol_proofs() {
+    use std::fs;
+    let tmp = TempDirGuard::new("sync_source");
+    let dir = tmp.path();
+    let pack = dir.join("a.bpack");
+    let side = pack.with_extension("bsrc");
+    let source = "pub fn chartreuse() {}\n";
+    fs::create_dir(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), source).unwrap();
+    let sync = ["sync", "src", "a.bpack"];
+    let pipe = ["pipe", "a.bpack", "--bsrc", "a.bsrc"];
+    let proof = || OverlayEngine::open(&pack, None).unwrap().proof_tree();
+    run_store_cli(dir, &sync, "", true);
+    BsrcStore::write(&dir.join("pink.bsrc"), "Jupiter is pink.").unwrap();
+    run_store_cli(dir, &["pipe", "a.bpack", "--bsrc", "pink.bsrc"], "", false);
+    BsrcStore::write(&side, source).unwrap();
+    assert!(proof().is_err());
+    // Attaching a real source to an existing sync also updates its destination identity.
+    run_store_cli(dir, &sync, "", true);
+    run_store_cli(dir, &pipe, "", true);
+    assert!(proof().is_ok());
+    let updated = "pub fn violet() {}\n";
+    fs::write(dir.join("src/lib.rs"), updated).unwrap();
+    BsrcStore::write(&side, updated).unwrap();
+    run_store_cli(dir, &sync, "", true);
+    assert!(proof().is_ok());
+    let bound = Bpack::open(&pack).unwrap();
+    assert!(bound.has_source_digest() && !bound.source_digest_matches(source));
+    BsrcStore::write(&side, &format!("{updated} UNINDEXED CHANGES")).unwrap();
+    run_store_cli(dir, &pipe, "", false);
+    run_store_cli(dir, &sync, "", false);
+    assert!(proof().is_err());
+    BsrcStore::write(&dir.join("cold.bsrc"), updated).unwrap();
+    run_store_cli(dir, &["sync", "src", "cold.bpack"], "", true);
+    assert!(Bpack::open(&dir.join("cold.bpack"))
+        .unwrap()
+        .has_source_digest());
+}

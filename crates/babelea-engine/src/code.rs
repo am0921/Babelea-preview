@@ -2171,10 +2171,14 @@ pub struct SyncDiff {
 #[derive(Clone, Debug, Default)]
 pub struct SyncManifest {
     pub files: std::collections::BTreeMap<String, u64>,
+    /// SHA-256 of the destination bytes and the corresponding fact count.
+    pub destination: Option<([u8; 32], u32)>,
 }
 
 fn valid_inventory_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 4096 && !name.contains(char::is_control)
+    !name.is_empty()
+        && name.len() <= 4096
+        && !name.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 impl SyncManifest {
@@ -2229,6 +2233,7 @@ impl SyncManifest {
             std::str::from_utf8(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         let mut files = std::collections::BTreeMap::new();
         let mut symbols = None;
+        let mut destination = None;
         for (i, line) in text.lines().enumerate() {
             if let Some(names) = line.strip_prefix("#symbols-v1\t") {
                 let invalid =
@@ -2259,16 +2264,38 @@ impl SyncManifest {
                 symbols = Some(inventory);
                 continue;
             }
-            let (h, rel) = line
+            let invalid = || Error::new(ErrorKind::InvalidData, "invalid .bsync sync manifest");
+            if let Some(pack) = line.strip_prefix("#pack-v1\t") {
+                if destination.is_some() || !files.is_empty() {
+                    return Err(invalid());
+                }
+                let (sha, count) = pack.split_once('\t').ok_or_else(invalid)?;
+                destination = Some((
+                    crate::crypto::hex_decode_32(sha).map_err(|_| invalid())?,
+                    count.parse().map_err(|_| invalid())?,
+                ));
+                continue;
+            }
+            // Prefix only escaped rows. Legacy raw paths may contain literal backslashes.
+            let escaped = line.strip_prefix('@');
+            let (h, rel) = escaped
+                .unwrap_or(line)
                 .split_once('\t')
                 .and_then(|(hex, rel)| Some((u64::from_str_radix(hex.trim(), 16).ok()?, rel)))
-                .filter(|(_, rel)| !rel.is_empty())
-                .ok_or_else(|| {
-                    Error::new(ErrorKind::InvalidData, "invalid .bsync sync manifest")
-                })?;
-            files.insert(rel.to_string(), h);
+                .ok_or_else(invalid)?;
+            let rel = if escaped.is_some() {
+                match babelea_core::json::parse_json(rel) {
+                    Ok(babelea_core::json::JsonVal::Str(s)) => s,
+                    _ => return Err(invalid()),
+                }
+            } else {
+                rel.to_owned()
+            };
+            if rel.is_empty() || files.insert(rel, h).is_some() {
+                return Err(invalid());
+            }
         }
-        Ok((Self { files }, symbols))
+        Ok((Self { files, destination }, symbols))
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -2301,8 +2328,19 @@ impl SyncManifest {
             out.push_str(&names.join(" "));
             out.push('\n');
         }
+        if let Some((sha, count)) = self.destination {
+            out.push_str(&format!(
+                "#pack-v1\t{}\t{count}\n",
+                crate::crypto::hex_encode_32(&sha)
+            ));
+        }
         for (rel, h) in &self.files {
-            out.push_str(&format!("{h:016x}\t{rel}\n"));
+            if rel.contains(['\\', '\n', '\r', '\t']) {
+                let quoted = babelea_core::json::JsonVal::Str(rel.clone()).to_json_string();
+                out.push_str(&format!("@{h:016x}\t{quoted}\n"));
+            } else {
+                out.push_str(&format!("{h:016x}\t{rel}\n"));
+            }
         }
         crate::bpack::write_atomic_bytes(path, out.as_bytes())
     }
@@ -2326,7 +2364,13 @@ impl SyncManifest {
                 diff.deleted.push(rel.clone());
             }
         }
-        Ok((diff, Self { files: current }))
+        Ok((
+            diff,
+            Self {
+                files: current,
+                destination: None,
+            },
+        ))
     }
 }
 

@@ -16,6 +16,97 @@ pub fn anchor_parent_dir(anchor_path: &Path) -> PathBuf {
     }
 }
 
+/// Reject aliases (including hard links) before creating any of the store files.
+pub fn require_distinct_paths(paths: &[&Path]) -> io::Result<()> {
+    let mut names = Vec::new();
+    for &path in paths {
+        let resolved = normalized_output(path)?;
+        if names
+            .iter()
+            .any(|p: &PathBuf| *p == resolved || same_file_identity(p, &resolved))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("colliding storage paths at {}", path.display()),
+            ));
+        }
+        names.push(resolved);
+    }
+    Ok(())
+}
+
+// Canonical paths alone cannot distinguish a new output from another hard link.
+#[cfg(unix)]
+pub fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let key = |p: &Path| p.metadata().map(|m| (m.dev(), m.ino())).ok();
+    key(b).is_some_and(|id| key(a) == Some(id))
+}
+
+#[cfg(windows)]
+pub fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInfo {
+        attributes: u32,
+        times: [[u32; 2]; 3],
+        volume_serial: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInfo) -> i32;
+    }
+    let key = |p: &Path| {
+        let file = std::fs::File::open(p).ok()?;
+        let mut info = FileInfo::default();
+        // SAFETY: file owns the handle throughout the call. FileInfo matches
+        // BY_HANDLE_FILE_INFORMATION, including three pairs of FILETIME DWORDs.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        (ok != 0).then_some((info.volume_serial, info.index_high, info.index_low))
+    };
+    key(b).is_some_and(|id| key(a) == Some(id))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn same_file_identity(_: &Path, _: &Path) -> bool {
+    false
+}
+
+// The writer creates missing directories. Resolve the existing prefix first
+// so that ".." in the remaining path can lead back to an input or a hard link.
+pub fn normalized_output(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut prefix = absolute.as_path();
+    let mut resolved = loop {
+        match prefix.canonicalize() {
+            Ok(path) => break path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                prefix = prefix.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    for component in absolute.strip_prefix(prefix).unwrap().components() {
+        if component == std::path::Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(component);
+            // After backing out of a missing directory, an existing symlink
+            // may change which directory a subsequent ".." reaches.
+            if resolved.try_exists()? {
+                resolved = resolved.canonicalize()?;
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 pub struct StoreLockGuard {
     #[cfg(any(unix, windows))]
     _file: Option<File>,

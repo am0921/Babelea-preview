@@ -2,6 +2,7 @@
 //! backward-compatible decoder, non-overwrite conflict fork resolution (`DISPUTED_BY`), and
 //! $O(1)$ bitmask shard filtering for Shared-Theta Multi-Shard Block-Max WAND.
 
+use crate::bpack::FacetFilter;
 use crate::bpack::{
     search_multi_shard_block_max_wand, write_atomic_bytes, Bpack, MultiShardHit,
     MultiShardSearchStats, Tombstone,
@@ -788,11 +789,11 @@ impl BibaConflictTracker {
 /// Filter tiered `.bpack` shards in $O(1)$ per shard using `allowed_trust_mask` and execute
 /// Shared-Theta Multi-Shard Block-Max WAND retrieval across matching shards, remapping
 /// `MultiShardHit::shard_idx` back to the caller's original `shards` slice index.
-pub fn search_trusted_shards_block_max_wand(
+pub fn search_trusted_shards_block_max_wand<'f>(
     shards: &[(TrustTier, &Bpack, Option<&Tombstone>)],
     allowed_trust_mask: u8,
     query_tokens: &[TokenId],
-    facet_filter: Option<u64>,
+    facet_filter: impl Into<FacetFilter<'f>>,
     top_k: usize,
 ) -> (Vec<MultiShardHit>, MultiShardSearchStats) {
     if allowed_trust_mask == 0 || shards.is_empty() || query_tokens.is_empty() || top_k == 0 {

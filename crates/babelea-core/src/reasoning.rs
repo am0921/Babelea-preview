@@ -22,6 +22,7 @@
 //!    slot pairing ordered by query mention position) & dimension-generic **Unsupervised
 //!    All-but-the-Top (`k = 2`) Whitened `SpanMaxSim`**.
 
+use crate::bpack::FacetFilter;
 use crate::bpack::{Bpack, BpackHit, Tombstone};
 use crate::normalize::{canonical_iso_date, parse_iso_day};
 use crate::pack::violates_interrogative_attribute_gate;
@@ -794,11 +795,11 @@ impl PhoneticBpackIndex {
     }
 
     /// Searches strictly across scripts (`Katakana query -> ASCII facts`, `ASCII query -> Katakana facts`).
-    pub fn search_cross_script(
+    pub fn search_cross_script<'f>(
         &self,
         pack: &Bpack,
         q_phon: &[PhoneticToken],
-        facet_filter: Option<u64>,
+        facet_filter: impl Into<FacetFilter<'f>>,
         tombstone: Option<&Tombstone>,
         top_k: usize,
     ) -> Vec<BpackHit> {
@@ -808,6 +809,7 @@ impl PhoneticBpackIndex {
         if self.use_bpack_section {
             return pack.search_phonetic_cross_script(q_phon, facet_filter, tombstone, top_k);
         }
+        let matches_facet = facet_filter.into().resolve(pack);
         let phon_mult = phonetic_weight_multiplier();
         let mut best_skel_weight: HashMap<(bool, &str), (f64, &Vec<u32>)> = HashMap::new();
         for qt in q_phon {
@@ -844,11 +846,12 @@ impl PhoneticBpackIndex {
                 if tombstone.is_some_and(|t| t.is_dead(dense_id)) {
                     continue;
                 }
-                if let Some(mask) = facet_filter {
-                    let fm = pack.fact_meta(dense_id).map(|m| m.facet_mask).unwrap_or(0);
-                    if (fm & mask) == 0 {
-                        continue;
-                    }
+                if !pack
+                    .fact_meta_v2(dense_id)
+                    .as_ref()
+                    .is_some_and(&matches_facet)
+                {
+                    continue;
                 }
                 *scores.entry(dense_id).or_insert(0.0) += weight;
             }
@@ -1499,16 +1502,17 @@ pub fn attach_memory_or_passthrough(user_prompt: &str, premise_text: &str) -> St
 /// Executes Block-Max WAND + cross-script Katakana↔ASCII phonetic lookup + optional
 /// 2–3 hop directional (`RHS -> LHS`) entity-bridge expansion directly over an `mmap` [`Bpack`].
 #[allow(clippy::too_many_arguments)]
-pub fn search_bpack_extended<T: Tokenizer>(
+pub fn search_bpack_extended<'f, T: Tokenizer>(
     pack: &Bpack,
     tokenizer: &T,
     phon_idx: Option<&PhoneticBpackIndex>,
     query_text: &str,
-    facet_filter: Option<u64>,
+    facet_filter: impl Into<FacetFilter<'f>>,
     tombstone: Option<&Tombstone>,
     top_k: usize,
     multihop: bool,
 ) -> (Vec<BpackHit>, crate::bpack::SearchStats) {
+    let facet_filter = facet_filter.into();
     if top_k == 0 || query_text.trim().is_empty() {
         return (Vec::new(), crate::bpack::SearchStats::default());
     }

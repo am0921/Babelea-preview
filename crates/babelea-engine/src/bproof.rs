@@ -600,6 +600,7 @@ impl fmt::Debug for SourceBytes {
 struct SourceVersion {
     path: std::path::PathBuf,
     generation: u64,
+    packs: Vec<(u64, u64)>,
     len: u64,
     modified: std::time::SystemTime,
     #[cfg(unix)]
@@ -621,6 +622,14 @@ impl SourceVersion {
         Ok(Self {
             path,
             generation: engine.manifest_generation(),
+            packs: engine
+                .shards()
+                .iter()
+                .map(|sh| {
+                    let header = sh.bpack.header();
+                    (header.checksum, header.pad)
+                })
+                .collect(),
             len: meta.len(),
             modified: meta.modified().map_err(|_| BproofError::SourceMismatch)?,
             #[cfg(unix)]
@@ -638,12 +647,67 @@ pub(crate) struct CachedSource {
 }
 
 impl OverlayEngine {
+    /// Check the same source binding for proof issuance and CLI promotion.
+    pub fn verify_source<T: crate::tokenizer::Tokenizer>(
+        &self,
+        tok: &T,
+        text: &str,
+    ) -> std::io::Result<()> {
+        for shard in self.shards() {
+            shard
+                .bpack
+                .verify_source(tok, text, shard.bpack_path.as_deref())?;
+        }
+        self.verify_delta_source(tok, text)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn verify_delta_source(
+        &self,
+        tok: &dyn crate::tokenizer::Tokenizer,
+        text: &str,
+    ) -> Result<(), BproofError> {
+        for fact in self.delta_store().active_facts() {
+            let (a, b) = fact.source.span;
+            if b > a {
+                let raw = text.get(a..b).ok_or(BproofError::SourceMismatch)?;
+                if tok
+                    .encode_fact(&crate::normalize::normalize_text(raw, fact.recorded_at))
+                    .tokens
+                    != fact.block.tokens
+                {
+                    return Err(BproofError::SourceMismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_proof_source(&self, bytes: &[u8], check_packs: bool) -> Result<(), BproofError> {
+        use crate::tokenizer::{NaiveTokenizer, O200kTokenizer};
+        let text = std::str::from_utf8(bytes).map_err(|_| BproofError::SourceMismatch)?;
+        if self.base().verify_tokenizer(&NaiveTokenizer) {
+            if !check_packs {
+                return self.verify_delta_source(&NaiveTokenizer, text);
+            }
+            self.verify_source(&NaiveTokenizer, text)
+        } else {
+            let tok = O200kTokenizer::new();
+            if !check_packs {
+                return self.verify_delta_source(&tok, text);
+            }
+            self.verify_source(&tok, text)
+        }
+        .map_err(|_| BproofError::SourceMismatch)
+    }
+
     /// Pin trusted source bytes for an in-memory engine. File-backed engines
     /// always derive their source from the adjacent, checksummed .bsrc.
     pub fn bind_proof_source(&mut self, bytes: &[u8]) -> Result<(), BproofError> {
         if self.bpack_path().is_some() {
             return Err(BproofError::SourceMismatch);
         }
+        self.verify_proof_source(bytes, true)?;
         *self
             .proof_cache
             .get_mut()
@@ -664,10 +728,14 @@ impl OverlayEngine {
             .map(|_| SourceVersion::read(self))
             .transpose()?;
         if let Some(hit) = cache.as_ref().filter(|c| c.version == version) {
+            if !self.delta_store().is_empty() {
+                self.verify_proof_source(hit.tree.source.bytes(), false)?;
+            }
             return Ok(Arc::clone(&hit.tree));
         }
         let ver = version.ok_or(BproofError::SourceMismatch)?;
         let store = BsrcStore::open(&ver.path).map_err(|_| BproofError::SourceMismatch)?;
+        self.verify_proof_source(store.as_str().as_bytes(), true)?;
         let tree = Arc::new(BsrcMerkleTree::from_source(SourceBytes::Mapped(store)));
         if SourceVersion::read(self)? != ver {
             return Err(BproofError::SourceMismatch);

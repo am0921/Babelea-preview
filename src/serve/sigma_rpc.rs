@@ -8,7 +8,6 @@ use super::{
     current_utc_day, normalize_for_compare, obj, parse_fact_id_val, parse_optional_day_arg,
     str_list, tool_schema, JsonVal, MAX_BUDGET_TOKENS, MAX_TOP_K,
 };
-use crate::bpack::{Bpack, Tombstone};
 use crate::code::what_if::{
     analyze_counterfactual_what_if_with_tokenizer, HypotheticalChange, SpecConstraintRecord,
     WhatIfConfig,
@@ -1844,20 +1843,23 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
                     .ok_or_else(|| "missing 'new_bpack_path' on unbound server".to_string())?,
             };
 
-            let old_bp =
-                Bpack::open(&old_path).map_err(|e| format!("failed to open old .bpack: {e}"))?;
-            let new_bp =
-                Bpack::open(&new_path).map_err(|e| format!("failed to open new .bpack: {e}"))?;
-            let old_tomb = Tombstone::for_pack(&old_path, &old_bp).map_err(|e| e.to_string())?;
-            let new_tomb = Tombstone::for_pack(&new_path, &new_bp).map_err(|e| e.to_string())?;
-
-            let diff = diff_bpacks_with_tokenizer(
-                &old_bp,
-                old_tomb.as_ref(),
-                &new_bp,
-                new_tomb.as_ref(),
-                tokenizer,
-            );
+            engine
+                .sync_external_changes(tokenizer)
+                .map_err(|e| e.to_string())?;
+            let snapshot = |path: &Path| {
+                if engine
+                    .bpack_path()
+                    .is_some_and(|p| normalize_for_compare(p) == normalize_for_compare(path))
+                {
+                    engine.resident_snapshot(tokenizer)
+                } else {
+                    OverlayEngine::open_snapshot(path, tokenizer)
+                }
+                .map_err(|e| format!("failed to open {}: {e}", path.display()))
+            };
+            let old_bp = snapshot(&old_path)?;
+            let new_bp = snapshot(&new_path)?;
+            let diff = diff_bpacks_with_tokenizer(&old_bp, None, &new_bp, None, tokenizer);
             let added_json: Vec<JsonVal> = diff
                 .added_facts
                 .iter()

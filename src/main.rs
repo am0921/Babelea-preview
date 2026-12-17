@@ -31,7 +31,9 @@
 //! - `babelea mem-index <repo_dir>`
 
 use babelea::atomize::SentenceAtomizer;
-use babelea::bpack::{write_bpack, Bpack, BsrcStore, BuildOptions, Tombstone};
+use babelea::bpack::{
+    write_bpack, write_bpack_with_source, Bpack, BsrcStore, BuildOptions, FacetFilter, Tombstone,
+};
 use babelea::code::{
     atomize_source_auto, call_edges_to_raw_facts, extract_call_edges, SyncManifest,
 };
@@ -169,6 +171,11 @@ fn export_pack<T: Tokenizer>(
     note: &str,
 ) {
     let t0 = Instant::now();
+    babelea_core::fs_lock::require_distinct_paths(&[Path::new(input_path), Path::new(out_path)])
+        .unwrap_or_else(|e| {
+            eprintln!("invalid export paths: {e}");
+            std::process::exit(1);
+        });
     let raw_text = std::fs::read_to_string(input_path).unwrap_or_else(|e| {
         eprintln!("cannot read {input_path}: {e}");
         std::process::exit(1);
@@ -178,7 +185,8 @@ fn export_pack<T: Tokenizer>(
     let mut index = Index::new();
     let rec_day = today();
 
-    if input_path.ends_with(".bfacts") || input_path.ends_with(".tsv") {
+    let fact_table = input_path.ends_with(".bfacts") || input_path.ends_with(".tsv");
+    if fact_table {
         let mut by_pack: BTreeMap<String, Vec<RawFact>> = BTreeMap::new();
         for (line_no, line) in text.lines().enumerate() {
             if line.trim().is_empty() || line.starts_with('#') {
@@ -239,13 +247,12 @@ fn export_pack<T: Tokenizer>(
         );
     }
 
-    let written = write_bpack(
-        Path::new(out_path),
-        &store,
-        &index,
-        tok,
-        &BuildOptions::default(),
-    )
+    let opts = BuildOptions::default();
+    let written = if fact_table {
+        write_bpack(Path::new(out_path), &store, &index, tok, &opts)
+    } else {
+        write_bpack_with_source(Path::new(out_path), &store, &index, tok, &opts, &text)
+    }
     .unwrap_or_else(|e| {
         eprintln!("cannot write {out_path}: {e}");
         std::process::exit(1);
@@ -259,10 +266,7 @@ fn export_pack<T: Tokenizer>(
 
 fn inspect_pack(path: &str) {
     let t0 = Instant::now();
-    let pack = Bpack::open(Path::new(path)).unwrap_or_else(|e| {
-        eprintln!("cannot open {path}: {e}");
-        std::process::exit(1);
-    });
+    let pack = open_snapshot(path);
     let h = pack.header();
     println!("file: {path}");
     println!("open_us: {}", t0.elapsed().as_micros());
@@ -295,12 +299,16 @@ impl QueryStore {
     fn open<T: Tokenizer>(tok: &T, path: &str, tomb: Option<&str>, profile: Option<&str>) -> Self {
         let open = || -> std::io::Result<Self> {
             let anchor = Path::new(path);
-            if tomb.is_none() && profile.is_none() && OverlayEngine::has_overlay(anchor)? {
-                return Ok(Self::Overlay(Box::new(OverlayEngine::open_read_only(
-                    anchor, tok,
-                )?)));
+            if OverlayEngine::has_overlay(anchor)? {
+                let overlay =
+                    OverlayEngine::open_read_only_with_tomb(anchor, tok, tomb.map(Path::new))?;
+                return if profile.is_some() {
+                    Ok(Self::Single(Box::new(overlay.snapshot(tok)?), None))
+                } else {
+                    Ok(Self::Overlay(Box::new(overlay)))
+                };
             }
-            let pack = Bpack::open(anchor)?;
+            let pack = Bpack::open_verified(anchor)?;
             let tomb = if let Some(tp) = tomb {
                 let bitmap = Tombstone::load_from_path(Path::new(tp))?;
                 if bitmap.num_facts != pack.num_facts() {
@@ -351,7 +359,7 @@ impl QueryStore {
         query: &str,
         top_k: usize,
         budget: usize,
-        facet: Option<u64>,
+        facet: FacetFilter<'_>,
         dedup: bool,
         multihop: bool,
         phon: Option<&PhoneticBpackIndex>,
@@ -409,10 +417,8 @@ impl QueryStore {
                     for hit in &packed.hits {
                         let len = engine.hit_tokens(hit).len();
                         if let OverlaySource::Base { dense_id } = hit.source {
-                            if let Some(text) = engine
-                                .base()
-                                .fact_span(dense_id)
-                                .and_then(|s| src.excerpt(s))
+                            if let Some(text) =
+                                engine.base().checked_excerpt(tok, dense_id, src.as_str())
                             {
                                 let promoted = tok.encode_text(text);
                                 if !promoted.is_empty()
@@ -504,11 +510,12 @@ fn query_pack<T: Tokenizer>(
         );
     }
 
-    let facet_filter = facet.map(|name| {
+    let facet_filter = facet.map_or(FacetFilter::All, |name| {
         store.facet(name).unwrap_or_else(|| {
             eprintln!("unknown facet '{name}'");
             std::process::exit(2);
-        })
+        });
+        FacetFilter::Named(name)
     });
     let profile = profile_path.map(|pp| {
         BpackTuningProfile::load_json(Path::new(pp)).unwrap_or_else(|e| {
@@ -762,6 +769,20 @@ fn eval_smoke_pack<T: Tokenizer>(
     }
 }
 
+fn open_cli_store<T: Tokenizer>(
+    tok: &T,
+    pack: &str,
+    tomb: Option<&str>,
+    wal: Option<&str>,
+    repo: Option<&str>,
+) -> std::io::Result<OverlayEngine> {
+    let (pack, tomb, wal) = (Path::new(pack), tomb.map(Path::new), wal.map(Path::new));
+    if let Some(dir) = repo {
+        OverlayEngine::validate_paths(pack, tomb, wal, Some(Path::new(dir)))?;
+    }
+    OverlayEngine::open_or_create_with_wal(pack, tomb, wal, tok)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_pack<T: Tokenizer>(
     actor: Option<babelea::research::ledger::Actor>,
@@ -773,16 +794,11 @@ fn serve_pack<T: Tokenizer>(
     mem_repo: Option<&str>,
     peer_mounts: &[String],
 ) {
-    let mut engine = OverlayEngine::open_or_create_with_wal(
-        Path::new(pack_path),
-        tomb_path.map(Path::new),
-        wal_path.map(Path::new),
-        tok,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("cannot open or initialize {pack_path}: {e}");
-        std::process::exit(1);
-    });
+    let mut engine =
+        open_cli_store(tok, pack_path, tomb_path, wal_path, mem_repo).unwrap_or_else(|e| {
+            eprintln!("cannot open or initialize {pack_path}: {e}");
+            std::process::exit(1);
+        });
     if let Some(identity) = actor {
         engine.bind_research_actor(identity);
     }
@@ -904,10 +920,20 @@ fn pipe_pack<T: Tokenizer>(
     use std::io::Write;
     let store = QueryStore::open(tok, pack_path, None, profile_path);
     let bsrc = bsrc_path.map(|p| {
-        BsrcStore::open(Path::new(p)).unwrap_or_else(|e| {
-            eprintln!("cannot open .bsrc {p}: {e}");
-            std::process::exit(1);
-        })
+        BsrcStore::open(Path::new(p))
+            .and_then(|src| {
+                match &store {
+                    QueryStore::Single(pack, _) => {
+                        pack.verify_source(tok, src.as_str(), Some(Path::new(pack_path)))?
+                    }
+                    QueryStore::Overlay(engine) => engine.verify_source(tok, src.as_str())?,
+                }
+                Ok(src)
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("cannot open .bsrc {p}: {e}");
+                std::process::exit(1);
+            })
     });
     let profile = profile_path.map(|pp| {
         BpackTuningProfile::load_json(Path::new(pp)).unwrap_or_else(|e| {
@@ -915,6 +941,7 @@ fn pipe_pack<T: Tokenizer>(
             std::process::exit(1);
         })
     });
+    let default_top_k = profile.as_ref().map_or(default_top_k, |p| p.top_k);
     let phon_idx = store.phonetic_index(tok);
 
     let stdin = std::io::stdin();
@@ -941,7 +968,7 @@ fn pipe_pack<T: Tokenizer>(
         if trimmed.is_empty() {
             continue;
         }
-        let (id_str, query, budget, top_k, facet_mask, line_multihop, line_reason) = if trimmed
+        let (id_str, query, budget, top_k, facet_name, line_multihop, line_reason) = if trimmed
             .starts_with('{')
         {
             match parse_json(trimmed) {
@@ -977,12 +1004,11 @@ fn pipe_pack<T: Tokenizer>(
                         .get("top_k")
                         .and_then(|x| x.as_usize())
                         .unwrap_or(default_top_k);
-                    // Fail-closed facet resolution: non-empty unknown or non-string facet => Some(0).
                     let fm = match v.get("facet") {
                         None | Some(babelea::serve::JsonVal::Null) => None,
                         Some(babelea::serve::JsonVal::Str(f)) if f.is_empty() => None,
-                        Some(babelea::serve::JsonVal::Str(f)) => Some(store.facet(f).unwrap_or(0)),
-                        Some(_) => Some(0),
+                        Some(babelea::serve::JsonVal::Str(f)) => Some(f.clone()),
+                        Some(_) => Some(String::new()),
                     };
                     let r = v
                         .get("reason")
@@ -1016,19 +1042,21 @@ fn pipe_pack<T: Tokenizer>(
 
         let budget = budget.min(131_072);
         let top_k = top_k.min(4096);
+        let facet_filter = match facet_name.as_deref() {
+            None => FacetFilter::All,
+            Some("") => FacetFilter::Mask(0),
+            Some(name) => FacetFilter::Named(name),
+        };
         let (packed_tokens, final_text, hits_len, conf_str, coverage, gated) =
             if let (Some(prof), QueryStore::Single(pack, tomb)) = (&profile, &store) {
                 let mut eff_prof = prof.clone();
-                if top_k != default_top_k {
-                    eff_prof.top_k = top_k;
-                }
-                eff_prof.top_k = eff_prof.top_k.min(4096);
+                eff_prof.top_k = top_k;
                 let res = pack_bpack_with_profile(
                     pack,
                     tok,
                     &query,
                     budget,
-                    facet_mask,
+                    facet_filter,
                     tomb.as_ref(),
                     bsrc.as_ref(),
                     &eff_prof,
@@ -1050,7 +1078,7 @@ fn pipe_pack<T: Tokenizer>(
                     &query,
                     top_k,
                     budget,
-                    facet_mask,
+                    facet_filter,
                     dedup,
                     line_multihop,
                     phon_idx.as_ref(),
@@ -1216,17 +1244,8 @@ fn sync_dir_inner<T: Tokenizer>(
     let root = Path::new(dir_path);
     let manifest_p = Path::new(manifest_path);
     let pack_p = Path::new(pack_path);
-    if pack_p == manifest_p
-        || (pack_p.file_name() == manifest_p.file_name()
-            && pack_p
-                .parent()
-                .and_then(|p| p.canonicalize().ok())
-                .is_some_and(|dir| {
-                    manifest_p.parent().and_then(|p| p.canonicalize().ok()) == Some(dir)
-                }))
-    {
-        return Err("pack and .bsync manifest paths must differ".into());
-    }
+    babelea_core::fs_lock::require_distinct_paths(&[pack_p, manifest_p])
+        .map_err(|e| e.to_string())?;
     let (old_manifest, old_symbols) = SyncManifest::load_with_symbols(manifest_p)
         .map_err(|e| format!("cannot load manifest {manifest_path}: {e}"))?;
     let storage_manifest = babelea::overlay::manifest_path_for(pack_p);
@@ -1234,19 +1253,51 @@ fn sync_dir_inner<T: Tokenizer>(
         babelea::ingest::biba_manifest::BmanifestV3::load_from_path(&storage_manifest)
             .map_err(|e| format!("cannot load {}: {e}", storage_manifest.display()))?;
     }
-    let (diff, new_manifest) = old_manifest
+    let (diff, mut new_manifest) = old_manifest
         .diff_directory(root)
         .map_err(|e| format!("cannot scan {dir_path}: {e}"))?;
 
     let rec_day = today();
 
     let cold = !pack_p.try_exists().map_err(|e| e.to_string())?;
-    let unchanged = diff.added.is_empty()
+    let sidecar = BsrcStore::for_pack(pack_p).map_err(|e| e.to_string())?;
+    let source = sidecar.as_ref().map(BsrcStore::as_str);
+    let identity = || -> Result<_, String> {
+        let pack =
+            Bpack::open_verified(pack_p).map_err(|e| format!("cannot open {pack_path}: {e}"))?;
+        if pack.is_research()
+            || pack_p
+                .with_extension("bres")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
+            return Err("cannot sync a research pack".into());
+        }
+        Ok((babelea::crypto::hash256(pack.as_bytes()), pack.num_facts()))
+    };
+    if let (false, Some(expected)) = (cold, old_manifest.destination) {
+        if identity()? != expected {
+            return Err("destination pack does not match .bsync checksum or fact count".into());
+        }
+    }
+    let unchanged = old_manifest.destination.is_some()
+        && diff.added.is_empty()
         && diff.modified.is_empty()
         && diff.deleted.is_empty()
         && !babelea::code::PolyglotIndex::needs_upgrade(&new_manifest, old_symbols.as_ref());
     if !cold && unchanged && manifest_p.try_exists().map_err(|e| e.to_string())? {
-        return Ok((0, 0, 0, new_manifest.files.len()));
+        let bound = if let Some(text) = source {
+            let pack = Bpack::open_verified(pack_p).map_err(|e| e.to_string())?;
+            if !pack.source_digest_matches(text) {
+                return Err("mismatched .bsrc source".into());
+            }
+            pack.has_source_digest()
+        } else {
+            true
+        };
+        if bound {
+            return Ok((0, 0, 0, new_manifest.files.len()));
+        }
     }
     // Complete and validate the scan before mutating any overlay state.
     let mut known = std::collections::HashSet::new();
@@ -1261,6 +1312,23 @@ fn sync_dir_inner<T: Tokenizer>(
         collect_file_symbols_for_sync(rel, &content, &mut known);
         sources.insert(rel, content);
     }
+    // A source sidecar is optional. When supplied, map file-local spans into
+    // the exact concatenation of scanned files in deterministic path order.
+    let mut offsets = BTreeMap::new();
+    if let Some(text) = source {
+        let mut offset = 0;
+        for (rel, content) in &sources {
+            offsets.insert(rel.as_str(), offset);
+            let end = offset + content.len();
+            if text.get(offset..end) != Some(content.as_str()) {
+                return Err(format!("mismatched .bsrc source for {rel}"));
+            }
+            offset = end;
+        }
+        if offset != text.len() {
+            return Err("trailing .bsrc bytes".into());
+        }
+    }
     let polyglot = babelea::code::PolyglotIndex::from_sources(
         sources
             .iter()
@@ -1269,9 +1337,18 @@ fn sync_dir_inner<T: Tokenizer>(
     known.extend(polyglot.inventory());
     SyncManifest::validate_symbols(&known).map_err(|e| e.to_string())?;
     let file_facts = |rel: &str, content: &str| {
-        polyglot
+        let mut facts = polyglot
             .facts(rel)
-            .unwrap_or_else(|| build_synced_file_raw_facts(rel, content, &known))
+            .unwrap_or_else(|| build_synced_file_raw_facts(rel, content, &known));
+        if let Some(&offset) = offsets.get(rel) {
+            for fact in &mut facts {
+                let (a, b) = fact.source_span;
+                if a < b {
+                    fact.source_span = (offset + a, offset + b);
+                }
+            }
+        }
+        facts
     };
     if cold {
         let batch = babelea::ingest::IngestBatch::new(tok);
@@ -1281,9 +1358,14 @@ fn sync_dir_inner<T: Tokenizer>(
             let raws = file_facts(rel, &content);
             batch.ingest(&mut store, &mut index, &raws, rel, rec_day);
         }
-        write_bpack(pack_p, &store, &index, tok, &BuildOptions::default())
-            .map_err(|e| format!("cannot write {pack_path}: {e}"))?;
-    } else if !unchanged {
+        let opts = BuildOptions::default();
+        if let Some(text) = source {
+            write_bpack_with_source(pack_p, &store, &index, tok, &opts, text)
+        } else {
+            write_bpack(pack_p, &store, &index, tok, &opts)
+        }
+        .map_err(|e| format!("cannot write {pack_path}: {e}"))?;
+    } else if !unchanged || source.is_some() {
         let changed = old_symbols.as_ref().map(|prior| {
             prior
                 .symmetric_difference(&known)
@@ -1311,7 +1393,8 @@ fn sync_dir_inner<T: Tokenizer>(
         for (rel, content) in sources {
             // A second method with the same name can also remove an edge.
             // Re-resolve all indexed callers when the inventory changes.
-            if old_manifest.files.get(rel) == new_manifest.files.get(rel)
+            if source.is_none()
+                && old_manifest.files.get(rel) == new_manifest.files.get(rel)
                 && changed.as_ref().is_some_and(|names| {
                     if polyglot.contains(rel) {
                         return names.is_empty();
@@ -1331,10 +1414,11 @@ fn sync_dir_inner<T: Tokenizer>(
             eng.refresh_file_raw_facts(tok, rel, rel, &raws)
                 .map_err(|e| format!("cannot refresh facts for {rel}: {e}"))?;
         }
-        eng.compact_to_path(tok, pack_p)
+        eng.compact_to_path_with_source(tok, pack_p, source)
             .map_err(|e| format!("cannot compact {pack_path}: {e}"))?;
     }
 
+    new_manifest.destination = Some(identity()?);
     new_manifest
         .save_with_symbols(manifest_p, Some(&known))
         .map_err(|e| format!("cannot save manifest {manifest_path}: {e}"))?;
@@ -1368,7 +1452,7 @@ fn run_tune_cmd<T: Tokenizer>(
     out_path: Option<&str>,
 ) {
     let t0 = Instant::now();
-    let pack = Bpack::open(Path::new(pack_path)).unwrap_or_else(|e| {
+    let pack = OverlayEngine::open_snapshot(Path::new(pack_path), tok).unwrap_or_else(|e| {
         eprintln!("cannot open {pack_path}: {e}");
         std::process::exit(1);
     });
@@ -1409,21 +1493,30 @@ fn load_bench_queries(path: &Path) -> Vec<String> {
         std::process::exit(1);
     });
     let mut out = Vec::new();
-    for line in raw.lines() {
+    for (i, line) in raw.lines().enumerate() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if t.starts_with('{') {
-            if let Ok(v) = parse_json(t) {
-                if let Some(q) = v.get("query").and_then(|x| x.as_str()) {
-                    if !q.trim().is_empty() {
-                        out.push(q.trim().to_string());
-                    }
-                }
-            }
+        if path.extension().is_some_and(|ext| ext == "jsonl") || t.starts_with('{') {
+            let query = parse_json(t).ok().and_then(|v| {
+                v.get("query")?
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let Some(q) = query else {
+                eprintln!(
+                    "invalid benchmark query at {}:{} (expected JSON object with nonempty query)",
+                    path.display(),
+                    i + 1
+                );
+                std::process::exit(1);
+            };
+            out.push(q);
         } else {
-            out.push(t.to_string());
+            out.push(t.to_owned());
         }
     }
     out
@@ -1444,7 +1537,7 @@ fn run_bench_cmd<T: Tokenizer + Sync>(
         pack_paths
             .iter()
             .map(|p| {
-                Bpack::open(Path::new(p)).unwrap_or_else(|e| {
+                OverlayEngine::open_snapshot(Path::new(p), tok).unwrap_or_else(|e| {
                     eprintln!("cannot open {p}: {e}");
                     std::process::exit(1);
                 })
@@ -1797,16 +1890,11 @@ fn run_hook_prefetch<T: Tokenizer>(
         .or(payload.session_id.as_deref())
         .unwrap_or("agent-hook");
 
-    let mut engine = OverlayEngine::open_or_create_with_wal(
-        Path::new(pack_path),
-        tomb_path.map(Path::new),
-        wal_path.map(Path::new),
-        tok,
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("cannot open {pack_path}: {e}");
-        std::process::exit(1);
-    });
+    let mut engine =
+        open_cli_store(tok, pack_path, tomb_path, wal_path, mem_repo).unwrap_or_else(|e| {
+            eprintln!("cannot open {pack_path}: {e}");
+            std::process::exit(1);
+        });
     add_peer_mounts(&mut engine, tok, peer_mounts);
     if query.is_empty() || budget == 0 {
         return;
@@ -1897,13 +1985,9 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     }
 
     let pack_p = Path::new(pack_path);
-    let mut engine = OverlayEngine::open_or_create_with_wal(
-        pack_p,
-        tomb_path.map(Path::new),
-        wal_path.map(Path::new),
-        tok,
-    )
-    .map_err(|e| format!("cannot open {pack_path}: {e}"))?;
+    let mut engine = open_cli_store(tok, pack_path, tomb_path, wal_path, mem_repo)
+        .map_err(|e| format!("cannot open {pack_path}: {e}"))?;
+    engine.require_generic_store().map_err(|e| e.to_string())?;
     if let Some(threshold) = auto_compact {
         engine.set_auto_compact(threshold, pack_p.to_path_buf());
     }
@@ -2409,6 +2493,12 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
             // Explicit packs are validated above. Task identities never
             // denote graph occurrences, even when a pack is bound.
             let index = index.filter(|_| !task);
+            if index
+                .as_ref()
+                .is_some_and(|idx| revision.occ_ids.iter().any(|&id| idx.lookup(id).is_none()))
+            {
+                return Err("unknown occurrence".into());
+            }
             if gate {
                 let digest = |key: &str| {
                     event
@@ -2529,11 +2619,30 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
-fn load_tombstone(path: &str, pack: &Bpack) -> Option<babelea::bpack::Tombstone> {
-    babelea::bpack::Tombstone::for_pack(Path::new(path), pack).unwrap_or_else(|e| {
-        eprintln!("cannot open tombstones for {path}: {e}");
+fn open_snapshot(path: &str) -> Bpack {
+    let p = Path::new(path);
+    let open = || {
+        if !OverlayEngine::has_overlay(p)? {
+            return Bpack::open_verified(p);
+        }
+        if Bpack::open(p)?.verify_tokenizer(&NaiveTokenizer) {
+            OverlayEngine::open_snapshot(p, &NaiveTokenizer)
+        } else {
+            OverlayEngine::open_snapshot(p, &O200kTokenizer::new())
+        }
+    };
+    open().unwrap_or_else(|e| {
+        eprintln!("cannot open {path}: {e}");
         std::process::exit(1)
     })
+}
+
+fn today_arg(value: &str) -> String {
+    if value.len() != 10 || babelea::normalize::parse_iso_day(value).is_none() {
+        eprintln!("invalid --today date '{value}' (expected YYYY-MM-DD)");
+        std::process::exit(2)
+    }
+    value.to_owned()
 }
 
 fn main() {
@@ -3301,7 +3410,7 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--today" => {
-                        opts.today_iso = require_flag_value(&args, i).to_string();
+                        opts.today_iso = today_arg(require_flag_value(&args, i));
                         i += 2;
                     }
                     "--subject" => {
@@ -3362,7 +3471,7 @@ fn main() {
             let mut i = 2;
             while i < args.len() {
                 if args[i] == "--today" {
-                    today_iso = require_flag_value(&args, i).to_string();
+                    today_iso = today_arg(require_flag_value(&args, i));
                     i += 2;
                 } else {
                     usage();
@@ -3400,29 +3509,17 @@ fn main() {
             }
             let old_p = expand_tilde_path(require_positional(&args, 1));
             let new_p = expand_tilde_path(require_positional(&args, 2));
-            let old_bp = Bpack::open(Path::new(&old_p)).unwrap_or_else(|e| {
-                eprintln!("cannot open {old_p}: {e}");
-                std::process::exit(1);
-            });
-            let new_bp = Bpack::open(Path::new(&new_p)).unwrap_or_else(|e| {
-                eprintln!("cannot open {new_p}: {e}");
-                std::process::exit(1);
-            });
-            let old_tomb = load_tombstone(&old_p, &old_bp);
-            let new_tomb = load_tombstone(&new_p, &new_bp);
+            let old_bp = open_snapshot(&old_p);
+            let new_bp = open_snapshot(&new_p);
             let rep = match O200kTokenizer::try_new() {
                 Some(tok) => babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer(
-                    &old_bp,
-                    old_tomb.as_ref(),
-                    &new_bp,
-                    new_tomb.as_ref(),
-                    &tok,
+                    &old_bp, None, &new_bp, None, &tok,
                 ),
                 None => babelea::federated::epistemic_diff::diff_bpacks_with_tokenizer(
                     &old_bp,
-                    old_tomb.as_ref(),
+                    None,
                     &new_bp,
-                    new_tomb.as_ref(),
+                    None,
                     &NaiveTokenizer,
                 ),
             };
@@ -3465,28 +3562,13 @@ fn main() {
             let ours_p = expand_tilde_path(require_positional(&args, 2));
             let theirs_p = expand_tilde_path(require_positional(&args, 3));
             let out_p = expand_tilde_path(require_positional(&args, 4));
-            let base_bp = Bpack::open(Path::new(&base_p)).unwrap_or_else(|e| {
-                eprintln!("cannot open {base_p}: {e}");
-                std::process::exit(1);
-            });
-            let ours_bp = Bpack::open(Path::new(&ours_p)).unwrap_or_else(|e| {
-                eprintln!("cannot open {ours_p}: {e}");
-                std::process::exit(1);
-            });
-            let theirs_bp = Bpack::open(Path::new(&theirs_p)).unwrap_or_else(|e| {
-                eprintln!("cannot open {theirs_p}: {e}");
-                std::process::exit(1);
-            });
-            let base_tomb = load_tombstone(&base_p, &base_bp);
-            let base_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&base_bp)
-                .with_tombstone(base_tomb.as_ref());
-            let ours_tomb = load_tombstone(&ours_p, &ours_bp);
-            let ours_in = babelea::federated::epistemic_merge::EpistemicBranchInput::new(&ours_bp)
-                .with_tombstone(ours_tomb.as_ref());
-            let theirs_tomb = load_tombstone(&theirs_p, &theirs_bp);
-            let theirs_in =
-                babelea::federated::epistemic_merge::EpistemicBranchInput::new(&theirs_bp)
-                    .with_tombstone(theirs_tomb.as_ref());
+            use babelea::federated::epistemic_merge::EpistemicBranchInput;
+            let base_bp = open_snapshot(&base_p);
+            let ours_bp = open_snapshot(&ours_p);
+            let theirs_bp = open_snapshot(&theirs_p);
+            let base_in = EpistemicBranchInput::new(&base_bp);
+            let ours_in = EpistemicBranchInput::new(&ours_bp);
+            let theirs_in = EpistemicBranchInput::new(&theirs_bp);
             let res = match O200kTokenizer::try_new() {
                 Some(tok) => {
                     babelea::federated::epistemic_merge::three_way_merge_epistemic_with_tokenizer(

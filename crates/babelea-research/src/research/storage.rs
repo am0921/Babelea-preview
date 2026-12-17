@@ -6,7 +6,7 @@ use super::ir::{
 };
 use super::math_rel::{extract_relations, MathRelIndex, MathRelOp, MathRelation};
 use super::packer::terms;
-use crate::bpack::{compile_to_bytes_with_source, write_atomic_bytes, BsrcStore, BuildOptions};
+use crate::bpack::{compile_research_pack, write_atomic_bytes, BsrcStore};
 use crate::crypto::hash256;
 use crate::fact::{word_hashes, Fact, FactKind, SourceRef};
 use crate::index::Index;
@@ -220,8 +220,7 @@ impl ResearchIndex {
                 store.insert(fact);
             }
         }
-        let bytes =
-            compile_to_bytes_with_source(&store, &index, tok, &BuildOptions::default(), &source);
+        let bytes = compile_research_pack(&store, &index, tok, &source);
         let mut buf = Vec::from(MAGIC.as_slice());
         buf.extend(hash256(&bytes));
         buf.extend(hash256(source.as_bytes()));
@@ -271,8 +270,29 @@ impl ResearchIndex {
         // cannot pass both digest checks below.
         let _lock =
             crate::fs_lock::StoreLockGuard::acquire(Some(path)).map_err(|e| e.to_string())?;
+        for ext in ["bwal", "bmanifest"] {
+            match path.with_extension(ext).symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+                Ok(_) => {
+                    return Err(format!(
+                        "cannot replace a generic overlay with a research pack (.{ext} exists)"
+                    ))
+                }
+            }
+        }
+        // A dense index belongs only to its original generation.
+        let tomb = path.with_extension("btomb");
+        let remove_tomb = match tomb.symlink_metadata() {
+            Ok(meta) if meta.is_file() => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            _ => return Err("invalid research tombstone path".into()),
+        };
         BsrcStore::write(&path.with_extension("bsrc"), &source).map_err(|e| e.to_string())?;
         write_atomic_bytes(path, &bytes).map_err(|e| e.to_string())?;
+        if remove_tomb {
+            fs::remove_file(tomb).map_err(|e| e.to_string())?;
+        }
         write_atomic_bytes(&path.with_extension("bres"), &buf).map_err(|e| e.to_string())
     }
 
@@ -308,7 +328,7 @@ impl ResearchIndex {
         }
         let source = BsrcStore::open(&path.with_extension("bsrc")).map_err(|e| e.to_string())?;
         let text = source.as_str();
-        if r.array::<32>()? != hash256(text.as_bytes()) {
+        if r.array::<32>()? != hash256(text.as_bytes()) || !pack.source_digest_matches(text) {
             return Err("research source mismatch".into());
         }
         let mut offset = 0usize;
@@ -512,77 +532,7 @@ fn files(root: &Path, input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), S
     Ok(())
 }
 
-// Canonical paths alone cannot distinguish a new output from another hard link.
-#[cfg(unix)]
-fn same_file_identity(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let key = |p: &Path| p.metadata().map(|m| (m.dev(), m.ino())).ok();
-    key(b).is_some_and(|id| key(a) == Some(id))
-}
-
-#[cfg(windows)]
-fn same_file_identity(a: &Path, b: &Path) -> bool {
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileInfo {
-        attributes: u32,
-        times: [[u32; 2]; 3],
-        volume_serial: u32,
-        size: [u32; 2],
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInfo) -> i32;
-    }
-    let key = |p: &Path| {
-        let file = fs::File::open(p).ok()?;
-        let mut info = FileInfo::default();
-        // SAFETY: file owns the handle throughout the call. FileInfo matches
-        // BY_HANDLE_FILE_INFORMATION, including three pairs of FILETIME DWORDs.
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        (ok != 0).then_some((info.volume_serial, info.index_high, info.index_low))
-    };
-    key(b).is_some_and(|id| key(a) == Some(id))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn same_file_identity(_: &Path, _: &Path) -> bool {
-    false
-}
-
-// The writer creates missing directories. Resolve the existing prefix first
-// so that ".." in the remaining path can lead back to an input or a hard link.
-fn normalized_output(path: &Path) -> std::io::Result<PathBuf> {
-    let absolute = std::path::absolute(path)?;
-    let mut prefix = absolute.as_path();
-    let mut resolved = loop {
-        match prefix.canonicalize() {
-            Ok(path) => break path,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                prefix = prefix.parent().ok_or(e)?;
-            }
-            Err(e) => return Err(e),
-        }
-    };
-    for component in absolute.strip_prefix(prefix).unwrap().components() {
-        if component == Component::ParentDir {
-            resolved.pop();
-        } else {
-            resolved.push(component);
-            // After backing out of a missing directory, an existing symlink
-            // may change which directory a subsequent ".." reaches.
-            if resolved.try_exists()? {
-                resolved = resolved.canonicalize()?;
-            }
-        }
-    }
-    Ok(resolved)
-}
+use crate::fs_lock::{normalized_output, same_file_identity};
 
 pub fn ingest<T: Tokenizer>(
     input: &Path,

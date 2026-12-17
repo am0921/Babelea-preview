@@ -1,4 +1,4 @@
-use babelea::bpack::{compile_to_bytes, write_bpack, Bpack, BsrcStore, BuildOptions};
+use babelea::bpack::{compile_to_bytes_with_source, write_bpack, Bpack, BsrcStore, BuildOptions};
 use babelea::index::Index;
 use babelea::ingest::{ingest_raw_facts, RawFact};
 use babelea::overlay::OverlayEngine;
@@ -207,7 +207,8 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
         },
     ];
     let ids = ingest_raw_facts(&mut store, &mut index, &tok, &raw_facts, "safety", 20_790);
-    let bpack_bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
+    let bpack_bytes =
+        compile_to_bytes_with_source(&store, &index, &tok, &BuildOptions::default(), &full_source);
     let mut engine = OverlayEngine::from_bpack(Bpack::from_bytes(bpack_bytes).unwrap());
 
     let src_bytes = full_source.as_bytes();
@@ -495,11 +496,12 @@ fn issue_39_adversarial_fact_span_binding_non_target_page_audit_and_authenticate
         "quorum",
         20_790,
     );
-    let bpack = Bpack::from_bytes(compile_to_bytes(
+    let bpack = Bpack::from_bytes(compile_to_bytes_with_source(
         &store,
         &index,
         &tok,
         &BuildOptions::default(),
+        &source,
     ))
     .unwrap();
     let mut engine = OverlayEngine::from_bpack(bpack);

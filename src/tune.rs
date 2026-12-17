@@ -1,6 +1,7 @@
 //! Gradient-free deterministic auto-tuner (`babelea tune`) & high-resolution throughput
 //! benchmark engine (`babelea bench`) — extracted and generalized from `Babelea-Minidora`.
 
+use crate::bpack::FacetFilter;
 use crate::bpack::{compile_to_bytes, Bpack, BsrcStore, BuildOptions};
 use crate::fact::TokenId;
 use crate::federated::{FederatedMount, PackDomain};
@@ -127,12 +128,12 @@ pub struct TunedPackOutput {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn pack_bpack_with_profile<T: Tokenizer>(
+pub fn pack_bpack_with_profile<'f, T: Tokenizer>(
     pack: &Bpack,
     tokenizer: &T,
     query: &str,
     budget_tokens: usize,
-    facet_mask: Option<u64>,
+    facet_mask: impl Into<FacetFilter<'f>>,
     tombstone: Option<&crate::bpack::Tombstone>,
     bsrc: Option<&BsrcStore>,
     profile: &BpackTuningProfile,
@@ -140,7 +141,7 @@ pub fn pack_bpack_with_profile<T: Tokenizer>(
 ) -> TunedPackOutput {
     let q_tokens = tokenizer.encode_text(query);
     let (hits, _stats) =
-        pack.search_block_max_wand(&q_tokens, facet_mask, tombstone, profile.top_k.max(1));
+        pack.search_block_max_wand(&q_tokens, facet_mask, tombstone, profile.top_k);
 
     if hits.is_empty() || budget_tokens == 0 {
         let conf = assess_hit_confidence(tokenizer, query, &[]);
@@ -182,9 +183,12 @@ pub fn pack_bpack_with_profile<T: Tokenizer>(
     let q_matcher = crate::reasoning::QueryContentMatcher::new(query);
     let mut cands: Vec<Cand> = Vec::with_capacity(hits.len());
     let mut local_df = vec![0usize; q_stems.len()];
+    let bsrc = bsrc
+        .map(BsrcStore::as_str)
+        .filter(|text| pack.source_digest_matches(text));
     for h in &hits {
         let toks = if let Some(store) = bsrc {
-            if let Some(span_text) = pack.fact_span(h.dense_id).and_then(|sp| store.excerpt(sp)) {
+            if let Some(span_text) = pack.checked_excerpt(tokenizer, h.dense_id, store) {
                 let vt = tokenizer.encode_text(span_text);
                 if !vt.is_empty() && vt.len() <= budget_tokens / 2 {
                     vt

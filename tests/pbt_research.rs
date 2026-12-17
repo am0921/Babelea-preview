@@ -653,8 +653,13 @@ fn actor_confinement_and_incremental_replay() {
         reader.events(),
         EvidenceLedger::open(&path).unwrap().events()
     );
+    // Keep the old final row intact, mutate an earlier one and append a valid row.
+    let q = r#"{"query":"estimator"}"#;
+    rpc(&mut engine, "query", q).unwrap();
+    EvidenceLedger::append(&path, rev, Outcome::Inconclusive, Witness::default()).unwrap();
     let bytes = fs::read_to_string(&path).unwrap();
     fs::write(&path, bytes.replacen("test", "nope", 1)).unwrap();
+    assert!(rpc(&mut engine, "query", q).is_err());
     assert!(reader.reload(&path).is_err());
     assert!(EvidenceLedger::open(&path).is_err());
 }

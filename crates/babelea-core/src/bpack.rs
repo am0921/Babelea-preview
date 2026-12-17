@@ -70,6 +70,44 @@ const TAG_PHONETIC_INDEX: u32 = 13;
 const TAG_SHARD_BLOOM: u32 = 14;
 // One byte per facet, in source_pack_id order. Older readers ignore this section.
 const TAG_EXPLICIT_FACETS: u32 = 16;
+const TAG_SOURCE_SHA256: u32 = 17;
+const TAG_RESEARCH: u32 = 18;
+/// Raw masks can select multiple sources. Names are resolved independently
+/// on each shard, where bit positions may be shared or reassigned.
+#[derive(Clone, Copy, Debug)]
+pub enum FacetFilter<'a> {
+    All,
+    Mask(u64),
+    Named(&'a str),
+}
+
+impl From<Option<u64>> for FacetFilter<'_> {
+    fn from(mask: Option<u64>) -> Self {
+        mask.map_or(Self::All, Self::Mask)
+    }
+}
+
+impl FacetFilter<'_> {
+    pub(crate) fn resolve(self, pack: &Bpack) -> impl Fn(&FactMetaV2) -> bool {
+        let (mask, source) = match self {
+            Self::All => (None, None),
+            Self::Mask(mask) => (Some(mask), None),
+            Self::Named(name) => pack
+                .facet_names
+                .iter()
+                .enumerate()
+                .find(|(_, (_, n))| n == name)
+                .map_or((Some(0), None), |(id, (bit, _))| {
+                    (Some(1u64 << bit), Some(id as u32))
+                }),
+        };
+        move |meta| {
+            mask.is_none_or(|mask| meta.facet_mask & mask != 0)
+                && source.is_none_or(|id| meta.source_pack_id == id)
+        }
+    }
+}
+
 const SHARD_BLOOM_BYTES: usize = 8192; // 65,536-bit 2-hash shard Bloom filter
 const MAX_KIND_WEIGHT_F32: f32 = 1.25;
 
@@ -1538,7 +1576,26 @@ pub fn compile_to_bytes_with_source<T: Tokenizer>(
         opts,
         opts,
         BPACK_VERSION,
-        Some(source_text),
+        Some((source_text, false)),
+    )
+}
+
+/// Research packs have a separate occurrence index and must never be rewritten by generic compaction.
+pub fn compile_research_pack<T: Tokenizer>(
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    text: &str,
+) -> Vec<u8> {
+    let opts = BuildOptions::default();
+    compile_to_bytes_with_version(
+        store,
+        index,
+        tokenizer,
+        &opts,
+        &opts,
+        BPACK_VERSION,
+        Some((text, true)),
     )
 }
 
@@ -1612,7 +1669,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     opts: &BuildOptions,
     explicit: &BuildOptions,
     format_version: u32,
-    source_text: Option<&str>,
+    source: Option<(&str, bool)>,
 ) -> Vec<u8> {
     let is_v2 = format_version >= BPACK_VERSION;
 
@@ -1679,7 +1736,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     };
 
     let scope_records: Vec<SpanScopeRecord> = if is_v2 {
-        if let Some(src) = source_text {
+        if let Some((src, _)) = source {
             let spans: Vec<(usize, usize)> = facts.iter().map(|f| f.source.span).collect();
             let subj_hints: Vec<Option<&str>> =
                 facts.iter().map(|f| f.subject.as_deref()).collect();
@@ -2052,6 +2109,15 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         sections_data.push((TAG_SPAN_SCOPE, encode_scope_section(&scope_records)));
     }
 
+    if let Some((src, research)) = source {
+        sections_data.push((
+            TAG_SOURCE_SHA256,
+            crate::crypto::hash256(src.as_bytes()).to_vec(),
+        ));
+        if research {
+            sections_data.push((TAG_RESEARCH, vec![1]));
+        }
+    }
     record_explicit_facets(&mut sections_data, &facet_table_entries, explicit);
     let num_sections = sections_data.len() as u32;
     let dir_bytes_len = sections_data.len() * 24;
@@ -2129,6 +2195,9 @@ pub fn write_bpack<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
 ) -> io::Result<usize> {
+    if let Some(source) = BsrcStore::for_pack(path)? {
+        return write_bpack_with_source(path, store, index, tokenizer, opts, source.as_str());
+    }
     validate_facets(store, opts)?;
     let bytes = compile_to_bytes(store, index, tokenizer, opts);
     write_atomic_bytes(path, &bytes)?;
@@ -2174,6 +2243,11 @@ impl Bpack {
     pub fn open(path: &Path) -> io::Result<Self> {
         let backing = mmap_readonly(path)?;
         Self::from_backing(backing, false)
+    }
+
+    /// Map a pack only after verifying the complete payload.
+    pub fn open_verified(path: &Path) -> io::Result<Self> {
+        Self::from_backing(mmap_readonly(path)?, true)
     }
 
     /// Construct a `Bpack` directly from owned bytes, verifying full header and payload integrity.
@@ -2550,6 +2624,10 @@ impl Bpack {
 
     pub fn verify_tokenizer<T: Tokenizer>(&self, tokenizer: &T) -> bool {
         fnv1a(tokenizer.id().as_bytes()) == self.header.tokenizer_hash
+    }
+
+    pub fn is_research(&self) -> bool {
+        self.sections.contains_key(&TAG_RESEARCH)
     }
 
     pub fn facet_names(&self) -> &[(u8, String)] {
@@ -3202,10 +3280,10 @@ impl Bpack {
 
     /// Zero-copy cross-script Katakana ↔ ASCII phonetic search directly over `.bpack` v2's
     /// precompiled `TAG_PHONETIC_INDEX` section (0 BPE decodes, 0 heap index build).
-    pub fn search_phonetic_cross_script(
+    pub fn search_phonetic_cross_script<'f>(
         &self,
         q_phon: &[PhoneticToken],
-        facet_filter: Option<u64>,
+        facet_filter: impl Into<FacetFilter<'f>>,
         tombstone: Option<&Tombstone>,
         top_k: usize,
     ) -> Vec<BpackHit> {
@@ -3218,14 +3296,15 @@ impl Bpack {
         )
     }
 
-    pub(crate) fn search_phonetic_cross_script_with_doc_count(
+    pub(crate) fn search_phonetic_cross_script_with_doc_count<'f>(
         &self,
         q_phon: &[PhoneticToken],
-        facet_filter: Option<u64>,
+        facet_filter: impl Into<FacetFilter<'f>>,
         tombstone: Option<&Tombstone>,
         top_k: usize,
         corpus_docs: u64,
     ) -> Vec<BpackHit> {
+        let matches_facet = facet_filter.into().resolve(self);
         if q_phon.is_empty()
             || top_k == 0
             || crate::reasoning::phonetic_bridge_disabled()
@@ -3363,10 +3442,8 @@ impl Bpack {
                 if meta.is_superseded() {
                     continue;
                 }
-                if let Some(mask) = facet_filter {
-                    if (meta.facet_mask & mask) == 0 {
-                        continue;
-                    }
+                if !matches_facet(&meta) {
+                    continue;
                 }
                 *scores.entry(dense_id).or_insert(0.0) += weight;
             }
@@ -3401,10 +3478,10 @@ impl Bpack {
     /// optional `facet_filter` (bitmask; `None` = all facets), and optional `.btomb` tombstone bitmap.
     ///
     /// Returns `(hits sorted by (score desc, fact_id asc), SearchStats)`.
-    pub fn search_block_max_wand(
+    pub fn search_block_max_wand<'f>(
         &self,
         query_tokens: &[TokenId],
-        facet_filter: Option<u64>,
+        facet_filter: impl Into<FacetFilter<'f>>,
         tombstone: Option<&Tombstone>,
         top_k: usize,
     ) -> (Vec<BpackHit>, SearchStats) {
@@ -3428,6 +3505,7 @@ impl Bpack {
                 stats.stats,
             );
         }
+        let matches_facet = facet_filter.into().resolve(self);
         let mut stats = SearchStats::default();
         if top_k == 0 || query_tokens.is_empty() || self.header.num_facts == 0 {
             return (Vec::new(), stats);
@@ -3566,8 +3644,7 @@ impl Bpack {
                 let dead = tombstone.is_some_and(|t| t.is_dead(pivot_doc));
                 if !dead {
                     if let Some(meta) = self.fact_meta_v2(pivot_doc) {
-                        let facet_ok =
-                            facet_filter.is_none_or(|mask| (meta.facet_mask & mask) != 0);
+                        let facet_ok = matches_facet(&meta);
                         if !meta.is_superseded() && facet_ok {
                             stats.docs_scored += 1;
                             let final_score = base_score * kind_weight(meta.kind());
@@ -4460,8 +4537,10 @@ pub fn merge_selected<T: Tokenizer>(
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
     match tokenizer {
-        Some(tok) => merge_bpacks_core(inputs, Some(&|ids| tok.decode(ids)), true, opts, opts),
-        None => merge_bpacks_core(inputs, None, true, opts, opts),
+        Some(tok) => {
+            merge_bpacks_core(inputs, Some(&|ids| tok.decode(ids)), true, opts, opts, None)
+        }
+        None => merge_bpacks_core(inputs, None, true, opts, opts, None),
     }
 }
 
@@ -4574,6 +4653,7 @@ fn merge_bpacks_core(
     selection_only: bool,
     explicit: &BuildOptions,
     opts: &BuildOptions,
+    source_digest: Option<[u8; 32]>,
 ) -> io::Result<Vec<u8>> {
     if inputs.is_empty() {
         return Err(io::Error::new(
@@ -5033,6 +5113,18 @@ fn merge_bpacks_core(
     }
     sections_data.push((TAG_SHARD_BLOOM, shard_bloom));
     sections_data.push((TAG_SPAN_SCOPE, span_scope_bytes));
+    // Keep a common source commitment across compaction and read-only snapshots.
+    let mut digests = inputs
+        .iter()
+        .map(|(p, _)| p.section_slice(TAG_SOURCE_SHA256))
+        .filter(|d| !d.is_empty());
+    if let Some(digest) = source_digest {
+        sections_data.push((TAG_SOURCE_SHA256, digest.to_vec()));
+    } else if let Some(first) = digests.next() {
+        if digests.all(|d| d == first) {
+            sections_data.push((TAG_SOURCE_SHA256, first.to_vec()));
+        }
+    }
 
     record_explicit_facets(&mut sections_data, &facet_table_entries, explicit);
     let num_sections = sections_data.len() as u32;
@@ -5096,7 +5188,7 @@ pub fn merge_bpacks_to_bytes(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
-    merge_bpacks_core(inputs, None, false, opts, opts)
+    merge_bpacks_core(inputs, None, false, opts, opts, None)
 }
 
 /// Zero-retokenize K-way binary merge of `inputs` written atomically to `out_path` (no `Tokenizer` required).
@@ -5105,7 +5197,7 @@ pub fn merge_bpacks(
     out_path: &Path,
     opts: &BuildOptions,
 ) -> io::Result<usize> {
-    let bytes = merge_bpacks_core(inputs, None, false, opts, opts)?;
+    let bytes = merge_bpacks_core(inputs, None, false, opts, opts, None)?;
     write_atomic_bytes(out_path, &bytes)?;
     Ok(bytes.len())
 }
@@ -5121,9 +5213,9 @@ pub fn merge_bpacks_to_bytes_with_tokenizer<T: Tokenizer>(
     match tokenizer {
         Some(tok) => {
             let dec = |toks: &[TokenId]| tok.decode(toks);
-            merge_bpacks_core(inputs, Some(&dec), false, opts, opts)
+            merge_bpacks_core(inputs, Some(&dec), false, opts, opts, None)
         }
-        None => merge_bpacks_core(inputs, None, false, opts, opts),
+        None => merge_bpacks_core(inputs, None, false, opts, opts, None),
     }
 }
 
@@ -5196,12 +5288,13 @@ impl Ord for MultiHeapHit {
 /// 2. **Exact Unified Global IDF** (`global_doc_count` & summed `global_df`), and
 /// 3. **Shared-Theta Block-Max WAND** (carrying one monotonic Top-$K$ threshold `theta` from newest to oldest shards,
 ///    skipping whole shards whose total upper bound `<= theta` and skipping blocks in $O(\log \Delta B)$).
-pub fn search_multi_shard_block_max_wand(
+pub fn search_multi_shard_block_max_wand<'f>(
     shards: &[(&Bpack, Option<&Tombstone>)],
     query_tokens: &[TokenId],
-    facet_filter: Option<u64>,
+    facet_filter: impl Into<FacetFilter<'f>>,
     top_k: usize,
 ) -> (Vec<MultiShardHit>, MultiShardSearchStats) {
+    let facet_filter = facet_filter.into();
     let mut mstats = MultiShardSearchStats::default();
     if top_k == 0 || query_tokens.is_empty() || shards.is_empty() {
         return (Vec::new(), mstats);
@@ -5299,6 +5392,7 @@ pub fn search_multi_shard_block_max_wand(
             continue;
         }
         let (pack, tombstone) = shards[s_idx];
+        let matches_facet = facet_filter.resolve(pack);
         let post_sec = pack.section_slice(TAG_TOKEN_POSTINGS);
         let separated_skip = pack.has_separated_skip();
         let shard_doc_n = pack.doc_count().max(1) as f64;
@@ -5434,8 +5528,7 @@ pub fn search_multi_shard_block_max_wand(
                     let fid = meta.fact_id_hash;
                     if seen_fact_ids.insert(fid) {
                         let dead = tombstone.is_some_and(|t| t.is_dead(pivot_doc));
-                        let facet_ok =
-                            facet_filter.is_none_or(|mask| (meta.facet_mask & mask) != 0);
+                        let facet_ok = matches_facet(&meta);
                         if !dead
                             && !meta.is_superseded()
                             && facet_ok
@@ -5504,12 +5597,13 @@ fn is_shadowed_by_newer_shard(
 }
 
 /// Multi-shard cross-script Katakana ↔ ASCII phonetic search with per-shard 64-Kbit Bloom pruning.
-pub fn search_multi_shard_phonetic_cross_script(
+pub fn search_multi_shard_phonetic_cross_script<'f>(
     shards: &[(&Bpack, Option<&Tombstone>)],
     q_phon: &[PhoneticToken],
-    facet_filter: Option<u64>,
+    facet_filter: impl Into<FacetFilter<'f>>,
     top_k: usize,
 ) -> Vec<MultiShardHit> {
+    let facet_filter = facet_filter.into();
     if q_phon.is_empty() || top_k == 0 || shards.is_empty() {
         return Vec::new();
     }
@@ -5581,11 +5675,28 @@ pub fn merge_with_pinned_facets<T: Tokenizer>(
     opts: &BuildOptions,
     explicit: &BuildOptions,
 ) -> io::Result<Vec<Vec<u8>>> {
+    merge_partitions(inputs, max_facts_per_shard, tokenizer, opts, explicit, None)
+}
+
+/// Commit a verified source to every partition in the same publication as its facts.
+pub fn merge_partitions<T: Tokenizer>(
+    inputs: &[(&Bpack, Option<&Tombstone>)],
+    max_facts_per_shard: u32,
+    tokenizer: Option<&T>,
+    opts: &BuildOptions,
+    explicit: &BuildOptions,
+    source_digest: Option<[u8; 32]>,
+) -> io::Result<Vec<Vec<u8>>> {
     let merge = |parts: &[(&Bpack, Option<&Tombstone>)], layout: &BuildOptions| match tokenizer {
-        Some(tok) => {
-            merge_bpacks_core(parts, Some(&|ids| tok.decode(ids)), false, explicit, layout)
-        }
-        None => merge_bpacks_core(parts, None, false, explicit, layout),
+        Some(tok) => merge_bpacks_core(
+            parts,
+            Some(&|ids| tok.decode(ids)),
+            false,
+            explicit,
+            layout,
+            source_digest,
+        ),
+        None => merge_bpacks_core(parts, None, false, explicit, layout, source_digest),
     };
     let cap = max_facts_per_shard.max(1);
     let total_upper: u64 = inputs
@@ -5658,6 +5769,20 @@ pub struct BsrcStore {
 }
 
 impl BsrcStore {
+    /// Load a supplied source sidecar, distinguishing absence from an invalid file.
+    pub fn for_pack(path: &Path) -> io::Result<Option<Self>> {
+        let source = path.with_extension("bsrc");
+        match source.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+            Ok(meta) if meta.is_file() && source != path => Self::open(&source).map(Some),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid .bsrc path",
+            )),
+        }
+    }
+
     /// Atomically write UTF-8 verbatim source text to a `.bsrc` file with FNV-1a checksum.
     pub fn write(path: &Path, source_text: &str) -> io::Result<usize> {
         let bytes = source_text.as_bytes();
@@ -5744,6 +5869,80 @@ impl BsrcStore {
 }
 
 impl Bpack {
+    /// Verify the binding, including packs predating the embedded digest.
+    pub fn verify_source<T: Tokenizer>(
+        &self,
+        tok: &T,
+        text: &str,
+        path: Option<&Path>,
+    ) -> io::Result<()> {
+        use crate::crypto::hash256;
+        let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "mismatched .bsrc source");
+        if !self.verify_tokenizer(tok) || !self.source_digest_matches(text) {
+            return Err(mismatch());
+        }
+        // Older research writers committed both digests in the BRES v1 envelope.
+        if let Some(path) = path.filter(|_| !self.has_source_digest()) {
+            let side = path.with_extension("bres");
+            if side.try_exists()? {
+                let bytes = std::fs::read(side)?;
+                if bytes.len() < 104
+                    || bytes[..8] != *b"BRES\x01\0\0\0"
+                    || bytes[8..40] != hash256(self.as_bytes())
+                    || bytes[40..72] != hash256(text.as_bytes())
+                    || bytes[bytes.len() - 32..] != hash256(&bytes[..bytes.len() - 32])
+                {
+                    return Err(mismatch());
+                }
+            }
+        }
+        let mut indexed_end = 0;
+        for d in 0..self.num_facts() {
+            if let Some((_, end)) = self.fact_span(d) {
+                self.checked_excerpt(tok, d, text).ok_or_else(mismatch)?;
+                indexed_end = indexed_end.max(end);
+            }
+        }
+        // Legacy packs can only attest to their indexed document range.
+        if !self.has_source_digest() && (indexed_end == 0 || indexed_end != text.len()) {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
+    pub fn has_source_digest(&self) -> bool {
+        self.sections.contains_key(&TAG_SOURCE_SHA256)
+    }
+
+    pub fn source_digest_matches(&self, text: &str) -> bool {
+        if self.has_source_digest() {
+            self.section_slice(TAG_SOURCE_SHA256) == crate::crypto::hash256(text.as_bytes())
+        } else {
+            !self.is_research()
+        }
+    }
+
+    /// Direct research occurrences are raw. Generic ingest also normalizes
+    /// dates, width and number grouping before encoding the statement.
+    pub fn checked_excerpt<'a, T: Tokenizer>(
+        &self,
+        tok: &T,
+        d: u32,
+        text: &'a str,
+    ) -> Option<&'a str> {
+        let excerpt = self.verbatim_excerpt(d, text)?;
+        let tokens = self.fact_tokens(d);
+        let day = self.fact_meta_v2(d)?.recorded_at as Day;
+        (!tokens.is_empty()
+            && (tok.encode_fact(excerpt).tokens == tokens
+                || (!self.is_research()
+                    && tok
+                        .encode_fact(&crate::normalize::normalize_text(excerpt, day))
+                        .tokens
+                        == tokens)))
+            .then_some(excerpt)
+    }
+
     /// Pack top hits within `budget_tokens`, promoting the highest-confidence hit(s)
     /// to their exact verbatim source excerpt from `bsrc` whenever the verbatim span
     /// fits within the remaining token budget (U3).
@@ -5758,6 +5957,9 @@ impl Bpack {
         let delim = tokenizer.delimiter();
         let mut out = Vec::new();
         let mut used = 0usize;
+        let bsrc = bsrc
+            .map(BsrcStore::as_str)
+            .filter(|text| self.source_digest_matches(text));
         let mut promoted = 0usize;
         let mut tok_buf = Vec::new();
 
@@ -5765,15 +5967,13 @@ impl Bpack {
             let mut candidate_tokens: Option<Vec<TokenId>> = None;
             if promoted < max_promoted {
                 if let Some(src) = bsrc {
-                    if let Some(span) = self.fact_span(hit.dense_id) {
-                        if let Some(excerpt) = src.excerpt(span) {
-                            let enc = tokenizer.encode_text(excerpt);
-                            if !enc.is_empty() {
-                                let cost = enc.len() + usize::from(!out.is_empty());
-                                if used + cost <= budget_tokens {
-                                    candidate_tokens = Some(enc);
-                                    promoted += 1;
-                                }
+                    if let Some(excerpt) = self.checked_excerpt(tokenizer, hit.dense_id, src) {
+                        let enc = tokenizer.encode_text(excerpt);
+                        if !enc.is_empty() {
+                            let cost = enc.len() + usize::from(!out.is_empty());
+                            if used + cost <= budget_tokens {
+                                candidate_tokens = Some(enc);
+                                promoted += 1;
                             }
                         }
                     }
@@ -5914,7 +6114,7 @@ mod u3_tests {
             &mut index,
             &tok,
             &[crate::ingest::RawFact {
-                statement: "Reactor-7 nominal pressure spec".to_string(),
+                statement: source.to_string(),
                 source_span: (0, source.len()),
                 aliases: vec![],
                 title: None,
@@ -5931,7 +6131,10 @@ mod u3_tests {
         write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
         BsrcStore::write(&bsrc_path, source).unwrap();
 
+        write_bpack(&bpack_path, &store, &index, &tok, &BuildOptions::default()).unwrap();
         let pack = Bpack::open(&bpack_path).unwrap();
+        assert!(pack.has_source_digest());
+        assert!(!pack.source_digest_matches(&format!("{source} extra")));
         let bsrc = BsrcStore::open(&bsrc_path).unwrap();
         assert_eq!(bsrc.as_str(), source);
 

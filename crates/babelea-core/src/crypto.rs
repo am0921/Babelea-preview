@@ -1105,7 +1105,7 @@ fn compress256_blocks(state: &mut [u32; 8], blocks: &[u8]) {
 }
 
 /// Zero-allocation streaming 256-bit FIPS 180-4 hasher.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Hasher256 {
     state: [u32; 8],
     buf: [u8; 64],
