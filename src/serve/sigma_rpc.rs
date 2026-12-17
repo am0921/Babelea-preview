@@ -326,7 +326,7 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
             "Look up indexed code and evidence by query, symbol or exact fact ID across mounted packs.",
             vec![
                 ("query", "string", "Natural-language or identifier query."),
-                ("symbol","string","Qualified or bare symbol."),
+                ("symbol","string","Qualified or bare symbol (up to 4096 bytes)."),
                 ("fact_id","string","Exact decimal or hexadecimal fact ID."),
                 ("budget_tokens", "integer", "Exact BPE token budget for EvidenceFrame + Stigmergy premise (default 384, max 131072)."),
                 ("top_k", "integer", "Candidate pool size per shard/wave (default 24, max 4096)."),
@@ -341,8 +341,8 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
             "Check proposed constraint or signature changes against indexed specifications, callers and decision records.",
             vec![
                 ("spec_mutation", "string", "Counterfactual numeric/unit/temporal spec constraint statement to test (e.g. 'Reactor-Kestrel operating pressure <= 12.0 MPa'). Provide either 'spec_mutation' or 'symbol'+'new_signature'."),
-                ("symbol", "string", "Target Rust/code symbol (qualified or bare name) for counterfactual signature mutation."),
-                ("new_signature", "string", "Proposed new signature for 'symbol' (e.g. 'pub fn verify_bproof_offline(cert: &BproofCertificate) -> Result<bool, String>')."),
+                ("symbol", "string", "Qualified or bare code symbol (up to 4096 bytes)."),
+                ("new_signature", "string", "Proposed new signature for 'symbol', up to 4096 bytes (e.g. 'pub fn verify_bproof_offline(cert: &BproofCertificate) -> Result<bool, String>')."),
                 ("extra_specs", "array", "Optional additional baseline spec constraint sentences to include in the counterfactual check."),
                 ("extra_rust_source", "string", "Optional inline Rust source snippet to include in the ephemeral AST workspace."),
                 ("budget_tokens", "integer", "Packed impact summary token budget (100..=500, default 280)."),
@@ -1165,6 +1165,20 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
 ) -> Result<JsonVal, String> {
     if args.as_obj().is_none() {
         return Err("expected object arguments".into());
+    }
+    if matches!(
+        method,
+        "babelea_codex_locate" | "babelea/codex_locate" | "babelea_what_if" | "babelea/what_if"
+    ) {
+        for key in ["symbol", "new_signature"] {
+            if args
+                .get(key)
+                .and_then(JsonVal::as_str)
+                .is_some_and(|value| value.len() > 4096)
+            {
+                return Err(format!("invalid '{key}': exceeds 4096 bytes"));
+            }
+        }
     }
     let toggles = SigmaFeatureToggles::from_env();
     let effective_toggles = toggles.with_json_overrides(args.get("toggles"))?;

@@ -971,52 +971,18 @@ fn collect_file_symbols_for_sync(
     content: &str,
     out: &mut std::collections::HashSet<String>,
 ) {
+    if !rel.ends_with(".rs") {
+        return;
+    }
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
-        let name = if rel.ends_with(".rs") {
-            trimmed.find("fn ").map(|pos| {
-                trimmed[pos + 3..]
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect::<String>()
-            })
-        } else if rel.ends_with(".py") {
-            trimmed.find("def ").map(|pos| {
-                trimmed[pos + 4..]
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect::<String>()
-            })
-        } else if rel.ends_with(".ts")
-            || rel.ends_with(".tsx")
-            || rel.ends_with(".js")
-            || rel.ends_with(".jsx")
-        {
-            trimmed.find("function ").map(|pos| {
-                trimmed[pos + 9..]
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect::<String>()
-            })
-        } else if rel.ends_with(".go") {
-            trimmed.strip_prefix("func ").map(|rest| {
-                let r = rest.trim_start();
-                let after = if r.starts_with('(') {
-                    r.find(')').map(|i| r[i + 1..].trim_start()).unwrap_or(r)
-                } else {
-                    r
-                };
-                after
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect::<String>()
-            })
-        } else {
-            None
-        };
+        let name = trimmed.find("fn ").map(|pos| {
+            trimmed[pos + 3..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+        });
         if let Some(ident) = name {
             if ident.len() >= 2 {
                 out.insert(ident);
@@ -1060,20 +1026,7 @@ fn build_synced_file_raw_facts(
         edges.retain(|e| !covered.contains(&(e.caller.as_str(), e.callee.as_str())));
         let mut out = cf.raws;
         for sym in cf.symbols.into_iter().filter(|sym| !sym.is_test) {
-            let mut aliases = vec![(sym.qualified.clone(), sym.name.clone())];
-            let spaced = sym.name.replace('_', " ");
-            if spaced != sym.name {
-                aliases.push((sym.qualified.clone(), spaced));
-            }
-            out.push(RawFact {
-                statement: format!(
-                    "{} is located at {}:{} ({}).",
-                    sym.qualified, rel, sym.line, sym.signature
-                ),
-                source_span: (0, 0),
-                aliases,
-                title: Some(format!("{rel}:{}", sym.line)),
-            });
+            out.push(sym.location_fact());
         }
         out
     } else {
@@ -1126,7 +1079,10 @@ fn sync_dir_inner<T: Tokenizer>(
     let rec_day = today();
 
     let cold = !pack_p.try_exists().map_err(|e| e.to_string())?;
-    let unchanged = diff.added.is_empty() && diff.modified.is_empty() && diff.deleted.is_empty();
+    let unchanged = diff.added.is_empty()
+        && diff.modified.is_empty()
+        && diff.deleted.is_empty()
+        && !babelea::code::PolyglotIndex::needs_upgrade(&new_manifest, old_symbols.as_ref());
     if !cold && unchanged && manifest_p.try_exists().map_err(|e| e.to_string())? {
         return Ok((0, 0, 0, new_manifest.files.len()));
     }
@@ -1143,12 +1099,25 @@ fn sync_dir_inner<T: Tokenizer>(
         collect_file_symbols_for_sync(rel, &content, &mut known);
         sources.insert(rel, content);
     }
+    let polyglot = babelea::code::PolyglotIndex::from_sources(
+        sources
+            .iter()
+            .map(|(&file, src)| (file.as_str(), src.as_str())),
+    );
+    known.extend(polyglot.inventory());
+    SyncManifest::validate_symbols(&known).map_err(|e| e.to_string())?;
+    let file_facts = |rel: &str, content: &str| {
+        polyglot
+            .facts(rel)
+            .unwrap_or_else(|| build_synced_file_raw_facts(rel, content, &known))
+    };
     if cold {
+        let batch = babelea::ingest::IngestBatch::new(tok);
         let mut store = Store::new();
         let mut index = Index::new();
         for (rel, content) in sources {
-            let raws = build_synced_file_raw_facts(rel, &content, &known);
-            ingest_raw_facts(&mut store, &mut index, tok, &raws, rel, rec_day);
+            let raws = file_facts(rel, &content);
+            batch.ingest(&mut store, &mut index, &raws, rel, rec_day);
         }
         write_bpack(pack_p, &store, &index, tok, &BuildOptions::default())
             .map_err(|e| format!("cannot write {pack_path}: {e}"))?;
@@ -1178,10 +1147,13 @@ fn sync_dir_inner<T: Tokenizer>(
                 .map_err(|e| format!("cannot remove facts for {rel}: {e}"))?;
         }
         for (rel, content) in sources {
-            // Only the presence of a target in the global name set affects
-            // fallback extraction. Duplicated definitions survive independently.
+            // A second method with the same name can also remove an edge.
+            // Re-resolve all indexed callers when the inventory changes.
             if old_manifest.files.get(rel) == new_manifest.files.get(rel)
                 && changed.as_ref().is_some_and(|names| {
+                    if polyglot.contains(rel) {
+                        return names.is_empty();
+                    }
                     names.is_empty()
                         || !content
                             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -1193,7 +1165,7 @@ fn sync_dir_inner<T: Tokenizer>(
             {
                 continue;
             }
-            let raws = build_synced_file_raw_facts(rel, &content, &known);
+            let raws = file_facts(rel, &content);
             eng.refresh_file_raw_facts(tok, rel, rel, &raws)
                 .map_err(|e| format!("cannot refresh facts for {rel}: {e}"))?;
         }
@@ -2214,37 +2186,20 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
                         .transpose()
                 };
                 let ledger = EvidenceLedger::open(path)?;
-                let context = if let Some(idx) = &index {
-                    let view = idx.view(&ledger, revision.scope.clone());
-                    let live = idx.context_sha256(&revision).filter(|_| {
-                        revision.occ_ids.iter().all(|&root| {
-                            idx.closure(root)
-                                .is_some_and(|ids| ids.iter().all(|&id| !view.dead(id)))
-                        })
-                    });
-                    if digest("context_sha256")?.is_some_and(|expected| Some(expected) != live) {
-                        None
-                    } else {
-                        live
-                    }
+                let context = digest("context_sha256")?;
+                let subject = digest("subject_sha256")?;
+                let plan = digest("plan_sha256")?;
+                let verdict = if let Some(idx) = index {
+                    idx.view(&ledger, revision.scope.clone())
+                        .gate(&revision, context, subject, plan)
                 } else {
-                    digest("context_sha256")?.or(ledger.state(&revision).subject_sha256)
+                    ledger.gate(
+                        &revision,
+                        context.or(ledger.state(&revision).subject_sha256),
+                        subject,
+                        plan,
+                    )
                 };
-                let mut verdict = ledger.gate(
-                    &revision,
-                    context,
-                    digest("subject_sha256")?,
-                    digest("plan_sha256")?,
-                );
-                if let Some(idx) = index {
-                    let view = idx.view(&ledger, revision.scope.clone());
-                    if revision.occ_ids.iter().any(|&n| view.vacuous(n)) {
-                        if let J::Obj(fields) = &mut verdict {
-                            fields.insert("ok".into(), J::Bool(false));
-                            fields.insert("reason".into(), J::Str("vacuous_premises".into()));
-                        }
-                    }
-                }
                 println!("{}", verdict.to_json_string());
                 return Ok(verdict.get("ok") == Some(&J::Bool(true)));
             }
@@ -3630,6 +3585,84 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polyglot_sync_reopens_qualified_coverage_and_matches_cold_after_rename_and_delete() {
+        use babelea::serve::{parse_json, sigma_rpc::handle_sigma_rpc_method, JsonVal};
+        let tok = O200kTokenizer::new();
+        let dir = temp_test_dir("polyglot_sync");
+        let root = dir.join("src");
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("猫 model.py");
+        std::fs::write(
+            &source,
+            "class Store:\n    def load_item(self): pass\n    def refresh(self): self.load_item()",
+        )
+        .unwrap();
+        std::fs::write(root.join("test_api.py"), "def test_read(): store.refresh()").unwrap();
+        let sync = |name: &str| {
+            let pack = dir.join(name);
+            sync_dir_inner(
+                &tok,
+                root.to_str().unwrap(),
+                pack.to_str().unwrap(),
+                pack.with_extension("bsync").to_str().unwrap(),
+            )
+            .unwrap();
+            pack
+        };
+        let pack = sync("live.bpack");
+        {
+            let mut engine = OverlayEngine::open(&pack, None).unwrap();
+            let mut rpc = |method: &str, json: &str| {
+                handle_sigma_rpc_method(&mut engine, &tok, method, &parse_json(json).unwrap())
+                    .unwrap()
+            };
+            for name in [
+                "猫 model.Store.load_item",
+                "Store::load_item",
+                "Store.load_item",
+                "load_item",
+            ] {
+                let result = rpc("babelea_codex_locate", &format!(r#"{{"symbol":"{name}"}}"#));
+                let rows = result.get("file_locations").unwrap().as_arr().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("line"), Some(&JsonVal::UInt(2)));
+            }
+            let result = rpc(
+                "babelea_what_if",
+                r#"{"symbol":"Store.load_item","new_signature":"def load_item(self, key)"}"#,
+            );
+            assert_eq!(
+                result.get("signature_breaking_change"),
+                Some(&JsonVal::Bool(true))
+            );
+            assert!(
+                result
+                    .get("affected_symbols")
+                    .unwrap()
+                    .as_arr()
+                    .unwrap()
+                    .iter()
+                    .any(|r| {
+                        r.get("qualified").and_then(JsonVal::as_str) == Some("test_api::test_read")
+                            && r.get("hop_distance") == Some(&JsonVal::UInt(2))
+                    }),
+                "{result:?}"
+            );
+        }
+        let renamed = root.join("renamed.py");
+        std::fs::rename(&source, &renamed).unwrap();
+        for stage in ["moved.bpack", "deleted.bpack"] {
+            if stage == "deleted.bpack" {
+                std::fs::remove_file(&renamed).unwrap();
+            }
+            let live = std::fs::read(sync("live.bpack")).unwrap();
+            let cold = std::fs::read(sync(stage)).unwrap();
+            assert!(live == cold, "{stage}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

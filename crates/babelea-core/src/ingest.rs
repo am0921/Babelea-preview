@@ -752,9 +752,77 @@ pub fn ingest_with_aliases<A: Atomizer, T: Tokenizer>(
     ingest_raw_facts(store, index, tokenizer, &raws, source_pack, recorded_at)
 }
 
+/// A short-lived tokenizer for one ingestion batch, which may span several
+/// files. Only exact free-text surfaces are cached, never whole fact blocks.
+pub struct IngestBatch<'a, T> {
+    tokenizer: &'a T,
+    surfaces: std::cell::RefCell<std::collections::HashMap<String, Vec<TokenId>>>,
+}
+
+impl<'a, T: Tokenizer> IngestBatch<'a, T> {
+    pub fn new(tokenizer: &'a T) -> Self {
+        Self {
+            tokenizer,
+            surfaces: Default::default(),
+        }
+    }
+
+    pub fn ingest(
+        &self,
+        store: &mut Store,
+        index: &mut Index,
+        raws: &[RawFact],
+        source_pack: &str,
+        recorded_at: Day,
+    ) -> Vec<FactId> {
+        ingest_batch(store, index, self, raws, source_pack, recorded_at)
+    }
+}
+
+impl<T: Tokenizer> Tokenizer for IngestBatch<'_, T> {
+    fn id(&self) -> &str {
+        self.tokenizer.id()
+    }
+    fn delimiter(&self) -> TokenId {
+        self.tokenizer.delimiter()
+    }
+    fn decode(&self, ids: &[TokenId]) -> String {
+        self.tokenizer.decode(ids)
+    }
+    fn encode_fact(&self, text: &str) -> crate::fact::TokenBlock {
+        self.tokenizer.encode_fact(text)
+    }
+
+    fn encode_text(&self, text: &str) -> Vec<TokenId> {
+        if text.len() > 96 {
+            return self.tokenizer.encode_text(text);
+        }
+        let mut cache = self.surfaces.borrow_mut();
+        if let Some(tokens) = cache.get(text) {
+            return tokens.clone();
+        }
+        let tokens = self.tokenizer.encode_text(text);
+        if cache.len() < 65_536 {
+            cache.insert(text.into(), tokens.clone());
+        }
+        tokens
+    }
+}
+
 /// Ingest already-atomized raw facts. The shared body of [`ingest`]
 /// and [`ingest_with_aliases`].
 pub fn ingest_raw_facts<T: Tokenizer>(
+    store: &mut Store,
+    index: &mut Index,
+    tokenizer: &T,
+    raws: &[RawFact],
+    source_pack: &str,
+    recorded_at: Day,
+) -> Vec<FactId> {
+    IngestBatch::new(tokenizer).ingest(store, index, raws, source_pack, recorded_at)
+}
+
+fn ingest_batch<T: Tokenizer>(
     store: &mut Store,
     index: &mut Index,
     tokenizer: &T,
@@ -1105,4 +1173,21 @@ fn code_facts_are_calendar_invariant() {
             ingest_one(title, "chat", 100).0
         );
     }
+}
+
+#[test]
+fn surface_cache_has_exact_byte_and_entry_bounds() {
+    let tok = crate::tokenizer::NaiveTokenizer;
+    let batch = IngestBatch::new(&tok);
+    let key = "語".repeat(32);
+    assert_eq!(batch.encode_text(&key), tok.encode_text(&key));
+    batch.encode_text(&key);
+    batch.encode_text(&format!("{key}a"));
+    assert_eq!(batch.surfaces.borrow().len(), 1);
+    for n in 0..65_537 {
+        batch.encode_text(&n.to_string());
+    }
+    assert_eq!(batch.surfaces.borrow().len(), 65_536);
+    assert_eq!(batch.encode_text("overflow"), tok.encode_text("overflow"));
+    assert!(IngestBatch::new(&tok).surfaces.borrow().is_empty());
 }

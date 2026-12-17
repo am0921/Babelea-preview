@@ -2003,3 +2003,142 @@ fn ambiguous_hypothesis_bindings_survive_intermediate_guards() {
         .view(&EvidenceLedger::default(), Default::default())
         .vacuous(ids[5]));
 }
+
+#[test]
+fn audited_reproduction_gate_checks_the_entire_graph() {
+    use babelea::research::ir::{DependencyEdge, MACRO_UNEXPANDED, UNPROVED_HOLE, UNTRUSTED_AXIOM};
+    let mut graph = doc("graph", "Lemma: First. Theorem: Second. Theorem: Last.");
+    let ids: Vec<_> = graph.occurrences.iter().map(|o| o.occ_id).collect();
+    assert_eq!(ids.len(), 3);
+    graph.edges = ids
+        .windows(2)
+        .map(|pair| DependencyEdge {
+            from_occ: pair[1],
+            to_occ: pair[0],
+            kind: DependencyKind::Requires,
+        })
+        .collect();
+    let root = ClaimRevision::new(vec![ids[2]], "");
+    let leaf = ClaimRevision::new(vec![ids[0]], "");
+    let audited = |idx: &ResearchIndex| {
+        let mut ledger = EvidenceLedger::default();
+        let proposal = propose(idx, &mut ledger, &root);
+        ledger
+            .record_action(
+                root.clone(),
+                "beta:reader:auditor".parse().unwrap(),
+                Action::Accept { proposal },
+            )
+            .unwrap();
+        check(idx, &mut ledger, root.clone(), CheckOutcome::Reproduced);
+        check(
+            idx,
+            &mut ledger,
+            ClaimRevision::new(vec![ids[1]], ""),
+            CheckOutcome::FormalPass,
+        );
+        ledger
+    };
+    let idx = ResearchIndex::build(vec![graph.clone()]).unwrap();
+    let mut ledger = audited(&idx);
+    let dir = Temp::new();
+    let pack = dir.0.join("graph.bpack");
+    idx.save(&pack, "graph", &NaiveTokenizer).unwrap();
+    let cli = |ledger: &EvidenceLedger, reason: &str| {
+        let log = pack.with_extension("jsonl");
+        let lines = ledger
+            .events()
+            .iter()
+            .map(|e| format!("{}\n", e.json().to_json_string()))
+            .collect::<String>();
+        fs::write(&log, &lines).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .arg("research-check")
+            .arg(&log)
+            .arg("--pack")
+            .arg(&pack)
+            .args(["--occ", &ids[2].to_string(), "--gate"])
+            .output()
+            .unwrap();
+        let verdict = parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(reason != "ok")),
+            "{out:?}"
+        );
+        assert_eq!(verdict.get("ok"), Some(&JsonVal::Bool(reason == "ok")));
+        assert_eq!(verdict.get("reason").unwrap().as_str(), Some(reason));
+        assert_eq!(fs::read_to_string(&log).unwrap(), lines);
+    };
+    cli(&ledger, "unsupported_prerequisites");
+    let mut challenged = audited(&idx);
+    let proposal = challenged
+        .record_action(
+            leaf.clone(),
+            "astra:writer:proposer".parse().unwrap(),
+            Action::Propose {
+                require_review: true,
+                context_sha256: idx.context_sha256(&leaf).unwrap(),
+                subject_sha256: [1; 32],
+                answers: Default::default(),
+                note: String::new(),
+            },
+        )
+        .unwrap()
+        .epoch;
+    check(
+        &idx,
+        &mut challenged,
+        leaf.clone(),
+        CheckOutcome::FormalPass,
+    );
+    cli(&challenged, "unsupported_prerequisites");
+    challenged
+        .record_action(
+            leaf.clone(),
+            "beta:reader:auditor".parse().unwrap(),
+            Action::Challenge {
+                proposal,
+                objection: "Missing premise".into(),
+            },
+        )
+        .unwrap();
+    cli(&challenged, "unsupported_prerequisites");
+    check(&idx, &mut ledger, leaf.clone(), CheckOutcome::FormalPass);
+    cli(&ledger, "ok");
+    assert!(!idx.view(&ledger, Default::default()).proof_eligible(ids[2]));
+    let mut tomb = babelea::bpack::Tombstone::new(3);
+    tomb.mark_dead(idx.dense_ids().iter().position(|&n| n == ids[0]).unwrap() as u32);
+    tomb.save_to_path(&pack.with_extension("btomb")).unwrap();
+    cli(&ledger, "tombstoned");
+    fs::remove_file(pack.with_extension("btomb")).unwrap();
+    check(&idx, &mut ledger, leaf.clone(), CheckOutcome::Refuted);
+    cli(&ledger, "unsupported_prerequisites");
+
+    for flag in [
+        UNRESOLVED_REF,
+        MACRO_UNEXPANDED,
+        UNPROVED_HOLE,
+        UNTRUSTED_AXIOM,
+        PROOF_LOCAL,
+    ] {
+        for pos in [0, 2] {
+            let mut uncertain = graph.clone();
+            uncertain.occurrences[pos].uncertainty_flags |= flag;
+            let index = ResearchIndex::build(vec![uncertain]).unwrap();
+            let verdict = index
+                .view(&ledger, Default::default())
+                .gate(&root, None, None, None);
+            assert_eq!(
+                verdict.get("reason").unwrap().as_str(),
+                Some("uncertain_occurrence")
+            );
+        }
+    }
+    graph.occurrences[0].uncertainty_flags |= UNPROVED_HOLE;
+    let idx = ResearchIndex::build(vec![graph]).unwrap();
+    idx.save(&pack, "graph", &NaiveTokenizer).unwrap();
+    let mut ledger = audited(&idx);
+    check(&idx, &mut ledger, leaf, CheckOutcome::FormalPass);
+    cli(&ledger, "uncertain_occurrence");
+}

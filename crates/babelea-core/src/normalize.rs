@@ -219,7 +219,7 @@ fn group_numbers(text: &str) -> String {
             };
             let next = text[i..].chars().next();
             let eligible = run.len() >= 5
-                && prev != Some('.')
+                && !matches!(prev, Some('.' | '#'))
                 && next != Some('.')
                 && !prev.map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
                 && !next.map(|c| c.is_ascii_alphabetic()).unwrap_or(false);
@@ -350,4 +350,12 @@ fn identifier_dates_are_not_prose() {
         assert_ne!(normalize_text(&prose, 0), prose);
         assert_ne!(resolve_relative_date_additive(&prose, 0), prose);
     }
+}
+
+#[test]
+fn ticket_numbers_are_identifiers() {
+    assert_eq!(
+        group_numbers("See #140058 for 140058 items"),
+        "See #140058 for 140,058 items"
+    );
 }

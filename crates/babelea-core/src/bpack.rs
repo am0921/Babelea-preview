@@ -68,6 +68,8 @@ const TAG_STRING_POOL: u32 = 11;
 const TAG_FACET_TABLE: u32 = 12;
 const TAG_PHONETIC_INDEX: u32 = 13;
 const TAG_SHARD_BLOOM: u32 = 14;
+// One byte per facet, in source_pack_id order. Older readers ignore this section.
+const TAG_EXPLICIT_FACETS: u32 = 16;
 const SHARD_BLOOM_BYTES: usize = 8192; // 65,536-bit 2-hash shard Bloom filter
 const MAX_KIND_WEIGHT_F32: f32 = 1.25;
 
@@ -734,6 +736,49 @@ pub struct BuildOptions {
     /// Any pack not listed here receives an automatic bit index in sorted
     /// pack-name order (modulo 64).
     pub pack_facets: HashMap<String, u8>,
+}
+
+fn record_explicit_facets(
+    sections: &mut Vec<(u32, Vec<u8>)>,
+    entries: &[(u8, String)],
+    explicit: &BuildOptions,
+) {
+    // A flush can pin an automatic bit that differs from its new sorted index.
+    // Omit the section when legacy inference is already exact for all rows.
+    if !explicit.pack_facets.is_empty()
+        || entries
+            .iter()
+            .enumerate()
+            .any(|(i, (bit, _))| *bit != (i % 64) as u8)
+    {
+        sections.push((
+            TAG_EXPLICIT_FACETS,
+            entries
+                .iter()
+                .map(|(_, name)| u8::from(explicit.pack_facets.contains_key(name)))
+                .collect(),
+        ));
+    }
+}
+
+fn validate_facet(name: &str, bit: u8) -> io::Result<()> {
+    if name.len() > 4096 || bit >= 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid facet bit or name longer than 4096 bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_facets(store: &Store, opts: &BuildOptions) -> io::Result<()> {
+    for (name, &bit) in &opts.pack_facets {
+        validate_facet(name, bit)?;
+    }
+    for fact in store.all_facts() {
+        validate_facet(&fact.source.pack, 0)?;
+    }
+    Ok(())
 }
 
 /// Immutable, zero-copy `mmap`-backed knowledge pack (`.bpack` v1 and v2).
@@ -1439,7 +1484,27 @@ pub fn compile_to_bytes<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
 ) -> Vec<u8> {
-    compile_to_bytes_with_version(store, index, tokenizer, opts, BPACK_VERSION, None)
+    compile_to_bytes_with_version(store, index, tokenizer, opts, opts, BPACK_VERSION, None)
+}
+
+/// Compile a delta with temporarily pinned bits, retaining only user assignments on major compaction.
+pub fn compile_with_pinned_facets<T: Tokenizer>(
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    layout: &BuildOptions,
+    explicit: &BuildOptions,
+) -> io::Result<Vec<u8>> {
+    validate_facets(store, layout)?;
+    Ok(compile_to_bytes_with_version(
+        store,
+        index,
+        tokenizer,
+        layout,
+        explicit,
+        BPACK_VERSION,
+        None,
+    ))
 }
 
 /// Compile an in-memory `Store` + `Index` paired with its verbatim `source_text` into `.bpack` v2 bytes,
@@ -1456,6 +1521,7 @@ pub fn compile_to_bytes_with_source<T: Tokenizer>(
         index,
         tokenizer,
         opts,
+        opts,
         BPACK_VERSION,
         Some(source_text),
     )
@@ -1468,7 +1534,60 @@ pub fn compile_to_bytes_v1<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
 ) -> Vec<u8> {
-    compile_to_bytes_with_version(store, index, tokenizer, opts, BPACK_VERSION_V1, None)
+    compile_to_bytes_with_version(store, index, tokenizer, opts, opts, BPACK_VERSION_V1, None)
+}
+
+// Decode aliases on the calling thread: Tokenizer need not be Sync.
+// Workers write disjoint rows, consumed in dense ID order by the serializer.
+const FEATURE_BATCH: usize = 4096;
+type ContentFeatures = (Vec<PhoneticToken>, u64);
+
+fn content_features<T: Tokenizer>(
+    tokenizer: &T,
+    facts: &[&Fact],
+    texts: &[String],
+    workers: usize,
+) -> Vec<ContentFeatures> {
+    let aliases: Vec<Vec<_>> = facts
+        .iter()
+        .map(|f| {
+            f.entities
+                .iter()
+                .flat_map(|e| &e.alias_token_seqs)
+                .chain(&f.predicate_token_seqs)
+                .filter(|seq| !seq.is_empty() && !f.block.tokens.is_empty())
+                .map(|seq| tokenizer.decode(seq))
+                .collect()
+        })
+        .collect();
+    let mut rows = vec![ContentFeatures::default(); facts.len()];
+    let fill = |start: usize, chunk: &mut [ContentFeatures]| {
+        for (i, row) in (start..).zip(chunk) {
+            if facts[i].block.tokens.is_empty() {
+                continue;
+            }
+            if facts[i].superseded_by.is_none() {
+                row.0 = crate::reasoning::extract_phonetic_tokens(&texts[i]);
+            }
+            row.1 = std::iter::once(&texts[i])
+                .chain(&aliases[i])
+                .fold(0, |mask, text| {
+                    mask | crate::reasoning::compute_fact_content_bloom40(text)
+                });
+        }
+    };
+    if rows.len() < 256 || workers == 1 {
+        fill(0, &mut rows);
+    } else {
+        std::thread::scope(|scope| {
+            let n = rows.len().div_ceil(workers);
+            for (i, chunk) in rows.chunks_mut(n).enumerate() {
+                let fill = &fill;
+                scope.spawn(move || fill(i * n, chunk));
+            }
+        });
+    }
+    rows
 }
 
 fn compile_to_bytes_with_version<T: Tokenizer>(
@@ -1476,6 +1595,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
     index: &Index,
     tokenizer: &T,
     opts: &BuildOptions,
+    explicit: &BuildOptions,
     format_version: u32,
     source_text: Option<&str>,
 ) -> Vec<u8> {
@@ -1493,6 +1613,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
 
     // 2. Assign 32-bit source pack IDs and facet bits (0..64).
     let mut pack_names: Vec<String> = facts.iter().map(|f| f.source.pack.clone()).collect();
+    pack_names.extend(opts.pack_facets.keys().cloned());
     pack_names.sort();
     pack_names.dedup();
     let mut pack_to_id: HashMap<String, u32> = HashMap::with_capacity(pack_names.len());
@@ -1620,6 +1741,8 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         Vec::new()
     };
 
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let mut features = Vec::new().into_iter();
     for (dense_idx, f) in facts.iter().enumerate() {
         let dense_id = dense_idx as u32;
         let kw = kind_weight(f.kind) as f32;
@@ -1666,40 +1789,25 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         let source_pack_id = *pack_to_id.get(&f.source.pack).unwrap_or(&0);
 
         if is_v2 {
-            let content_bloom40 = if !f.block.tokens.is_empty() {
-                let decoded = &decoded_v2_stmts[dense_idx];
-                if f.superseded_by.is_none() {
-                    for pt in crate::reasoning::extract_phonetic_tokens(decoded) {
-                        if pt.is_katakana {
-                            kata_phon_map.entry(pt.skeleton).or_default().push(dense_id);
-                        } else {
-                            ascii_phon_map
-                                .entry(pt.skeleton)
-                                .or_default()
-                                .push(dense_id);
-                        }
-                    }
-                }
-                let mut bmask = crate::reasoning::compute_fact_content_bloom40(decoded);
-                for ent in &f.entities {
-                    for seq in &ent.alias_token_seqs {
-                        if !seq.is_empty() {
-                            bmask |= crate::reasoning::compute_fact_content_bloom40(
-                                &tokenizer.decode(seq),
-                            );
-                        }
-                    }
-                }
-                for seq in &f.predicate_token_seqs {
-                    if !seq.is_empty() {
-                        bmask |=
-                            crate::reasoning::compute_fact_content_bloom40(&tokenizer.decode(seq));
-                    }
-                }
-                bmask
-            } else {
-                0
-            };
+            if features.len() == 0 {
+                let end = (dense_idx + FEATURE_BATCH).min(facts.len());
+                features = content_features(
+                    tokenizer,
+                    &facts[dense_idx..end],
+                    &decoded_v2_stmts[dense_idx..end],
+                    workers,
+                )
+                .into_iter();
+            }
+            let (phonetics, content_bloom40) = features.next().expect("one row per fact");
+            for pt in phonetics {
+                let map = if pt.is_katakana {
+                    &mut kata_phon_map
+                } else {
+                    &mut ascii_phon_map
+                };
+                map.entry(pt.skeleton).or_default().push(dense_id);
+            }
 
             let span_start = f.source.span.0 as u64;
             let raw_span_len = f.source.span.1.saturating_sub(f.source.span.0);
@@ -1929,6 +2037,7 @@ fn compile_to_bytes_with_version<T: Tokenizer>(
         sections_data.push((TAG_SPAN_SCOPE, encode_scope_section(&scope_records)));
     }
 
+    record_explicit_facets(&mut sections_data, &facet_table_entries, explicit);
     let num_sections = sections_data.len() as u32;
     let dir_bytes_len = sections_data.len() * 24;
     let dir_end = 64 + dir_bytes_len;
@@ -2005,6 +2114,7 @@ pub fn write_bpack<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
 ) -> io::Result<usize> {
+    validate_facets(store, opts)?;
     let bytes = compile_to_bytes(store, index, tokenizer, opts);
     write_atomic_bytes(path, &bytes)?;
     Ok(bytes.len())
@@ -2020,6 +2130,7 @@ pub fn write_bpack_with_source<T: Tokenizer>(
     opts: &BuildOptions,
     source_text: &str,
 ) -> io::Result<usize> {
+    validate_facets(store, opts)?;
     let bytes = compile_to_bytes_with_source(store, index, tokenizer, opts, source_text);
     write_atomic_bytes(path, &bytes)?;
     Ok(bytes.len())
@@ -2033,6 +2144,7 @@ pub fn write_bpack_v1<T: Tokenizer>(
     tokenizer: &T,
     opts: &BuildOptions,
 ) -> io::Result<usize> {
+    validate_facets(store, opts)?;
     let bytes = compile_to_bytes_v1(store, index, tokenizer, opts);
     write_atomic_bytes(path, &bytes)?;
     Ok(bytes.len())
@@ -2199,25 +2311,33 @@ impl Bpack {
         // Parse facet table for human-readable inspection and facet_mask lookup.
         let mut facet_names = Vec::new();
         if let Some(&(off, len)) = sections.get(&TAG_FACET_TABLE) {
-            if len >= 4 {
-                let sec = &buf[off..off + len];
-                let count = read_u32_le(sec, 0) as usize;
-                let mut pos = 4usize;
-                for _ in 0..count {
-                    if pos + 3 > sec.len() {
-                        break;
-                    }
-                    let bit = sec[pos];
-                    let nlen = read_u16_le(sec, pos + 1) as usize;
-                    pos += 3;
-                    if pos.checked_add(nlen).is_none_or(|e| e > sec.len()) {
-                        break;
-                    }
-                    if let Ok(s) = std::str::from_utf8(&sec[pos..pos + nlen]) {
-                        facet_names.push((bit, s.to_string()));
-                    }
-                    pos += nlen;
-                }
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed facet table");
+            let sec = &buf[off..off + len];
+            if len < 4 {
+                return Err(invalid());
+            }
+            let mut pos = 4usize;
+            for _ in 0..read_u32_le(sec, 0) {
+                let field = sec.get(pos..pos + 3).ok_or_else(invalid)?;
+                let bit = field[0];
+                let nlen = read_u16_le(field, 1) as usize;
+                pos += 3;
+                let name = std::str::from_utf8(sec.get(pos..pos + nlen).ok_or_else(invalid)?)
+                    .map_err(|_| invalid())?;
+                validate_facet(name, bit).map_err(|_| invalid())?;
+                facet_names.push((bit, name.to_owned()));
+                pos += nlen;
+            }
+            if pos != len {
+                return Err(invalid());
+            }
+        }
+        if let Some(&(off, len)) = sections.get(&TAG_EXPLICIT_FACETS) {
+            if len != facet_names.len() || buf[off..off + len].iter().any(|&flag| flag > 1) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid explicit facet flags",
+                ));
             }
         }
 
@@ -2419,6 +2539,20 @@ impl Bpack {
 
     pub fn facet_names(&self) -> &[(u8, String)] {
         &self.facet_names
+    }
+
+    /// Legacy packs only expose bit positions, so infer non-sequential overrides there.
+    pub fn explicit_facets(&self) -> impl Iterator<Item = (&str, u8)> {
+        let flags = self.section_slice(TAG_EXPLICIT_FACETS);
+        self.facet_names
+            .iter()
+            .enumerate()
+            .filter_map(move |(id, (bit, name))| {
+                let explicit = flags
+                    .get(id)
+                    .map_or(*bit != (id % 64) as u8, |&flag| flag == 1);
+                explicit.then_some((name.as_str(), *bit))
+            })
     }
 
     /// Resolve a pack name to its single-bit `facet_mask`.
@@ -4311,15 +4445,119 @@ pub fn merge_selected<T: Tokenizer>(
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
     match tokenizer {
-        Some(tok) => merge_bpacks_core(inputs, Some(&|ids| tok.decode(ids)), true, opts),
-        None => merge_bpacks_core(inputs, None, true, opts),
+        Some(tok) => merge_bpacks_core(inputs, Some(&|ids| tok.decode(ids)), true, opts, opts),
+        None => merge_bpacks_core(inputs, None, true, opts, opts),
     }
+}
+
+// Newer tombstones shadow older copies, except when masks select rows
+// for a resolved merge. Facets and row serialization must see the same winners.
+fn merge_winners<'a>(
+    inputs: &'a [(&Bpack, Option<&Tombstone>)],
+    selection_only: bool,
+) -> impl Iterator<Item = FactMergeHead> + 'a {
+    let next = move |s: usize, mut from: u32| loop {
+        let (pack, tomb) = inputs[s];
+        let (dense_id, meta, is_live) = next_shard_fact(pack, tomb, from)?;
+        if !selection_only || is_live {
+            return Some(FactMergeHead {
+                fact_id_hash: meta.fact_id_hash,
+                shard_idx: s,
+                dense_id,
+                meta,
+                is_live,
+            });
+        }
+        from = dense_id + 1;
+    };
+    let mut heap: BinaryHeap<_> = (0..inputs.len()).filter_map(|s| next(s, 0)).collect();
+    std::iter::from_fn(move || loop {
+        let winner = *heap.peek()?;
+        while heap
+            .peek()
+            .is_some_and(|w| w.fact_id_hash == winner.fact_id_hash)
+        {
+            let w = heap.pop().unwrap();
+            if let Some(row) = next(w.shard_idx, w.dense_id + 1) {
+                heap.push(row);
+            }
+        }
+        if winner.is_live {
+            return Some(winner);
+        }
+    })
+}
+
+fn merged_facets(
+    inputs: &[(&Bpack, Option<&Tombstone>)],
+    selection_only: bool,
+    opts: &BuildOptions,
+) -> io::Result<Vec<(u8, String)>> {
+    // 1. Build unified FacetTable & per-shard O(1) `(new_source_pack_id, new_facet_mask)` lookup.
+    // Explicit `opts.pack_facets` bits are honored; auto-assigned packs receive deterministic
+    // non-colliding `(idx % 64)` bits across the merged sorted pack list rather than reusing
+    // each shard's local `bit = 0`.
+    let pack_to_bit = &opts.pack_facets;
+    let mut all_pack_names: Vec<String> = opts.pack_facets.keys().cloned().collect();
+    let mut live: Vec<_> = inputs
+        .iter()
+        .map(|(p, _)| vec![false; p.facet_names().len()])
+        .collect();
+    for row in merge_winners(inputs, selection_only) {
+        let flag = live[row.shard_idx]
+            .get_mut(row.meta.source_pack_id as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid source pack ID"))?;
+        *flag = true;
+    }
+    for ((pack, _), flags) in inputs.iter().zip(live) {
+        for ((_, name), used) in pack.facet_names().iter().zip(flags) {
+            if used {
+                all_pack_names.push(name.clone());
+            }
+        }
+    }
+    all_pack_names.sort();
+    all_pack_names.dedup();
+
+    let mut used_bits: u64 = 0;
+    for (name, &b) in pack_to_bit {
+        validate_facet(name, b)?;
+        used_bits |= 1u64 << (b & 63);
+    }
+    let mut next_free_bit = 0usize;
+
+    let mut facet_table_entries: Vec<(u8, String)> = Vec::with_capacity(all_pack_names.len());
+    for name in all_pack_names {
+        let bit = if let Some(&explicit) = pack_to_bit.get(&name) {
+            explicit
+        } else {
+            let mut assigned = (next_free_bit % 64) as u8;
+            if used_bits != u64::MAX {
+                for _ in 0..64 {
+                    let cand = (next_free_bit % 64) as u8;
+                    next_free_bit += 1;
+                    if (used_bits & (1u64 << cand)) == 0 {
+                        assigned = cand;
+                        used_bits |= 1u64 << cand;
+                        break;
+                    }
+                }
+            } else {
+                next_free_bit += 1;
+            }
+            assigned
+        };
+        facet_table_entries.push((bit, name));
+    }
+
+    Ok(facet_table_entries)
 }
 
 fn merge_bpacks_core(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     v1_decode_fn: Option<V1DecodeFn<'_>>,
     selection_only: bool,
+    explicit: &BuildOptions,
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
     if inputs.is_empty() {
@@ -4347,60 +4585,17 @@ fn merge_bpacks_core(
     }
     let tokenizer_hash = non_empty_tok_hash.unwrap_or_else(|| inputs[0].0.header().tokenizer_hash);
 
-    // 1. Build unified FacetTable & per-shard O(1) `(new_source_pack_id, new_facet_mask)` lookup.
-    // Explicit `opts.pack_facets` bits are honored; auto-assigned packs receive deterministic
-    // non-colliding `(idx % 64)` bits across the merged sorted pack list rather than reusing
-    // each shard's local `bit = 0`.
-    let mut pack_to_bit: HashMap<String, u8> = opts.pack_facets.clone();
-    let mut all_pack_names: Vec<String> = opts.pack_facets.keys().cloned().collect();
-    for &(pack, _) in inputs {
-        for &(_bit, ref name) in pack.facet_names() {
-            all_pack_names.push(name.clone());
-        }
-    }
-    all_pack_names.sort();
-    all_pack_names.dedup();
-
-    let mut used_bits: u64 = 0;
-    for &b in pack_to_bit.values() {
-        used_bits |= 1u64 << (b & 63);
-    }
-    let mut next_free_bit = 0usize;
-
-    let mut pack_to_new_id: HashMap<String, u32> = HashMap::with_capacity(all_pack_names.len());
-    let mut facet_table_entries: Vec<(u8, String)> = Vec::with_capacity(all_pack_names.len());
-    for (idx, name) in all_pack_names.iter().enumerate() {
-        let bit = if let Some(&explicit) = pack_to_bit.get(name) {
-            explicit
-        } else {
-            let mut assigned = (next_free_bit % 64) as u8;
-            if used_bits != u64::MAX {
-                for _ in 0..64 {
-                    let cand = (next_free_bit % 64) as u8;
-                    next_free_bit += 1;
-                    if (used_bits & (1u64 << cand)) == 0 {
-                        assigned = cand;
-                        used_bits |= 1u64 << cand;
-                        break;
-                    }
-                }
-            } else {
-                next_free_bit += 1;
-            }
-            pack_to_bit.insert(name.clone(), assigned);
-            assigned
-        };
-        pack_to_new_id.insert(name.clone(), idx as u32);
-        facet_table_entries.push((bit, name.clone()));
-    }
-
-    let mut shard_pack_lookup: Vec<Vec<(u32, u64)>> = Vec::with_capacity(inputs.len());
+    let facet_table_entries = merged_facets(inputs, selection_only, opts)?;
+    let pack_ids: HashMap<_, _> = facet_table_entries
+        .iter()
+        .enumerate()
+        .map(|(id, (bit, name))| (name, (id as u32, 1u64 << (bit & 63))))
+        .collect();
+    let mut shard_pack_lookup = Vec::with_capacity(inputs.len());
     for &(pack, _) in inputs {
         let mut table = Vec::with_capacity(pack.facet_names().len());
         for &(_old_bit, ref name) in pack.facet_names() {
-            let nid = *pack_to_new_id.get(name).unwrap_or(&0);
-            let nbit = *pack_to_bit.get(name).unwrap_or(&0);
-            table.push((nid, 1u64 << (nbit & 63)));
+            table.push(pack_ids.get(name).copied());
         }
         shard_pack_lookup.push(table);
     }
@@ -4427,33 +4622,10 @@ fn merge_bpacks_core(
         }
     }
 
-    let next_input = |pack: &Bpack, tomb: Option<&Tombstone>, mut from: u32| loop {
-        let row = next_shard_fact(pack, tomb, from)?;
-        if !selection_only || row.2 {
-            return Some(row);
-        }
-        from = row.0 + 1;
-    };
-    // 3. Pass 1: K-way merge over sorted `FactMeta` streams (0 BPE decodes on .bpack v2 shards).
-    // Include tombstoned/superseded entries in the heap so a newer shard's tombstone or
-    // supersession properly shadows older shards with the same `fact_id_hash`.
     let mut remap: Vec<Vec<u32>> = inputs
         .iter()
         .map(|(p, _)| vec![u32::MAX; p.num_facts() as usize])
         .collect();
-    let mut heap: BinaryHeap<FactMergeHead> = BinaryHeap::with_capacity(inputs.len());
-    for (s, &(pack, tomb)) in inputs.iter().enumerate() {
-        if let Some((d, meta, is_live)) = next_input(pack, tomb, 0) {
-            heap.push(FactMergeHead {
-                fact_id_hash: meta.fact_id_hash,
-                shard_idx: s,
-                dense_id: d,
-                meta,
-                is_live,
-            });
-        }
-    }
-
     let mut string_pool: Vec<u8> = Vec::new();
     let mut token_arena: Vec<u8> = Vec::new();
     let mut fact_metas: Vec<u8> = Vec::new();
@@ -4468,46 +4640,7 @@ fn merge_bpacks_core(
     let mut token_word_offset: u64 = 0;
     let mut next_new_dense: u32 = 0;
 
-    while let Some(winner) = heap.pop() {
-        if let Some((nd, nmeta, nlive)) = next_input(
-            inputs[winner.shard_idx].0,
-            inputs[winner.shard_idx].1,
-            winner.dense_id + 1,
-        ) {
-            heap.push(FactMergeHead {
-                fact_id_hash: nmeta.fact_id_hash,
-                shard_idx: winner.shard_idx,
-                dense_id: nd,
-                meta: nmeta,
-                is_live: nlive,
-            });
-        }
-        // Discard older shard duplicates with the exact same `fact_id_hash`.
-        while let Some(dup) = heap.peek().copied() {
-            if dup.fact_id_hash != winner.fact_id_hash {
-                break;
-            }
-            heap.pop();
-            if let Some((nd, nmeta, nlive)) = next_input(
-                inputs[dup.shard_idx].0,
-                inputs[dup.shard_idx].1,
-                dup.dense_id + 1,
-            ) {
-                heap.push(FactMergeHead {
-                    fact_id_hash: nmeta.fact_id_hash,
-                    shard_idx: dup.shard_idx,
-                    dense_id: nd,
-                    meta: nmeta,
-                    is_live: nlive,
-                });
-            }
-        }
-        // If the newest version of this `fact_id_hash` is tombstoned or superseded, drop it
-        // (and all shadowed older copies already popped above).
-        if !winner.is_live {
-            continue;
-        }
-
+    for winner in merge_winners(inputs, selection_only) {
         let new_dense_id = next_new_dense;
         next_new_dense = next_new_dense.checked_add(1).ok_or_else(|| {
             io::Error::new(
@@ -4615,7 +4748,10 @@ fn merge_bpacks_core(
         let (new_source_pack_id, new_facet_mask) = shard_pack_lookup[winner.shard_idx]
             .get(wm.source_pack_id as usize)
             .copied()
-            .unwrap_or((0, wm.facet_mask));
+            .flatten()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing live source facet")
+            })?;
 
         // Preserve 40-bit content Bloom directly on v2 shards; upgrade v1 shards cleanly
         // (including entity/predicate alias token sequences so Bloom stays zero-false-negative).
@@ -4883,6 +5019,7 @@ fn merge_bpacks_core(
     sections_data.push((TAG_SHARD_BLOOM, shard_bloom));
     sections_data.push((TAG_SPAN_SCOPE, span_scope_bytes));
 
+    record_explicit_facets(&mut sections_data, &facet_table_entries, explicit);
     let num_sections = sections_data.len() as u32;
     let dir_end = 64 + sections_data.len() * 24;
     let mut out = vec![0u8; dir_end];
@@ -4944,7 +5081,7 @@ pub fn merge_bpacks_to_bytes(
     inputs: &[(&Bpack, Option<&Tombstone>)],
     opts: &BuildOptions,
 ) -> io::Result<Vec<u8>> {
-    merge_bpacks_core(inputs, None, false, opts)
+    merge_bpacks_core(inputs, None, false, opts, opts)
 }
 
 /// Zero-retokenize K-way binary merge of `inputs` written atomically to `out_path` (no `Tokenizer` required).
@@ -4953,7 +5090,7 @@ pub fn merge_bpacks(
     out_path: &Path,
     opts: &BuildOptions,
 ) -> io::Result<usize> {
-    let bytes = merge_bpacks_core(inputs, None, false, opts)?;
+    let bytes = merge_bpacks_core(inputs, None, false, opts, opts)?;
     write_atomic_bytes(out_path, &bytes)?;
     Ok(bytes.len())
 }
@@ -4969,9 +5106,9 @@ pub fn merge_bpacks_to_bytes_with_tokenizer<T: Tokenizer>(
     match tokenizer {
         Some(tok) => {
             let dec = |toks: &[TokenId]| tok.decode(toks);
-            merge_bpacks_core(inputs, Some(&dec), false, opts)
+            merge_bpacks_core(inputs, Some(&dec), false, opts, opts)
         }
-        None => merge_bpacks_core(inputs, None, false, opts),
+        None => merge_bpacks_core(inputs, None, false, opts, opts),
     }
 }
 
@@ -5418,6 +5555,23 @@ pub fn merge_bpacks_partitioned_with_tokenizer<T: Tokenizer>(
     tokenizer: Option<&T>,
     opts: &BuildOptions,
 ) -> io::Result<Vec<Vec<u8>>> {
+    merge_with_pinned_facets(inputs, max_facts_per_shard, tokenizer, opts, opts)
+}
+
+/// Partition a tiered merge while distinguishing temporary layout pins from user assignments.
+pub fn merge_with_pinned_facets<T: Tokenizer>(
+    inputs: &[(&Bpack, Option<&Tombstone>)],
+    max_facts_per_shard: u32,
+    tokenizer: Option<&T>,
+    opts: &BuildOptions,
+    explicit: &BuildOptions,
+) -> io::Result<Vec<Vec<u8>>> {
+    let merge = |parts: &[(&Bpack, Option<&Tombstone>)], layout: &BuildOptions| match tokenizer {
+        Some(tok) => {
+            merge_bpacks_core(parts, Some(&|ids| tok.decode(ids)), false, explicit, layout)
+        }
+        None => merge_bpacks_core(parts, None, false, explicit, layout),
+    };
     let cap = max_facts_per_shard.max(1);
     let total_upper: u64 = inputs
         .iter()
@@ -5427,69 +5581,27 @@ pub fn merge_bpacks_partitioned_with_tokenizer<T: Tokenizer>(
         })
         .sum();
     if total_upper <= cap as u64 {
-        return Ok(vec![merge_bpacks_to_bytes_with_tokenizer(
-            inputs, tokenizer, opts,
-        )?]);
+        return Ok(vec![merge(inputs, opts)?]);
     }
 
     // Deduplicate surviving `(shard_idx, dense_id)` winners in `fact_id_hash` order,
     // then slice into `<= cap` partition tombstones and emit each partition via `merge_bpacks_to_bytes_with_tokenizer`.
-    let mut heap: BinaryHeap<FactMergeHead> = BinaryHeap::with_capacity(inputs.len());
-    for (s, &(pack, tomb)) in inputs.iter().enumerate() {
-        if let Some((d, meta, is_live)) = next_shard_fact(pack, tomb, 0) {
-            heap.push(FactMergeHead {
-                fact_id_hash: meta.fact_id_hash,
-                shard_idx: s,
-                dense_id: d,
-                meta,
-                is_live,
-            });
-        }
-    }
-    let mut winners: Vec<(usize, u32)> = Vec::new();
-    while let Some(w) = heap.pop() {
-        if let Some((nd, nm, nlive)) =
-            next_shard_fact(inputs[w.shard_idx].0, inputs[w.shard_idx].1, w.dense_id + 1)
-        {
-            heap.push(FactMergeHead {
-                fact_id_hash: nm.fact_id_hash,
-                shard_idx: w.shard_idx,
-                dense_id: nd,
-                meta: nm,
-                is_live: nlive,
-            });
-        }
-        while let Some(dup) = heap.peek().copied() {
-            if dup.fact_id_hash != w.fact_id_hash {
-                break;
-            }
-            heap.pop();
-            if let Some((nd, nm, nlive)) = next_shard_fact(
-                inputs[dup.shard_idx].0,
-                inputs[dup.shard_idx].1,
-                dup.dense_id + 1,
-            ) {
-                heap.push(FactMergeHead {
-                    fact_id_hash: nm.fact_id_hash,
-                    shard_idx: dup.shard_idx,
-                    dense_id: nd,
-                    meta: nm,
-                    is_live: nlive,
-                });
-            }
-        }
-        if !w.is_live {
-            continue;
-        }
-        winners.push((w.shard_idx, w.dense_id));
-    }
+    let winners: Vec<_> = merge_winners(inputs, false)
+        .map(|w| (w.shard_idx, w.dense_id))
+        .collect();
 
     if winners.len() <= cap as usize {
-        return Ok(vec![merge_bpacks_to_bytes_with_tokenizer(
-            inputs, tokenizer, opts,
-        )?]);
+        return Ok(vec![merge(inputs, opts)?]);
     }
 
+    // All partitions share one live table, even when an individual
+    // partition contains only a subset of those source packs.
+    let shared = BuildOptions {
+        pack_facets: merged_facets(inputs, false, opts)?
+            .into_iter()
+            .map(|(bit, name)| (name, bit))
+            .collect(),
+    };
     let mut partitions = Vec::new();
     for chunk in winners.chunks(cap as usize) {
         let mut part_tombs: Vec<Tombstone> = inputs
@@ -5510,11 +5622,7 @@ pub fn merge_bpacks_partitioned_with_tokenizer<T: Tokenizer>(
             .enumerate()
             .map(|(s, &(p, _))| (p, Some(&part_tombs[s])))
             .collect();
-        partitions.push(merge_bpacks_to_bytes_with_tokenizer(
-            &part_inputs,
-            tokenizer,
-            opts,
-        )?);
+        partitions.push(merge(&part_inputs, &shared)?);
     }
     Ok(partitions)
 }
@@ -5686,6 +5794,49 @@ mod u3_tests {
     use crate::index::Index;
     use crate::store::Store;
     use crate::tokenizer::O200kTokenizer;
+
+    #[test]
+    fn empty_facet_round_trips_and_invalid_flags_fail_closed() {
+        let tok = O200kTokenizer::new();
+        let opts = BuildOptions {
+            pack_facets: HashMap::from([("empty".to_owned(), 0)]),
+        };
+        let pack =
+            Bpack::from_bytes(compile_to_bytes(&Store::new(), &Index::new(), &tok, &opts)).unwrap();
+        let mut bytes = merge_bpacks_to_bytes(&[(&pack, None)], &opts).unwrap();
+        let merged = Bpack::from_bytes(bytes.clone()).unwrap();
+        assert_eq!(merged.facet_names(), pack.facet_names());
+        assert_eq!(merged.explicit_facets().collect::<Vec<_>>(), [("empty", 0)]);
+        bytes[merged.sections[&TAG_EXPLICIT_FACETS].0] = 2;
+        assert!(matches!(Bpack::from_bytes(bytes),Err(e) if e.kind()==io::ErrorKind::InvalidData));
+        let oversized = BuildOptions {
+            pack_facets: HashMap::from([("x".repeat(4097), 17)]),
+        };
+        assert!(merge_bpacks_to_bytes(&[(&pack, None)], &oversized).is_err());
+    }
+
+    #[test]
+    fn parallel_content_features_match_dense_serial_order() {
+        let tok = O200kTokenizer::new();
+        let mut store = Store::new();
+        let mut index = Index::new();
+        let raws = (0..263)
+            .map(|n| crate::ingest::RawFact {
+                statement: format!("Tokyo processes カタカナ item {n}."),
+                source_span: (0, 0),
+                aliases: vec![("Tokyo".into(), "東京".into())],
+                title: None,
+            })
+            .collect::<Vec<_>>();
+        crate::ingest::ingest_raw_facts(&mut store, &mut index, &tok, &raws, "test", 0);
+        let facts: Vec<_> = store.all_facts().collect();
+        let texts: Vec<_> = facts.iter().map(|f| tok.decode(&f.block.tokens)).collect();
+        assert_eq!(facts.len(), 263);
+        assert_eq!(
+            content_features(&tok, &facts, &texts, 1),
+            content_features(&tok, &facts, &texts, 4)
+        );
+    }
 
     #[test]
     fn empty_token_block_roundtrips_in_both_pack_versions() {

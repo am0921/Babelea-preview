@@ -144,6 +144,8 @@ babelea research-check work.jsonl --task parser-v2 --gate --subject-file design.
 
 読み取り専用の `--gate` は `ok`、`proposal`、`reviewed`、`formal`、`reproduced`、`spec_audited`、`stale_context`、`reason` を JSON で返します。現在の提案が監査済みで、コンテキストと指定した対象・計画が一致した場合だけ終了コード 0 となります。計画は現在の提案に対する最後の成功レシートと照合します。それ以外は終了コード 1 で、台帳への追記はありません。公開時には対象ファイルと計画を指定してください。`--occ` では `--pack` または同名のパックから前提の閉包を再計算します。証明に使えるかどうかは別途 proof モードで確認してください。
 
+必須の前提をたどり、対象または前提が削除済み（`tombstoned`）または不確実（`uncertain_occurrence`）ならゲートは失敗します。監査対象外の必須の主張には現在有効な形式証明が必要です。反証、未解決の異議、必要なレビューや証明の欠落があると `unsupported_prerequisites` で失敗します。対象自体は監査済みの再現でも通過できます。
+
 ## 4. 統合 MCP の仕様
 
 出現の操作には起動時の研究パックを使います。タスクの記録には研究用の付随ファイルは不要です。応答は `result.structuredContent` から取得します。以下は 1 行 1 リクエストで、3 行目は観察報告を追記します。

@@ -144,6 +144,8 @@ babelea research-check work.jsonl --task parser-v2 --gate --subject-file design.
 
 The read-only `--gate` prints JSON with `ok`, `proposal`, `reviewed`, `formal`, `reproduced`, `spec_audited`, `stale_context` and `reason`. It exits 0 only for an audited current proposal with matching context and any requested subject and plan. Plan matching uses the latest passing check on that proposal. Other cases exit 1 and append nothing. Always supply the intended file and plan for release. For `--occ`, the host recomputes the prerequisite closure from `--pack` or the sibling pack. Use proof mode separately to verify premise eligibility.
 
+The occurrence gate rejects tombstoned or uncertain nodes anywhere in the mandatory closure (`tombstoned`, `uncertain_occurrence`). Mandatory claims outside the audited roots need current formal support. Refutation, an open challenge, missing required review or missing proof blocks release (`unsupported_prerequisites`). An audited reproduction can still satisfy the root check.
+
 ## 4. Unified MCP contract
 
 Occurrence operations use the bound pack. Task witnesses need no research sidecars. The comparison tool can also open a sibling pack. Read `result.structuredContent`. These examples are separate newline-delimited requests. The third appends an observation.

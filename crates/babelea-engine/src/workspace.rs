@@ -1,6 +1,6 @@
 //! Cached counterfactual workspaces across primary and peer mounts.
 use crate::code::{
-    what_if::{CounterfactualWorkspace, DecisionMemoryRecord, SpecConstraintRecord},
+    what_if::{symbol_key, CounterfactualWorkspace, DecisionMemoryRecord, SpecConstraintRecord},
     Symbol,
 };
 use crate::{fact::FactId, overlay::OverlayEngine, tokenizer::Tokenizer};
@@ -10,7 +10,7 @@ pub fn definition_ids<'a>(engine: &'a OverlayEngine, name: &str) -> &'a [FactId]
     engine
         .workspace_cache
         .as_ref()
-        .and_then(|c| c.definitions.get(name))
+        .and_then(|c| c.definitions.get(&symbol_key(name)))
         .map_or(&[], Vec::as_slice)
 }
 
@@ -153,6 +153,7 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
     next_spec_id: &mut u32,
     pending: &mut PendingSymbols,
 ) {
+    let mut docs = BTreeMap::new();
     let mut pending_sigs: BTreeMap<String, String> = BTreeMap::new();
     let mut pending_specs: Vec<(String, (usize, usize), String)> = Vec::new();
     let mut discovered_syms: BTreeMap<String, Symbol> = BTreeMap::new();
@@ -166,15 +167,24 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
             return;
         }
         if let Some((qual, file, line, kind)) = definition(stmt) {
-            pending.definitions.entry(qual.into()).or_default().push(id);
-            if let Some((_, bare)) = qual.rsplit_once("::") {
-                pending.definitions.entry(bare.into()).or_default().push(id);
+            let key = symbol_key(qual);
+            let mut suffix = key.as_str();
+            loop {
+                pending
+                    .definitions
+                    .entry(suffix.into())
+                    .or_default()
+                    .push(id);
+                let Some((_, tail)) = suffix.split_once("::") else {
+                    break;
+                };
+                suffix = tail;
             }
             discovered_syms.insert(
                 qual.into(),
                 Symbol {
                     qualified: qual.into(),
-                    name: qual.rsplit("::").next().unwrap_or(qual).into(),
+                    name: qual.rsplit([':', '.']).next().unwrap_or(qual).into(),
                     file: file.into(),
                     line,
                     kind,
@@ -189,7 +199,7 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
         if let Some((lhs, rhs)) = stmt.split_once(" defined in ") {
             if let Some((qual_raw, kind_raw)) = lhs.split_once(" is a ") {
                 let qual = qual_raw.trim().to_string();
-                let name = qual.rsplit("::").next().unwrap_or(&qual).to_string();
+                let name = qual.rsplit([':', '.']).next().unwrap_or(&qual).to_string();
                 let kind: &'static str = match kind_raw.trim() {
                     "function" => "function",
                     "method" => "method",
@@ -235,7 +245,7 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
                 .trim();
             if let Some((fp, lp)) = loc_part.rsplit_once(':') {
                 if let Ok(line_no) = lp.parse::<usize>() {
-                    let name = qual.rsplit("::").next().unwrap_or(&qual).to_string();
+                    let name = qual.rsplit([':', '.']).next().unwrap_or(&qual).to_string();
                     let entry = discovered_syms.entry(qual.clone()).or_insert(Symbol {
                         qualified: qual,
                         name,
@@ -254,6 +264,10 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
         }
         if let Some((qual_raw, sig_raw)) = stmt.split_once(" signature: ") {
             pending_sigs.insert(qual_raw.trim().to_string(), sig_raw.trim().to_string());
+            return;
+        }
+        if let Some((qual, doc)) = stmt.split_once(" purpose: ") {
+            docs.insert(qual.to_owned(), doc.to_owned());
             return;
         }
         if let Some((caller, callee)) = stmt.split_once(" calls ") {
@@ -319,10 +333,11 @@ fn populate_what_if_workspace_from_engine<T: Tokenizer>(
         if let Some(sig) = pending_sigs.remove(&qual) {
             sym.signature = sig;
         }
+        sym.doc = docs.remove(&qual);
         ws.add_symbol(sym);
     }
     for (qual, sig) in pending_sigs {
-        let name = qual.rsplit("::").next().unwrap_or(&qual).to_string();
+        let name = qual.rsplit([':', '.']).next().unwrap_or(&qual).to_string();
         ws.add_symbol(Symbol {
             qualified: qual,
             name,

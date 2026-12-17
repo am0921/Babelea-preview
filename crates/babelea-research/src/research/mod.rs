@@ -127,17 +127,66 @@ impl<'a> ResearchView<'a> {
         self.state(id).proof_eligible() && self.roots_supported(&[id])
     }
     fn roots_supported(&self, roots: &[u64]) -> bool {
-        roots.iter().all(|&root| {
-            self.index.closure(root).is_some_and(|chain| {
-                chain.into_iter().all(|n| {
-                    self.supported(
-                        n,
-                        roots.contains(&n)
-                            || self.index.lookup(n).is_some_and(|(_, o)| o.is_hypothesis()),
-                    )
-                })
-            })
-        })
+        self.check_prerequisites(roots).is_ok()
+    }
+
+    // A joint receipt covers its roots, but never waives a challenge or
+    // substitutes for proof of an independent mandatory claim.
+    fn check_prerequisites(&self, roots: &[u64]) -> Result<(), &'static str> {
+        let mut nodes = std::collections::BTreeSet::new();
+        for &root in roots {
+            nodes.extend(self.index.checked_closure(root)?);
+        }
+        if nodes.iter().any(|&n| self.dead(n)) {
+            return Err("tombstoned");
+        }
+        if nodes.iter().any(|&n| {
+            self.index
+                .lookup(n)
+                .is_some_and(|(_, o)| o.uncertainty_flags != 0)
+        }) {
+            return Err("uncertain_occurrence");
+        }
+        if nodes.iter().any(|&n| self.vacuous(n)) {
+            return Err("vacuous_premises");
+        }
+        for n in nodes {
+            let covered =
+                roots.contains(&n) || self.index.lookup(n).is_some_and(|(_, o)| o.is_hypothesis());
+            if !self.evidence_supported(n, covered) {
+                return Err("unsupported_prerequisites");
+            }
+        }
+        Ok(())
+    }
+
+    /// Gate a graph revision against current evidence. An audited reproduction
+    /// may release the root without making it usable as a formal premise.
+    pub fn gate(
+        &self,
+        revision: &ClaimRevision,
+        expected_context: Option<[u8; 32]>,
+        subject: Option<[u8; 32]>,
+        plan: Option<[u8; 32]>,
+    ) -> J {
+        let support = self.check_prerequisites(&revision.occ_ids);
+        let context = self.index.context_sha256(revision).filter(|digest| {
+            self.scope == revision.scope
+                && support != Err("tombstoned")
+                && expected_context.is_none_or(|expected| expected == *digest)
+        });
+        let mut verdict = self.ledger.gate(revision, context, subject, plan);
+        if let Err(reason) = support {
+            // Keep more specific ledger diagnostics (e.g. an open challenge
+            // on the root itself) when a receipt would already fail.
+            if reason != "unsupported_prerequisites" || verdict.get("ok") == Some(&J::Bool(true)) {
+                if let J::Obj(fields) = &mut verdict {
+                    fields.insert("ok".into(), J::Bool(false));
+                    fields.insert("reason".into(), J::Str(reason.into()));
+                }
+            }
+        }
+        verdict
     }
     pub fn snapshot(&self) -> J {
         obj(vec![
@@ -210,14 +259,18 @@ impl<'a> ResearchView<'a> {
     }
 
     fn supported(&self, id: u64, covered: bool) -> bool {
-        let state = self.state(id);
         !self.dead(id)
             && !self.vacuous(id)
             && self
                 .index
                 .lookup(id)
                 .is_some_and(|(_, o)| o.uncertainty_flags == 0)
-            && state.pending.is_empty()
+            && self.evidence_supported(id, covered)
+    }
+
+    fn evidence_supported(&self, id: u64, covered: bool) -> bool {
+        let state = self.state(id);
+        state.pending.is_empty()
             && (!state.require_review || state.reviewed)
             && !state.refuted
             && (covered || state.proof_eligible())

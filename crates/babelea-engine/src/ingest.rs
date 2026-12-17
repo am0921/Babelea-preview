@@ -7,7 +7,7 @@ use crate::{
 };
 pub use babelea_core::ingest::{
     html_clean, ingest, ingest_raw_facts, ingest_with_aliases, parse_validity_clause, remove_patch,
-    Atomizer, RawFact, ValidityClause,
+    Atomizer, IngestBatch, RawFact, ValidityClause,
 };
 pub(crate) use babelea_core::ingest::{parse_relation, predicate_signature, subject_key};
 pub mod biba_manifest;

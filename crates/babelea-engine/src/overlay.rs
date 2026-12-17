@@ -5,9 +5,10 @@
 //!   queried via per-shard 64-Kbit Bloom pruning + Unified Global IDF + Shared-Theta Multi-Shard Block-Max WAND.
 
 use crate::bpack::{
-    compile_to_bytes, merge_bpacks_partitioned_with_tokenizer, merge_bpacks_with_tokenizer,
-    search_multi_shard_block_max_wand, search_multi_shard_phonetic_cross_script, write_bpack,
-    Bpack, BuildOptions, SearchStats, Tombstone,
+    compile_with_pinned_facets, merge_bpacks_partitioned_with_tokenizer,
+    merge_bpacks_with_tokenizer, merge_with_pinned_facets, search_multi_shard_block_max_wand,
+    search_multi_shard_phonetic_cross_script, write_bpack, Bpack, BuildOptions, SearchStats,
+    Tombstone,
 };
 use crate::entities::extract_entities;
 use crate::fact::{fnv1a, Day, FactId, TokenId};
@@ -3314,27 +3315,32 @@ impl OverlayEngine {
         out
     }
 
-    fn unified_build_options(&self) -> (BuildOptions, HashSet<FactId>) {
+    fn explicit_build_options(&self) -> BuildOptions {
+        let mut opts = BuildOptions::default();
+        for sh in &self.shards {
+            for (name, bit) in sh.bpack.explicit_facets() {
+                opts.pack_facets.entry(name.to_owned()).or_insert(bit);
+            }
+        }
+        opts
+    }
+
+    fn unified_build_options(&self) -> BuildOptions {
         let mut pack_to_bit: HashMap<String, u8> = HashMap::new();
         for sh in &self.shards {
             for (bit, name) in sh.bpack.facet_names() {
                 pack_to_bit.entry(name.clone()).or_insert(*bit);
             }
         }
-        let mut frozen_delta_ids = HashSet::new();
         for fact in self.delta_store.all_facts() {
-            frozen_delta_ids.insert(fact.id);
             let next_bit = (pack_to_bit.len() % 64) as u8;
             pack_to_bit
                 .entry(fact.source.pack.clone())
                 .or_insert(next_bit);
         }
-        (
-            BuildOptions {
-                pack_facets: pack_to_bit,
-            },
-            frozen_delta_ids,
-        )
+        BuildOptions {
+            pack_facets: pack_to_bit,
+        }
     }
 
     fn collect_multi_shard_relation_neighborhood(
@@ -3417,14 +3423,16 @@ impl OverlayEngine {
                 )
             }
         };
+        let explicit = self.explicit_build_options();
         let delta = (replay != RelationReplay::MappedOnly).then_some(&self.delta_store);
         if delta.is_some() && per_shard_rel.iter().all(Vec::is_empty) {
-            return Ok(compile_to_bytes(
+            return compile_with_pinned_facets(
                 &self.delta_store,
                 &self.delta_index,
                 tokenizer,
                 opts,
-            ));
+                &explicit,
+            );
         }
 
         let fallback_day = today_day();
@@ -3497,12 +3505,13 @@ impl OverlayEngine {
                 delta_merge_store.insert(df.clone());
             }
         }
-        Ok(compile_to_bytes(
+        compile_with_pinned_facets(
             &delta_merge_store,
             &delta_merge_index,
             tokenizer,
             opts,
-        ))
+            &explicit,
+        )
     }
 
     fn persist_manifest_locked(&mut self, anchor_path: &Path) -> io::Result<()> {
@@ -3815,7 +3824,7 @@ impl OverlayEngine {
             None
         };
         if anchor_changed {
-            let (opts, _) = self.unified_build_options();
+            let opts = self.explicit_build_options();
             if self.shards.len() == 1 && self.shards[0].tombstone.dead_count() == 0 {
                 if let Some(ref src_bp) = self.shards[0].bpack_path {
                     if src_bp.exists() && src_bp != anchor_path {
@@ -3901,7 +3910,7 @@ impl OverlayEngine {
 
         let mut retired_files: Vec<PathBuf> = Vec::new();
         if !self.delta_store.is_empty() {
-            let (opts, _) = self.unified_build_options();
+            let opts = self.unified_build_options();
             let l1_bytes =
                 self.compile_delta_shard_bytes(tokenizer, &opts, RelationReplay::Neighborhood)?;
             let dir = anchor_parent_dir(anchor_path);
@@ -4083,11 +4092,12 @@ impl OverlayEngine {
                 if let Some(pack) = &regenerated {
                     inputs.push((pack, None));
                 }
-                merge_bpacks_partitioned_with_tokenizer(
+                merge_with_pinned_facets(
                     &inputs,
                     max_shard_facts,
                     Some(tokenizer),
                     opts,
+                    &self.explicit_build_options(),
                 )?
             };
 
@@ -4186,7 +4196,11 @@ impl OverlayEngine {
             .iter()
             .map(|sh| (sh.bpack.clone(), sh.visible_tombstone().clone()))
             .collect();
-        let (opts, frozen_delta_ids) = self.unified_build_options();
+        // Flush pins the current bit layout. A full compaction can instead
+        // rebuild automatic source bits from the surviving merge winners.
+        // Keep user facets with no source rows and custom bit assignments.
+        let opts = self.explicit_build_options();
+        let frozen_delta_ids = self.delta_store.all_facts().map(|fact| fact.id).collect();
         let delta_bpack = if self.delta_store.is_empty() && !self.has_dead_relations {
             None
         } else {
@@ -6358,6 +6372,91 @@ mod tests {
         assert!(!hits.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_facet_bits_survive_delta_flush_and_repeated_compaction() {
+        let tok = O200kTokenizer::new();
+        let dir =
+            std::env::temp_dir().join(format!("babelea_custom_facets_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = BuildOptions {
+            pack_facets: HashMap::from([("tier:critical".into(), 17), ("tier:empty".into(), 29)]),
+        };
+        for flush in [false, true] {
+            let path = dir.join(format!("{flush}.bpack"));
+            write_bpack(&path, &Store::new(), &Index::new(), &tok, &opts).unwrap();
+            let mut engine = OverlayEngine::open(&path, None).unwrap();
+            assert_eq!(engine.facet_mask_for_pack("tier:empty"), Some(1 << 29));
+            engine
+                .upsert_fact(&tok, "Critical row.", "tier:critical", None, vec![], None)
+                .unwrap();
+            let dead = engine
+                .upsert_fact(&tok, "Temporary row.", "a.py", None, vec![], None)
+                .unwrap();
+            if flush {
+                engine.flush_delta_shard(&tok).unwrap();
+                engine = OverlayEngine::open(&path, None).unwrap();
+                assert!(engine.shards().len() > 1);
+            }
+            engine.tombstone_fact(dead[0]).unwrap();
+            for _ in 0..2 {
+                engine.compact_to_path(&tok, &path).unwrap();
+                engine = OverlayEngine::open(&path, None).unwrap();
+                assert_eq!(engine.facet_mask_for_pack("tier:critical"), Some(1 << 17));
+                assert_eq!(engine.facet_mask_for_pack("tier:empty"), Some(1 << 29));
+                assert_eq!(engine.facet_mask_for_pack("a.py"), None);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partitioned_compaction_prunes_dead_sources_but_keeps_named_facets() {
+        let tok = std::sync::Arc::new(O200kTokenizer::new());
+        let dir = std::env::temp_dir().join(format!("babelea_live_facets_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = Bpack::open(&make_temp_bpack(&dir, &["Deleted row."])).unwrap();
+        let path = dir.join("merged.bpack");
+        let opts = BuildOptions {
+            pack_facets: HashMap::from([("user".to_owned(), 17)]),
+        };
+        merge_bpacks_with_tokenizer(&[(&input, None)], &path, Some(tok.as_ref()), &opts).unwrap();
+        let mut engine = OverlayEngine::open(&path, None).unwrap();
+        engine
+            .tombstone_fact(input.fact_meta(0).unwrap().fact_id_hash)
+            .unwrap();
+        for file in ["a.py", "b.py"] {
+            engine
+                .upsert_fact(
+                    tok.as_ref(),
+                    &format!("Live row for {file}."),
+                    file,
+                    None,
+                    vec![],
+                    None,
+                )
+                .unwrap();
+        }
+        engine.set_lsm_config(LsmConfig {
+            max_shard_facts: 1,
+            ..Default::default()
+        });
+        assert!(engine
+            .start_async_compaction(tok.clone(), path.clone())
+            .unwrap());
+        engine.wait_compaction().unwrap().unwrap();
+        let mut reopened = OverlayEngine::open(&path, None).unwrap();
+        assert_eq!(reopened.shards().len(), 2);
+        for sh in reopened.shards() {
+            assert_eq!(sh.bpack.facet_mask_for_pack("user"), Some(1 << 17));
+            assert_eq!(sh.bpack.facet_mask_for_pack("a.py"), Some(1));
+            assert_eq!(sh.bpack.facet_mask_for_pack("b.py"), Some(2));
+            assert_eq!(sh.bpack.facet_mask_for_pack("base"), None);
+        }
+        reopened.compact_to_path(tok.as_ref(), &path).unwrap();
+        assert_eq!(reopened.facet_mask_for_pack("user"), Some(1 << 17));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

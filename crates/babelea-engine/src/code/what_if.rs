@@ -330,6 +330,10 @@ impl Default for CounterfactualWorkspace {
     }
 }
 
+pub(crate) fn symbol_key(name: &str) -> String {
+    name.trim().replace('.', "::")
+}
+
 impl CounterfactualWorkspace {
     pub fn new() -> Self {
         // Pre-warm singleton `o200k_base` BPE ranks at workspace setup time so query-time
@@ -356,11 +360,11 @@ impl CounterfactualWorkspace {
 
     /// Register one [`Symbol`] into the caller graph.
     pub fn add_symbol(&mut self, sym: Symbol) -> Option<usize> {
-        if let Some(&existing) = self.by_qualified.get(&sym.qualified) {
+        if let Some(&existing) = self.by_qualified.get(&symbol_key(&sym.qualified)) {
             return Some(existing);
         }
         let idx = self.symbols.len();
-        self.by_qualified.insert(sym.qualified.clone(), idx);
+        self.by_qualified.insert(symbol_key(&sym.qualified), idx);
         self.by_bare_name
             .entry(sym.name.clone())
             .or_default()
@@ -390,7 +394,8 @@ impl CounterfactualWorkspace {
 
     /// Resolve a qualified or bare symbol name to its bitset indices.
     pub fn resolve_symbol_indices(&self, name: &str) -> Vec<usize> {
-        let trimmed = name.trim();
+        let key = symbol_key(name);
+        let trimmed = key.as_str();
         if let Some(&idx) = self.by_qualified.get(trimmed) {
             return vec![idx];
         }
@@ -414,12 +419,11 @@ impl CounterfactualWorkspace {
     pub fn add_call_edge_names(&mut self, caller: &str, callee: &str) {
         let callers = self.resolve_symbol_indices(caller);
         let callees = self.resolve_symbol_indices(callee);
-        for &u in &callers {
-            for &v in &callees {
-                if u != v {
-                    self.callees_adj[u].set(v);
-                    self.callers_adj[v].set(u);
-                }
+        // Ambiguous shorthand is valid for lookup, never for minting edges.
+        if let ([u], [v]) = (callers.as_slice(), callees.as_slice()) {
+            if u != v {
+                self.callees_adj[*u].set(*v);
+                self.callers_adj[*v].set(*u);
             }
         }
     }

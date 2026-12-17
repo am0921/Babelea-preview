@@ -64,6 +64,30 @@ pub struct Symbol {
     pub is_test: bool,
 }
 
+impl Symbol {
+    fn aliases(&self) -> Vec<(String, String)> {
+        let mut aliases = vec![(self.qualified.clone(), self.name.clone())];
+        let spaced = self.name.replace('_', " ");
+        if spaced != self.name {
+            aliases.push((self.qualified.clone(), spaced));
+        }
+        aliases
+    }
+
+    pub fn location_fact(&self) -> RawFact {
+        let location = format!("{}:{}", self.file, self.line);
+        RawFact {
+            statement: format!(
+                "{} is located at {location} ({}).",
+                self.qualified, self.signature
+            ),
+            source_span: (0, 0),
+            aliases: self.aliases(),
+            title: Some(location),
+        }
+    }
+}
+
 /// A raw-code unit for the BM25 baseline: one item's source text
 /// (doc comment, signature, body) under its file path. The bench
 /// prefixes the file path, matching the fact title's position.
@@ -1789,7 +1813,7 @@ fn make_raw_code_fact(file: &str, statement: String) -> RawFact {
 
 /// Strip Python `#` comments and single/double/triple-quoted string literals,
 /// preserving line count and leading indentation.
-fn strip_python_comments_and_strings(src: &str) -> Vec<String> {
+fn strip_python_comments_and_strings(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -1858,8 +1882,7 @@ fn strip_python_comments_and_strings(src: &str) -> Vec<String> {
         out.push(b);
         i += 1;
     }
-    let cleaned = String::from_utf8_lossy(&out).into_owned();
-    cleaned.lines().map(str::to_string).collect()
+    String::from_utf8(out).expect("masking preserves UTF-8")
 }
 
 /// Strip C-style `//` and `/* ... */` comments plus quoted / backtick string literals
@@ -1868,7 +1891,7 @@ fn strip_c_like_comments_and_strings(
     src: &str,
     strip_single_quotes: bool,
     backtick_escapes: bool,
-) -> Vec<String> {
+) -> String {
     let bytes = src.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -1949,178 +1972,16 @@ fn strip_c_like_comments_and_strings(
         out.push(b);
         i += 1;
     }
-    let cleaned = String::from_utf8_lossy(&out).into_owned();
-    cleaned.lines().map(str::to_string).collect()
+    String::from_utf8(out).expect("masking preserves UTF-8")
 }
 
-/// Lightweight zero-dependency Python AST atomizer (classes, defs, async defs, imports).
-pub fn atomize_python(files: &[(String, String)]) -> Vec<RawFact> {
-    let mut facts = Vec::new();
-    for (file, src) in files {
-        let mut current_class: Option<(usize, String)> = None;
-        let orig_lines: Vec<&str> = src.lines().collect();
-        let clean_lines = strip_python_comments_and_strings(src);
-        for (idx, clean_line) in clean_lines.iter().enumerate() {
-            let trimmed = clean_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let orig_trimmed = orig_lines.get(idx).copied().unwrap_or(clean_line).trim();
-            let indent = clean_line.len() - clean_line.trim_start().len();
-            if let Some((c_indent, _)) = &current_class {
-                if indent <= *c_indent && !trimmed.starts_with('@') {
-                    current_class = None;
-                }
-            }
-            if let Some(rest) = trimmed.strip_prefix("class ") {
-                let name = rest
-                    .split(|c: char| c == '(' || c == ':' || c.is_whitespace())
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !name.is_empty() {
-                    let sig = orig_trimmed.trim_end_matches(':');
-                    facts.push(make_raw_code_fact(
-                        file,
-                        format!("{file} defines Python {sig}."),
-                    ));
-                    current_class = Some((indent, name.to_string()));
-                }
-            } else if let Some(rest) = trimmed
-                .strip_prefix("async def ")
-                .or_else(|| trimmed.strip_prefix("def "))
-            {
-                let name = rest
-                    .split(|c: char| c == '(' || c.is_whitespace())
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if !name.is_empty() {
-                    let sig = orig_trimmed.trim_end_matches(':');
-                    let stmt = match &current_class {
-                        Some((_, cls)) => {
-                            format!("{file} defines method {cls}.{name} ({sig}).")
-                        }
-                        None => format!("{file} defines Python function {name} ({sig})."),
-                    };
-                    facts.push(make_raw_code_fact(file, stmt));
-                }
-            } else if trimmed.starts_with("from ") || trimmed.starts_with("import ") {
-                facts.push(make_raw_code_fact(
-                    file,
-                    format!("{file} imports `{orig_trimmed}`."),
-                ));
-            }
-        }
-    }
-    facts
-}
+mod polyglot;
+pub use polyglot::atomize as atomize_python;
+pub use polyglot::atomize as atomize_typescript;
+pub use polyglot::atomize as atomize_go;
+pub use polyglot::PolyglotIndex;
 
-/// Lightweight zero-dependency TypeScript / JavaScript AST atomizer.
-pub fn atomize_typescript(files: &[(String, String)]) -> Vec<RawFact> {
-    let mut facts = Vec::new();
-    for (file, src) in files {
-        let orig_lines: Vec<&str> = src.lines().collect();
-        let clean_lines = strip_c_like_comments_and_strings(src, true, true);
-        for (idx, clean_line) in clean_lines.iter().enumerate() {
-            let trimmed = clean_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let orig_trimmed = orig_lines.get(idx).copied().unwrap_or(clean_line).trim();
-            let core = trimmed
-                .strip_prefix("export default ")
-                .or_else(|| trimmed.strip_prefix("export "))
-                .unwrap_or(trimmed);
-            let core = core.strip_prefix("async ").unwrap_or(core);
-            if let Some(rest) = core.strip_prefix("function ") {
-                let name = rest
-                    .split(|c: char| c == '(' || c == '<' || c.is_whitespace())
-                    .next()
-                    .unwrap_or("");
-                if !name.is_empty() {
-                    let sig = orig_trimmed.trim_end_matches('{').trim();
-                    facts.push(make_raw_code_fact(
-                        file,
-                        format!("{file} defines TS/JS function {name} ({sig})."),
-                    ));
-                }
-            } else if let Some(rest) = core
-                .strip_prefix("class ")
-                .or_else(|| core.strip_prefix("interface "))
-                .or_else(|| core.strip_prefix("type "))
-            {
-                let name = rest
-                    .split(|c: char| c == '<' || c == '{' || c == '=' || c.is_whitespace())
-                    .next()
-                    .unwrap_or("");
-                if !name.is_empty() {
-                    let sig = orig_trimmed.trim_end_matches('{').trim();
-                    facts.push(make_raw_code_fact(
-                        file,
-                        format!("{file} defines TS/JS symbol {name} ({sig})."),
-                    ));
-                }
-            } else if trimmed.starts_with("import ") {
-                facts.push(make_raw_code_fact(
-                    file,
-                    format!("{file} imports `{orig_trimmed}`."),
-                ));
-            }
-        }
-    }
-    facts
-}
-
-/// Lightweight zero-dependency Go AST atomizer (structs, interfaces, funcs, methods).
-pub fn atomize_go(files: &[(String, String)]) -> Vec<RawFact> {
-    let mut facts = Vec::new();
-    for (file, src) in files {
-        let orig_lines: Vec<&str> = src.lines().collect();
-        let clean_lines = strip_c_like_comments_and_strings(src, true, false);
-        for (idx, clean_line) in clean_lines.iter().enumerate() {
-            let trimmed = clean_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let orig_trimmed = orig_lines.get(idx).copied().unwrap_or(clean_line).trim();
-            if let Some(rest) = trimmed.strip_prefix("func ") {
-                let sig = orig_trimmed.trim_end_matches('{').trim();
-                let name = if rest.starts_with('(') {
-                    rest.split(')')
-                        .nth(1)
-                        .unwrap_or("")
-                        .trim()
-                        .split(|c: char| c == '(' || c == '[' || c.is_whitespace())
-                        .next()
-                        .unwrap_or("")
-                } else {
-                    rest.split(|c: char| c == '(' || c == '[' || c.is_whitespace())
-                        .next()
-                        .unwrap_or("")
-                };
-                if !name.is_empty() {
-                    facts.push(make_raw_code_fact(
-                        file,
-                        format!("{file} defines Go func {name} ({sig})."),
-                    ));
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("type ") {
-                let name = rest.split_whitespace().next().unwrap_or("");
-                if !name.is_empty() {
-                    let sig = orig_trimmed.trim_end_matches('{').trim();
-                    facts.push(make_raw_code_fact(
-                        file,
-                        format!("{file} defines Go type {name} ({sig})."),
-                    ));
-                }
-            }
-        }
-    }
-    facts
-}
-
-/// Dispatch source atomization automatically by file extension (`.rs`, `.py`, `.ts`, `.tsx`, `.js`, `.go`).
+/// Dispatch source atomization by file extension (`.rs`, `.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.go`).
 pub fn atomize_source_auto(file: &str, src: &str) -> Vec<RawFact> {
     if file.ends_with(".rs") {
         atomize_rust(
@@ -2128,18 +1989,8 @@ pub fn atomize_source_auto(file: &str, src: &str) -> Vec<RawFact> {
             CodeFactOptions::default(),
         )
         .raws
-    } else if file.ends_with(".py") {
-        atomize_python(&[(file.to_string(), src.to_string())])
-    } else if file.ends_with(".ts")
-        || file.ends_with(".tsx")
-        || file.ends_with(".js")
-        || file.ends_with(".jsx")
-    {
-        atomize_typescript(&[(file.to_string(), src.to_string())])
-    } else if file.ends_with(".go") {
-        atomize_go(&[(file.to_string(), src.to_string())])
     } else {
-        Vec::new()
+        polyglot::atomize(&[(file.to_owned(), src.to_owned())])
     }
 }
 
@@ -2163,39 +2014,13 @@ pub fn extract_call_edges(
     src: &str,
     known_symbols: &std::collections::HashSet<String>,
 ) -> Vec<CallEdge> {
-    let is_py = file.ends_with(".py");
-    let is_rs = file.ends_with(".rs");
-    let is_ts = file.ends_with(".ts")
-        || file.ends_with(".tsx")
-        || file.ends_with(".js")
-        || file.ends_with(".jsx");
-    let is_go = file.ends_with(".go");
-    if !(is_py || is_rs || is_ts || is_go) {
-        return Vec::new();
+    if !file.ends_with(".rs") {
+        return polyglot::extract(file, src, known_symbols);
     }
-
-    let lines: Vec<String> = if is_py {
-        strip_python_comments_and_strings(src)
-    } else if is_rs {
-        strip_source(src).0.lines().map(str::to_string).collect()
-    } else {
-        strip_c_like_comments_and_strings(src, true, !is_go)
-    };
-
+    let lines: Vec<String> = strip_source(src).0.lines().map(str::to_string).collect();
     let mut local_defs: Vec<(String, usize)> = Vec::new();
     for (line_idx, raw_line) in lines.iter().enumerate() {
-        let trimmed = raw_line.trim();
-        let def_name = if is_rs {
-            extract_ident_after(trimmed, "fn ")
-        } else if is_py {
-            extract_ident_after(trimmed, "def ")
-        } else if is_ts {
-            extract_ident_after(trimmed, "function ")
-        } else if is_go {
-            extract_go_func_name(trimmed)
-        } else {
-            None
-        };
+        let def_name = extract_ident_after(raw_line.trim(), "fn ");
         if let Some(name) = def_name {
             if name.len() >= 2 {
                 local_defs.push((name, line_idx));
@@ -2210,139 +2035,28 @@ pub fn extract_call_edges(
 
     let mut edges = std::collections::BTreeSet::new();
     for (caller, start_line) in &local_defs {
-        let body = if is_py {
-            let def_line = &lines[*start_line];
-            let def_indent = def_line.len() - def_line.trim_start().len();
-            let mut parts = Vec::new();
-            // Locate the signature-terminating `:` at paren/bracket/brace depth 0
-            // (handling multiline and type-annotated Python signatures).
-            let mut sig_depth = 0i32;
-            let mut saw_open_paren = false;
-            let mut sig_end: Option<(usize, usize)> = None;
-            'sig: for (rel_idx, l) in lines.iter().skip(*start_line).enumerate() {
-                for (bi, ch) in l.char_indices() {
-                    match ch {
-                        '(' => {
-                            saw_open_paren = true;
-                            sig_depth += 1;
-                        }
-                        '[' | '{' => sig_depth += 1,
-                        ')' | ']' | '}' => sig_depth = (sig_depth - 1).max(0),
-                        ':' if saw_open_paren && sig_depth == 0 => {
-                            sig_end = Some((*start_line + rel_idx, bi));
-                            break 'sig;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let body_start = if let Some((sig_line_idx, colon_pos)) = sig_end {
-                let inline = lines[sig_line_idx][colon_pos + 1..].trim();
-                if !inline.is_empty() {
-                    parts.push(inline.to_string());
-                }
-                sig_line_idx + 1
-            } else {
-                *start_line + 1
-            };
-            if parts.is_empty() {
-                for l in lines.iter().skip(body_start) {
-                    if l.trim().is_empty() {
-                        continue;
-                    }
-                    let ind = l.len() - l.trim_start().len();
-                    if ind <= def_indent {
-                        break;
-                    }
-                    parts.push(l.clone());
-                }
-            }
-            parts.join("\n")
-        } else {
-            // Brace-delimited scope extraction tracking paren/bracket/inline-type-brace depth
-            // so Rust `[T; N]` array params and TS/Go inline `{ ... }` types do not end the scan.
+        let body = {
             let mut parts = Vec::new();
             let mut depth = 0i32;
             let mut started = false;
             let mut paren_depth = 0i32;
             let mut bracket_depth = 0i32;
-            let mut skip_type_brace_depth = 0i32;
-            let mut prev_non_ws: Option<u8> = None;
-            let mut cur_word = String::new();
-            let mut prev_word = String::new();
             'scan: for l in lines.iter().skip(*start_line) {
                 if !started {
                     let mut body_start_col: Option<usize> = None;
                     for (bi, ch) in l.char_indices() {
-                        if skip_type_brace_depth > 0 {
-                            if ch == '{' {
-                                skip_type_brace_depth += 1;
-                            } else if ch == '}' {
-                                skip_type_brace_depth -= 1;
-                                if skip_type_brace_depth == 0 {
-                                    prev_non_ws = Some(b'}');
-                                    cur_word.clear();
-                                    prev_word.clear();
-                                }
-                            }
-                            continue;
-                        }
-                        if ch.is_ascii_alphanumeric() || ch == '_' {
-                            cur_word.push(ch);
-                            prev_non_ws = Some(ch as u8);
-                            continue;
-                        } else if !cur_word.is_empty() {
-                            prev_word = std::mem::take(&mut cur_word);
-                        }
                         match ch {
-                            '(' => {
-                                paren_depth += 1;
-                                prev_non_ws = Some(b'(');
-                                prev_word.clear();
-                            }
-                            ')' => {
-                                paren_depth = (paren_depth - 1).max(0);
-                                prev_non_ws = Some(b')');
-                                prev_word.clear();
-                            }
-                            '[' => {
-                                bracket_depth += 1;
-                                prev_non_ws = Some(b'[');
-                                prev_word.clear();
-                            }
-                            ']' => {
-                                bracket_depth = (bracket_depth - 1).max(0);
-                                prev_non_ws = Some(b']');
-                                prev_word.clear();
-                            }
-                            ';' if paren_depth == 0 && bracket_depth == 0 => {
-                                // Declaration without body (e.g. trait method signature).
-                                break 'scan;
-                            }
+                            '(' => paren_depth += 1,
+                            ')' => paren_depth = (paren_depth - 1).max(0),
+                            '[' => bracket_depth += 1,
+                            ']' => bracket_depth = (bracket_depth - 1).max(0),
+                            ';' if paren_depth == 0 && bracket_depth == 0 => break 'scan,
                             '{' if paren_depth == 0 && bracket_depth == 0 => {
-                                let is_inline_ts_type = is_ts
-                                    && matches!(
-                                        prev_non_ws,
-                                        Some(b':') | Some(b'<') | Some(b'|') | Some(b'&')
-                                    );
-                                let is_inline_go_type =
-                                    is_go && (prev_word == "struct" || prev_word == "interface");
-                                if is_inline_ts_type || is_inline_go_type {
-                                    skip_type_brace_depth = 1;
-                                } else {
-                                    body_start_col = Some(bi);
-                                    break;
-                                }
-                            }
-                            c if !c.is_whitespace() => {
-                                prev_non_ws = Some(if c.is_ascii() { c as u8 } else { b'?' });
-                                prev_word.clear();
+                                body_start_col = Some(bi);
+                                break;
                             }
                             _ => {}
                         }
-                    }
-                    if !cur_word.is_empty() {
-                        prev_word = std::mem::take(&mut cur_word);
                     }
                     if let Some(brace_pos) = body_start_col {
                         started = true;
@@ -2430,25 +2144,6 @@ fn extract_ident_after(line: &str, kw: &str) -> Option<String> {
     }
 }
 
-fn extract_go_func_name(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("func ")?.trim_start();
-    let after_recv = if rest.starts_with('(') {
-        let close = rest.find(')')?;
-        rest[close + 1..].trim_start()
-    } else {
-        rest
-    };
-    let ident: String = after_recv
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    if ident.is_empty() {
-        None
-    } else {
-        Some(ident)
-    }
-}
-
 /// Convert [`CallEdge`]s into atomic [`RawFact`]s using Babelea's `DependsOn` frame
 /// (`"<caller> depends on <callee>"`) so `RelationCsr` and 1-hop bridge expansion
 /// traverse call graphs automatically.
@@ -2478,7 +2173,22 @@ pub struct SyncManifest {
     pub files: std::collections::BTreeMap<String, u64>,
 }
 
+fn valid_inventory_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 4096 && !name.contains(char::is_control)
+}
+
 impl SyncManifest {
+    pub fn validate_symbols(names: &HashSet<String>) -> std::io::Result<()> {
+        if names.iter().all(|n| valid_inventory_name(n)) {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid .bsync symbol inventory",
+            ))
+        }
+    }
+
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
         Self::load_with_symbols(path).map(|(manifest, _)| manifest)
     }
@@ -2521,17 +2231,32 @@ impl SyncManifest {
         let mut symbols = None;
         for (i, line) in text.lines().enumerate() {
             if let Some(names) = line.strip_prefix("#symbols-v1\t") {
-                if i != 0
-                    || !names
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' '))
-                {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        "invalid .bsync symbol inventory",
-                    ));
+                let invalid =
+                    || Error::new(ErrorKind::InvalidData, "invalid .bsync symbol inventory");
+                if i != 0 {
+                    return Err(invalid());
                 }
-                symbols = Some(names.split_ascii_whitespace().map(str::to_owned).collect());
+                let mut inventory = HashSet::new();
+                for token in names.split(' ').filter(|t| !t.is_empty()) {
+                    let name = if let Some(hex) = token.strip_prefix('~') {
+                        if hex.len() > 8192 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(invalid());
+                        }
+                        String::from_utf8(crate::crypto::hex_decode(hex).map_err(|_| invalid())?)
+                            .map_err(|_| invalid())?
+                    } else if token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        token.to_owned()
+                    } else {
+                        return Err(invalid());
+                    };
+                    if !valid_inventory_name(&name) || !inventory.insert(name) {
+                        return Err(invalid());
+                    }
+                }
+                symbols = Some(inventory);
                 continue;
             }
             let (h, rel) = line
@@ -2558,7 +2283,19 @@ impl SyncManifest {
         Self::load(path)?;
         let mut out = String::new();
         if let Some(names) = symbols {
-            let mut names = names.iter().map(String::as_str).collect::<Vec<_>>();
+            Self::validate_symbols(names)?;
+            // Preserve old ASCII inventories verbatim. A reserved prefix
+            // escapes qualified paths, whitespace and Unicode losslessly.
+            let mut names = names
+                .iter()
+                .map(|name| {
+                    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                        name.clone()
+                    } else {
+                        format!("~{}", crate::crypto::hex_encode(name.as_bytes()))
+                    }
+                })
+                .collect::<Vec<_>>();
             names.sort_unstable();
             out.push_str("#symbols-v1\t");
             out.push_str(&names.join(" "));
@@ -2901,7 +2638,7 @@ word", r#"invisible"#);
         let py_facts = atomize_source_auto("cache.py", py);
         assert!(py_facts
             .iter()
-            .any(|f| f.statement.contains("Cache.get_item")));
+            .any(|f| f.statement.contains("Cache::get_item")));
         assert!(py_facts.iter().any(|f| f.statement.contains("fetch")));
 
         let ts =
@@ -3129,7 +2866,7 @@ func serve(cfg struct{ Port int }, v interface{}) interface{} {
         assert!(
             go_facts
                 .iter()
-                .any(|f| f.statement.contains("Go func serve")),
+                .any(|f| f.statement.contains("srv::serve is defined in srv.go")),
             "{:?}",
             go_facts
                 .iter()

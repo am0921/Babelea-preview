@@ -355,6 +355,10 @@ impl ResearchIndex {
     /// Topological order on the traversed edges. Never emit a partial or
     /// cyclic prerequisite chain, even for external adapter input.
     pub fn closure(&self, id: u64) -> Option<Vec<u64>> {
+        self.checked_closure(id).ok()
+    }
+
+    pub(super) fn checked_closure(&self, id: u64) -> Result<Vec<u64>, &'static str> {
         let mut stack = vec![(id, false)];
         let mut visiting = HashSet::new();
         let mut done = HashSet::new();
@@ -369,8 +373,16 @@ impl ResearchIndex {
                 output.push(x);
                 continue;
             }
-            if self.lookup(x)?.1.is_local() || !visiting.insert(x) {
-                return None;
+            if self
+                .lookup(x)
+                .ok_or("unsupported_prerequisites")?
+                .1
+                .is_local()
+            {
+                return Err("uncertain_occurrence");
+            }
+            if !visiting.insert(x) {
+                return Err("unsupported_prerequisites");
             }
             stack.push((x, true));
             for edge in self.dependencies(x).iter().rev() {
@@ -379,7 +391,7 @@ impl ResearchIndex {
                 }
             }
         }
-        Some(output)
+        Ok(output)
     }
 
     // A name or formula is a lead, never a revision equivalence. Keep the
