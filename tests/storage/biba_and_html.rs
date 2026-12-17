@@ -260,6 +260,16 @@ fn issue18_allowed_trust_mask_filters_multi_shard_block_max_wand() {
             pack_name,
             day,
         );
+        // Keep the routing vocabulary informative under every trust mask.
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Maintenance schedule.",
+            pack_name,
+            day,
+        );
         let bytes = compile_to_bytes(&store, &index, &tok, &BuildOptions::default());
         Bpack::from_bytes(bytes).expect("open bpack")
     };
@@ -351,6 +361,15 @@ fn issue18_overlay_engine_opens_saves_and_filters_bman_v3_alongside_v1_v2() {
             &SentenceAtomizer,
             &tok,
             stmt,
+            pack,
+            day,
+        );
+        ingest(
+            &mut store,
+            &mut index,
+            &SentenceAtomizer,
+            &tok,
+            "Maintenance schedule.",
             pack,
             day,
         );

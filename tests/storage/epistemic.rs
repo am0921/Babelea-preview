@@ -1039,11 +1039,14 @@ fn issue_34_adversarial_mutual_supersession_tombstone_metadata_aliases_multiling
         m0.valid_to, 999,
         "must copy live ours metadata, not tombstoned theirs copy"
     );
-    let (rev2_hits, _) =
-        res_tomb
-            .merged_bpack
-            .search_block_max_wand(&tok.encode_text("PUMP-REV2"), None, None, 4);
-    assert_eq!(rev2_hits.len(), 1, "live ours alias must survive merge");
+    // Singleton postings have zero IDF. Check the actual alias postings.
+    for t in tok.encode_text("PUMP-REV2") {
+        assert_eq!(
+            res_tomb.merged_bpack.token_df(t),
+            1,
+            "live ours alias must survive merge"
+        );
+    }
 
     // ------------------------------------------------------------------------
     // (3) Single-sided search alias addition on an UNCHANGED live `FactId` (`(true, true, true)`):

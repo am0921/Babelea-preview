@@ -236,6 +236,25 @@ impl EvidenceLedger {
     pub fn state(&self, revision: &ClaimRevision) -> State {
         self.states.get(revision).cloned().unwrap_or_default()
     }
+    /// Include observations without treating a legacy record as a verifier receipt.
+    pub fn state_json(&self, revision: &ClaimRevision) -> JsonVal {
+        self.describe_state(revision, &self.state(revision))
+    }
+
+    pub(super) fn describe_state(&self, revision: &ClaimRevision, state: &State) -> JsonVal {
+        let reported = state.proposal.is_none()
+            && self.active.get(revision).is_some_and(|events| {
+                events.iter().any(|&i| {
+                    let event = &self.events[i];
+                    match &event.governance {
+                        None => event.outcome != Outcome::Revoked,
+                        Some((_, action)) => matches!(action, Action::Report { .. }),
+                    }
+                })
+            });
+        state.json_with_reports(reported)
+    }
+
     pub fn head(&self) -> [u8; 32] {
         self.events.last().map(|e| e.sha256).unwrap_or_default()
     }

@@ -7,16 +7,15 @@
 use crate::bpack::FacetFilter;
 use crate::bpack::{
     compile_with_pinned_facets, merge_bpacks_with_tokenizer, merge_partitions,
-    merge_with_pinned_facets, search_multi_shard_block_max_wand,
-    search_multi_shard_phonetic_cross_script, write_bpack, Bpack, BsrcStore, BuildOptions,
-    SearchStats, Tombstone,
+    merge_with_pinned_facets, search_multi_shard_block_max_wand, write_bpack, Bpack, BsrcStore,
+    BuildOptions, SearchStats, Tombstone,
 };
 use crate::entities::extract_entities;
 use crate::fact::{fnv1a, fnv1a_extend, Day, FactId, TokenId};
 use crate::index::Index;
 use crate::ingest::biba_manifest::{
-    evaluate_biba_write, search_trusted_shards_block_max_wand, shard_matches_trust_mask,
-    BibaResolution, BmanifestV3, BmanifestV3Entry, TrustTier, TRUST_MASK_VERIFIED_DEFAULT,
+    evaluate_biba_write, shard_matches_trust_mask, BibaResolution, BmanifestV3, BmanifestV3Entry,
+    TrustTier, TRUST_MASK_VERIFIED_DEFAULT,
 };
 use crate::ingest::{ingest_raw_facts, RawFact};
 use crate::memory::{
@@ -24,7 +23,6 @@ use crate::memory::{
     MappedMemoryPack, MemoryConfig, MemoryIndex, MemoryPack, MultiShardMemoryStats,
 };
 use crate::repack::RepackRequest;
-use crate::retrieve::candidates_for_query;
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -354,6 +352,50 @@ fn file_signature(path: &Path) -> Option<FileSig> {
     Some((m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
 }
 
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> u64 {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut ByHandleFileInformation) -> i32;
+    }
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: [0; 2],
+        last_access_time: [0; 2],
+        last_write_time: [0; 2],
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: `file` owns a live OS handle and `info` points to a valid
+    // `BY_HANDLE_FILE_INFORMATION`-compatible C struct for the duration of the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0 {
+        ((info.file_index_high as u64) << 32) | (info.file_index_low as u64)
+    } else {
+        0
+    }
+}
+
 #[cfg(not(unix))]
 fn file_signature(path: &Path) -> Option<FileSig> {
     let m = std::fs::metadata(path).ok()?;
@@ -363,7 +405,11 @@ fn file_signature(path: &Path) -> Option<FileSig> {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
         .unwrap_or((0, 0));
-    Some((0, m.len(), sec, nsec))
+    #[cfg(windows)]
+    let ino = windows_file_id(path);
+    #[cfg(not(windows))]
+    let ino = 0;
+    Some((ino, m.len(), sec, nsec))
 }
 
 #[cfg(unix)]
@@ -377,7 +423,13 @@ fn wal_ino_and_len(path: &Path) -> (u64, u64) {
 #[cfg(not(unix))]
 fn wal_ino_and_len(path: &Path) -> (u64, u64) {
     std::fs::metadata(path)
-        .map(|m| (0, m.len()))
+        .map(|m| {
+            #[cfg(windows)]
+            let ino = windows_file_id(path);
+            #[cfg(not(windows))]
+            let ino = 0;
+            (ino, m.len())
+        })
         .unwrap_or((0, 0))
 }
 
@@ -1389,6 +1441,8 @@ impl OverlayEngine {
                 .as_deref()
                 .is_some_and(|mp| file_signature(mp) != ms.last_bmem_sig)
         });
+        let base_changed =
+            manifest_changed || default_bmem_changed || any_bpack_changed || any_bmem_changed;
         let (cur_wal_ino, cur_wal_len) = self
             .wal_path
             .as_deref()
@@ -1398,12 +1452,7 @@ impl OverlayEngine {
             && ((self.wal_read_offset > 0 && cur_wal_ino != self.last_wal_ino)
                 || cur_wal_len < self.wal_read_offset);
 
-        if manifest_changed
-            || default_bmem_changed
-            || any_bpack_changed
-            || any_bmem_changed
-            || wal_rotated
-        {
+        if base_changed || wal_rotated {
             if let Some(bp) = self.bpack_path.clone() {
                 if bp.exists() {
                     let loaded = load_shards_for_anchor(
@@ -2480,7 +2529,6 @@ impl OverlayEngine {
     /// Mark a fact dead across any `.bpack` shard(s) containing it or remove it from `delta_store`.
     pub fn tombstone_fact(&mut self, fact_id: FactId) -> io::Result<bool> {
         let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
-        self.verify_wal_prefix()?;
         let manifest_changed = self
             .manifest_path
             .as_deref()
@@ -2490,6 +2538,7 @@ impl OverlayEngine {
                 .as_deref()
                 .is_some_and(|sp| file_signature(sp) != sh.last_bpack_sig)
         });
+        self.verify_wal_prefix()?;
         if manifest_changed || any_bpack_changed {
             if let Some(bp) = self.bpack_path.clone() {
                 if bp.exists() {
@@ -2702,8 +2751,7 @@ impl OverlayEngine {
     }
 
     /// Merged deterministic search across permitted `.bpack` shards (filtered by
-    /// `self.allowed_trust_mask()` + 64-Kbit Shard Bloom pruning + Unified Global IDF +
-    /// Shared-Theta Multi-Shard Block-Max WAND) and `delta_index` (`L0`).
+    /// `self.allowed_trust_mask()`) and live L0, using one global lexical plan.
     pub fn search<'f, T: Tokenizer>(
         &self,
         tokenizer: &T,
@@ -2739,85 +2787,25 @@ impl OverlayEngine {
             return (Vec::new(), OverlaySearchStats::default());
         }
 
-        let query_tokens = tokenizer.encode_text(query_text);
-        let anchor_seqs: Vec<Vec<TokenId>> = anchor_texts
-            .iter()
-            .map(|a| tokenizer.encode_text(a))
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let base_k = if anchor_seqs.is_empty() {
-            top_k
-        } else {
-            (top_k * 2).max(32)
-        };
+        use crate::bpack::lexical::{search, Delta, Shard};
         let mut ranking = crate::retrieve::TestFactRanking::new(query_text);
-        let trusted_shards: Vec<(TrustTier, &Bpack, Option<&Tombstone>)> = self
-            .shards
-            .iter()
-            .map(|s| (s.trust_tier, s.bpack.as_ref(), Some(s.visible_tombstone())))
-            .collect();
-        let (shard_hits, mstats) = ranking.search(
-            base_k,
-            |limit| {
-                search_trusted_shards_block_max_wand(
-                    &trusted_shards,
-                    allowed_trust_mask,
-                    &query_tokens,
-                    facet_filter,
-                    limit,
-                )
-            },
-            |h| tokenizer.decode(&self.shards[h.shard_idx].bpack.fact_tokens(h.dense_id)),
-        );
-
-        let mut merged: HashMap<FactId, OverlayHit> = HashMap::new();
-        for h in shard_hits {
-            let mut score = h.score;
-            let mut anchor_matched = false;
-            if !anchor_seqs.is_empty() {
-                let toks = self.shards[h.shard_idx].bpack.fact_tokens(h.dense_id);
-                let matched_anchors = anchor_seqs
-                    .iter()
-                    .filter(|seq| contains_subseq(&toks, seq))
-                    .count();
-                if matched_anchors > 0 {
-                    anchor_matched = true;
-                    score += (matched_anchors as f64) * 4.0;
-                }
-            }
-            merged.insert(
-                h.fact_id,
-                OverlayHit {
-                    fact_id: h.fact_id,
-                    source: make_shard_source(h.shard_idx, h.dense_id),
-                    score,
-                    anchor_matched,
-                },
-            );
-        }
-
-        // 2) Live L0 Delta layer: unified Global-IDF scoring across permitted shards + delta.
-        let mut delta_candidates = 0usize;
-        let allowed_shard_indices: Vec<usize> = self
+        let trusted: Vec<_> = self
             .shards
             .iter()
             .enumerate()
-            .filter_map(|(idx, s)| {
-                shard_matches_trust_mask(s.trust_tier, allowed_trust_mask).then_some(idx)
+            .filter(|(_, s)| shard_matches_trust_mask(s.trust_tier, allowed_trust_mask))
+            .map(|(index, s)| Shard {
+                index,
+                pack: &s.bpack,
+                tombstone: Some(s.visible_tombstone()),
+                phonetic: (!s.bpack.has_phonetic_index()).then(|| {
+                    s.phonetic_index.get_or_init(|| {
+                        crate::reasoning::PhoneticBpackIndex::build(&s.bpack, tokenizer)
+                    })
+                }),
             })
             .collect();
-        let global_base_docs: u64 = allowed_shard_indices
-            .iter()
-            .map(|&idx| {
-                let s = &self.shards[idx];
-                s.bpack
-                    .doc_count()
-                    .saturating_sub(s.visible_tombstone().dead_count() as u64)
-            })
-            .sum();
         let include_live_delta = shard_matches_trust_mask(LOCAL_WRITE_TIER, allowed_trust_mask);
-
         // Resolve L0 names with the same assignments that a shard flush will use.
         // An unseen name used to match every facet until the first flush.
         let delta_bits = matches!(facet_filter, FacetFilter::Mask(_))
@@ -2834,280 +2822,44 @@ impl OverlayEngine {
                 .and_then(|f| delta_bits.as_ref()?.get(&f.source.pack))
                 .is_some_and(|bit| mask & (1u64 << bit) != 0),
         };
-        if include_live_delta && !self.delta_store.is_empty() {
-            let mut uniq_q = query_tokens.clone();
-            uniq_q.sort_unstable();
-            uniq_q.dedup();
-            let total_docs = (global_base_docs + self.delta_store.len() as u64).max(2) as f64;
-
-            let mut delta_scores: HashMap<FactId, f64> = HashMap::new();
-            for &tok in &uniq_q {
-                if let Some(fids) = self.delta_index.postings.get(&tok) {
-                    let base_s = if global_base_docs == 0 {
-                        0.0
-                    } else {
-                        let g_df: u64 = allowed_shard_indices
-                            .iter()
-                            .map(|&idx| {
-                                let sh = &self.shards[idx];
-                                u64::from(sh.bpack.live_token_df(tok, sh.visible_tombstone()))
-                            })
-                            .sum();
-                        if g_df > 0 {
-                            (global_base_docs.max(g_df) as f64 / g_df as f64).log2()
-                        } else {
-                            (global_base_docs as f64 + 1.0).log2()
-                        }
-                    };
-                    let w = if base_s > 0.0 {
-                        base_s
-                    } else {
-                        (total_docs / (fids.len().max(1) as f64)).log2().max(0.5)
-                    };
-                    for &fid in fids {
-                        if self
-                            .delta_store
-                            .get(fid)
-                            .is_some_and(|f| f.superseded_by.is_none())
-                        {
-                            *delta_scores.entry(fid).or_insert(0.0) += w;
-                        }
-                    }
-                }
-            }
-
-            // Pass empty anchors here because uniform `+4.0 * matched_anchors` boost
-            // is applied once below for both shard and L0 delta hits.
-            let (delta_scored, _) = candidates_for_query(
-                &self.delta_store,
-                &self.delta_index,
-                tokenizer,
-                query_text,
-                &[],
-                (top_k * 2).max(32),
-            );
-            for (fid, s) in delta_scored {
-                if !self
-                    .delta_store
-                    .get(fid)
-                    .is_some_and(|f| f.superseded_by.is_none())
-                {
-                    continue;
-                }
-                let entry = delta_scores.entry(fid).or_insert(0.0);
-                if s > *entry {
-                    *entry = s;
-                }
-            }
-
-            delta_candidates = delta_scores.len();
-            for (fid, mut score) in delta_scores {
-                if !matches_delta(fid) {
-                    continue;
-                }
-                let mut anchor_matched = false;
-                if !anchor_seqs.is_empty() {
-                    if let Some(fact) = self.delta_store.get(fid) {
-                        let matched_anchors = anchor_seqs
-                            .iter()
-                            .filter(|seq| contains_subseq(&fact.block.tokens, seq))
-                            .count();
-                        if matched_anchors > 0 {
-                            anchor_matched = true;
-                            score += (matched_anchors as f64) * 4.0;
-                        }
-                    }
-                }
-                merged.insert(
-                    fid,
-                    OverlayHit {
-                        fact_id: fid,
-                        source: OverlaySource::Delta,
-                        score,
-                        anchor_matched,
-                    },
-                );
-            }
-        }
-
-        // 3) Zero-dictionary Cross-Script Katakana <-> ASCII Metaphone Bridge with Shard Bloom pruning.
-        // Suppress phonetic fallback for query terms that already have exact lexical matches in top hits.
-        let raw_q_phon = crate::reasoning::extract_phonetic_tokens(query_text);
-        let mut decoded = HashMap::new();
-        let q_phon = if !raw_q_phon.is_empty()
-            && !merged.is_empty()
-            && !crate::reasoning::phonetic_bridge_disabled()
-        {
-            let mut lex_top: Vec<&OverlayHit> = merged.values().collect();
-            lex_top.sort_by(|a, b| b.score.total_cmp(&a.score));
-            lex_top.truncate(top_k.max(8));
-            let lex_texts: Vec<_> = lex_top
-                .iter()
-                .map(|h| self.hit_text(tokenizer, h))
-                .collect();
-            let phons = crate::reasoning::filter_phonetic_tokens_for_lexical_matches(
-                query_text,
-                &raw_q_phon,
-                &lex_texts,
-            );
-            decoded.extend(
-                lex_top
-                    .into_iter()
-                    .zip(lex_texts)
-                    .map(|(h, t)| (h.fact_id, (h.source, t))),
-            );
-            phons
-        } else {
-            raw_q_phon
-        };
-        if !q_phon.is_empty() && !crate::reasoning::phonetic_bridge_disabled() {
-            let allowed_phon_refs: Vec<(&Bpack, Option<&Tombstone>)> = allowed_shard_indices
-                .iter()
-                .map(|&idx| {
-                    let s = &self.shards[idx];
-                    (s.bpack.as_ref(), Some(s.visible_tombstone()))
-                })
-                .collect();
-            if !allowed_phon_refs.is_empty()
-                && allowed_shard_indices
-                    .iter()
-                    .all(|&idx| self.shards[idx].bpack.has_phonetic_index())
-            {
-                for ph in search_multi_shard_phonetic_cross_script(
-                    &allowed_phon_refs,
-                    &q_phon,
-                    facet_filter,
-                    base_k,
-                ) {
-                    let orig_idx = allowed_shard_indices[ph.shard_idx];
-                    merged
-                        .entry(ph.fact_id)
-                        .and_modify(|e| e.score += ph.score)
-                        .or_insert(OverlayHit {
-                            fact_id: ph.fact_id,
-                            source: make_shard_source(orig_idx, ph.dense_id),
-                            score: ph.score,
-                            anchor_matched: false,
-                        });
-                }
-            } else {
-                let q_has_kata = q_phon.iter().any(|p| p.is_katakana);
-                let mut seen_phon_fids: HashSet<FactId> = HashSet::new();
-                for &s_idx in allowed_shard_indices.iter().rev() {
-                    let sh = &self.shards[s_idx];
-                    if !sh.bpack.bloom_might_match_phonetics(&q_phon) {
-                        continue;
-                    }
-                    let phon_idx = sh.phonetic_index.get_or_init(|| {
-                        crate::reasoning::PhoneticBpackIndex::build(&sh.bpack, tokenizer)
-                    });
-                    if q_has_kata || phon_idx.has_katakana() {
-                        for ph in phon_idx.search_cross_script(
-                            &sh.bpack,
-                            &q_phon,
-                            facet_filter,
-                            Some(sh.visible_tombstone()),
-                            base_k,
-                        ) {
-                            if !seen_phon_fids.insert(ph.fact_id) {
-                                continue;
-                            }
-                            merged
-                                .entry(ph.fact_id)
-                                .and_modify(|e| e.score += ph.score)
-                                .or_insert(OverlayHit {
-                                    fact_id: ph.fact_id,
-                                    source: make_shard_source(s_idx, ph.dense_id),
-                                    score: ph.score,
-                                    anchor_matched: false,
-                                });
-                        }
-                    }
-                }
-            }
-
-            if include_live_delta && !self.delta_store.is_empty() {
-                let total_docs = (global_base_docs + self.delta_store.len() as u64).max(2) as f64;
-                let base_idf = (total_docs / 1.5).log2().max(1.5);
-                let phon_mult = crate::reasoning::phonetic_weight_multiplier();
-                for fact in self.delta_store.active_facts() {
-                    if !matches_delta(fact.id) {
-                        continue;
-                    }
-                    let text = tokenizer.decode(&fact.block.tokens);
-                    let f_phon = crate::reasoning::extract_phonetic_tokens(&text);
-                    let xhits =
-                        crate::reasoning::count_cross_script_phonetic_hits(&q_phon, &f_phon);
-                    if xhits > 0 {
-                        let add_sc = (xhits as f64) * base_idf * phon_mult;
-                        merged
-                            .entry(fact.id)
-                            .and_modify(|e| {
-                                e.source = OverlaySource::Delta;
-                                e.score += add_sc;
-                            })
-                            .or_insert(OverlayHit {
-                                fact_id: fact.id,
-                                source: OverlaySource::Delta,
-                                score: add_sc,
-                                anchor_matched: false,
-                            });
-                    }
-                }
-            }
-        }
-
-        let q_matcher = crate::reasoning::QueryContentMatcher::new(query_text);
-        let q_bloom = q_matcher.disjunctive_bloom40();
-        let mut results: Vec<OverlayHit> = merged.into_values().collect();
-        results.retain_mut(|h| {
-            if self
-                .delta_store
-                .get(h.fact_id)
-                .is_some_and(|f| f.superseded_by.is_some())
-            {
-                return false;
-            }
-            if h.anchor_matched {
-                let mut score = h.score;
-                ranking.adjust(h.fact_id, &mut score, || self.hit_text(tokenizer, h));
-                h.score = score;
-                return true;
-            }
-            if let (Some((s_idx, dense_id)), Some(qm)) = (shard_and_dense_of(h.source), q_bloom) {
-                let sh = &self.shards[s_idx];
-                if sh.bpack.has_content_bloom()
-                    && (sh.bpack.fact_content_bloom40(dense_id) & qm) == 0
-                {
-                    return false;
-                }
-            }
-            let text = decoded
-                .remove(&h.fact_id)
-                .filter(|(src, _)| *src == h.source)
-                .map_or_else(|| self.hit_text(tokenizer, h), |(_, s)| s);
-            ranking.adjust(h.fact_id, &mut h.score, || &text);
-            if q_matcher.matches_fact(&text) {
-                return true;
-            }
-            match shard_and_dense_of(h.source) {
-                Some((s_idx, dense_id)) => self.shards[s_idx]
-                    .bpack
-                    .fact_alias_token_seqs(dense_id)
-                    .into_iter()
-                    .any(|(_, seq)| q_matcher.matches_fact(&tokenizer.decode(&seq))),
-                None => self.delta_store.get(h.fact_id).is_some_and(|f| {
-                    f.entities.iter().any(|e| {
-                        e.alias_token_seqs
-                            .iter()
-                            .any(|seq| q_matcher.matches_fact(&tokenizer.decode(seq)))
-                    }) || f
-                        .predicate_token_seqs
-                        .iter()
-                        .any(|seq| q_matcher.matches_fact(&tokenizer.decode(seq)))
-                }),
-            }
+        let delta = (include_live_delta && !self.delta_store.is_empty()).then_some(Delta {
+            store: &self.delta_store,
+            index: &self.delta_index,
+            matches: &matches_delta,
         });
+        let (hits, mstats) = ranking.search(
+            top_k,
+            |limit| {
+                search(
+                    tokenizer,
+                    query_text,
+                    anchor_texts,
+                    &trusted,
+                    delta,
+                    facet_filter,
+                    limit,
+                )
+            },
+            |h| match h.location {
+                Some((i, d)) => tokenizer.decode(&self.shards[i].bpack.fact_tokens(d)),
+                None => tokenizer.decode(&self.delta_store.get(h.id).unwrap().block.tokens),
+            },
+        );
+        let delta_candidates = hits.iter().filter(|h| h.location.is_none()).count();
+        let mut results = Vec::new();
+        for h in hits {
+            let mut hit = OverlayHit {
+                fact_id: h.id,
+                source: h
+                    .location
+                    .map_or(OverlaySource::Delta, |(i, d)| make_shard_source(i, d)),
+                score: h.score,
+                anchor_matched: h.anchored,
+            };
+            let text = self.hit_text(tokenizer, &hit);
+            ranking.adjust(h.id, &mut hit.score, || &text);
+            results.push(hit);
+        }
         results.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -3350,7 +3102,19 @@ impl OverlayEngine {
     ) -> OverlayPack {
         let query = request.query_text();
         let anchors = request.anchor_texts();
-        let (hits, stats) = self.search(tokenizer, &query, &anchors, facet_filter, top_k);
+        let facet_filter = facet_filter.into();
+        let (mut hits, stats) = self.search(tokenizer, &query, &anchors, facet_filter, top_k);
+        // Checkpoint identifiers are independent evidence sources. An unknown
+        // diagnostic code must not veto an unrelated, known spec identifier.
+        if hits.is_empty() {
+            for anchor in &anchors {
+                hits.extend(self.search(tokenizer, anchor, &[], facet_filter, top_k).0);
+            }
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.fact_id.cmp(&b.fact_id)));
+            let mut seen = HashSet::new();
+            hits.retain(|h| seen.insert(h.fact_id));
+            hits.truncate(top_k);
+        }
         self.pack_hits(tokenizer, &hits, budget_tokens, 1.0, stats)
     }
 
@@ -4570,12 +4334,6 @@ impl OverlayEngine {
         Ok(self.stats())
     }
 }
-fn contains_subseq(haystack: &[TokenId], needle: &[TokenId]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
 
 fn first_pack_name(facet_mask: u64, bit_to_pack: &HashMap<u8, String>) -> String {
     if facet_mask != 0 {
@@ -5377,7 +5135,7 @@ impl OverlayEngine {
                     };
                     let boosted =
                         raw_sc * scale_norm * mult + (u_hits as f64) * 2.5 + (p_hits as f64) * 0.75;
-                    let gate_sc = if live_docs <= 1 && raw_sc <= 0.0 {
+                    let gate_sc = if live_docs <= 1 {
                         crate::federated::singleton_gate(q_units.len(), u_hits)
                     } else {
                         raw_sc
@@ -5474,8 +5232,11 @@ impl OverlayEngine {
                 break;
             }
 
-            let relay_q = wave_syms.join(" ");
-            let cands = search_all_shards(&relay_q, &wave_syms, top_k.max(16));
+            // Relay symbols are alternatives from independent facts. An
+            // unmatched sibling must not veto the next hop.
+            let cands = wave_syms.iter().flat_map(|symbol| {
+                search_all_shards(symbol, std::slice::from_ref(symbol), top_k.max(16))
+            });
             let root_shard = frontier.first().map(|(s, _)| s.as_str()).unwrap_or("");
             let mut wave_seen = HashSet::new();
             let mut next_frontier = Vec::new();
@@ -5839,10 +5600,22 @@ mod tests {
         assert_eq!(agent_a.stats().base_live, 2);
         assert_eq!(agent_a.stats().memory_turns, 2);
 
+        // A replacement WAL can already extend past the reader's old cursor.
+        agent_a
+            .upsert_fact(
+                &tok,
+                "Post-compaction WAL frame exceeding prior cursor offset for inode reuse check.",
+                "post",
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+
         // Agent B syncs after Agent A's external compaction and retains all facts & turns
         assert!(agent_b.sync_external_changes(&tok).unwrap());
         assert_eq!(agent_b.stats().base_live, 2);
-        assert_eq!(agent_b.stats().delta_facts, 0);
+        assert_eq!(agent_b.stats().delta_facts, 1);
         assert_eq!(agent_b.stats().memory_turns, 2);
         let (hits, _) = agent_b.search(&tok, "Auth token lifetime", &[], None, 4);
         assert!(!hits.is_empty());
@@ -6699,6 +6472,7 @@ mod tests {
             "Widget::verify covers Widget::stop.",
             "Widget is defined in widget at line 1 as a struct.",
             "Widget::verify is defined in widget at line 2 as a test.",
+            "Reports describe branch coverage.",
         ] {
             crate::ingest::ingest(
                 &mut store,

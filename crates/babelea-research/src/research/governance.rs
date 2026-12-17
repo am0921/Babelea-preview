@@ -457,7 +457,25 @@ impl State {
             && (!self.require_review || self.reviewed)
     }
     pub fn json(&self) -> J {
+        self.json_with_reports(self.last_epoch != 0)
+    }
+
+    pub(super) fn json_with_reports(&self, reported: bool) -> J {
+        let tier = if self.refuted {
+            "unverified"
+        } else if self.spec_audited() {
+            "dual_model_audited"
+        } else if self.formal || self.reproduced {
+            "host_verifier_checked"
+        } else if self.reviewed {
+            "peer_reviewed_only"
+        } else if self.proposal.is_some() || reported {
+            "self_reported_only"
+        } else {
+            "unverified"
+        };
         obj(vec![
+            ("verification_tier", J::Str(tier.into())),
             ("proposal", self.proposal.map_or(J::Null, num)),
             ("author", self.author.as_ref().map_or(J::Null, Actor::json)),
             (

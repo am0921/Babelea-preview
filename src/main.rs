@@ -2545,7 +2545,7 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
                 Some(idx) => idx
                     .view(&ledger, revision.scope.clone())
                     .inspect_state(&revision),
-                None => ledger.state(&revision).json(),
+                None => ledger.state_json(&revision),
             };
             saved.insert("state".into(), state);
             println!("{}", J::Obj(saved).to_json_string());

@@ -1499,7 +1499,7 @@ pub fn attach_memory_or_passthrough(user_prompt: &str, premise_text: &str) -> St
     }
 }
 
-/// Executes Block-Max WAND + cross-script Katakana↔ASCII phonetic lookup + optional
+/// Executes grouped lexical retrieval + cross-script Katakana↔ASCII phonetic lookup + optional
 /// 2–3 hop directional (`RHS -> LHS`) entity-bridge expansion directly over an `mmap` [`Bpack`].
 #[allow(clippy::too_many_arguments)]
 pub fn search_bpack_extended<'f, T: Tokenizer>(
@@ -1518,48 +1518,38 @@ pub fn search_bpack_extended<'f, T: Tokenizer>(
     }
     let mut ranking = crate::retrieve::TestFactRanking::new(query_text);
     let mut search_one = |q: &str, k: usize| -> (Vec<BpackHit>, crate::bpack::SearchStats) {
-        let q_toks = tokenizer.encode_text(q);
-        let (wand_hits, st) = ranking.search(
-            k,
-            |limit| pack.search_block_max_wand(&q_toks, facet_filter, tombstone, limit),
-            |h| tokenizer.decode(&pack.fact_tokens(h.dense_id)),
+        use crate::bpack::lexical::{search, Shard};
+        let shards = [Shard {
+            index: 0,
+            pack,
+            tombstone,
+            phonetic: phon_idx,
+        }];
+        let (hits, stats) = search(
+            tokenizer,
+            q,
+            &[],
+            &shards,
+            None,
+            facet_filter,
+            ranking.pool_size(k),
         );
-        let mut by_dense: HashMap<u32, BpackHit> = HashMap::new();
-        for h in wand_hits {
-            by_dense.insert(h.dense_id, h);
-        }
-        if let Some(pidx) = phon_idx {
-            let q_phon = extract_phonetic_tokens(q);
-            if !q_phon.is_empty() && (q_phon.iter().any(|p| p.is_katakana) || pidx.has_katakana()) {
-                for ph in pidx.search_cross_script(pack, &q_phon, facet_filter, tombstone, k) {
-                    by_dense
-                        .entry(ph.dense_id)
-                        .and_modify(|e| e.score += ph.score)
-                        .or_insert(ph);
-                }
-            }
-        }
-        let q_matcher = QueryContentMatcher::new(q);
-        let q_bloom = q_matcher.disjunctive_bloom40();
-        let has_bloom = pack.has_content_bloom();
-        let mut list: Vec<BpackHit> = by_dense.into_values().collect();
-        list.retain_mut(|h| {
-            if has_bloom {
-                if let Some(qm) = q_bloom {
-                    if (pack.fact_content_bloom40(h.dense_id) & qm) == 0 {
-                        return false;
-                    }
-                }
-            }
-            let text = tokenizer.decode(&pack.fact_tokens(h.dense_id));
-            ranking.adjust(h.dense_id, &mut h.score, || &text);
-            if q_matcher.matches_fact(&text) {
-                return true;
-            }
-            pack.fact_alias_token_seqs(h.dense_id)
-                .into_iter()
-                .any(|(_, seq)| q_matcher.matches_fact(&tokenizer.decode(&seq)))
-        });
+        let mut list: Vec<_> = hits
+            .into_iter()
+            .filter_map(|h| {
+                let (_, dense_id) = h.location?;
+                let mut score = h.score;
+                ranking.adjust(dense_id, &mut score, || {
+                    tokenizer.decode(&pack.fact_tokens(dense_id))
+                });
+                Some(BpackHit {
+                    dense_id,
+                    score,
+                    fact_id: h.id,
+                })
+            })
+            .collect();
+        let st = stats.stats;
         list.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)

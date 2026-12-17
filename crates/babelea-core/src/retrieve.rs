@@ -427,11 +427,52 @@ pub fn gate_evidence<T: Tokenizer>(
             && !FUNCTION_WORDS.contains(&surface.as_str())
             && contains_at_word_boundary(&query_text, &surface)
     });
-    let entity_shared = entity_named_in_query
+    let mut entity_shared = entity_named_in_query
         || shared.iter().any(|t| {
             entity_ids.contains(t)
                 || entity_words.contains(tokenizer.decode(&[*t]).trim().to_lowercase().as_str())
         });
+    let mut shared_content = shared.len();
+    if tokenizer.id() != "naive-fnv:0" && !query_text.chars().any(is_cjk_char) {
+        use crate::bpack::lexical::units;
+        // Case and BPE boundaries may hide a complete word from the token
+        // channel. Take the stronger channel, never sum the two views.
+        let words: std::collections::BTreeSet<_> = units(&query_text)
+            .filter(|w| w.len() >= 2 && !is_function_word(w))
+            .collect();
+        let text = tokenizer.decode(&fact.block.tokens);
+        let mut matched = std::collections::BTreeSet::new();
+        let mut bits = 0.0;
+        for surface in units(&text) {
+            let word = surface.to_ascii_lowercase();
+            if !words.contains(word.as_str()) || !matched.insert(word.clone()) {
+                continue;
+            }
+            // The word dictionary splits snake_case. Require the whole
+            // identifier in the statement and use only observed components.
+            let evidence = crate::fact::word_hashes(&word)
+                .into_iter()
+                .filter(|h| index.word_df.contains_key(h))
+                .map(|h| index.word_surprisal(h))
+                .fold(0.0, f64::max);
+            let identifier =
+                word.contains('_') || surface.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            // Match the lexical key weight for whole code identifiers.
+            // Even weighted, a ubiquitous identifier carries zero bits.
+            entity_shared |= identifier && evidence > 0.0;
+            bits += if identifier { 2.0 * evidence } else { evidence };
+        }
+        if words.len() == 1 {
+            // Multiple BPE fragments of one generic word are one vote.
+            shared_content = matched.len();
+            if words.iter().any(|w| w.contains('_')) {
+                total = bits;
+            }
+        } else {
+            shared_content = shared_content.max(matched.len());
+        }
+        total = total.max(bits);
+    }
     let predicate_applicable = fact
         .predicate_token_seqs
         .iter()
@@ -455,7 +496,7 @@ pub fn gate_evidence<T: Tokenizer>(
         });
     GateEvidence {
         content_score: total * kind_weight(fact.kind),
-        shared_content: shared.len(),
+        shared_content,
         entity_shared,
         predicate_applicable,
         predicate_word_shared,
@@ -1851,15 +1892,6 @@ pub fn candidates_for_query_params<T: Tokenizer>(
     }
     let seed_cap = seed_subject_cap();
     let mut ranking = TestFactRanking::new(query_text);
-    let rank = |ranking: &mut TestFactRanking<FactId>, hits: &mut Vec<(FactId, f64)>| {
-        for (id, score) in hits.iter_mut() {
-            ranking.adjust(*id, score, || {
-                tokenizer.decode(&store.get(*id).unwrap().block.tokens)
-            });
-        }
-        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        ranking.diversify(hits, |h| h.0);
-    };
     let seed_pool_k = if seed_cap > 0 { k.saturating_mul(4) } else { k };
     let seed_pool_k = ranking.pool_size(seed_pool_k);
     let mut scored = retrieve_with_anchor_weight(
@@ -1884,7 +1916,69 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             );
         }
     }
-    rank(&mut ranking, &mut scored);
+    // Checkpoint anchors describe independent requests. For an ordinary
+    // query, combine whole-word matches with anchor-weighted token seeds
+    // before either the subject cap or the prose-regime decision.
+    let mut lexical_hits = Vec::new();
+    if extra_anchor_texts.is_empty()
+        && tokenizer.id() != "naive-fnv:0"
+        && !query_text.chars().any(is_cjk_char)
+    {
+        use crate::bpack::{lexical, FacetFilter};
+        let delta = lexical::Delta {
+            store,
+            index,
+            matches: &|_| true,
+        };
+        lexical_hits = lexical::search(
+            tokenizer,
+            query_text,
+            &[],
+            &[],
+            Some(delta),
+            FacetFilter::All,
+            seed_pool_k,
+        )
+        .0;
+        let folded_query = std::cell::LazyCell::new(|| query_text.to_lowercase());
+        if lexical_hits.is_empty()
+            && !scored.iter().any(|(id, _)| {
+                let f = store.get(*id).unwrap();
+                f.entities.iter().any(|e| {
+                    e.alias_token_seqs
+                        .iter()
+                        .any(|a| contains_sequence(&raw_query_tokens, a))
+                        || contains_at_word_boundary(&folded_query, &e.surface.to_lowercase())
+                })
+            })
+        {
+            return (Vec::new(), 0);
+        }
+    }
+    let merge_lexical = |scores: &mut Vec<(FactId, f64)>| {
+        if lexical_hits.is_empty() {
+            return;
+        }
+        let positions: std::collections::HashMap<_, _> = scores
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| (id, i))
+            .collect();
+        for hit in &lexical_hits {
+            let fact = store.get(hit.id).unwrap();
+            let mut score = hit.score * kind_weight(fact.kind);
+            if !fact.derived_from.is_empty() {
+                score *= derived_score_discount();
+            }
+            if let Some(&i) = positions.get(&hit.id) {
+                scores[i].1 = scores[i].1.max(score);
+            } else {
+                scores.push((hit.id, score));
+            }
+        }
+    };
+    merge_lexical(&mut scored);
+    rank_facts(&mut ranking, store, tokenizer, &mut scored);
     if seed_cap == 0 {
         scored.truncate(k);
     } else {
@@ -1979,7 +2073,8 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             } else {
                 bpe_pool
             };
-            rank(&mut ranking, &mut prose_candidates);
+            merge_lexical(&mut prose_candidates);
+            rank_facts(&mut ranking, store, tokenizer, &mut prose_candidates);
             scored = if seed_cap > 0
                 && (was_code_shaped || code_shaped_seeds(store, &prose_candidates))
             {
@@ -1989,6 +2084,44 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             };
         }
     }
+    finish_candidates(
+        store,
+        index,
+        tokenizer,
+        query_text,
+        params,
+        ranking,
+        scored,
+        prose_regime,
+    )
+}
+
+fn rank_facts<T: Tokenizer>(
+    ranking: &mut TestFactRanking<FactId>,
+    store: &Store,
+    tokenizer: &T,
+    hits: &mut Vec<(FactId, f64)>,
+) {
+    for (id, score) in hits.iter_mut() {
+        ranking.adjust(*id, score, || {
+            tokenizer.decode(&store.get(*id).unwrap().block.tokens)
+        });
+    }
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranking.diversify(hits, |h| h.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_candidates<T: Tokenizer>(
+    store: &Store,
+    index: &Index,
+    tokenizer: &T,
+    query_text: &str,
+    params: &RegimeParams,
+    mut ranking: TestFactRanking<FactId>,
+    mut scored: Vec<(FactId, f64)>,
+    prose_regime: bool,
+) -> (Vec<(FactId, f64)>, usize) {
     let seed_count = scored.len();
     // Bridge paths computed once, over the index's entity
     // postings (cycle 20); the bridge list and bridge-max both
@@ -2089,7 +2222,7 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             });
         }
     }
-    rank(&mut ranking, &mut bridge);
+    rank_facts(&mut ranking, store, tokenizer, &mut bridge);
     scored.extend(bridge);
     ranking.diversify(&mut scored, |h| h.0);
     // Cycle 82 seed-side title inheritance pricing toggle

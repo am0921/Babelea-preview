@@ -48,6 +48,9 @@ pub struct Store {
     /// derivation can check in O(1) whether an identical direct statement exists
     /// even when direct fact ids are scoped by source pack / title.
     direct_content_counts: HashMap<FactId, usize>,
+    pub(crate) active_count: usize,
+    pub(crate) generation: std::sync::OnceLock<std::sync::Arc<()>>,
+    pub(crate) phonetics: std::sync::OnceLock<Vec<(FactId, Vec<crate::reasoning::PhoneticToken>)>>,
     version: u64,
 }
 
@@ -82,7 +85,10 @@ impl Store {
     /// active and carries a subject, and to the relation indexes
     /// if it is active and relation-typed.
     fn index_add(&mut self, fact: &Fact) {
+        self.generation.take();
         if fact.superseded_by.is_none() {
+            self.active_count += 1;
+            self.phonetics.take();
             if let Some(key) = supersession_key(fact) {
                 self.supersession_index
                     .entry(key)
@@ -156,7 +162,10 @@ impl Store {
     /// Remove the stored version of `fact`'s id from the candidate
     /// and relation indexes, if it is currently a member.
     fn index_remove_stored(&mut self, fact: &Fact) {
+        self.generation.take();
         if fact.superseded_by.is_none() {
+            self.active_count -= 1;
+            self.phonetics.take();
             if let Some(key) = supersession_key(fact) {
                 self.index_remove(&key, fact.id);
             }

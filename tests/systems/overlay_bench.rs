@@ -380,6 +380,8 @@ fn mcp_dedup_query_and_neveremem_ingest_inject_decay_end_to_end() {
             raw("Pro plan subscription costs 8 dollars per month."),
             raw("Pro plan subscription costs 8 dollars a month."),
             raw("Starter plan subscription costs 4 dollars per month."),
+            // Keep subscription terms below corpus-wide frequency.
+            raw("Shipping destinations include Canada."),
         ],
         "billing",
         20000,

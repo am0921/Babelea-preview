@@ -161,9 +161,23 @@ assert!(pack.total_tokens <= 500);
 
 These are historical memory retrieval results. Run `babelea bench library.bpack --iters 10` to time a local pack.
 
-## Status
+[Wave K2 measurements](docs/BENCHMARKS.md) cover seven retrieval collections, abstention errors, and Research Mode latency and memory by corpus size.
 
-Babelea v0.2.0 base + Preview (phase 5–9 / Sigma) + Research Mode v2 (`crates/babelea-research/src/research/`).
+## Fork relationship and scope
+
+`am0921/Babelea-preview` (`0.3.0-am0921`, `publish = false`) is an independent research and engineering fork focused on deterministic retrieval, polyglot code intelligence, Research Mode v2 and multi-agent swarm coordination. We removed unused WASM, FFI, BVocab, SigmaBench and CSR components. We do not guarantee binary or API compatibility with upstream or other forks. We adopt changes only after measuring their effects and costs.
+
+## Storage wire formats and compatibility
+
+| File | Current format | Compatibility |
+|---|---|---|
+| `.bpack` | v2 | Keep the search index with its matching source. |
+| `.bsrc` | Digest-bound | Use source bytes from the same pack generation. |
+| `.btomb` | v2 | v1 fails closed with `unsupported legacy .btomb v1 sidecar`. Rebuild from source. Deleting the sidecar can resurrect tombstoned facts. |
+| `.bmanifest` | v3 | Binary ingest manifest. |
+| `.bmem` | v3 | Memory pack. |
+| `.bsync` | Text | Code sync manifest. Use a separate path from `.bmanifest`. |
+| Ledger (`.jsonl`) | v3 | Hash-chained events. v1 entries count only as observations. |
 
 ## Docs
 

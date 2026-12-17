@@ -2569,6 +2569,16 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
     );
     assert_eq!(old_ids.len(), 1);
     let fid = old_ids[0];
+    // The positive WAND control needs a nonmatching background fact.
+    ingest(
+        &mut s_old,
+        &mut i_old,
+        &SentenceAtomizer,
+        tok,
+        "Maintenance schedule.",
+        "ops",
+        19_500,
+    );
     let mut old_opts = BuildOptions::default();
     old_opts.pack_facets.insert("ops".to_string(), 0);
     let p_old = temp_path("issue65_lsm_old.bpack");
@@ -2587,7 +2597,10 @@ fn issue65_multi_shard_lsm_shadowing_blocks_dead_superseded_and_facet_filtered_r
 
     // (1) Newer shard tombstones `fid` -> must NOT resurrect from older shard.
     let mut tomb_new = Tombstone::new(shard_old.num_facts());
-    tomb_new.mark_dead(0);
+    let dense = (0..shard_old.num_facts())
+        .find(|&d| shard_old.fact_meta(d).unwrap().fact_id_hash == fid)
+        .unwrap();
+    tomb_new.mark_dead(dense);
     let (wand_dead, _) = search_multi_shard_block_max_wand(
         &[(&shard_old, None), (&shard_old, Some(&tomb_new))],
         &q_toks,

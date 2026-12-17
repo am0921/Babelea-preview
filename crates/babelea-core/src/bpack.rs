@@ -38,6 +38,8 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+pub mod lexical;
+
 pub const BPACK_MAGIC_V1: [u8; 8] = *b"BPACK\x00\x01\x00";
 pub const BPACK_MAGIC: [u8; 8] = *b"BPACK\x00\x02\x00";
 pub const BPACK_VERSION_V1: u32 = 1;
@@ -840,6 +842,9 @@ pub struct Bpack {
     header: BpackHeader,
     sections: HashMap<u32, (usize, usize)>,
     facet_names: Vec<(u8, String)>,
+    superseded: std::sync::OnceLock<Vec<u32>>,
+    generation: std::sync::Arc<()>,
+    overlaps: lexical::Overlaps,
 }
 
 /// Alias for [`Bpack`] zero-copy view.
@@ -2435,6 +2440,9 @@ impl Bpack {
             header,
             sections,
             facet_names,
+            superseded: Default::default(),
+            generation: Default::default(),
+            overlaps: Default::default(),
         })
     }
 
@@ -2713,20 +2721,22 @@ impl Bpack {
     /// Returns `true` if `fact_id` is present in this shard (live, tombstoned, or superseded).
     #[inline]
     pub fn contains_fact_id(&self, fact_id: FactId) -> bool {
+        self.dense_for_id(fact_id).is_some()
+    }
+
+    fn dense_for_id(&self, fact_id: FactId) -> Option<u32> {
         let mut lo = 0u32;
         let mut hi = self.header.num_facts;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let Some(meta) = self.fact_meta_v2(mid) else {
-                return false;
-            };
+            let meta = self.fact_meta_v2(mid)?;
             match meta.fact_id_hash.cmp(&fact_id) {
-                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Equal => return Some(mid),
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
             }
         }
-        false
+        None
     }
 
     /// O(1) lookup of a fact's fixed metadata by dense id (legacy `FactMeta` API view).
@@ -3018,10 +3028,17 @@ impl Bpack {
     /// Count only live postings when scoring delta hits against the base.
     pub fn live_token_df(&self, token: TokenId, tomb: &Tombstone) -> u32 {
         self.lookup_dict(TAG_TOKEN_DICT, token as u64)
-            .map_or(0, |e| self.live_df(&e, Some(tomb)))
+            .map_or(0, |e| {
+                self.live_df(&e, Some(tomb), &mut SearchStats::default())
+            })
     }
 
-    fn live_df(&self, entry: &PostingDictEntryV2, tomb: Option<&Tombstone>) -> u32 {
+    fn live_df(
+        &self,
+        entry: &PostingDictEntryV2,
+        tomb: Option<&Tombstone>,
+        stats: &mut SearchStats,
+    ) -> u32 {
         let Some(tomb) = tomb.filter(|t| t.dead_count() > 0) else {
             return entry.df;
         };
@@ -3041,12 +3058,12 @@ impl Bpack {
             entry.max_score(),
             1.0,
             self.has_separated_skip(),
+            stats,
         );
-        let mut stats = SearchStats::default();
         let mut live = 0;
         while cursor.has_doc() {
             live += u32::from(!tomb.is_dead(cursor.cur_doc()));
-            cursor.advance_one(&mut stats);
+            cursor.advance_one(stats);
         }
         live
     }
@@ -3535,6 +3552,10 @@ impl Bpack {
                 if end <= post_sec.len() && entry.num_blocks > 0 {
                     let surprisal =
                         (self.header.doc_count.max(1) as f64 / entry.df.max(1) as f64).log2();
+                    if self.header.num_facts > 1 && surprisal <= 0.0 {
+                        stats.blocks_skipped += entry.num_blocks as usize;
+                        continue;
+                    }
                     let c = BlockCursor::new(
                         &post_sec[start..end],
                         entry.num_blocks as usize,
@@ -3542,6 +3563,7 @@ impl Bpack {
                         entry.max_score(),
                         surprisal,
                         separated_skip,
+                        &mut stats,
                     );
                     if c.has_doc() {
                         cursors.push(c);
@@ -3648,6 +3670,9 @@ impl Bpack {
                         if !meta.is_superseded() && facet_ok {
                             stats.docs_scored += 1;
                             let final_score = base_score * kind_weight(meta.kind());
+                            if self.header.num_facts > 1 && final_score <= 0.0 {
+                                continue;
+                            }
                             let candidate = HeapHit {
                                 dense_id: pivot_doc,
                                 fact_id: meta.fact_id_hash,
@@ -3806,6 +3831,7 @@ impl<'a> BlockCursor<'a> {
         global_max: f32,
         surprisal: f64,
         separated_skip: bool,
+        stats: &mut SearchStats,
     ) -> Self {
         Self::new_scaled(
             data,
@@ -3816,6 +3842,7 @@ impl<'a> BlockCursor<'a> {
             1.0,
             0.0,
             separated_skip,
+            stats,
         )
     }
 
@@ -3829,6 +3856,7 @@ impl<'a> BlockCursor<'a> {
         score_scale: f32,
         zero_surp_block_ub: f32,
         separated_skip: bool,
+        stats: &mut SearchStats,
     ) -> Self {
         let skip_table_bytes = if separated_skip {
             num_blocks.saturating_mul(12)
@@ -3863,7 +3891,7 @@ impl<'a> BlockCursor<'a> {
         };
         if !c.exhausted {
             c.read_current_block_header();
-            c.decode_current_block();
+            c.decode_current_block(stats);
         }
         c
     }
@@ -3983,10 +4011,11 @@ impl<'a> BlockCursor<'a> {
         }
     }
 
-    fn decode_current_block(&mut self) {
+    fn decode_current_block(&mut self, stats: &mut SearchStats) {
         if self.exhausted || self.decoded_block_idx == Some(self.block_idx) {
             return;
         }
+        stats.blocks_decoded += 1;
         self.block_docs.clear();
         self.in_block_pos = 0;
         if self.separated_skip {
@@ -4108,8 +4137,7 @@ impl<'a> BlockCursor<'a> {
         }
         self.read_current_block_header();
         if !self.exhausted {
-            stats.blocks_decoded += 1;
-            self.decode_current_block();
+            self.decode_current_block(stats);
         }
     }
 
@@ -4148,8 +4176,7 @@ impl<'a> BlockCursor<'a> {
             return;
         }
         if self.decoded_block_idx != Some(self.block_idx) {
-            stats.blocks_decoded += 1;
-            self.decode_current_block();
+            self.decode_current_block(stats);
         }
         if self.exhausted || self.in_block_pos >= self.block_docs.len() {
             self.exhausted = true;
@@ -5352,6 +5379,11 @@ pub fn search_multi_shard_block_max_wand<'f>(
             shard_entries.push(Vec::new());
             continue;
         }
+        if !pack.bloom_might_match_tokens(&uniq) {
+            mstats.shards_bloom_pruned += 1;
+            shard_entries.push(Vec::new());
+            continue;
+        }
         let mut matched_terms = Vec::new();
         for (q_idx, &tok) in uniq.iter().enumerate() {
             if !pack.bloom_contains_token(tok) {
@@ -5359,14 +5391,15 @@ pub fn search_multi_shard_block_max_wand<'f>(
             }
             if let Some(entry) = pack.lookup_dict(TAG_TOKEN_DICT, tok as u64) {
                 if entry.df > 0 && entry.num_blocks > 0 {
-                    let df_contrib = u64::from(pack.live_df(&entry, shards[s_idx].1));
+                    let df_contrib =
+                        u64::from(pack.live_df(&entry, shards[s_idx].1, &mut mstats.stats));
                     global_df[q_idx] = global_df[q_idx].saturating_add(df_contrib);
                     matched_terms.push((q_idx, entry));
                 }
             }
         }
         if matched_terms.is_empty() {
-            mstats.shards_bloom_pruned += 1;
+            mstats.shards_evaluated += 1;
         }
         shard_entries.push(matched_terms);
     }
@@ -5414,6 +5447,10 @@ pub fn search_multi_shard_block_max_wand<'f>(
                 continue;
             }
             let g_surp = global_surprisal[q_idx];
+            if global_doc_count > 1 && g_surp <= 0.0 {
+                mstats.stats.blocks_skipped += entry.num_blocks as usize;
+                continue;
+            }
             let local_surp = (shard_doc_n / (entry.df.max(1) as f64)).log2() as f32;
             let (scale, zero_ub) = if local_surp > 1e-6 {
                 ((g_surp as f32) / local_surp, 0.0f32)
@@ -5429,6 +5466,7 @@ pub fn search_multi_shard_block_max_wand<'f>(
                 scale,
                 zero_ub,
                 separated_skip,
+                &mut mstats.stats,
             );
             if c.has_doc() {
                 shard_ub_sum += c.global_max as f64;
@@ -5437,6 +5475,7 @@ pub fn search_multi_shard_block_max_wand<'f>(
         }
 
         if cursors.is_empty() {
+            mstats.shards_evaluated += 1;
             continue;
         }
         if heap.len() >= top_k && shard_ub_sum + wand_score_eps(theta) < theta {
@@ -5536,6 +5575,9 @@ pub fn search_multi_shard_block_max_wand<'f>(
                         {
                             mstats.stats.docs_scored += 1;
                             let final_score = base_score * kind_weight(meta.kind());
+                            if global_doc_count > 1 && final_score <= 0.0 {
+                                continue;
+                            }
                             let candidate = MultiHeapHit {
                                 shard_idx: s_idx,
                                 dense_id: pivot_doc,

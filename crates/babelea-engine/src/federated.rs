@@ -556,7 +556,7 @@ impl FederatedMount {
             .get(&top1_fh.mount_name)
             .map(|m| m.engine.stats().total_live)
             .unwrap_or(0);
-        let top1_gate_score = if top1_live <= 1 && top1_fh.hit.score <= 0.0 {
+        let top1_gate_score = if top1_live <= 1 && self.mounts.len() <= 1 {
             let dec = tokenizer.decode(&top1_fh.tokens);
             let dec_low = dec.to_ascii_lowercase();
             let u_hits = q_units
@@ -623,8 +623,14 @@ impl FederatedMount {
                 break;
             }
 
-            let relay_query = wave_syms.join(" ");
-            let wave_cands = self.search(tokenizer, &relay_query, &wave_syms, top_k.max(16));
+            let wave_cands = wave_syms.iter().flat_map(|symbol| {
+                self.search(
+                    tokenizer,
+                    symbol,
+                    std::slice::from_ref(symbol),
+                    top_k.max(16),
+                )
+            });
             let primary_mount = frontier
                 .first()
                 .map(|(f, _)| f.mount_name.as_str())
@@ -644,8 +650,15 @@ impl FederatedMount {
                 if !resonates {
                     continue;
                 }
+                let dec_low = decoded.to_ascii_lowercase();
+                let q_overlap = q_units
+                    .iter()
+                    .filter(|u| {
+                        decoded.contains(u.as_str()) || dec_low.contains(&u.to_ascii_lowercase())
+                    })
+                    .count();
                 fh.routed_score = relay_score(
-                    fh.routed_score,
+                    fh.routed_score + (q_overlap as f64) * 2.5,
                     top_w1,
                     wave,
                     fh.mount_name != primary_mount,

@@ -986,7 +986,7 @@ fn record_witness(
                 .view(ledger, revision.scope.clone())
                 .with_overlay(engine.tombstone())
                 .inspect_state(&revision),
-            None => ledger.state(&revision).json(),
+            None => ledger.state_json(&revision),
         },
     );
     out.insert("snapshot".into(), snapshot(ledger));

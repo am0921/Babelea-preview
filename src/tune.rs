@@ -139,9 +139,16 @@ pub fn pack_bpack_with_profile<'f, T: Tokenizer>(
     profile: &BpackTuningProfile,
     gate_insufficient: bool,
 ) -> TunedPackOutput {
-    let q_tokens = tokenizer.encode_text(query);
-    let (hits, _stats) =
-        pack.search_block_max_wand(&q_tokens, facet_mask, tombstone, profile.top_k);
+    let (hits, _stats) = crate::reasoning::search_bpack_extended(
+        pack,
+        tokenizer,
+        None,
+        query,
+        facet_mask,
+        tombstone,
+        profile.top_k,
+        false,
+    );
 
     if hits.is_empty() || budget_tokens == 0 {
         let conf = assess_hit_confidence(tokenizer, query, &[]);

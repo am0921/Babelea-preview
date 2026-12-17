@@ -203,7 +203,7 @@ impl ResearchView<'_> {
         let (state, stale) = self.revision_state(r);
         let eligible =
             self.scope == r.scope && state.proof_eligible() && self.roots_supported(&r.occ_ids);
-        let J::Obj(mut fields) = state.json() else {
+        let J::Obj(mut fields) = self.ledger.describe_state(r, &state) else {
             unreachable!()
         };
         fields.insert("stale_context".into(), J::Bool(stale));

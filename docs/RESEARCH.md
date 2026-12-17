@@ -148,6 +148,49 @@ The read-only `--gate` prints JSON with `ok`, `proposal`, `reviewed`, `formal`, 
 
 The occurrence gate rejects tombstoned or uncertain nodes anywhere in the mandatory closure (`tombstoned`, `uncertain_occurrence`). Mandatory claims outside the audited roots need current formal support. Refutation, an open challenge, missing required review or missing proof blocks release (`unsupported_prerequisites`). An audited reproduction can still satisfy the root check.
 
+### Trust boundary and process isolation (R-04)
+
+```text
+Proposer MCP    babelea serve library.bpack --actor family:alice:proposer
+                 | propose / withdraw
+                 v
+             [ ledger ] <--- accept / challenge --- Independent auditor MCP
+                 ^           babelea serve library.bpack --actor family2:bob:auditor
+                 | receipt
+Host-only CLI   babelea research-check library.jsonl --actor host:runner:verifier ...
+                 ^
+                 | result + artifact
+Isolated host   Lean 4 kernel + axiom policy
+```
+
+**What the record establishes.** The hash chain exposes broken links and inconsistent event hashes. Receipts bind prerequisites (`context_sha256`), subject bytes (`subject_sha256`) and the verification plan (`plan_sha256`). MCP binds `actor` at server startup and parses requests with `allow_check = false`. Neither client can issue a verifier receipt through MCP.
+
+**What requires a trusted host.** Give the auditor a different family and principal. Isolate the two processes and transports. Restrict ledger writes to the controlled services and host, and deny agents direct filesystem writes and access to the verifier CLI. A single CLI user who can choose every actor can impersonate every role. Hashes alone cannot authenticate actors or establish that verification ran.
+
+Truncating the ledger to a valid prefix preserves the chain and can hide a later challenge. Supply the independently protected checkpoint via `--expected-head HEX` on witness, receipt and gate calls. Reading the pin from the ledger under examination defeats rollback detection. Legitimate concurrent appends also invalidate the pin. Review the intervening events before advancing the checkpoint.
+
+### External Lean 4 kernel verification (R-08)
+
+1. In an isolated Lake project, pin the target declaration, toolchain, complete import closure, command flags and permitted axioms. Hash the plan containing these inputs with SHA-256 to obtain `PLAN`. For this example include `#print axioms MyProject.target` at the end of `Proof.lean` before proposing task `lean-proof`. Compare the file digest with the proposed `subject_sha256` before and after execution. Stop if it changes.
+2. Run the following on the host. Capture the actual version, exit status, stdout and stderr in `check.log`.
+
+```sh
+lake env lean --version
+lake env lean -DwarningAsError=true Proof.lean
+```
+
+3. Set `OUTCOME=env_fail` for an unavailable toolchain. Use `OUTCOME=check_failed` for type errors, warnings, `sorryAx`, unapproved custom axioms or an unverifiable axiom report. Only a successful kernel check and a verified target-specific axiom list within policy justify `OUTCOME=formal_pass`. Untrusted source can print misleading output, so a substring match alone is unsafe.
+4. Record the receipt with the proposal epoch and protected pre-append head. Review the append, advance the checkpoint and use the new head with the same subject and plan for the release gate.
+
+```sh
+babelea research-check work.jsonl --task lean-proof --proposal "$EPOCH" \
+  --actor host:runner:verifier --expected-head "$HEAD_BEFORE" \
+  --subject-file Proof.lean --plan-sha256 "$PLAN" \
+  --artifact-file check.log --outcome "$OUTCOME"
+```
+
+Lexical triage can block obvious problems early. Only the external checker can establish what the elaborated proof depends on. In the lab, Lean accepted a false statement derived from a custom axiom and the host rejected it. A failed check alone supplies no counterexample. Keep Lean execution and independent review of the intended statement outside the server.
+
 ## 4. Unified MCP contract
 
 Occurrence operations use the bound pack. Task witnesses need no research sidecars. The comparison tool can also open a sibling pack. Read `result.structuredContent`. These examples are separate newline-delimited requests. The third appends an observation.

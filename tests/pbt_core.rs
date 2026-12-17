@@ -604,14 +604,13 @@ fn atomic_writer_and_repository_reject_link_traversal() {
 }
 
 #[test]
-fn wand_zero_ties_and_missing_attributes() {
+fn wand_drops_zero_surprisal_and_rejects_missing_attributes() {
     let mut shards = [
         build(&["atlas ships every crate from Turin."]),
         build(&["atlas sells lemons."]),
     ];
     shards.sort_by_key(|s| s.1[0]);
     let q = tok().encode_text("atlas");
-    let low = shards[0].1[0];
     for (a, b) in [(0, 1), (1, 0)] {
         let hits = search_multi_shard_block_max_wand(
             &[(&shards[a].0, None), (&shards[b].0, None)],
@@ -620,13 +619,10 @@ fn wand_zero_ties_and_missing_attributes() {
             1,
         )
         .0;
-        assert_eq!(hits[0].fact_id, low);
+        assert!(hits.is_empty());
     }
     let (both, _) = build(&["atlas sells lemons.", "atlas ships every crate from Turin."]);
-    assert_eq!(
-        both.search_block_max_wand(&q, None, None, 1).0[0].fact_id,
-        low
-    );
+    assert!(both.search_block_max_wand(&q, None, None, 1).0.is_empty());
     let e = OverlayEngine::from_bpack(build(&["atlas ships every crate from Turin."]).0);
     for (query, expect) in [
         ("atlas", true),
@@ -2522,4 +2518,37 @@ fn legacy_source_requires_a_verified_span_and_exact_document_end() {
     engine.compact_to_path(tok(), &path).unwrap();
     assert!(engine.base().has_source_digest());
     assert!(!engine.base().source_digest_matches("Different document."));
+}
+
+#[test]
+fn sibling_memory_flush_does_not_mask_in_place_wal_corruption() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let wal = path.with_extension("bwal");
+    let mut resident =
+        OverlayEngine::open_or_create_with_wal(&path, None, Some(&wal), tok()).unwrap();
+    let id = resident
+        .upsert_fact(tok(), "Original.", "test", None, vec![], None)
+        .unwrap()[0];
+    let original = fs::read(&wal).unwrap();
+
+    // Publish a new manifest without rotating the resident's WAL.
+    let mut sibling = OverlayEngine::open(&path, None).unwrap();
+    sibling
+        .append_memory_turn(tok(), "s", "other", 1, "Sibling memory")
+        .unwrap();
+    sibling.flush_memory_shard(tok()).unwrap();
+    let mut damaged = original.clone();
+    damaged[13] ^= 1;
+    fs::write(&wal, &damaged).unwrap();
+    assert!(resident.tombstone_fact(id).is_err());
+    assert!(resident.sync_external_changes(tok()).is_err());
+    assert!(resident.is_fact_alive(id));
+    assert_eq!(fs::read(&wal).unwrap(), damaged);
+
+    fs::write(&wal, original).unwrap();
+    assert!(resident.sync_external_changes(tok()).unwrap());
+    assert!(resident.is_fact_alive(id));
+    assert_eq!(resident.total_memory_turns(), 1);
 }

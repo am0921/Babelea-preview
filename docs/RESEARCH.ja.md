@@ -35,9 +35,9 @@ babelea research-inspect-claim library.bpack --occ "$A"
 babelea research-ingest INPUT PACK [--pack NAME]
 babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
-babelea research-witness LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
-babelea research-check LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
-babelea research-check LEDGER (--occ IDS | --task SLUG) [--scope SCOPE] --gate [--pack PACK] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]
+babelea research-witness LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
+babelea research-check LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-check LEDGER [--expected-head HEX] (--occ IDS | --task SLUG) [--scope SCOPE] --gate [--pack PACK] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]
 babelea research-compose PACK [--ledger FILE] [--scope SCOPE] [--roots IDS] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]
 babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]
 babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [--requires JSON] [--limit N] [--json JSON|-]
@@ -145,6 +145,49 @@ babelea research-check work.jsonl --task parser-v2 --gate --subject-file design.
 読み取り専用の `--gate` は `ok`、`proposal`、`reviewed`、`formal`、`reproduced`、`spec_audited`、`stale_context`、`reason` を JSON で返します。現在の提案が監査済みで、コンテキストと指定した対象・計画が一致した場合だけ終了コード 0 となります。計画は現在の提案に対する最後の成功レシートと照合します。それ以外は終了コード 1 で、台帳への追記はありません。公開時には対象ファイルと計画を指定してください。`--occ` では `--pack` または同名のパックから前提の閉包を再計算します。証明に使えるかどうかは別途 proof モードで確認してください。
 
 必須の前提をたどり、対象または前提が削除済み（`tombstoned`）または不確実（`uncertain_occurrence`）ならゲートは失敗します。監査対象外の必須の主張には現在有効な形式証明が必要です。反証、未解決の異議、必要なレビューや証明の欠落があると `unsupported_prerequisites` で失敗します。対象自体は監査済みの再現でも通過できます。
+
+### 信頼境界とプロセスの分離（R-04）
+
+```text
+Proposer MCP    babelea serve library.bpack --actor family:alice:proposer
+                 | propose / withdraw
+                 v
+             [ ledger ] <--- accept / challenge --- Independent auditor MCP
+                 ^           babelea serve library.bpack --actor family2:bob:auditor
+                 | receipt
+Host-only CLI   babelea research-check library.jsonl --actor host:runner:verifier ...
+                 ^
+                 | result + artifact
+Isolated host   Lean 4 kernel + axiom policy
+```
+
+**記録から検査できること。** ハッシュチェーンで連結の破損や内容との不一致を検出できます。レシートは前提（`context_sha256`）、対象（`subject_sha256`）、検証計画（`plan_sha256`）に結び付きます。MCP の `actor` はサーバー起動時に固定され、`allow_check = false` のため MCP から検証レシートを発行できません。
+
+**ホストが保証すること。** 提案者と査読者には異なるファミリーと本人識別子を割り当て、プロセスと通信経路を分離します。エージェントによる台帳の直接書き換えや検証用 CLI の実行をファイル権限と実行権限で防ぎます。同じ利用者が CLI で役割を自由に名乗れる環境では、署名のない記録だけで本人性や検証の実行を証明できません。
+
+正しい過去の状態まで台帳を切り詰めても、チェーンは整合します。確認済みの末尾イベントの `sha256`（16 進 64 桁、空の台帳は 0 を 64 個）を台帳とは別に保護し、`research-witness` と `research-check`（`--gate` を含む）に `--expected-head HEX` で渡します。形式不正や不一致なら追記せずに失敗します。正当な並行更新でも不一致になるので、変更を確認してから保管値を更新してください。検査対象の台帳から毎回読み直すと巻き戻しを検出できません。
+
+### 外部ホストで Lean 4 カーネルを使う手順（R-08）
+
+1. 分離した Lake プロジェクトで、対象の宣言、ツールチェーン、依存先を含む全インポート、実行引数、許可する公理を固定します。これらを記した計画の SHA-256 を `PLAN` とします。例では `Proof.lean` の末尾に `#print axioms MyProject.target` を加えてから `lean-proof` タスクで提案します。検証前後にファイルのハッシュを提案の `subject_sha256` と照合し、変化したら中止します。
+2. ホストで次のコマンドを実行し、実際のバージョン、終了状態、標準出力と標準エラーを `check.log` に保存します。
+
+```sh
+lake env lean --version
+lake env lean -DwarningAsError=true Proof.lean
+```
+
+3. ツールチェーンがなければ `OUTCOME=env_fail`、型エラー、警告、`sorryAx`、未許可の独自公理、対象の公理一覧を確認できない場合は `OUTCOME=check_failed` とします。終了コード 0 で対象の公理がすべて許可されている場合だけ `OUTCOME=formal_pass` とします。信頼できない出力の文字列検索だけで合格にしないでください。
+4. 提案のエポックと検証直前の保護済みチェックポイントを使って記録します。追記を確認してチェックポイントを更新し、公開時の `--gate` に新しい値と同じ対象・計画を渡します。
+
+```sh
+babelea research-check work.jsonl --task lean-proof --proposal "$EPOCH" \
+  --actor host:runner:verifier --expected-head "$HEAD_BEFORE" \
+  --subject-file Proof.lean --plan-sha256 "$PLAN" \
+  --artifact-file check.log --outcome "$OUTCOME"
+```
+
+字句解析は明らかな問題を早期に検出できますが、依存先の公理や展開後の証明は確定できません。実測では独自公理から導いた偽の命題が Lean を通過し、公理検査で失敗しました。検証失敗だけで反例が得られたとは言えません。Lean の実行と仕様の独立査読はサーバーの外で行います。
 
 ## 4. 統合 MCP の仕様
 

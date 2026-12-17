@@ -1262,6 +1262,17 @@ fn issue_75_pipe_and_mcp_unknown_facet_fail_closed() {
         20_100,
     );
 
+    // Keep the shared search terms informative in the unfiltered control.
+    ingest(
+        &mut store,
+        &mut index,
+        &SentenceAtomizer,
+        tok,
+        "Independent billing policy.",
+        "billing",
+        20_100,
+    );
+
     let bp = std::env::temp_dir().join(format!("babelea_issue75_{}.bpack", std::process::id()));
     write_bpack(&bp, &store, &index, tok, &BuildOptions::default()).unwrap();
 

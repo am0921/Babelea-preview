@@ -13,10 +13,15 @@ Keep Rust 1.85 compatibility. The only external dependency declared by the works
 
 ## Engineering contract
 
+<engineering_contract>
+
 1. **Surface & Lifecycle Symmetry.** Trace the same invariant through library calls, CLI and resident MCP. Test fresh opens, reloads and synchronous and asynchronous publication. A core-only memory must work in both hook prefetch and MCP injection.
 2. **Input & Boundary Invariance.** Filter children relative to the requested root. Preserve explicit imports, normalize path separators and slice previews on Unicode character boundaries. Exercise flags at the end and before another flag.
 3. **Non-Destructive Fail-Closed I/O.** Check path roles, existing headers and checksums before any write or retirement. Reject collisions between a text `.bsync` and binary `.bmanifest`. Compare destination bytes after failure. Keep historical event encoding and hashes stable.
 4. **Metamorphic Verification.** Vary one input at a time. Compare CLI and MCP hashes, solo and audited receipts, ASCII and multilingual files, and old and changed prerequisite graphs. Run the regression cases in `tests/research/research_mode.rs`, `tests/pbt_research.rs` and `tests/systems/oss_hardening.rs`.
+5. **Retrieval Boundary & Entity Specificity.** Require the same winning entity under leading or trailing whitespace and case changes. Count each lexical group once per fact even when multiple token variants match. Check scores with repeated forms and require zero wrong-entity top-1 results on near-identical templates. Test present names for correct retrieval and absent names for abstention separately in pure and mixed stores. See the [service sweep](docs/BENCHMARKS.md#service-templates-by-entity-presence).
+
+</engineering_contract>
 
 For code retrieval changes, sync `crates/` to a fresh temporary pack, then run `babelea query-pack "$PACK" "OverlayEngine write-order inversion async compaction" --top-k 5 --show-pack`. Check for production symbols and verify that test coverage remains traversable by `what_if`. Fresh packs exercise extraction even when source hashes are unchanged.
 
@@ -31,6 +36,12 @@ cargo test --workspace --release --all-targets
 cargo test --test pbt_core --test pbt_research
 BABELEA_BIN="$PWD/target/release/babelea" python3 -m unittest discover -s tests -p 'test_*.py'
 ```
+
+## Zero-context blind external red-team audit gate
+
+Before milestone sign-off, start an independent reviewer with `delegate_task(role: "review")` and zero parent context. Provide only the candidate location, public contract and a disposable test area. Withhold the patch narrative, suspected defects, prior results and proposed fixes.
+
+Require end-to-end probes of both the live CLI and a running MCP server. Capture exact commands or requests, observed output, expected behavior and impact. Reproduce findings independently. Apply the OverEngineering filter by separating demonstrated contract violations from speculative redesigns. Fix confirmed violations, add regressions and repeat the blind audit with a fresh reviewer before sign-off. Record the evidence and disposition of each finding.
 
 ## Research revisions and optional spec audit
 
