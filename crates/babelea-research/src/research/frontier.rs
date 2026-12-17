@@ -108,11 +108,21 @@ fn analyze_selected(
 impl ResearchView<'_> {
     /// Validate the entire graph before filtering to targets and their ancestors.
     pub fn frontier(&self, request: &J) -> Result<J, String> {
+        self.frontier_with_limits(request, 20, 100)
+    }
+
+    /// Include the entire branch registry before the swarm applies its own history.
+    pub fn swarm_frontier(&self, request: &J) -> Result<J, String> {
+        let capacity = babelea_core::swarm::MAX_BRANCHES;
+        self.frontier_with_limits(request, capacity, capacity)
+    }
+
+    fn frontier_with_limits(&self, request: &J, default: usize, max: usize) -> Result<J, String> {
         closed(request, &["requires", "targets", "limit"])?;
         let limit = match request.get("limit") {
-            None => 20,
-            Some(J::UInt(n)) if (1..=100).contains(n) => *n as usize,
-            _ => return Err("expected limit in 1..=100".into()),
+            None => default,
+            Some(J::UInt(n)) if (1..=max as u64).contains(n) => *n as usize,
+            _ => return Err(format!("expected limit in 1..={max}")),
         };
         let keys = &self.index.dense;
         let dense = &self.index.locations;

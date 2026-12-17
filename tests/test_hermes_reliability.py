@@ -180,6 +180,67 @@ class RpcTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_turn_ids_are_unique_across_provider_restarts(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch("hermes.resolve_babelea_binary", return_value="babelea"),
+            mock.patch.object(_BabeleaRpcClient, "call_tool", return_value={}) as rpc,
+        ):
+            for _ in range(2):
+                provider = BabeleaMemoryProvider()
+                provider.initialize("session", hermes_home=home)
+                provider._ingest_turn_sync("session", "", "A new answer")
+                provider.shutdown()
+            turns = [c.args[1]["turn_id"] for c in rpc.call_args_list
+                     if c.args[0] == "babelea_memory_append"]
+            self.assertEqual(len(set(turns)), 2)
+            self.assertTrue(all(turn.endswith("-t1") for turn in turns))
+
+    def test_ingest_invalidates_empty_prefetch_after_each_write(self):
+        provider = BabeleaMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider._client = mock.Mock()
+        query = "What is the relay port?"
+        provider._compute_recall = mock.Mock(side_effect=[("", None), ("port 8999", None)])
+        provider.queue_prefetch(query)
+        provider._prefetch_thread.join(timeout=2)
+        self.assertEqual(provider._prefetched[2], "")
+
+        def write(name, args):
+            if name == "babelea_upsert":
+                self.assertIsNone(provider._prefetched)
+                provider._prefetched = ("default", query, "", None)
+            return {}
+
+        provider._client.call_tool.side_effect = write
+        provider._ingest_turn_sync("default", "The relay uses port 8999.", "")
+        self.assertEqual(provider._client.call_tool.call_count, 2)
+        self.assertEqual(provider.prefetch(query), "port 8999")
+
+    def test_timeout_and_explicit_mutations_invalidate_prefetch(self):
+        provider = BabeleaMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider._client = mock.Mock()
+        cached = ("default", "question", "old answer", None)
+        provider._prefetched = cached
+        provider._client.call_tool.side_effect = TimeoutError("lost reply")
+        with self.assertRaises(TimeoutError):
+            provider._ingest_turn_sync("default", "", "An answer")
+        self.assertIsNone(provider._prefetched)
+
+        provider._client.call_tool.side_effect = None
+        provider._client.call_tool.return_value = {}
+        for mutate in (
+            lambda: provider.handle_tool_call("babelea_remember", {"text": "A new fact."}),
+            lambda: provider.handle_tool_call("babelea_forget", {"fact_id": "42"}),
+            lambda: provider.on_memory_write("add", "memory", "A new fact."),
+            lambda: provider.on_pre_compress([{"role": "assistant", "content": "A turn."}],
+                                             require_checkpoint=True),
+        ):
+            provider._prefetched = cached
+            mutate()
+            self.assertIsNone(provider._prefetched)
+
     def test_seeded_prefetch_completion_order_and_switches(self):
         rng = random.Random(799)
         provider = BabeleaMemoryProvider()

@@ -428,13 +428,6 @@ fn tool_registry() -> &'static [JsonVal] {
                 &[],
             ),
         ];
-        let stigmergy = tools.iter().find(|tool| {
-            tool.get("name").and_then(JsonVal::as_str) == Some("babelea_stigmergy")
-        });
-        if let Some(JsonVal::Obj(mut schema)) = stigmergy.cloned() {
-            schema.insert("name".into(), JsonVal::Str("babelea_stigmergic_pack".into()));
-            tools.push(JsonVal::Obj(schema));
-        }
         tools.extend(sigma_rpc::sigma_tool_schemas());
         tools
     })
@@ -492,12 +485,34 @@ fn resolve_facet(args: &JsonVal) -> Result<crate::bpack::FacetFilter<'_>, Dispat
     }
 }
 
-fn query_budget(args: &JsonVal) -> usize {
-    args.get("budget_tokens")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(256)
-        .min(MAX_BUDGET_TOKENS)
+fn query_limit(
+    args: &JsonVal,
+    key: &str,
+    default: usize,
+    min: u64,
+    max: usize,
+) -> Result<usize, DispatchError> {
+    match args.get(key) {
+        None | Some(JsonVal::Null) => Ok(default),
+        Some(JsonVal::UInt(n)) if *n >= min => Ok((*n).min(max as u64) as usize),
+        _ => Err(DispatchError::InvalidParams(format!(
+            "'{key}' must be an integer >= {min}"
+        ))),
+    }
 }
+
+fn query_budget(args: &JsonVal) -> Result<usize, DispatchError> {
+    query_limit(args, "budget_tokens", 256, 0, MAX_BUDGET_TOKENS)
+}
+
+fn budgeted_sentinel<T: Tokenizer>(tokenizer: &T, budget: usize) -> String {
+    if tokenizer.encode_text(INSUFFICIENT_EVIDENCE_SENTINEL).len() <= budget {
+        INSUFFICIENT_EVIDENCE_SENTINEL.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 struct SearchOptions<'a> {
     hints: Option<&'a crate::swarm::Hints>,
     budget: usize,
@@ -513,11 +528,7 @@ fn search_and_pack<T: Tokenizer>(
     args: &JsonVal,
     options: SearchOptions<'_>,
 ) -> Result<(crate::overlay::OverlayPack, crate::pack::ConfidenceReport), DispatchError> {
-    let top_k = args
-        .get("top_k")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(options.top_k)
-        .min(MAX_TOP_K);
+    let top_k = query_limit(args, "top_k", options.top_k, 1, MAX_TOP_K)?;
     let budget = options.budget;
     let facet = resolve_facet(args)?;
     let multihop = args
@@ -574,6 +585,7 @@ fn dispatch_tool<T: Tokenizer>(
     }
     let normalized = tool_name.replacen("babelea/", "babelea_", 1);
     let tool_name = match normalized.as_str() {
+        "babelea_stigmergic_pack" => "babelea_stigmergy",
         "babelea_mem_ingest" => "babelea_neveremem_ingest",
         "babelea_mem_inject" => "babelea_neveremem_inject",
         "babelea_mem_decay" => "babelea_neveremem_decay",
@@ -618,7 +630,7 @@ fn dispatch_tool<T: Tokenizer>(
                 .unwrap_or(false);
 
             let hints = sigma_rpc::swarm_hints(engine, args)?;
-            let budget = query_budget(args);
+            let budget = query_budget(args)?;
             let (prefix, evidence_budget) = hints
                 .as_ref()
                 .map_or_else(|| (String::new(), budget), |h| h.reserve(tokenizer, budget));
@@ -651,10 +663,10 @@ fn dispatch_tool<T: Tokenizer>(
                 && (packed.total_tokens == 0
                     || (hints.is_some() && raw_slots.is_empty())
                     || (anchors.is_empty() && conf.query_coverage == 0.0));
-            let final_pack_text = if passthrough {
+            let final_pack_text = if budget == 0 || passthrough {
                 String::new()
             } else if is_gated {
-                INSUFFICIENT_EVIDENCE_SENTINEL.to_string()
+                budgeted_sentinel(tokenizer, budget)
             } else if gate {
                 gate_pack_text(&conf, &packed.text)
             } else {
@@ -697,10 +709,14 @@ fn dispatch_tool<T: Tokenizer>(
                 let cost = tokenizer.encode_text(&text).len();
                 (text, cost)
             } else {
-                (
-                    final_pack_text,
-                    if passthrough { 0 } else { packed.total_tokens },
-                )
+                let cost = if is_gated {
+                    tokenizer.encode_text(&final_pack_text).len()
+                } else if passthrough {
+                    0
+                } else {
+                    packed.total_tokens
+                };
+                (final_pack_text, cost)
             };
             let out_delta_hits = packed
                 .hits
@@ -788,6 +804,7 @@ fn dispatch_tool<T: Tokenizer>(
             let anchors = str_list(args.get("anchors"));
             let dedup = args.get("dedup").and_then(JsonVal::as_bool).unwrap_or(true);
             let gate = args.get("gate").and_then(JsonVal::as_bool).unwrap_or(false);
+            let budget = query_budget(args)?;
 
             let (packed, conf) = search_and_pack(
                 engine,
@@ -797,7 +814,7 @@ fn dispatch_tool<T: Tokenizer>(
                 args,
                 SearchOptions {
                     hints: None,
-                    budget: query_budget(args),
+                    budget,
                     top_k: 24,
                     dedup,
                     multihop: true,
@@ -827,10 +844,10 @@ fn dispatch_tool<T: Tokenizer>(
                     None => JsonVal::Null,
                 }
             };
-            let pack_text = if passthrough {
+            let pack_text = if budget == 0 || passthrough {
                 String::new()
             } else if abstain {
-                INSUFFICIENT_EVIDENCE_SENTINEL.to_string()
+                budgeted_sentinel(tokenizer, budget)
             } else {
                 packed.text
             };
@@ -914,7 +931,13 @@ fn dispatch_tool<T: Tokenizer>(
             } else {
                 slots.into_iter().map(JsonVal::Str).collect()
             };
-            let reason_tokens = if passthrough { 0 } else { packed.total_tokens };
+            let reason_tokens = if abstain {
+                tokenizer.encode_text(&pack_text).len()
+            } else if passthrough {
+                0
+            } else {
+                packed.total_tokens
+            };
 
             Ok(obj(vec![
                 ("passthrough", JsonVal::Bool(passthrough)),
@@ -926,6 +949,7 @@ fn dispatch_tool<T: Tokenizer>(
                     JsonVal::Num((conf.query_coverage * 1000.0).round() / 1000.0),
                 ),
                 ("abstain", JsonVal::Bool(abstain)),
+                ("gated_empty", JsonVal::Bool(gate && abstain)),
                 ("abstain_reason", abstain_reason),
                 (
                     "cross_script_phonetic_hits",
@@ -1497,7 +1521,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
             ]))
         }
-        "babelea_stigmergic_pack" | "babelea_stigmergy" => {
+        "babelea_stigmergy" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)

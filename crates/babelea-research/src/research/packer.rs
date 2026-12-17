@@ -592,6 +592,7 @@ impl ResearchIndex {
         Some(Bundle {
             c,
             lines,
+            direct,
             info,
             features,
         })
@@ -721,7 +722,6 @@ impl ResearchView<'_> {
         tok: &T,
         observe: impl Fn(u64, ResearchFeatures10) -> ResearchFeatures10,
     ) -> String {
-        let ledger = self.ledger;
         if options.budget_tokens == 0 {
             return String::new();
         }
@@ -744,14 +744,33 @@ impl ResearchView<'_> {
         // Estimate each distinct rendered line once. A line may be a
         // prerequisite of several candidates or a differently tagged lead.
         let mut costs = HashMap::new();
+        // Short warnings stay atomic. Only oversized leads have a fallback,
+        // which retains the occurrence and badges without implying a clean claim.
+        const MAX_ATOMIC_LEAD: usize = 64;
+        let mut warnings = HashMap::new();
         for b in &mut bundles {
-            for (_, line, n) in &mut b.lines {
+            for (j, (id, line, n)) in b.lines.iter_mut().enumerate() {
                 *n = *costs
                     .entry(line.as_str())
                     .or_insert_with(|| tok.encode_text(line).len());
+                if j >= b.direct && *n > MAX_ATOMIC_LEAD {
+                    let id = *id;
+                    warnings.entry(id).or_insert_with(|| {
+                        let (_, o) = self.index.lookup(id).unwrap();
+                        let mut flags = self.badges(id, o.uncertainty_flags);
+                        flags.push("warning");
+                        let text = format!(
+                            "[Related lead occ={id}] [{}] Details omitted for budget.",
+                            flags.join(" ")
+                        );
+                        let cost = tok.encode_text(&text).len();
+                        (text, cost)
+                    });
+                }
             }
         }
         drop(costs);
+        let mut summarized = HashSet::new();
         let mut cost = 0usize;
         let mut boundaries = vec![];
         while !bundles.is_empty() {
@@ -773,17 +792,35 @@ impl ResearchView<'_> {
                     continue;
                 }
                 let new = b.info.difference(&seen).count();
-                if new == 0 && b.c.family_rank > 1 && ledger.for_occ(b.c.occ_id).next().is_none() {
+                if new == 0 && b.c.family_rank > 1 && self.current(b.c.occ_id).next().is_none() {
                     continue;
                 }
-                let added: usize = b
-                    .lines
-                    .iter()
-                    .filter(|(id, _, _)| !included.contains(id))
-                    .map(|x| x.2)
-                    .sum();
-                if cost.saturating_add(added) > options.budget_tokens {
-                    continue;
+                let added_cost = |compact: bool| {
+                    b.lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, (id, _, _))| {
+                            !included.contains(id) && (*j < b.direct || !summarized.contains(id))
+                        })
+                        .map(|(j, (id, _, n))| {
+                            if compact && j >= b.direct {
+                                warnings.get(id).map_or(*n, |x| x.1)
+                            } else {
+                                *n
+                            }
+                        })
+                        .sum::<usize>()
+                };
+                let mut added = added_cost(false);
+                let compact = cost.saturating_add(added) > options.budget_tokens;
+                if compact {
+                    if warnings.is_empty() {
+                        continue;
+                    }
+                    added = added_cost(true);
+                    if cost.saturating_add(added) > options.budget_tokens {
+                        continue;
+                    }
                 }
                 let mut features = b.features;
                 features.set(8, (255 * new / b.info.len().max(1)) as u8);
@@ -791,18 +828,28 @@ impl ResearchView<'_> {
                 let score = b.c.score * utility / (added.max(1) as f64).sqrt();
                 if score > gain {
                     gain = score;
-                    best = Some((i, added))
+                    best = Some((i, added, compact))
                 }
             }
-            let Some((i, added)) = best else { break };
+            let Some((i, added, compact)) = best else {
+                break;
+            };
             let b = bundles.remove(i);
             boundaries.push(rendered.len());
-            for (id, line, _) in b.lines {
-                if included.insert(id) {
-                    if !rendered.is_empty() {
-                        rendered.push('\n')
-                    }
-                    rendered.push_str(&line)
+            for (j, (id, line, _)) in b.lines.into_iter().enumerate() {
+                if included.contains(&id) || (j >= b.direct && summarized.contains(&id)) {
+                    continue;
+                }
+                if !rendered.is_empty() {
+                    rendered.push('\n')
+                }
+                if let Some((warning, _)) = warnings.get(&id).filter(|_| compact && j >= b.direct) {
+                    // A warning cannot satisfy a later mandatory prerequisite.
+                    summarized.insert(id);
+                    rendered.push_str(warning);
+                } else {
+                    included.insert(id);
+                    rendered.push_str(&line);
                 }
             }
             cost += added;
@@ -835,6 +882,7 @@ enum Information {
 struct Bundle {
     c: Candidate,
     lines: Vec<(u64, String, usize)>,
+    direct: usize,
     info: BTreeSet<Information>,
     features: ResearchFeatures10,
 }

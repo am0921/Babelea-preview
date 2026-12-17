@@ -2206,3 +2206,136 @@ fn import_reports_input_size_before_reading_or_writing() {
     );
     assert!(!output.exists());
 }
+
+#[test]
+fn oversized_related_lead_keeps_a_costed_warning_and_the_claim_closure() {
+    let idx = index(&[
+        "Assume coercivity. The optimal sparse estimator uses DeltaPivot.",
+        "DeltaPivot stopped early.",
+    ]);
+    let mut ledger = EvidenceLedger::default();
+    let lead = id(&idx, 1);
+    ledger
+        .record(
+            ClaimRevision::new(vec![lead], ""),
+            Outcome::CounterexampleFound,
+            Witness {
+                note: "boundary witness ".repeat(100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tok = O200kTokenizer::new();
+    let run = |budget_tokens| {
+        idx.query(
+            "optimal sparse",
+            &ledger,
+            QueryOptions {
+                budget_tokens,
+                top_k: 1,
+                ..Default::default()
+            },
+            &tok,
+        )
+    };
+    let full = run(512);
+    assert!(full.contains("boundary witness"), "{full}");
+    assert_eq!(run(tok.encode_text(&full).len()), full);
+    for budget in [64, 96, 128] {
+        let out = run(budget);
+        for required in [
+            "Assume coercivity",
+            "optimal sparse",
+            &format!("[Related lead occ={lead}]"),
+            "refuted",
+            "omitted for budget",
+        ] {
+            assert!(out.contains(required), "{budget}: {out}");
+        }
+        assert!(tok.encode_text(&out).len() <= budget);
+        assert!(!out.contains("boundary witness"));
+    }
+    assert!(run(12).is_empty());
+}
+
+#[test]
+fn scoped_queries_ignore_sibling_notes_and_keep_global_refutations() {
+    let idx = index(&["The sparse estimator has spectral stability."]);
+    let mut ledger = EvidenceLedger::default();
+    let occ = id(&idx, 0);
+    let rev = ClaimRevision::new(vec![occ], "run.dtype=fp32");
+    check(&idx, &mut ledger, rev.clone(), CheckOutcome::FormalPass);
+    let query = |ledger: &EvidenceLedger, mode| {
+        idx.view(ledger, rev.scope.clone()).query(
+            "spectral stability",
+            QueryOptions {
+                mode,
+                budget_tokens: 180,
+                top_k: 1,
+            },
+            &NaiveTokenizer,
+        )
+    };
+    let proof = query(&ledger, ResearchMode::Proof);
+    assert!(
+        proof.contains("Premise") && proof.contains("fp32"),
+        "{proof}"
+    );
+    ledger
+        .record(
+            ClaimRevision::new(vec![occ], "run.dtype=fp16"),
+            Outcome::Inconclusive,
+            Witness {
+                note: "sibling observation ".repeat(160),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(query(&ledger, ResearchMode::Proof), proof);
+    for mode in [
+        ResearchMode::Explore,
+        ResearchMode::MlExperiment,
+        ResearchMode::Counterexample,
+    ] {
+        let out = query(&ledger, mode);
+        assert!(out.contains("fp32") && !out.contains("fp16"), "{out}");
+    }
+    check(
+        &idx,
+        &mut ledger,
+        ClaimRevision::new(vec![occ], ""),
+        CheckOutcome::Refuted,
+    );
+    assert!(query(&ledger, ResearchMode::Proof).is_empty());
+    let out = query(&ledger, ResearchMode::Explore);
+    assert!(
+        out.contains("Check(Refuted)") && out.contains("refuted"),
+        "{out}"
+    );
+}
+
+#[test]
+fn sibling_history_does_not_restore_suppressed_duplicates() {
+    let body = "The stochastic estimator attains a uniform risk bound over all finite datasets with a deterministic initialization and a fixed learning rate.";
+    let idx = index(&[body, body]);
+    let mut ledger = EvidenceLedger::default();
+    let opts = QueryOptions::default();
+    let ranked = idx.rank("uniform risk", &ledger, opts);
+    assert_eq!(ranked[1].family_rank, 2);
+    let duplicate = ranked[1].occ_id;
+    let query = |ledger: &EvidenceLedger| {
+        let scope = ClaimRevision::new(vec![duplicate], "run.dtype=fp32").scope;
+        idx.view(ledger, scope)
+            .query("uniform risk", opts, &NaiveTokenizer)
+    };
+    let before = query(&ledger);
+    assert!(!before.is_empty());
+    ledger
+        .record(
+            ClaimRevision::new(vec![duplicate], "run.dtype=fp16"),
+            Outcome::Inconclusive,
+            Witness::default(),
+        )
+        .unwrap();
+    assert_eq!(query(&ledger), before);
+}

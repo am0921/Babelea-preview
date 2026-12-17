@@ -15,6 +15,8 @@ use std::{
 };
 
 pub const MAX_BYTES: usize = 8 << 20;
+pub const MAX_BRANCHES: usize = 4096;
+const MAX_ABANDONED: usize = 1024;
 type Result<T> = std::result::Result<T, String>;
 type Key = (String, String);
 type Object = Map<String, J>;
@@ -232,11 +234,13 @@ fn graph(reg: &Registry, current: Option<&Set<Key>>) -> Result<Graph> {
     let mut children = vec![vec![]; n];
     let mut remaining = vec![0; n];
     let mut cut = vec![None; n];
+    let mut blocked = vec![false; n];
     for (i, b) in reg.values().enumerate() {
         if b.history.completed {
             cut[i] = Some("completed")
         }
         if b.history.exhausted.is_some() {
+            blocked[i] = true;
             cut[i] = Some("exhausted")
         }
         for p in &b.parents {
@@ -248,8 +252,10 @@ fn graph(reg: &Registry, current: Option<&Set<Key>>) -> Result<Graph> {
     for pos in 0..n {
         let i = *order.get(pos).ok_or("cycle in mandatory parents")?;
         for &j in &children[i] {
-            if matches!(cut[i], Some("exhausted" | "ancestor_exhausted")) && cut[j].is_none() {
-                cut[j] = Some("ancestor_exhausted")
+            // A completed intermediate keeps its status but cannot clear a mandatory cut.
+            if blocked[i] {
+                blocked[j] = true;
+                cut[j].get_or_insert("ancestor_exhausted");
             }
             remaining[j] -= 1;
             if remaining[j] == 0 {
@@ -285,7 +291,7 @@ struct State {
     basins: Map<String, Pressure>,
     manifest: Option<String>,
     active: Vec<J>,
-    abandoned: Set<String>,
+    abandoned: Vec<String>,
     pending: Object,
     last: J,
 }
@@ -356,7 +362,7 @@ impl State {
                     basins: Map::new(),
                     manifest: None,
                     active: vec![],
-                    abandoned: Set::new(),
+                    abandoned: vec![],
                     pending: Map::new(),
                     last: J::Null,
                 });
@@ -415,7 +421,7 @@ impl State {
                 completed: flag("completed")?,
                 exhausted,
             };
-            if branches.insert(key(spec)?, branch).is_some() || branches.len() > 4096 {
+            if branches.insert(key(spec)?, branch).is_some() || branches.len() > MAX_BRANCHES {
                 return Err("invalid branch registry".into());
             }
         }
@@ -430,15 +436,23 @@ impl State {
         };
         let active = array(&v, "active_tickets")?.to_vec();
         let pending = map("pending_reports")?.clone();
-        let abandoned = unique(&v, "abandoned_tickets")?;
-        if active.len() > 64 || abandoned.iter().any(|s| !valid_hex(s, 64)) {
+        let mut abandoned = Vec::new();
+        let mut seen = Set::new();
+        for value in array(&v, "abandoned_tickets")? {
+            let id = value.as_str().ok_or("invalid ticket")?;
+            if !valid_hex(id, 64) || !seen.insert(id) {
+                return Err("invalid abandoned ticket".into());
+            }
+            abandoned.push(id.to_owned());
+        }
+        if active.len() > 64 {
             return Err("invalid tickets".into());
         }
         let mut roster = Set::new();
         for a in &active {
             let id = digest(a, "ticket")?;
             label(string(a, "worker")?)?;
-            if !roster.insert(id) || !branches.contains_key(&key(a)?) || abandoned.contains(id) {
+            if !roster.insert(id) || !branches.contains_key(&key(a)?) || seen.contains(id) {
                 return Err("invalid active ticket".into());
             }
         }
@@ -523,7 +537,7 @@ impl State {
         let context = digest(v, "context_sha256")?;
         let mut tasks = Map::new();
         for t in array(v, "tasks")? {
-            if tasks.insert(key(t)?, Branch::parse(t)?).is_some() || tasks.len() > 4096 {
+            if tasks.insert(key(t)?, Branch::parse(t)?).is_some() || tasks.len() > MAX_BRANCHES {
                 return Err("duplicate or excessive branches".into());
             }
         }
@@ -558,7 +572,7 @@ impl State {
                 }
                 self.branches.insert(k, b);
             }
-            if self.branches.len() > 4096 {
+            if self.branches.len() > MAX_BRANCHES {
                 return Err("too many branches".into());
             }
             self.wave = self.wave.checked_add(1).ok_or("wave overflow")?;
@@ -655,7 +669,7 @@ impl State {
     }
     fn report(&mut self, v: &J) -> Result<J> {
         let id = digest(v, "ticket")?;
-        if self.abandoned.contains(id) {
+        if self.abandoned.iter().any(|ticket| ticket == id) {
             return Err("abandoned ticket".into());
         }
         let a = find(&self.active, id).ok_or("inactive ticket")?;
@@ -687,19 +701,19 @@ impl State {
         let abandon = unique(v, "abandon")?;
         let mut rows = vec![];
         for a in &self.active {
-            rows.push((key(a)?, digest(a, "ticket")?));
+            rows.push((digest(a, "ticket")?, key(a)?));
         }
         rows.sort();
         if !accept.is_disjoint(&abandon)
             || accept.len() + abandon.len() != rows.len()
-            || rows.iter().any(|(_, id)| {
+            || rows.iter().any(|(id, _)| {
                 !abandon.contains(*id) && (!accept.contains(*id) || !self.pending.contains_key(*id))
             })
         {
             return Err("expected exact ticket partition with reports for all acceptances".into());
         }
         let mut touched = Map::<String, bool>::new();
-        for (k, id) in rows {
+        for (id, k) in rows {
             let b = self.branches.get_mut(&k).ok_or("unknown assignment")?;
             let h = &mut b.history;
             h.last = w;
@@ -743,7 +757,10 @@ impl State {
             ("accept", strings(accept)),
             ("abandon", strings(abandon.clone())),
         ]);
+        // Only the diagnostic needs old tickets. Inactive tickets are always fenced.
         self.abandoned.extend(abandon);
+        self.abandoned
+            .drain(..self.abandoned.len().saturating_sub(MAX_ABANDONED));
         self.manifest = None;
         self.pending.clear();
         Ok(self.last.clone())

@@ -35,6 +35,7 @@ const BWAL_MAGIC: [u8; 8] = *b"BWAL\x00\x01\x00\x00";
 const WAL_TAG_UPSERT: u8 = 1;
 const WAL_TAG_TOMBSTONE: u8 = 2;
 const WAL_TAG_MEMORY_TURN: u8 = 3;
+const WAL_TAG_UPSERT_V2: u8 = 4;
 
 // Local upserts (including legacy WAL frames) are verified local writes.
 pub const LOCAL_WRITE_TIER: TrustTier = TrustTier::L2Verified;
@@ -182,12 +183,32 @@ pub struct OverlayShard {
     // Physical deletions plus presently unsupported conclusions. Never persisted.
     visibility: Option<Tombstone>,
     pub tombstone_path: Option<PathBuf>,
+    manifest_tomb_path: Option<PathBuf>,
+    last_manifest_tomb_sig: Option<FileSig>,
     last_bpack_sig: Option<FileSig>,
     last_tomb_sig: Option<FileSig>,
     phonetic_index: std::sync::OnceLock<crate::reasoning::PhoneticBpackIndex>,
 }
 
 impl OverlayShard {
+    // A primary override can mask a second, mandatory manifest bitmap.
+    fn manifest_tomb_changed(&self) -> bool {
+        self.manifest_tomb_path.as_deref().is_some_and(|path| {
+            self.tombstone_path.as_deref() != Some(path)
+                && file_signature(path) != self.last_manifest_tomb_sig
+        })
+    }
+
+    fn tombstone_requires_reload(&self) -> bool {
+        self.manifest_tomb_changed()
+            || (self.last_tomb_sig.is_some()
+                && self
+                    .tombstone_path
+                    .as_deref()
+                    .and_then(file_signature)
+                    .is_none())
+    }
+
     pub(crate) fn visible_tombstone(&self) -> &Tombstone {
         self.visibility.as_ref().unwrap_or(&self.tombstone)
     }
@@ -445,6 +466,7 @@ struct WalUpsertEntry {
     title: Option<String>,
     aliases: Vec<(String, String)>,
     text: String,
+    source_span: (usize, usize),
 }
 
 pub struct OverlayEngine {
@@ -482,6 +504,8 @@ pub struct OverlayEngine {
     sessions: HashMap<String, OverlaySessionState>,
     pub(crate) proof_cache: std::sync::Mutex<Option<crate::bproof::CachedSource>>,
     pub(crate) workspace_cache: Option<crate::workspace::WorkspaceCache>,
+    // Read-only snapshots watch the WAL without attaching it as a writer.
+    snapshot_files: Vec<(PathBuf, Option<FileSig>)>,
     peer_mounts: Vec<(String, crate::federated::PackDomain, OverlayEngine)>,
 }
 
@@ -654,7 +678,6 @@ fn load_shards_for_anchor(
     primary_tomb_path: Option<&Path>,
     reuse_pool: Option<&[OverlayShard]>,
     reuse_mem_pool: Option<&[OverlayMemoryShard]>,
-    read_only: bool,
 ) -> io::Result<LoadedAnchorState> {
     let mpath = manifest_path_for(bpack_path);
     let try_reuse = |sp: &Path| -> io::Result<(std::sync::Arc<Bpack>, Option<FileSig>)> {
@@ -678,7 +701,14 @@ fn load_shards_for_anchor(
                     }
                 }
             }
-            Ok((std::sync::Arc::new(MappedMemoryPack::open(mp)?), sig))
+            let mapped = MappedMemoryPack::open(mp)?;
+            if !mapped.verify_integrity() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt memory shard {}", mp.display()),
+                ));
+            }
+            Ok((std::sync::Arc::new(mapped), sig))
         };
 
     if regular_sidecar(&mpath)? {
@@ -706,14 +736,12 @@ fn load_shards_for_anchor(
             } else {
                 Some(dir.join(&entry.btomb_rel))
             };
-            if read_only {
-                if let Some(path) = &manifest_tp {
-                    if !regular_sidecar(path)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("missing manifest tombstone {}", path.display()),
-                        ));
-                    }
+            if let Some(path) = &manifest_tp {
+                if !regular_sidecar(path)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("missing manifest tombstone {}", path.display()),
+                    ));
                 }
             }
             let effective_tp = if idx == 0 {
@@ -735,7 +763,7 @@ fn load_shards_for_anchor(
             };
             if idx == 0 {
                 if let (Some(ptp), Some(mtp)) = (primary_tomb_path, manifest_tp.as_deref()) {
-                    if ptp != mtp && regular_sidecar(mtp)? {
+                    if ptp != mtp {
                         let extra = load_shard_tombstone(mtp, nfacts)?;
                         for d in 0..nfacts {
                             if extra.is_dead(d) {
@@ -757,6 +785,8 @@ fn load_shards_for_anchor(
                 tombstone_path: effective_tp,
                 last_bpack_sig: bsig,
                 last_tomb_sig: tsig,
+                last_manifest_tomb_sig: manifest_tp.as_deref().and_then(file_signature),
+                manifest_tomb_path: manifest_tp,
                 visibility: None,
                 phonetic_index: std::sync::OnceLock::new(),
             });
@@ -777,7 +807,7 @@ fn load_shards_for_anchor(
                         bmem_path: Some(mp),
                         last_bmem_sig: bmsig,
                     });
-                } else if read_only {
+                } else {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("missing manifest memory shard {}", mp.display()),
@@ -831,6 +861,8 @@ fn load_shards_for_anchor(
             tombstone_path: primary_tomb_path.map(Path::to_path_buf),
             last_bpack_sig: bsig,
             last_tomb_sig: primary_tomb_path.and_then(file_signature),
+            manifest_tomb_path: None,
+            last_manifest_tomb_sig: None,
             visibility: None,
             phonetic_index: std::sync::OnceLock::new(),
         };
@@ -899,7 +931,7 @@ impl OverlayEngine {
     pub fn open(bpack_path: &Path, tombstone_path: Option<&Path>) -> io::Result<Self> {
         let _lock = StoreLockGuard::acquire(Some(bpack_path))?;
         Self::validate_paths(bpack_path, tombstone_path, None, None)?;
-        let mut engine = Self::open_locked(bpack_path, tombstone_path, false)?;
+        let mut engine = Self::open_locked(bpack_path, tombstone_path)?;
         engine.refresh_support(None);
         Ok(engine)
     }
@@ -930,7 +962,7 @@ impl OverlayEngine {
             ));
         }
         Self::validate_paths(path, None, None, None)?;
-        let mut engine = Self::open_locked(path, None, true)?;
+        let mut engine = Self::open_locked(path, None)?;
         if let Some(path) = tomb {
             let sh = &mut engine.shards[0];
             let extra = load_shard_tombstone(path, sh.bpack.num_facts())?;
@@ -938,14 +970,6 @@ impl OverlayEngine {
                 if extra.is_dead(d) {
                     sh.tombstone.mark_dead(d);
                 }
-            }
-        }
-        for shard in &engine.mem_shards {
-            if !shard.bmem.verify_integrity() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "corrupt memory shard",
-                ));
             }
         }
         let wal = path.with_extension("bwal");
@@ -958,16 +982,18 @@ impl OverlayEngine {
                 ));
             }
         }
+        for file in [path, &wal].into_iter().chain(tomb) {
+            engine
+                .snapshot_files
+                .push((file.to_path_buf(), file_signature(file)));
+        }
+        engine.tombstone_path = tomb.map(Path::to_path_buf);
         engine.refresh_support(Some(tokenizer));
         Ok(engine)
     }
 
-    fn open_locked(
-        bpack_path: &Path,
-        tombstone_path: Option<&Path>,
-        read_only: bool,
-    ) -> io::Result<Self> {
-        let loaded = load_shards_for_anchor(bpack_path, tombstone_path, None, None, read_only)?;
+    fn open_locked(bpack_path: &Path, tombstone_path: Option<&Path>) -> io::Result<Self> {
+        let loaded = load_shards_for_anchor(bpack_path, tombstone_path, None, None)?;
         let tombstone_path = tombstone_path.map(Path::to_path_buf);
         let mpath = manifest_path_for(bpack_path);
         let default_bmem_sig = file_signature(&bmem_path_for(bpack_path));
@@ -1003,6 +1029,7 @@ impl OverlayEngine {
             sessions: HashMap::new(),
             proof_cache: Default::default(),
             workspace_cache: None,
+            snapshot_files: Vec::new(),
             peer_mounts: Vec::new(),
         })
     }
@@ -1019,7 +1046,7 @@ impl OverlayEngine {
     ) -> io::Result<Self> {
         Self::validate_paths(bpack_path, tombstone_path, wal_path, None)?;
         let _lock = StoreLockGuard::acquire(Some(bpack_path))?;
-        let mut engine = Self::open_locked(bpack_path, tombstone_path, false)?;
+        let mut engine = Self::open_locked(bpack_path, tombstone_path)?;
         if let Some(wp) = wal_path {
             if let Some(parent) = wp.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -1196,6 +1223,8 @@ impl OverlayEngine {
             tombstone_path: None,
             last_bpack_sig: None,
             last_tomb_sig: None,
+            manifest_tomb_path: None,
+            last_manifest_tomb_sig: None,
             visibility: None,
             phonetic_index: std::sync::OnceLock::new(),
         };
@@ -1231,6 +1260,7 @@ impl OverlayEngine {
             sessions: HashMap::new(),
             proof_cache: Default::default(),
             workspace_cache: None,
+            snapshot_files: Vec::new(),
             peer_mounts: Vec::new(),
         }
     }
@@ -1364,6 +1394,9 @@ impl OverlayEngine {
                     return true;
                 }
             }
+            if sh.manifest_tomb_changed() {
+                return true;
+            }
             if let Some(ref tp) = sh.tombstone_path {
                 if file_signature(tp) != sh.last_tomb_sig {
                     return true;
@@ -1389,11 +1422,33 @@ impl OverlayEngine {
     /// `.bmanifest` L1/L2 `.bpack`/`.bmem` shard flushes, or compaction swaps) committed by sibling processes.
     /// A resident WAL must be checked even when its inode and size have not changed.
     pub fn sync_external_changes<T: Tokenizer>(&mut self, tokenizer: &T) -> io::Result<bool> {
+        let mut changed = false;
         if self.wal_read_offset > 0 || self.needs_external_sync() {
             let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
-            return self.sync_external_changes_locked(tokenizer);
+            changed = self.sync_external_changes_locked(tokenizer)?;
         }
-        Ok(false)
+        // Release the primary lock before opening any peer (including a self-mount).
+        for (_, _, peer) in &mut self.peer_mounts {
+            let Some(anchor) = peer.bpack_path() else {
+                continue;
+            };
+            if peer.needs_external_sync()
+                || peer
+                    .snapshot_files
+                    .iter()
+                    .any(|(path, sig)| file_signature(path) != *sig)
+            {
+                let mut snapshot = Self::open_read_only_with_tomb(
+                    anchor,
+                    tokenizer,
+                    peer.tombstone_path.as_deref(),
+                )?;
+                snapshot.allowed_trust_mask = peer.allowed_trust_mask;
+                *peer = snapshot;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     fn refresh_tombstones(&mut self) -> io::Result<bool> {
@@ -1441,8 +1496,14 @@ impl OverlayEngine {
                 .as_deref()
                 .is_some_and(|mp| file_signature(mp) != ms.last_bmem_sig)
         });
-        let base_changed =
-            manifest_changed || default_bmem_changed || any_bpack_changed || any_bmem_changed;
+        let base_changed = manifest_changed
+            || default_bmem_changed
+            || any_bpack_changed
+            || any_bmem_changed
+            || self
+                .shards
+                .iter()
+                .any(OverlayShard::tombstone_requires_reload);
         let (cur_wal_ino, cur_wal_len) = self
             .wal_path
             .as_deref()
@@ -1460,7 +1521,6 @@ impl OverlayEngine {
                         self.tombstone_path.as_deref(),
                         Some(&self.shards),
                         Some(&self.mem_shards),
-                        false,
                     )?;
                     self.shards = loaded.shards;
                     self.mem_shards = loaded.mem_shards;
@@ -1843,6 +1903,15 @@ impl OverlayEngine {
         replaced: &[FactId],
     ) -> io::Result<Vec<FactId>> {
         let day = today_day();
+        if !replaced.is_empty() {
+            let statement = crate::normalize::normalize_text(&raw.statement, day);
+            if statement.trim().is_empty() || tokenizer.encode_fact(&statement).tokens.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "replacement text produces no indexable statement",
+                ));
+            }
+        }
         self.persist_fact_changes(replaced, Some((day, pack, &raw)))?;
         let ids = self.upsert_raw_fact_internal(tokenizer, raw, pack, day);
         if (!replaced.is_empty() || self.has_dead_relations) && !self.defer_support {
@@ -1860,14 +1929,11 @@ impl OverlayEngine {
         pack: &str,
         day: Day,
     ) -> Vec<FactId> {
-        let saved_title = raw.title.clone();
-        let saved_aliases = raw.aliases.clone();
-        let saved_text = raw.statement.clone();
         let ids = ingest_raw_facts(
             &mut self.delta_store,
             &mut self.delta_index,
             tokenizer,
-            &[raw],
+            std::slice::from_ref(&raw),
             pack,
             day,
         );
@@ -1876,9 +1942,10 @@ impl OverlayEngine {
                 ids: ids.clone(),
                 day,
                 pack: pack.to_string(),
-                title: saved_title,
-                aliases: saved_aliases,
-                text: saved_text,
+                title: raw.title,
+                aliases: raw.aliases,
+                text: raw.statement,
+                source_span: raw.source_span,
             });
         }
         self.next_delta_salt = self.next_delta_salt.wrapping_add(1);
@@ -2309,7 +2376,24 @@ impl OverlayEngine {
             };
             let mut p = 0;
             match tag {
-                WAL_TAG_UPSERT => {
+                WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 => {
+                    // All commands are staged until the entire frame has been validated.
+                    let source_span = if tag == WAL_TAG_UPSERT_V2 {
+                        let count = read_u32(payload, &mut p).ok_or_else(invalid)?;
+                        for _ in 0..count {
+                            records.push(Record::Tombstone(
+                                read_u64(payload, &mut p).ok_or_else(invalid)?,
+                            ));
+                        }
+                        let mut offset = || {
+                            read_u64(payload, &mut p)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or_else(invalid)
+                        };
+                        (offset()?, offset()?)
+                    } else {
+                        (0, 0)
+                    };
                     let day = read_i64(payload, &mut p).ok_or_else(invalid)?;
                     let pack = read_str(payload, &mut p).ok_or_else(invalid)?;
                     let title = match read_u8(payload, &mut p) {
@@ -2324,7 +2408,7 @@ impl OverlayEngine {
                         for i in 0..count {
                             let name = read_str(payload, &mut p).ok_or_else(invalid)?;
                             let alias = read_str(payload, &mut p).ok_or_else(invalid)?;
-                            if i < 256 {
+                            if tag == WAL_TAG_UPSERT_V2 || i < 256 {
                                 aliases.push((name, alias));
                             }
                         }
@@ -2337,7 +2421,7 @@ impl OverlayEngine {
                         pack,
                         RawFact {
                             statement: text,
-                            source_span: (0, 0),
+                            source_span,
                             title,
                             aliases,
                         },
@@ -2436,18 +2520,14 @@ impl OverlayEngine {
         let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
         let _ = self.sync_external_changes_locked(tokenizer)?;
         self.require_generic_store()?;
-        let path = file_path.replace('\\', "/");
+        #[cfg(windows)]
+        let file_path = &*file_path.replace('\\', "/");
         let matches_file = |title: &str| {
-            let normalized;
-            let title = if title.contains('\\') {
-                normalized = title.replace('\\', "/");
-                normalized.as_str()
-            } else {
-                title
-            };
-            title == path
+            #[cfg(windows)]
+            let title = &*title.replace('\\', "/");
+            title == file_path
                 || title
-                    .strip_prefix(&path)
+                    .strip_prefix(file_path)
                     .and_then(|suffix| suffix.strip_prefix(':'))
                     .is_some_and(|line| {
                         !line.is_empty() && line.bytes().all(|c| c.is_ascii_digit())
@@ -2539,7 +2619,13 @@ impl OverlayEngine {
                 .is_some_and(|sp| file_signature(sp) != sh.last_bpack_sig)
         });
         self.verify_wal_prefix()?;
-        if manifest_changed || any_bpack_changed {
+        if manifest_changed
+            || any_bpack_changed
+            || self
+                .shards
+                .iter()
+                .any(OverlayShard::tombstone_requires_reload)
+        {
             if let Some(bp) = self.bpack_path.clone() {
                 if bp.exists() {
                     let loaded = load_shards_for_anchor(
@@ -2547,7 +2633,6 @@ impl OverlayEngine {
                         self.tombstone_path.as_deref(),
                         Some(&self.shards),
                         Some(&self.mem_shards),
-                        false,
                     )?;
                     self.shards = loaded.shards;
                     self.mem_shards = loaded.mem_shards;
@@ -2614,20 +2699,22 @@ impl OverlayEngine {
             }
             if found {
                 removed.push(id);
-                if self.wal_path.is_some() {
+                if self.wal_path.is_some() && upsert.is_none() {
                     frames.extend(build_tombstone_wal_frame(id));
                 }
             }
         }
         if let Some(wp) = &self.wal_path {
             if let Some((day, pack, raw)) = upsert {
-                frames.extend(build_upsert_wal_frame(
+                frames = build_upsert_wal_frame(
+                    &removed,
+                    raw.source_span,
                     day,
                     pack,
                     raw.title.as_deref(),
                     &raw.statement,
                     &raw.aliases,
-                ));
+                );
             }
             if !frames.is_empty() {
                 append_wal_frames(wp, &frames)?;
@@ -2636,15 +2723,17 @@ impl OverlayEngine {
         for (&idx, tomb) in &updates {
             if let Some(path) = &self.shards[idx].tombstone_path {
                 if let Err(err) = tomb.save_to_path(path) {
-                    if let Some(wp) = &self.wal_path {
-                        let len = wp.metadata()?.len() - frames.len() as u64;
-                        truncate_wal_to(wp, len)?;
-                    }
+                    // Leave the whole replacement recoverable until all earlier
+                    // sidecar writes have been rolled back.
                     for (&prev, _) in updates.range(..idx) {
                         let sh = &self.shards[prev];
                         if let Some(path) = &sh.tombstone_path {
                             sh.tombstone.save_to_path(path)?;
                         }
+                    }
+                    if let Some(wp) = &self.wal_path {
+                        let len = wp.metadata()?.len() - frames.len() as u64;
+                        truncate_wal_to(wp, len)?;
                     }
                     return Err(err);
                 }
@@ -3167,10 +3256,22 @@ impl OverlayEngine {
         self.pack_hits(tokenizer, &hits, budget_tokens, 1.0, stats)
     }
 
-    fn unpersisted_shard_tombstone_ids(&self) -> Vec<FactId> {
+    // Replay may have applied a durable replacement before its bitmap reached disk.
+    // Checkpoint only after each deletion is saved or included in the new WAL.
+    fn prepare_checkpoint_tombstones(&self) -> io::Result<Vec<FactId>> {
         let mut out = Vec::new();
         for sh in &self.shards {
-            if sh.tombstone_path.is_none() && sh.tombstone.dead_count() > 0 {
+            if sh.tombstone.dead_count() == 0 {
+                continue;
+            }
+            if let Some(path) = &sh.tombstone_path {
+                if !regular_sidecar(path)?
+                    || load_shard_tombstone(path, sh.bpack.num_facts())?.to_bytes()
+                        != sh.tombstone.to_bytes()
+                {
+                    sh.tombstone.save_to_path(path)?;
+                }
+            } else {
                 for d in 0..sh.bpack.num_facts() {
                     if sh.tombstone.is_dead(d) {
                         if let Some(meta) = sh.bpack.fact_meta(d) {
@@ -3180,7 +3281,7 @@ impl OverlayEngine {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn explicit_build_options(&self) -> BuildOptions {
@@ -3423,13 +3524,18 @@ impl OverlayEngine {
             .iter()
             .any(|sh| sh.trust_tier != TrustTier::L2Verified || sh.origin_domain_bloom != 0);
 
-        if self.shards.len() <= 1
+        if self.manifest_generation == 0
+            && self.shards.len() <= 1
             && single_default_bmem
             && !has_non_default_tomb
             && !has_non_default_trust
         {
             if existing {
                 std::fs::remove_file(&mpath)?;
+            }
+            for sh in &mut self.shards {
+                sh.manifest_tomb_path = None;
+                sh.last_manifest_tomb_sig = None;
             }
             self.manifest_path = Some(mpath);
             self.last_manifest_sig = None;
@@ -3515,6 +3621,11 @@ impl OverlayEngine {
             mem_entries,
         };
         manifest.save_atomic(&mpath)?;
+        for (sh, entry) in self.shards.iter_mut().zip(&manifest.entries) {
+            sh.manifest_tomb_path =
+                (!entry.btomb_rel.is_empty()).then(|| dir.join(&entry.btomb_rel));
+            sh.last_manifest_tomb_sig = sh.manifest_tomb_path.as_deref().and_then(file_signature);
+        }
         self.manifest_path = Some(mpath);
         Ok(())
     }
@@ -3545,7 +3656,7 @@ impl OverlayEngine {
             let _ = std::fs::remove_file(rf);
         }
         if let Some(ref wp) = self.wal_path {
-            let unpersisted_tombs = self.unpersisted_shard_tombstone_ids();
+            let unpersisted_tombs = self.prepare_checkpoint_tombstones()?;
             (
                 self.last_wal_ino,
                 self.wal_read_offset,
@@ -3784,6 +3895,8 @@ impl OverlayEngine {
                 tombstone_path: new_tomb_path.clone(),
                 last_bpack_sig: file_signature(anchor_path),
                 last_tomb_sig: new_tomb_path.as_deref().and_then(file_signature),
+                manifest_tomb_path: None,
+                last_manifest_tomb_sig: None,
                 visibility: None,
                 phonetic_index: std::sync::OnceLock::new(),
             }];
@@ -3853,6 +3966,8 @@ impl OverlayEngine {
                 tombstone_path: Some(s_tp),
                 last_bpack_sig: None,
                 last_tomb_sig: None,
+                manifest_tomb_path: None,
+                last_manifest_tomb_sig: None,
                 visibility: None,
                 phonetic_index: std::sync::OnceLock::new(),
             });
@@ -3875,7 +3990,7 @@ impl OverlayEngine {
         }
 
         if let Some(ref wp) = self.wal_path {
-            let unpersisted_tombs = self.unpersisted_shard_tombstone_ids();
+            let unpersisted_tombs = self.prepare_checkpoint_tombstones()?;
             (
                 self.last_wal_ino,
                 self.wal_read_offset,
@@ -4015,6 +4130,8 @@ impl OverlayEngine {
                         tombstone_path: Some(tp),
                         last_bpack_sig: None,
                         last_tomb_sig: None,
+                        manifest_tomb_path: None,
+                        last_manifest_tomb_sig: None,
                         visibility: None,
                         phonetic_index: std::sync::OnceLock::new(),
                     });
@@ -4037,6 +4154,8 @@ impl OverlayEngine {
                         tombstone_path: Some(s_tp),
                         last_bpack_sig: None,
                         last_tomb_sig: None,
+                        manifest_tomb_path: None,
+                        last_manifest_tomb_sig: None,
                         visibility: None,
                         phonetic_index: std::sync::OnceLock::new(),
                     });
@@ -4138,7 +4257,7 @@ impl OverlayEngine {
                         statement: u.text.clone(),
                         title: u.title.clone(),
                         aliases: u.aliases.clone(),
-                        source_span: (0, 0),
+                        source_span: u.source_span,
                     };
                     live.upsert_raw_fact_internal(tokenizer, raw, &u.pack, u.day);
                 }
@@ -4292,6 +4411,8 @@ impl OverlayEngine {
                     tombstone_path: Some(target_tomb.clone()),
                     last_bpack_sig: None,
                     last_tomb_sig: None,
+                    manifest_tomb_path: None,
+                    last_manifest_tomb_sig: None,
                     visibility: None,
                     phonetic_index: std::sync::OnceLock::new(),
                 });
@@ -4316,6 +4437,8 @@ impl OverlayEngine {
                     tombstone_path: Some(s_tp),
                     last_bpack_sig: None,
                     last_tomb_sig: None,
+                    manifest_tomb_path: None,
+                    last_manifest_tomb_sig: None,
                     visibility: None,
                     phonetic_index: std::sync::OnceLock::new(),
                 });
@@ -4398,7 +4521,7 @@ fn has_wal_frame(bytes: &[u8]) -> bool {
     bytes.windows(5).enumerate().any(|(i, h)| {
         if !matches!(
             h[0],
-            WAL_TAG_UPSERT | WAL_TAG_TOMBSTONE | WAL_TAG_MEMORY_TURN
+            WAL_TAG_UPSERT | WAL_TAG_UPSERT_V2 | WAL_TAG_TOMBSTONE | WAL_TAG_MEMORY_TURN
         ) {
             return false;
         }
@@ -4459,6 +4582,8 @@ fn encode_wal_record_into(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
 }
 
 fn build_upsert_wal_frame(
+    removed: &[FactId],
+    source_span: (usize, usize),
     day: Day,
     pack: &str,
     title: Option<&str>,
@@ -4466,6 +4591,12 @@ fn build_upsert_wal_frame(
     aliases: &[(String, String)],
 ) -> Vec<u8> {
     let mut payload = Vec::new();
+    payload.extend_from_slice(&(removed.len() as u32).to_le_bytes());
+    for id in removed {
+        payload.extend_from_slice(&id.to_le_bytes());
+    }
+    payload.extend_from_slice(&(source_span.0 as u64).to_le_bytes());
+    payload.extend_from_slice(&(source_span.1 as u64).to_le_bytes());
     payload.extend_from_slice(&day.to_le_bytes());
     write_str(&mut payload, pack);
     match title {
@@ -4476,15 +4607,13 @@ fn build_upsert_wal_frame(
         None => payload.push(0),
     }
     write_str(&mut payload, text);
-    if !aliases.is_empty() {
-        payload.extend_from_slice(&(aliases.len() as u32).to_le_bytes());
-        for (s, a) in aliases {
-            write_str(&mut payload, s);
-            write_str(&mut payload, a);
-        }
+    payload.extend_from_slice(&(aliases.len() as u32).to_le_bytes());
+    for (s, a) in aliases {
+        write_str(&mut payload, s);
+        write_str(&mut payload, a);
     }
     let mut frame = Vec::new();
-    encode_wal_record_into(&mut frame, WAL_TAG_UPSERT, &payload);
+    encode_wal_record_into(&mut frame, WAL_TAG_UPSERT_V2, &payload);
     frame
 }
 
@@ -4525,6 +4654,8 @@ fn checkpoint_wal(
     }
     for u in surviving_upserts {
         buf.extend_from_slice(&build_upsert_wal_frame(
+            &[],
+            u.source_span,
             u.day,
             &u.pack,
             u.title.as_deref(),

@@ -331,7 +331,7 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
         }) if fact_id == ids[0]
     ));
 
-    let low_span_cert = BproofCertificate::issue(
+    let low_span_err = BproofCertificate::issue(
         &tree,
         BproofIssueParams {
             min_trust_tier: TRUST_TIER_L2_VERIFIED,
@@ -344,9 +344,17 @@ fn issue_39_offline_verifier_detects_tamper_tombstone_and_trust_mismatch_under_1
             trust_tier: TRUST_TIER_L0_UNTRUSTED,
         }],
     )
-    .unwrap();
+    .unwrap_err();
+    assert_eq!(
+        low_span_err,
+        BproofError::InvalidTrustTier(TRUST_TIER_L0_UNTRUSTED)
+    );
+
+    let mut forged_low_span = multi_cert.clone();
+    forged_low_span.header.min_trust_tier = TRUST_TIER_L2_VERIFIED;
+    forged_low_span.spans[0].trust_tier = TRUST_TIER_L0_UNTRUSTED;
     let rep_low_span =
-        verify_bproof_offline(&low_span_cert, src_bytes, &BproofVerifyContext::default());
+        verify_bproof_offline(&forged_low_span, src_bytes, &BproofVerifyContext::default());
     assert!(!rep_low_span.valid);
     assert!(matches!(
         rep_low_span.reject_reason,

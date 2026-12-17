@@ -5938,16 +5938,33 @@ impl Bpack {
                 }
             }
         }
-        let mut indexed_end = 0;
+        let legacy = !self.has_source_digest();
+        let mut spans = Vec::new();
         for d in 0..self.num_facts() {
-            if let Some((_, end)) = self.fact_span(d) {
+            if let Some(span) = self.fact_span(d) {
                 self.checked_excerpt(tok, d, text).ok_or_else(mismatch)?;
-                indexed_end = indexed_end.max(end);
+                if legacy {
+                    spans.push(span);
+                }
             }
         }
-        // Legacy packs can only attest to their indexed document range.
-        if !self.has_source_digest() && (indexed_end == 0 || indexed_end != text.len()) {
-            return Err(mismatch());
+        // Legacy packs can attest only to indexed text and whitespace separators.
+        if legacy {
+            spans.sort_unstable();
+            let mut covered_end = 0;
+            for (start, end) in spans {
+                if start > covered_end
+                    && !text
+                        .get(covered_end..start)
+                        .is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(mismatch());
+                }
+                covered_end = covered_end.max(end);
+            }
+            if covered_end == 0 || covered_end != text.len() {
+                return Err(mismatch());
+            }
         }
         Ok(())
     }

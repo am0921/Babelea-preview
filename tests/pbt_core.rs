@@ -1905,6 +1905,13 @@ mod overlay_support {
                 next_shard_id: 2,
                 ..Default::default()
             });
+            let large_n = Bpack::from_bytes(large.clone()).unwrap().num_facts();
+            Tombstone::new(large_n)
+                .save_to_path(&dir.0.join("0.btomb"))
+                .unwrap();
+            Tombstone::new(small.num_facts())
+                .save_to_path(&dir.0.join("1.btomb"))
+                .unwrap();
             manifest.entries[0].trust_tier = tier;
             std::fs::write(base.with_extension("bmanifest"), manifest.encode().unwrap()).unwrap();
             let mut e = open(&base);
@@ -2134,8 +2141,11 @@ fn multi_shard_ranking_and_budget_packing_match_exhaustive_selection() {
                     .unwrap();
                 tomb.mark_dead(d);
                 tomb.save_to_path(&dir.0.join(&entry.btomb_rel)).unwrap();
-            } else if i == 2 {
-                entry.trust_tier = TrustTier::L1Corroborated;
+            } else {
+                entry.btomb_rel.clear();
+                if i == 2 {
+                    entry.trust_tier = TrustTier::L1Corroborated;
+                }
             }
         }
         std::fs::write(dir.0.join("0.bmanifest"), manifest.encode().unwrap()).unwrap();
@@ -2336,8 +2346,9 @@ fn only_torn_records_after_a_wal_header_can_be_repaired() {
         assert_eq!(fs::read(&wal).unwrap(), bad);
     }
     // A checksum-valid frame can still contain an undecodable pack name.
+    // WAL_TAG_UPSERT_V2 prefix before `pack` len: 13 (hdr) + 4 (removed_cnt=0) + 16 (span) + 8 (day) = 41.
     let mut malformed = bytes.clone();
-    malformed[13 + 8 + 4] = 0xff;
+    malformed[41 + 4] = 0xff;
     let crc = fnv1a(&[&malformed[8..9], &malformed[13..next - 8]].concat());
     malformed[next - 8..next].copy_from_slice(&crc.to_le_bytes());
     fs::write(&wal, &malformed).unwrap();
@@ -2503,6 +2514,9 @@ fn named_updates_count_once_across_shards_wal_and_local_reload() {
 #[test]
 fn legacy_source_requires_a_verified_span_and_exact_document_end() {
     let dir = Temp::new();
+    let (legacy, _) = build(&["First.", "Second."]);
+    legacy.verify_source(tok(), "First. Second.", None).unwrap();
+    assert!(legacy.verify_source(tok(), "First.XSecond.", None).is_err());
     let path = dir.0.join("legacy.bpack");
     let src = path.with_extension("bsrc");
     let text = "Verified document.";
@@ -2551,4 +2565,88 @@ fn sibling_memory_flush_does_not_mask_in_place_wal_corruption() {
     assert!(resident.sync_external_changes(tok()).unwrap());
     assert!(resident.is_fact_alive(id));
     assert_eq!(resident.total_memory_turns(), 1);
+}
+
+#[test]
+fn replayed_replacement_survives_memory_checkpoint_and_second_restart() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let (pack, ids) = build(&["Old durable record."]);
+    fs::write(&path, pack.as_bytes()).unwrap();
+    let wal = path.with_extension("bwal");
+    let tomb = path.with_extension("btomb");
+    let stale = Tombstone::new(pack.num_facts()).to_bytes();
+    fs::write(&tomb, &stale).unwrap();
+    let open = || OverlayEngine::open_with_wal(&path, Some(&tomb), Some(&wal), tok()).unwrap();
+    let mut engine = open();
+    let new = engine
+        .upsert_fact(
+            tok(),
+            "Replacement record.",
+            "test",
+            None,
+            vec![],
+            Some(ids[0]),
+        )
+        .unwrap()[0];
+    engine
+        .append_memory_turn(tok(), "s", "t", 1, "Checkpoint")
+        .unwrap();
+    drop(engine);
+    // Model a crash after the V2 frame was synced but before the bitmap was replaced.
+    assert_eq!(fs::read(&wal).unwrap()[8], 4);
+    fs::write(&tomb, &stale).unwrap();
+    let mut recovered = open();
+    assert!(!recovered.is_fact_alive(ids[0]));
+    recovered.flush_memory_shard(tok()).unwrap();
+    drop(recovered);
+    let restarted = open();
+    assert!(!restarted.is_fact_alive(ids[0]));
+    assert!(restarted.is_fact_alive(new));
+}
+
+#[test]
+fn resident_writers_require_manifest_bitmap_even_with_primary_override() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let (pack, ids) = build(&["Old record.", "Current record."]);
+    fs::write(&path, pack.as_bytes()).unwrap();
+    let mut resident = OverlayEngine::open(&path, None).unwrap();
+    resident.tombstone_fact(ids[0]).unwrap();
+    resident.flush_memory_shard(tok()).unwrap();
+    let bitmap = resident.shards()[0].tombstone_path.as_ref().unwrap();
+    let mut other = OverlayEngine::open(&path, Some(&dir.0.join("override.btomb"))).unwrap();
+    fs::remove_file(bitmap).unwrap();
+    for engine in [&mut resident, &mut other] {
+        for error in [
+            engine.sync_external_changes(tok()).unwrap_err(),
+            engine.tombstone_fact(ids[1]).unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("missing manifest tombstone"),
+                "{error}"
+            );
+        }
+        assert!(engine.is_fact_alive(ids[1]));
+    }
+}
+
+#[test]
+fn writable_open_and_reload_reject_corrupt_memory_payload() {
+    use std::fs;
+    let dir = Temp::new();
+    let path = dir.0.join("live.bpack");
+    let mut engine = OverlayEngine::open_or_create_with_wal(&path, None, None, tok()).unwrap();
+    engine
+        .append_memory_turn(tok(), "s", "t", 1, "A memory turn")
+        .unwrap();
+    engine.flush_memory_shard(tok()).unwrap();
+    let mp = engine.memory_shards()[0].bmem_path.as_ref().unwrap();
+    let mut bytes = fs::read(mp).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    babelea::overlay::write_atomic_bytes(mp, &bytes).unwrap();
+    assert!(engine.sync_external_changes(tok()).is_err());
+    assert!(OverlayEngine::open(&path, None).is_err());
 }

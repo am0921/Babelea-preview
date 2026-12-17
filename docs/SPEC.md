@@ -63,7 +63,7 @@ Evaluated under `o200k_base` at an exact **500-token budget** (`max_excerpt_toke
 
 ## 7. Unified MCP server
 
-`babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE]` speaks newline-delimited JSON-RPC 2.0 on stdio (MCP `2024-11-05`). `tools/list` advertises these 29 tools. The catalog is the same for every actor. Individual operations require the appropriate pack, sidecars, repository or actor.
+`babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE]` speaks newline-delimited JSON-RPC 2.0 on stdio (MCP `2024-11-05`). `tools/list` advertises these 30 tools. The catalog is the same for every actor. Individual operations require the appropriate pack, sidecars, repository or actor.
 
 | Tool | Contract |
 |---|---|
@@ -90,6 +90,7 @@ Evaluated under `o200k_base` at an exact **500-token budget** (`max_excerpt_toke
 | `babelea_issue_proof` | Issue a source inclusion certificate |
 | `babelea_verify_proof` | Check a certificate against live evidence or inspect a detached proof |
 | `babelea_sigma_capabilities` | Report protocol capabilities |
+| `babelea_swarm` | Plan worker assignments, report outcomes and seal waves |
 | `babelea_research_query` | Pack research occurrences with prerequisites and evidence |
 | `babelea_research_record_witness` | Append a proposal, audit, withdrawal or report under the bound identity |
 | `babelea_research_inspect_claim` | Return source, dependencies, state and event history |

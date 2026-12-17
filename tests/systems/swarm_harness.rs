@@ -964,3 +964,98 @@ fn confined_swarm_rechecks_entries_after_path_resolution() {
     assert!(execute_in(&path, &request, path.parent()).is_err());
     assert!(execute_in(&outside.path(), &get(), path.parent()).is_err());
 }
+
+#[test]
+fn exhausted_ancestor_cuts_through_a_completed_parent() {
+    let tmp = Temp::new();
+    let path = tmp.path();
+    let tasks = vec![
+        task("a", "a", "same", 10),
+        child("b", "a", "same"),
+        child("c", "b", "same"),
+    ];
+    let first = execute(&path, &plan(0, 2, tasks.clone())).unwrap();
+    let rows = list(&first, "assignments");
+    assert_eq!(text(&rows[0], "task"), "a");
+    assert_eq!(text(&rows[1], "task"), "b");
+    execute(&path, &report(&rows[0], "exhausted")).unwrap();
+    execute(&path, &report(&rows[1], "completed")).unwrap();
+    execute(&path, &seal(3, 1, &rows, &[])).unwrap();
+    let next = execute(&path, &plan(4, 2, tasks)).unwrap();
+    assert!(list(&next, "assignments").is_empty());
+    let cuts = list(&next, "cut_branches");
+    assert_eq!(text(&cuts[1], "reason"), "completed");
+    assert_eq!(text(&cuts[2], "task"), "c");
+    assert_eq!(text(&cuts[2], "reason"), "ancestor_exhausted");
+}
+
+#[test]
+fn abandoned_ticket_history_keeps_only_recent_waves_and_fences_old_tickets() {
+    let tmp = Temp::new();
+    let path = tmp.path();
+    let tasks: Vec<_> = (0..64)
+        .map(|i| task(&format!("job{i}"), "a", "same", 1))
+        .collect();
+    let mut samples = vec![];
+    for i in 0..17 {
+        let result = execute(&path, &plan(2 * i, 64, tasks.clone())).unwrap();
+        let rows = list(&result, "assignments");
+        samples.push(rows[0].clone());
+        execute(&path, &seal(2 * i + 1, i + 1, &[], &rows)).unwrap();
+    }
+    let snapshot = parse_json(&fs::read_to_string(&path).unwrap()).unwrap();
+    let kept = list(&snapshot, "abandoned_tickets");
+    assert_eq!(kept.len(), 1024);
+    assert!(!kept.contains(&s(text(&samples[0], "ticket"))));
+    assert!(execute(&path, &report(&samples[0], "completed")).is_err());
+    for row in &samples[1..] {
+        assert!(kept.contains(&s(text(row, "ticket"))));
+    }
+    assert!(
+        execute(&path, &report(samples.last().unwrap(), "completed"))
+            .unwrap_err()
+            .contains("abandoned")
+    );
+}
+
+#[test]
+fn research_swarm_reaches_beyond_the_first_twenty_without_ledger_updates() {
+    let tmp = Temp::new();
+    let input = tmp.0.join("bulk.md");
+    let pack = tmp.0.join("bulk.bpack");
+    let claims: Vec<_> = (0..21)
+        .map(|i| format!("Relay {i} has a stable routing protocol."))
+        .collect();
+    fs::write(&input, claims.join("\n\n")).unwrap();
+    let idx = babelea::research::ingest(&input, &pack, "paper", super::token_fixture()).unwrap();
+    let ledger = babelea::research::EvidenceLedger::default();
+    let view = idx.view(&ledger, Default::default());
+    assert_eq!(
+        list(&view.frontier(&obj(vec![])).unwrap(), "actions").len(),
+        20
+    );
+    let seed = obj(vec![("pack", s(pack.to_str().unwrap()))]);
+    let path = tmp.path();
+    let first = cli_input(&path, &with(plan(0, 20, vec![]), "research", seed.clone()));
+    let rows = list(&first, "assignments");
+    assert_eq!(rows.len(), 20);
+    for row in &rows {
+        execute(&path, &report(row, "completed")).unwrap();
+    }
+    execute(&path, &seal(21, 1, &rows, &[])).unwrap();
+    let next = with(plan(22, 20, vec![]), "research", seed.clone());
+    let preview = with(next.clone(), "preview", J::Bool(true));
+    let explicit = with(
+        preview.clone(),
+        "research",
+        with(seed, "limit", J::UInt(4096)),
+    );
+    assert_eq!(cli_input(&path, &preview), cli_input(&path, &explicit));
+    let second = cli_input(&path, &next);
+    let remaining = list(&second, "assignments");
+    assert_eq!(remaining.len(), 1);
+    assert!(rows
+        .iter()
+        .all(|r| text(r, "task") != text(&remaining[0], "task")));
+    assert_eq!(list(&second, "cut_branches").len(), 20);
+}

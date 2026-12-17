@@ -653,10 +653,24 @@ impl OverlayEngine {
         tok: &T,
         text: &str,
     ) -> std::io::Result<()> {
-        for shard in self.shards() {
-            shard
-                .bpack
-                .verify_source(tok, text, shard.bpack_path.as_deref())?;
+        for (idx, shard) in self.shards().iter().enumerate() {
+            let pack = &shard.bpack;
+            // The base must authenticate the complete source first. A local L1
+            // flush, like L0, only needs to attest to its own non-empty spans.
+            if idx > 0 && shard.level < 2 && !pack.has_source_digest() && !pack.is_research() {
+                if !pack.verify_tokenizer(tok)
+                    || (0..pack.num_facts()).any(|d| {
+                        pack.fact_span(d).is_some() && pack.checked_excerpt(tok, d, text).is_none()
+                    })
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        BproofError::SourceMismatch,
+                    ));
+                }
+            } else {
+                pack.verify_source(tok, text, shard.bpack_path.as_deref())?;
+            }
         }
         self.verify_delta_source(tok, text)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
@@ -1124,7 +1138,7 @@ impl BproofCertificate {
             if sp.byte_len == 0 {
                 return Err(BproofError::MissingSourceSpan(sp.fact_id));
             }
-            if sp.trust_tier > TRUST_TIER_L3_SOVEREIGN {
+            if sp.trust_tier < params.min_trust_tier || sp.trust_tier > TRUST_TIER_L3_SOVEREIGN {
                 return Err(BproofError::InvalidTrustTier(sp.trust_tier));
             }
             let byte_len_u16 =

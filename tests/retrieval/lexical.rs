@@ -658,3 +658,162 @@ fn leading_query_verbs_are_optional_unless_explicitly_anchored() {
         );
     }
 }
+
+fn mapped_and_live(tok: &Tok, rows: &[String]) -> (Vec<u64>, OverlayEngine, OverlayEngine) {
+    let (_, _, ids, mapped) = build(tok, rows);
+    let (_, _, _, mut live) = build(tok, &[]);
+    for row in rows {
+        live.upsert_fact(tok, row, "services", None, vec![], None)
+            .unwrap();
+    }
+    (ids, mapped, live)
+}
+
+#[test]
+fn hyphenated_identifiers_require_a_whole_match_in_one_fact() {
+    let tok = Tok::new();
+    let rows = [
+        "Orion-42 service uses port 7771.",
+        "Orion-43 service uses port 8882.",
+        "Nimbus-42 service uses port 9993.",
+        "Encoding UTF-8 and digest SHA-256 ship in v2-rc1.",
+        "Heavy tail, real time, single pass and cross script.",
+        "Nimbus-432, OtherNimbus-43 and Nimbus-43-beta are distinct.",
+        "Nimbus and 43 also occur separately.",
+        "Release Helix‐42 and Quill‑35.",
+    ]
+    .map(String::from);
+    let (ids, mapped, live) = mapped_and_live(&tok, &rows);
+    for engine in [&mapped, &live] {
+        for (q, i) in [
+            ("Nimbus-42", 2),
+            (" nimbus-42 ", 2),
+            ("(NIMBUS-42)", 2),
+            ("UTF-8", 3),
+            ("sha-256", 3),
+            ("v2-rc1", 3),
+            ("heavy-tail", 4),
+            ("real-time", 4),
+            ("single-pass", 4),
+            ("cross-script", 4),
+            ("helix‐42", 7),
+            ("quill‑35", 7),
+        ] {
+            let hits = engine.search(&tok, q, &[], None, 8).0;
+            assert_eq!(
+                hits.iter().map(|h| h.fact_id).collect::<Vec<_>>(),
+                [ids[i]],
+                "{q}"
+            );
+        }
+        for q in [
+            "Nimbus-43",
+            "nimbus-43 service port",
+            "UTF-256",
+            "SHA-8",
+            "Nimbus-43 port 7771",
+            "UTF-256 7771",
+        ] {
+            assert!(engine.search(&tok, q, &[], None, 8).0.is_empty(), "{q}");
+        }
+    }
+}
+
+#[test]
+fn ascii_case_and_boundaries_inside_mixed_script_names() {
+    let tok = Tok::new();
+    let rows = [
+        "東京API service uses port 3333.",
+        "A capital city.",
+        "東京Capital.",
+        "東京API2.",
+        "東京APIs.",
+        "東京API_v2.",
+    ]
+    .map(String::from);
+    let (ids, mapped, live) = mapped_and_live(&tok, &rows);
+    for engine in [&mapped, &live] {
+        for q in ["東京API", "東京api", "東京Api", "API", "api"] {
+            let hits = engine.search(&tok, q, &[], None, 8).0;
+            assert_eq!(
+                hits.iter().map(|h| h.fact_id).collect::<Vec<_>>(),
+                [ids[0]],
+                "{q}"
+            );
+        }
+        assert!(engine
+            .search(&tok, "東京", &[], None, 8)
+            .0
+            .iter()
+            .any(|h| h.fact_id == ids[0]));
+    }
+}
+
+#[test]
+fn signed_numbers_and_mixed_identifiers_require_exact_ascii_edges() {
+    let tok = Tok::new();
+    let rows = [
+        "Offset -5.",
+        "Offset +5.",
+        "Offset 5.",
+        "foo-5.",
+        "新東京APIサービス.",
+        "API東京.",
+        "XAPI東京.",
+    ]
+    .map(String::from);
+    let (ids, mapped, live) = mapped_and_live(&tok, &rows);
+    for engine in [&mapped, &live] {
+        for (q, expected) in [("-5", 0), ("foo-5", 3), ("東京API", 4), ("API東京", 5)] {
+            let hits = engine.search(&tok, q, &[], None, 8).0;
+            assert_eq!(
+                hits.iter().map(|h| h.fact_id).collect::<Vec<_>>(),
+                [ids[expected]],
+                "{q}"
+            );
+        }
+    }
+}
+
+#[test]
+fn runtime_phonetic_weight_controls_live_and_mapped_votes() {
+    // The runtime override is process-wide. Keep it out of other test threads.
+    if std::env::var_os("BABELEA_TEST_PHONETIC_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lexical::runtime_phonetic_weight_controls_live_and_mapped_votes",
+            ])
+            .env("BABELEA_TEST_PHONETIC_CHILD", "1")
+            .env_remove("BABELEA_PHONETIC_WEIGHT")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let tok = Tok::new();
+    let rows = [
+        "バックアップ を毎晩実行する。",
+        "Blue sky.",
+        "Green forest.",
+        "Red mountain.",
+    ]
+    .map(String::from);
+    let (ids, mapped, live) = mapped_and_live(&tok, &rows);
+    for weight in [None, Some(0.0), Some(0.25), Some(1.0), Some(2.0)] {
+        if let Some(w) = weight {
+            babelea::reasoning::set_runtime_phonetic_weight(w);
+        }
+        for engine in [&mapped, &live] {
+            for query in ["backup", "backup backups"] {
+                let hits = engine.search(&tok, query, &[], None, 1).0;
+                if weight == Some(0.0) {
+                    assert!(hits.is_empty());
+                } else {
+                    assert_eq!(hits[0].fact_id, ids[0]);
+                    assert_eq!(hits[0].score, 4.0 * weight.unwrap_or(0.75));
+                }
+            }
+        }
+    }
+}

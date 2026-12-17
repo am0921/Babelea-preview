@@ -1433,13 +1433,19 @@ fn phase3_partitioned_l2_compaction_and_manifest_path_confinement_security() {
         );
     }
 
-    // Consolidate back to 1 shard under default 64M cap -> removes `.bmanifest` and extra shard files.
+    // Consolidate back to 1 shard under default 64M cap -> removes extra shard files
+    // while retaining `.bmanifest` to persist the monotonic `manifest_generation > 0` counter.
     reopened.set_lsm_config(LsmConfig::default());
     reopened.compact_to_path(tok, &bp).unwrap();
     assert_eq!(reopened.num_shards(), 1);
     assert_eq!(reopened.stats().base_live, 70);
-    assert!(!mpath.exists());
+    assert!(mpath.exists());
+    assert_eq!(reopened.manifest_generation(), 2);
     drop(reopened);
+    let reopened_single = OverlayEngine::open(&bp, None).unwrap();
+    assert_eq!(reopened_single.num_shards(), 1);
+    assert_eq!(reopened_single.manifest_generation(), 2);
+    drop(reopened_single);
 
     // 2) Path-confinement & CRC integrity checks on `.bmanifest`.
     assert!(is_safe_manifest_filename("part.s00000001.bpack"));

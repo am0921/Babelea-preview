@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeout
@@ -446,6 +447,7 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._last_recall_status: Optional[RecallStatus] = None
         self._checkpoint_digests: OrderedDict[str, None] = OrderedDict()
         self._archived_msg_digests: OrderedDict[str, None] = OrderedDict()
+        self._turn_epoch = uuid.uuid4().hex[:12]
         self._turn_counter: int = 0
 
     @property
@@ -728,6 +730,16 @@ class BabeleaMemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             return self._last_recall_status
 
+    def _mutate(
+        self, client: _BabeleaRpcClient, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        try:
+            return client.call_tool(name, args)
+        finally:
+            # A timeout can arrive after the server committed the mutation.
+            with self._prefetch_lock:
+                self._invalidate_prefetch_locked()
+
     def _ingest_turn_sync(self, sid: str, user_content: str, assistant_content: str) -> None:
         client = self._client
         if client is None:
@@ -735,13 +747,14 @@ class BabeleaMemoryProvider(MemoryProvider):
         with self._state_lock:
             self._turn_counter += 1
             turn_num = self._turn_counter
-        turn_id = f"{sid}-t{turn_num}"
+        turn_id = f"{sid}-{self._turn_epoch}-t{turn_num}"
         u_clean = _extract_message_text(user_content)
         a_clean = _extract_message_text(assistant_content)
         combined = "\n".join(p for p in (u_clean, a_clean) if p)
         if not combined:
             return
-        client.call_tool(
+        self._mutate(
+            client,
             "babelea_memory_append",
             {
                 "session_id": sid,
@@ -753,7 +766,8 @@ class BabeleaMemoryProvider(MemoryProvider):
         # Distill user statements into delta overlay with base+delta auto-supersession
         if u_clean and not is_trivial_prompt(u_clean) and not u_clean.endswith(("?", "？")):
             if len(u_clean) <= 500:
-                client.call_tool(
+                self._mutate(
+                    client,
                     "babelea_upsert",
                     {"text": u_clean, "pack": "hermes", "auto_supersede": True},
                 )
@@ -869,16 +883,16 @@ class BabeleaMemoryProvider(MemoryProvider):
                 if not user_text:
                     continue
                 if batch and batch_len + len(user_text) > 4000:
-                    client.call_tool("babelea_neveremem_ingest", {"text": "\n".join(batch)})
+                    self._mutate(client, "babelea_neveremem_ingest", {"text": "\n".join(batch)})
                     batch.clear()
                     batch_len = 0
                 batch.append(user_text)
                 batch_len += len(user_text) + 1
             if batch:
-                client.call_tool("babelea_neveremem_ingest", {"text": "\n".join(batch)})
+                self._mutate(client, "babelea_neveremem_ingest", {"text": "\n".join(batch)})
 
             for key, (row, _) in pending.items():
-                client.call_tool("babelea_memory_append", {
+                self._mutate(client, "babelea_memory_append", {
                     "session_id": self._session_id, "turn_id": f"ckpt-{key}",
                     "day": today_day, "text": row,
                 })
@@ -918,23 +932,20 @@ class BabeleaMemoryProvider(MemoryProvider):
                 if prev and action in ("remove", "replace"):
                     args["remove_core_text"] = prev
                 if new_text or "remove_core_text" in args:
-                    client.call_tool("babelea_neveremem_ingest", args)
+                    self._mutate(client, "babelea_neveremem_ingest", args)
             if prev and action in ("replace", "remove"):
                 q = client.call_tool("babelea_query", {"query": prev, "top_k": 4})
                 for h in q.get("hits") or []:
                     if isinstance(h, dict) and str(h.get("text") or "").strip() == prev:
                         fid = h.get("fact_id")
                         if isinstance(fid, int) or (isinstance(fid, str) and fid.isdigit()):
-                            client.call_tool("babelea_tombstone", {"fact_id": str(fid)})
+                            self._mutate(client, "babelea_tombstone", {"fact_id": str(fid)})
             if target != "user" and action in ("add", "replace") and (content or "").strip():
-                client.call_tool("babelea_upsert", {
+                self._mutate(client, "babelea_upsert", {
                     "text": content.strip(), "pack": target or "memory", "auto_supersede": True,
                 })
         except Exception as exc:
             logger.debug("Babelea on_memory_write mirror skipped: %s", exc)
-        finally:
-            with self._prefetch_lock:
-                self._invalidate_prefetch_locked()
 
     def on_session_switch(
         self,
@@ -1035,11 +1046,13 @@ class BabeleaMemoryProvider(MemoryProvider):
             if not text:
                 return json.dumps({"error": "missing 'text'"}, ensure_ascii=False)
             pin_core = bool(args.get("pin_core", False))
-            up = client.call_tool(
+            up = self._mutate(
+                client,
                 "babelea_upsert",
                 {"text": text, "pack": "hermes", "auto_supersede": True},
             )
-            nv = client.call_tool(
+            nv = self._mutate(
+                client,
                 "babelea_neveremem_ingest",
                 {"text": text, "force_core": pin_core, "pin": pin_core},
             )
@@ -1208,7 +1221,7 @@ class BabeleaMemoryProvider(MemoryProvider):
                 return json.dumps(
                     {"error": f"invalid 'fact_id': {raw_fid!r}"}, ensure_ascii=False
                 )
-            res = client.call_tool("babelea_tombstone", {"fact_id": fid_str})
+            res = self._mutate(client, "babelea_tombstone", {"fact_id": fid_str})
             return json.dumps(res, ensure_ascii=False)
 
         raise NotImplementedError(f"Provider {self.name} does not handle tool {tool_name}")

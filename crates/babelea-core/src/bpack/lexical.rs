@@ -34,6 +34,30 @@ pub fn units(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+const HYPHENS: [char; 3] = ['-', '‐', '‑'];
+
+fn joined_units(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && !HYPHENS.contains(&c))
+        .map(|s| {
+            let s = s.trim_end_matches(HYPHENS);
+            if s.strip_prefix('-')
+                .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+            {
+                s
+            } else {
+                s.trim_start_matches(HYPHENS)
+            }
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn shaped(s: &str) -> bool {
+    s.contains('_')
+        || (s.is_ascii()
+            && (s.bytes().any(|c| c.is_ascii_digit())
+                || s.bytes().skip(1).any(|c| c.is_ascii_uppercase())))
+}
+
 struct Term {
     word: String,
     hashes: Vec<u64>,
@@ -45,11 +69,25 @@ struct Term {
 
 impl Term {
     fn matches(&self, text: &str) -> bool {
-        if self.word.is_ascii() {
-            units(text).any(|w| w.eq_ignore_ascii_case(&self.word))
+        if self.word.contains(HYPHENS) {
+            joined_units(text).any(|w| w.eq_ignore_ascii_case(&self.word))
+        } else if self.word.is_ascii() {
+            units(text)
+                .flat_map(|s| s.split(crate::text_norm::is_cjk))
+                .any(|w| w.eq_ignore_ascii_case(&self.word))
         } else {
-            text.to_lowercase().contains(&self.word)
+            let text = text.to_lowercase();
+            let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            text.match_indices(&self.word).any(|(i, word)| {
+                !(word.starts_with(ident) && text[..i].ends_with(ident)
+                    || word.ends_with(ident) && text[i + word.len()..].starts_with(ident))
+            })
         }
+    }
+
+    // A word posting for one component is only a candidate for the whole identifier.
+    fn compound(&self) -> bool {
+        self.word.contains('_') || self.word.contains(HYPHENS)
     }
 
     fn confirms<T: Tokenizer>(&self, tok: &T, ids: &[TokenId]) -> bool {
@@ -57,14 +95,11 @@ impl Term {
             .variants
             .iter()
             .any(|v| crate::retrieve::contains_sequence(ids, v));
-        (sequence || self.word.contains('_')) && self.matches(&tok.decode(ids))
+        (sequence || self.compound()) && self.matches(&tok.decode(ids))
     }
 
     fn direct(&self) -> Option<u64> {
-        self.hashes
-            .first()
-            .copied()
-            .filter(|_| !self.word.contains('_'))
+        self.hashes.first().copied().filter(|_| !self.compound())
     }
 
     fn probes(&self, df: impl Fn(TokenId) -> usize) -> Vec<TokenId> {
@@ -88,7 +123,20 @@ fn plan<T: Tokenizer>(tok: &T, query: &str, anchors: &[String]) -> Vec<Term> {
         }
     }
     let mut raw = Vec::new();
-    for unit in units(query) {
+    for unit in joined_units(query) {
+        if unit.contains(HYPHENS) {
+            // Keep identifiers atomic, but let ordinary modifiers such as
+            // "real-time" and "end-to-end" contribute individual words.
+            if unit.starts_with('-')
+                || (unit.split(HYPHENS).all(|s| !s.is_empty() && s.is_ascii())
+                    && unit.split(HYPHENS).any(shaped))
+            {
+                raw.push(unit);
+            } else {
+                raw.extend(units(unit));
+            }
+            continue;
+        }
         // Preserve whole Japanese expressions (including registered aliases)
         // and expose runs separated by grammatical particles.
         if unit.chars().any(crate::text_norm::is_cjk) {
@@ -119,10 +167,7 @@ fn plan<T: Tokenizer>(tok: &T, query: &str, anchors: &[String]) -> Vec<Term> {
         if !explicit && filter && is_function_word(&word) {
             continue;
         }
-        let shaped = s.contains('_')
-            || (s.is_ascii()
-                && (s.chars().any(|c| c.is_ascii_digit())
-                    || s.chars().skip(1).any(char::is_uppercase)));
+        let shaped = shaped(s) || s.contains(HYPHENS);
         // Query openers can also be returned by automatic entity extraction.
         // Only a caller-supplied anchor makes a leading imperative a name.
         let lead = i == 0
@@ -169,10 +214,11 @@ fn plan<T: Tokenizer>(tok: &T, query: &str, anchors: &[String]) -> Vec<Term> {
         term.named |= named;
         term.lead &= lead;
         let mut title = term.word.clone();
-        if let Some(c) = title.get_mut(..1) {
-            c.make_ascii_uppercase();
+        if let Some(i) = title.find(|c: char| c.is_ascii_alphabetic()) {
+            title[i..i + 1].make_ascii_uppercase();
         }
-        let mut forms = vec![s, &term.word, &title];
+        let upper = term.word.to_ascii_uppercase();
+        let mut forms = vec![s, &term.word, &title, &upper];
         forms.sort_unstable();
         forms.dedup();
         for form in forms {
@@ -253,7 +299,7 @@ fn packed<'a, T: Tokenizer>(
             .iter()
             .filter_map(|&h| pack.list(true, h))
             .min_by_key(|l| l.entry.df)
-            .filter(|_| term.word.contains('_'));
+            .filter(|_| term.compound());
         for list in term
             .probes(|t| pack.token_df(t) as usize)
             .into_iter()
@@ -355,7 +401,7 @@ fn live<'a, T: Tokenizer>(delta: &Delta<'a>, term: &Term, tok: &T, all: bool) ->
             .iter()
             .filter_map(|h| index.word_postings.get(h))
             .min_by_key(|l| l.len())
-            .filter(|_| term.word.contains('_'));
+            .filter(|_| term.compound());
         for list in term
             .probes(|t| index.postings.get(&t).map_or(0, Vec::len))
             .into_iter()
@@ -512,6 +558,13 @@ impl Group<'_> {
     }
 }
 
+#[derive(PartialEq)]
+enum Match {
+    Exact,
+    Phonetic,
+    None,
+}
+
 struct Walk<'a> {
     word: Option<BlockCursor<'a>>,
     extra: &'a [u32],
@@ -531,7 +584,7 @@ impl Walk<'_> {
             .min()
     }
 
-    fn take(&mut self, d: u32, advance: bool, stats: &mut SearchStats) -> f64 {
+    fn take(&mut self, d: u32, advance: bool, stats: &mut SearchStats) -> Match {
         let mut exact = false;
         if let Some(c) = &mut self.word {
             c.advance_to(d, stats);
@@ -556,11 +609,11 @@ impl Walk<'_> {
             phon = true;
         }
         if exact {
-            1.0
+            Match::Exact
         } else if phon {
-            0.75
+            Match::Phonetic
         } else {
-            0.0
+            Match::None
         }
     }
 }
@@ -622,7 +675,7 @@ fn same_cohort(
             docs.take(d, true, stats);
             if !hidden[i].contains(&d)
                 && shards[i].pack.fact_meta_v2(d).is_some_and(|m| matches(&m))
-                && other.take(d, false, stats) == 0.0
+                && other.take(d, false, stats) == Match::None
             {
                 return false;
             }
@@ -667,21 +720,26 @@ fn contribution(
     groups: &[Group<'_>],
     keys: usize,
     phon_best: &mut [(f64, bool)],
-    mut weight: impl FnMut(usize) -> f64,
+    phon_weight: f64,
+    mut matched: impl FnMut(usize) -> Match,
 ) -> f64 {
     let mut score = 0.0;
     let mut covered = 0;
     phon_best.fill((0.0, false));
     for (i, group) in groups.iter().enumerate() {
-        if group.gain > 0.0 {
-            let w = weight(i);
-            if w >= 1.0 {
-                score += group.gain * w;
+        if group.gain <= 0.0 {
+            continue;
+        }
+        match matched(i) {
+            Match::None => {}
+            Match::Exact => {
+                score += group.gain;
                 covered += usize::from(group.key);
-            } else if w > 0.0 {
+            }
+            Match::Phonetic => {
                 let (best, key) =
                     &mut phon_best[group.phon_class.expect("phonetic match without tokens")];
-                *best = best.max(group.gain * w);
+                *best = best.max(group.gain * phon_weight);
                 *key |= group.key;
             }
         }
@@ -726,6 +784,11 @@ pub fn search<T: Tokenizer>(
     }
     let mut groups = Vec::new();
     let mut phon_tokens = Vec::new();
+    let phon_weight = if crate::reasoning::phonetic_bridge_disabled() {
+        0.0
+    } else {
+        crate::reasoning::phonetic_weight_or(0.75)
+    };
     let all = matches!(facet, FacetFilter::All);
     let mut evaluated = vec![false; shards.len()];
     let mut terms = plan(tok, query, anchors);
@@ -768,9 +831,9 @@ pub fn search<T: Tokenizer>(
         let phonetic_only = df == 0;
         let mut phon_class = None;
         if (df == 0 || term.shaped)
-            && !term.word.contains('_')
+            && !term.compound()
             && !term.word.chars().any(|c| c.is_ascii_digit())
-            && !crate::reasoning::phonetic_bridge_disabled()
+            && phon_weight > 0.0
         {
             let phon = extract_phonetic_tokens(&term.word);
             if !phon.is_empty() {
@@ -916,7 +979,7 @@ pub fn search<T: Tokenizer>(
     if groups.iter().any(|g| {
         g.df == 0
             && !g.term.lead
-            && ((!anchored_distinct && g.term.shaped)
+            && ((g.term.shaped && (!anchored_distinct || g.term.word.contains(HYPHENS)))
                 || (!distinct
                     && (g.term.named || (!named_match && g.term.word.is_ascii() && *broad))))
     }) {
@@ -941,7 +1004,11 @@ pub fn search<T: Tokenizer>(
     let mut extras = anchors
         .iter()
         .map(|a| a.trim().to_lowercase())
-        .filter(|a| !a.is_empty() && !units(query).any(|w| w.to_lowercase() == *a))
+        .filter(|a| {
+            !a.is_empty()
+                && !groups.iter().any(|g| g.term.word == *a)
+                && !units(query).any(|w| w.to_lowercase() == *a)
+        })
         .collect::<Vec<_>>();
     extras.sort_unstable();
     extras.dedup();
@@ -953,7 +1020,14 @@ pub fn search<T: Tokenizer>(
         4.0 * extras.iter().filter(|a| text.contains(a.as_str())).count() as f64
     };
     let max_bonus = 4.0 * extras.len() as f64;
-    let upper: f64 = groups.iter().map(|g| g.gain).sum::<f64>() + max_bonus;
+    let max_gain = |g: &Group<'_>| {
+        if g.phon_class.is_some() {
+            g.gain * phon_weight.max(1.0)
+        } else {
+            g.gain
+        }
+    };
+    let upper: f64 = groups.iter().map(max_gain).sum::<f64>() + max_bonus;
     let shard_has =
         |g: &Group<'_>, idx: usize| g.shards[idx].df > 0 || !g.shards[idx].phonetic.is_empty();
     let mut hits = Vec::new();
@@ -965,7 +1039,7 @@ pub fn search<T: Tokenizer>(
         let bound = groups
             .iter()
             .filter(|g| shard_has(g, i))
-            .map(|g| g.gain)
+            .map(max_gain)
             .sum::<f64>()
             + max_bonus;
         if bound < theta {
@@ -1004,7 +1078,7 @@ pub fn search<T: Tokenizer>(
             .filter_map(|(w, _)| w.head())
             .min()
         {
-            let score = contribution(&groups, keys, &mut phon_best, |j| {
+            let score = contribution(&groups, keys, &mut phon_best, phon_weight, |j| {
                 walks[j].take(d, groups[j].drives(keys), &mut stats.stats)
             });
             if score <= 0.0 || hidden[i].contains(&d) {
@@ -1061,16 +1135,16 @@ pub fn search<T: Tokenizer>(
             else {
                 continue;
             };
-            let score = contribution(&groups, keys, &mut phon_best, |j| {
+            let score = contribution(&groups, keys, &mut phon_best, phon_weight, |j| {
                 let g = &groups[j];
                 if g.term.direct().is_some_and(|h| f.word_hashes.contains(&h))
                     || g.live.extra.binary_search(&id).is_ok()
                 {
-                    1.0
+                    Match::Exact
                 } else if g.live.phonetic.binary_search(&id).is_ok() {
-                    0.75
+                    Match::Phonetic
                 } else {
-                    0.0
+                    Match::None
                 }
             });
             if score > 0.0 {

@@ -68,7 +68,7 @@ use babelea::tune::{
     tune_bpack_profile, BpackTuningProfile,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 fn today() -> Day {
@@ -1266,6 +1266,204 @@ fn build_synced_file_raw_facts(
     raws
 }
 
+// Refresh writes tombstones and WAL records before compaction. Run the entire
+// operation in a private sibling directory until the .bsync write succeeds.
+struct SyncStage {
+    dir: PathBuf,
+    tracked: Vec<PathBuf>,
+}
+
+impl Drop for SyncStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl SyncStage {
+    fn new(
+        pack: &Path,
+        cold: bool,
+        old: Option<&babelea::ingest::biba_manifest::BmanifestV3>,
+    ) -> std::io::Result<Self> {
+        use babelea::overlay::{bmem_path_for, manifest_path_for};
+        use std::fs;
+        let dir = babelea_core::fs_lock::anchor_parent_dir(pack);
+        let mut stage = loop {
+            let path = dir.join(format!(
+                ".sync-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    break Self {
+                        dir: path,
+                        tracked: Vec::new(),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        if cold {
+            return Ok(stage);
+        }
+        let pack = dir.join(pack.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+        let wal = pack.with_extension("bwal");
+        let mut paths = std::collections::BTreeSet::from([
+            pack.clone(),
+            manifest_path_for(&pack),
+            pack.with_extension("btomb"),
+            wal.clone(),
+            bmem_path_for(&pack),
+        ]);
+        if let Some(old) = old {
+            for sh in &old.entries {
+                paths.insert(dir.join(&sh.bpack_rel));
+                if !sh.btomb_rel.is_empty() {
+                    paths.insert(dir.join(&sh.btomb_rel));
+                }
+            }
+            paths.extend(old.mem_entries.iter().map(|m| dir.join(&m.bmem_rel)));
+        }
+        for path in paths {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+                Ok(meta) if !meta.is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("invalid sync input {}", path.display()),
+                    ))
+                }
+                _ => {}
+            }
+            let target = stage.dir.join(path.file_name().unwrap());
+            // Only the WAL is modified in place. All other writes replace inodes.
+            if path == wal || fs::hard_link(&path, &target).is_err() {
+                if target.try_exists()? {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                fs::copy(&path, target)?;
+            }
+            stage.tracked.push(path);
+        }
+        Ok(stage)
+    }
+
+    fn publish(
+        &mut self,
+        destination: &Path,
+        manifest: &Path,
+        save_manifest: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use std::{fs, io};
+        let parent = babelea_core::fs_lock::anchor_parent_dir(destination);
+        let mut lock = destination.file_name().unwrap().to_owned();
+        lock.push(".lock");
+        // Snapshot the surviving names before rename consumes the staged files.
+        let mut outputs = BTreeMap::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if entry.file_name() != lock {
+                outputs.insert(parent.join(entry.file_name()), entry.path());
+            }
+        }
+        let retired = self.tracked.iter().filter(|p| !outputs.contains_key(*p));
+        let backup = self.dir.join("backup");
+        fs::create_dir(&backup)?;
+        let mut originals = Vec::new();
+        for (i, path) in std::iter::once(manifest)
+            .chain(outputs.keys().chain(retired.clone()).map(PathBuf::as_path))
+            .enumerate()
+        {
+            if i != 0 {
+                babelea_core::fs_lock::require_distinct_paths(&[manifest, path])?;
+            }
+            let saved = backup.join(i.to_string());
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    if fs::hard_link(path, &saved).is_err() {
+                        fs::copy(path, &saved)?;
+                    }
+                    originals.push((path, Some(saved)));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => originals.push((path, None)),
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid sync destination {}", path.display()),
+                    ))
+                }
+            }
+        }
+
+        // The manifest writer can fail on directory sync after replacing the file.
+        let mut changed = 1;
+        let publish = (|| {
+            save_manifest().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot save manifest {}: {e}", manifest.display()),
+                )
+            })?;
+            for (dst, src) in &outputs {
+                fs::rename(src, dst)?;
+                changed += 1;
+            }
+            for path in retired {
+                fs::remove_file(path)?;
+                changed += 1;
+            }
+            #[cfg(unix)]
+            fs::File::open(&parent)?.sync_all()?;
+            Ok::<_, io::Error>(())
+        })();
+        if let Err(error) = publish {
+            let mut failure = None;
+            for (path, saved) in originals[..changed].iter().rev() {
+                let restore = match saved {
+                    Some(saved) => fs::rename(saved, path).or_else(|e| {
+                        // A custom .bsync can live on a different filesystem.
+                        if e.kind() == io::ErrorKind::CrossesDevices {
+                            babelea::overlay::write_atomic_bytes(path, &fs::read(saved)?)
+                        } else {
+                            Err(e)
+                        }
+                    }),
+                    None => fs::remove_file(path).or_else(|e| {
+                        if e.kind() == io::ErrorKind::NotFound {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    }),
+                };
+                if let Err(e) = restore {
+                    failure = Some(e);
+                }
+            }
+            if let Some(e) = failure {
+                // Retain recovery files when the filesystem also refuses rollback.
+                self.dir.clear();
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{error}; rollback failed: {e}; backups in {}",
+                        backup.display()
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 fn sync_dir_inner<T: Tokenizer>(
     tok: &T,
     dir_path: &str,
@@ -1278,13 +1476,27 @@ fn sync_dir_inner<T: Tokenizer>(
     let pack_p = Path::new(pack_path);
     babelea_core::fs_lock::require_distinct_paths(&[pack_p, manifest_p])
         .map_err(|e| e.to_string())?;
+    OverlayEngine::validate_paths(pack_p, None, None, None).map_err(|e| e.to_string())?;
+    let _lock =
+        babelea::overlay::StoreLockGuard::acquire(Some(pack_p)).map_err(|e| e.to_string())?;
+    if pack_p
+        .with_extension("bres")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("cannot sync a research pack".into());
+    }
     let (old_manifest, old_symbols) = SyncManifest::load_with_symbols(manifest_p)
         .map_err(|e| format!("cannot load manifest {manifest_path}: {e}"))?;
     let storage_manifest = babelea::overlay::manifest_path_for(pack_p);
-    if storage_manifest.try_exists().map_err(|e| e.to_string())? {
-        babelea::ingest::biba_manifest::BmanifestV3::load_from_path(&storage_manifest)
-            .map_err(|e| format!("cannot load {}: {e}", storage_manifest.display()))?;
-    }
+    let storage = if storage_manifest.try_exists().map_err(|e| e.to_string())? {
+        Some(
+            babelea::ingest::biba_manifest::BmanifestV3::load_from_path(&storage_manifest)
+                .map_err(|e| format!("cannot load {}: {e}", storage_manifest.display()))?,
+        )
+    } else {
+        None
+    };
     let (diff, mut new_manifest) = old_manifest
         .diff_directory(root)
         .map_err(|e| format!("cannot scan {dir_path}: {e}"))?;
@@ -1294,21 +1506,16 @@ fn sync_dir_inner<T: Tokenizer>(
     let cold = !pack_p.try_exists().map_err(|e| e.to_string())?;
     let sidecar = BsrcStore::for_pack(pack_p).map_err(|e| e.to_string())?;
     let source = sidecar.as_ref().map(BsrcStore::as_str);
-    let identity = || -> Result<_, String> {
+    let identity = |pack_p: &Path| -> Result<_, String> {
         let pack =
             Bpack::open_verified(pack_p).map_err(|e| format!("cannot open {pack_path}: {e}"))?;
-        if pack.is_research()
-            || pack_p
-                .with_extension("bres")
-                .try_exists()
-                .map_err(|e| e.to_string())?
-        {
+        if pack.is_research() {
             return Err("cannot sync a research pack".into());
         }
         Ok((babelea::crypto::hash256(pack.as_bytes()), pack.num_facts()))
     };
     if let (false, Some(expected)) = (cold, old_manifest.destination) {
-        if identity()? != expected {
+        if identity(pack_p)? != expected {
             return Err("destination pack does not match .bsync checksum or fact count".into());
         }
     }
@@ -1382,6 +1589,13 @@ fn sync_dir_inner<T: Tokenizer>(
         }
         facts
     };
+    let destination = pack_p;
+    let mut stage = SyncStage::new(destination, cold, storage.as_ref())
+        .map_err(|e| format!("cannot stage {pack_path}: {e}"))?;
+    let staged = stage
+        .dir
+        .join(destination.file_name().ok_or("invalid pack filename")?);
+    let pack_p = staged.as_path();
     if cold {
         let batch = babelea::ingest::IngestBatch::new(tok);
         let mut store = Store::new();
@@ -1450,10 +1664,12 @@ fn sync_dir_inner<T: Tokenizer>(
             .map_err(|e| format!("cannot compact {pack_path}: {e}"))?;
     }
 
-    new_manifest.destination = Some(identity()?);
-    new_manifest
-        .save_with_symbols(manifest_p, Some(&known))
-        .map_err(|e| format!("cannot save manifest {manifest_path}: {e}"))?;
+    new_manifest.destination = Some(identity(pack_p)?);
+    stage
+        .publish(destination, manifest_p, || {
+            new_manifest.save_with_symbols(manifest_p, Some(&known))
+        })
+        .map_err(|e| format!("cannot publish {pack_path}: {e}"))?;
     Ok((
         diff.added.len(),
         diff.modified.len(),
@@ -4221,6 +4437,46 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_stage_rolls_back_partial_publication_and_retires_only_removed_inputs() {
+        use std::fs;
+        let dir = temp_test_dir("sync_rollback");
+        let pack = dir.join("store.bpack");
+        let wal = pack.with_extension("bwal");
+        let bitmap = pack.with_extension("btomb");
+        let manifest = pack.with_extension("bsync");
+        let retired = pack.with_extension("bmanifest");
+        for path in [&pack, &manifest, &wal, &retired] {
+            fs::write(path, b"original").unwrap();
+        }
+        for fail in [true, false] {
+            let mut stage = SyncStage::new(&pack, false, None).unwrap();
+            let staged_wal = stage.dir.join("store.bwal");
+            fs::remove_file(stage.dir.join("store.bmanifest")).unwrap();
+            for name in ["store.bpack", "store.btomb", "store.bwal"] {
+                babelea::overlay::write_atomic_bytes(&stage.dir.join(name), b"new").unwrap();
+            }
+            let result = stage.publish(&pack, &manifest, || {
+                babelea::overlay::write_atomic_bytes(&manifest, b"new")?;
+                if fail {
+                    // Lose the final staged output after the backups have been taken.
+                    fs::remove_file(&staged_wal)?;
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            for path in [&pack, &manifest, &wal] {
+                assert_eq!(
+                    fs::read(path).unwrap(),
+                    if fail { &b"original"[..] } else { b"new" }
+                );
+            }
+            assert_eq!(bitmap.exists(), !fail);
+            assert_eq!(retired.exists(), fail);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

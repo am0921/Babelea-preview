@@ -1743,10 +1743,15 @@ fn file_refresh_restores_support_on_unwind_and_matches_only_location_suffixes() 
             None,
         )
         .unwrap()[0];
+    let native = if cfg!(windows) {
+        r"src\geo.rs"
+    } else {
+        "src/geo.rs"
+    };
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = engine.refresh_file_raw_facts(
             &FailInsert(*tok),
-            r"src\geo.rs",
+            native,
             "geo",
             &[RawFact {
                 statement: "Replacement fact.".into(),
@@ -1766,7 +1771,7 @@ fn file_refresh_restores_support_on_unwind_and_matches_only_location_suffixes() 
             "geo",
             &[RawFact {
                 statement: "Ulm is located in Germany.".into(),
-                title: Some(r"src\geo.rs:37".into()),
+                title: Some(format!("{native}:37")),
                 aliases: vec![],
                 source_span: (0, 0),
             }],
@@ -2370,4 +2375,334 @@ fn sync_binds_supplied_source_and_rejects_unbound_symbol_proofs() {
     assert!(Bpack::open(&dir.join("cold.bpack"))
         .unwrap()
         .has_source_digest());
+}
+
+#[test]
+fn required_manifest_sidecars_fail_closed_on_writable_and_read_only_open() {
+    use std::fs;
+    let tmp = TempDirGuard::new("required_sidecars");
+    let tok = super::token_fixture();
+    let pack = tmp.path().join("store.bpack");
+    let mut engine = OverlayEngine::open_or_create_with_wal(&pack, None, None, tok).unwrap();
+    let id = engine
+        .upsert_fact(tok, "Atlas runs in Kyoto.", "notes", None, vec![], None)
+        .unwrap()[0];
+    engine.flush_delta_shard(tok).unwrap();
+    engine.tombstone_fact(id).unwrap();
+    engine
+        .append_memory_turn(tok, "s", "t", 1, "Atlas is offline.")
+        .unwrap();
+    engine.flush_memory_shard(tok).unwrap();
+    let paths = [
+        engine
+            .shards()
+            .last()
+            .unwrap()
+            .tombstone_path
+            .clone()
+            .unwrap(),
+        engine.memory_shards()[0].bmem_path.clone().unwrap(),
+    ];
+    drop(engine);
+    for path in paths {
+        let missing = tmp.path().join("missing");
+        fs::rename(&path, &missing).unwrap();
+        assert!(OverlayEngine::open(&pack, None).is_err());
+        assert!(OverlayEngine::open_with_wal(&pack, None, None, tok).is_err());
+        assert!(OverlayEngine::open_read_only(&pack, tok).is_err());
+        fs::rename(missing, path).unwrap();
+    }
+    let reloaded = OverlayEngine::open(&pack, None).unwrap();
+    assert!(!reloaded.is_fact_alive(id));
+    assert_eq!(reloaded.mapped_memory_turns(), 1);
+}
+
+#[test]
+fn wal_replacement_is_one_frame_and_empty_replacement_is_non_mutating() {
+    use std::fs;
+    let tmp = TempDirGuard::new("replace_frame");
+    let tok = super::token_fixture();
+    let pack = tmp.path().join("store.bpack");
+    let wal = pack.with_extension("bwal");
+    let tomb = pack.with_extension("btomb");
+    let open =
+        || OverlayEngine::open_or_create_with_wal(&pack, Some(&tomb), Some(&wal), tok).unwrap();
+    let mut engine = open();
+    let old = engine
+        .upsert_fact(tok, "Atlas runs in Kyoto.", "notes", None, vec![], None)
+        .unwrap()[0];
+    engine.compact_to_path(tok, &pack).unwrap();
+    let old_wal = fs::read(&wal).unwrap();
+    let old_tomb = fs::read(&tomb).unwrap();
+    let err = engine
+        .upsert_fact(tok, " \t　", "notes", None, vec![], Some(old))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(engine.is_fact_alive(old));
+    assert_eq!(fs::read(&wal).unwrap(), old_wal);
+    assert_eq!(fs::read(&tomb).unwrap(), old_tomb);
+    let new = engine
+        .upsert_fact(
+            tok,
+            "Atlas runs in Osaka.",
+            "notes",
+            None,
+            vec![],
+            Some(old),
+        )
+        .unwrap()[0];
+    drop(engine);
+    let bytes = fs::read(&wal).unwrap();
+    let offset = old_wal.len();
+    let len = u32::from_le_bytes(bytes[offset + 1..offset + 5].try_into().unwrap()) as usize;
+    assert_eq!(bytes.len(), offset + len + 13);
+    // Crash before .btomb publication, with a torn or complete replacement frame.
+    fs::write(&tomb, old_tomb).unwrap();
+    for end in [offset + 21, bytes.len() - 1, bytes.len()] {
+        fs::write(&wal, &bytes[..end]).unwrap();
+        let reopened = open();
+        assert_eq!(reopened.stats().total_live, 1);
+        assert_eq!(reopened.is_fact_alive(old), end != bytes.len());
+        assert_eq!(reopened.is_fact_alive(new), end == bytes.len());
+    }
+}
+
+#[test]
+fn wal_keeps_source_spans_through_replay_and_memory_checkpoint() {
+    let tmp = TempDirGuard::new("wal_span");
+    let tok = super::token_fixture();
+    let pack = tmp.path().join("store.bpack");
+    let wal = pack.with_extension("bwal");
+    let mut engine = OverlayEngine::open_or_create_with_wal(&pack, None, Some(&wal), tok).unwrap();
+    let fact = RawFact {
+        statement: "Atlas runs in Kyoto.".into(),
+        title: None,
+        aliases: vec![],
+        source_span: (12, 32),
+    };
+    engine
+        .refresh_file_raw_facts(tok, "a.txt", "notes", &[fact])
+        .unwrap();
+    let id = engine.delta_store().active_facts().next().unwrap().id;
+    drop(engine);
+    for checkpoint in [false, true] {
+        let mut engine = OverlayEngine::open_with_wal(&pack, None, Some(&wal), tok).unwrap();
+        assert_eq!(engine.delta_store().get(id).unwrap().source.span, (12, 32));
+        if !checkpoint {
+            engine
+                .append_memory_turn(tok, "s", "t", 1, "Atlas is online.")
+                .unwrap();
+            engine.flush_memory_shard(tok).unwrap();
+        } else {
+            assert_eq!(
+                engine
+                    .refresh_file_raw_facts(tok, "a.txt", "notes", &[])
+                    .unwrap(),
+                (1, 0)
+            );
+        }
+    }
+}
+
+#[test]
+fn peer_mount_follows_external_wal_and_tombstones_without_repair() {
+    use std::fs;
+    let tmp = TempDirGuard::new("resident_peer");
+    let tok = super::token_fixture();
+    let pack = tmp.path().join("peer.bpack");
+    let wal = pack.with_extension("bwal");
+    let mut writer = OverlayEngine::open_or_create_with_wal(&pack, None, Some(&wal), tok).unwrap();
+    let mut primary =
+        OverlayEngine::open_or_create_with_wal(&tmp.path().join("primary.bpack"), None, None, tok)
+            .unwrap();
+    primary.add_peer_mount(
+        "peer",
+        PackDomain::Knowledge,
+        OverlayEngine::open_read_only(&pack, tok).unwrap(),
+    );
+    let id = writer
+        .upsert_fact(tok, "Atlas runs in Kyoto.", "notes", None, vec![], None)
+        .unwrap()[0];
+    assert!(primary.sync_external_changes(tok).unwrap());
+    assert!(primary.peer_mounts()[0].2.is_fact_alive(id));
+    writer.flush_delta_shard(tok).unwrap();
+    assert!(primary.sync_external_changes(tok).unwrap());
+    assert!(primary.peer_mounts()[0].2.is_fact_alive(id));
+    let mut other = OverlayEngine::open(&pack, None).unwrap();
+    other.tombstone_fact(id).unwrap();
+    assert!(primary.sync_external_changes(tok).unwrap());
+    assert!(!primary.peer_mounts()[0].2.is_fact_alive(id));
+    let mut bytes = fs::read(&wal).unwrap();
+    bytes.push(1);
+    fs::write(&wal, &bytes).unwrap();
+    assert!(primary.sync_external_changes(tok).is_err());
+    assert_eq!(fs::read(wal).unwrap(), bytes);
+}
+
+#[test]
+fn proof_source_requires_a_bound_base_and_survives_l1_flush_and_restart() {
+    use babelea::serve::bproof::{
+        verify_bproof_offline, BproofCertificate, BproofError, BproofIssueParams, BproofSpanInput,
+        BproofVerifyContext,
+    };
+    let tmp = TempDirGuard::new("proof_l1");
+    let tok = super::token_fixture();
+    let pack = tmp.path().join("store.bpack");
+    let mut engine = OverlayEngine::open_or_create_with_wal(&pack, None, None, tok).unwrap();
+    let source = "Atlas runs in Kyoto.";
+    assert!(engine.verify_source(tok, source).is_err());
+    let fact = RawFact {
+        statement: source.into(),
+        title: None,
+        aliases: vec![],
+        source_span: (0, source.len()),
+    };
+    engine
+        .refresh_file_raw_facts(tok, "a.txt", "notes", &[fact])
+        .unwrap();
+    let id = engine.delta_store().active_facts().next().unwrap().id;
+    BsrcStore::write(&pack.with_extension("bsrc"), source).unwrap();
+    engine
+        .compact_to_path_with_source(tok, &pack, Some(source))
+        .unwrap();
+    let local = engine
+        .upsert_fact(tok, "A conversational note.", "chat", None, vec![], None)
+        .unwrap()[0];
+    engine.flush_delta_shard(tok).unwrap();
+    assert_eq!(engine.shard_levels(), [2, 1]);
+    assert!(engine.verify_source(tok, "An unrelated source.").is_err());
+    let tree = engine.proof_tree().unwrap();
+    let params = BproofIssueParams {
+        as_of_day: 30000,
+        min_trust_tier: 1,
+        ..Default::default()
+    };
+    let issue = |e: &OverlayEngine, fid| {
+        BproofCertificate::issue_from_engine(e, &tree, params, &[(fid, 2)])
+    };
+    assert!(matches!(
+        issue(&engine, local),
+        Err(BproofError::MissingSourceSpan(_))
+    ));
+    issue(&engine, id).unwrap();
+    assert!(matches!(
+        BproofCertificate::issue(
+            &tree,
+            params,
+            &[BproofSpanInput {
+                fact_id: id,
+                byte_start: 0,
+                byte_len: source.len(),
+                trust_tier: 0
+            }]
+        ),
+        Err(BproofError::InvalidTrustTier(0))
+    ));
+    engine.compact_to_path(tok, &pack).unwrap();
+    let cert = issue(&engine, id).unwrap();
+    assert!(cert.header.manifest_gen > 0);
+    drop(engine);
+    let engine = OverlayEngine::open(&pack, None).unwrap();
+    assert_eq!(engine.manifest_generation(), cert.header.manifest_gen);
+    let ctx = BproofVerifyContext {
+        engine: Some(&engine),
+        expected_manifest_gen: Some(engine.manifest_generation()),
+        ..Default::default()
+    };
+    assert!(verify_bproof_offline(&cert, source.as_bytes(), &ctx).valid);
+}
+
+#[test]
+fn mcp_search_limits_sentinel_cost_and_catalog_are_consistent() {
+    let tmp = TempDirGuard::new("mcp_limits");
+    let tok = super::token_fixture();
+    let mut engine =
+        OverlayEngine::open_or_create_with_wal(&tmp.path().join("empty.bpack"), None, None, tok)
+            .unwrap();
+    let mut call = |method: &str, fields: &str| {
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"query":"Atlas","gate":true{fields}}}}}"#
+        );
+        parse_json(&handle_rpc_line(&mut engine, tok, &request).unwrap()).unwrap()
+    };
+    for method in ["babelea_query", "babelea_reason"] {
+        for key in ["budget_tokens", "top_k"] {
+            for bad in ["-1", "true", "1.5", "2.0", r#""5""#] {
+                let result = call(method, &format!(r#","{key}":{bad}"#));
+                assert_eq!(
+                    result.get("error").unwrap().get("code").unwrap().as_f64(),
+                    Some(-32602.0)
+                );
+            }
+        }
+        assert!(call(method, r#","top_k":0"#).get("error").is_some());
+        for budget in [0, 1] {
+            let response = call(method, &format!(r#","budget_tokens":{budget}"#));
+            let result = response.get("result").unwrap();
+            assert_eq!(result.get("pack_text").unwrap().as_str(), Some(""));
+            assert_eq!(result.get("total_tokens").unwrap().as_usize(), Some(0));
+            let flag = if method == "babelea_query" {
+                "gated"
+            } else {
+                "gated_empty"
+            };
+            assert_eq!(result.get(flag).unwrap().as_bool(), Some(true));
+        }
+        let response = call(method, r#","budget_tokens":null,"top_k":null"#);
+        let result = response.get("result").unwrap();
+        let text = result.get("pack_text").unwrap().as_str().unwrap();
+        assert_eq!(text, "[EVIDENCE: INSUFFICIENT]");
+        assert_eq!(
+            result.get("total_tokens").unwrap().as_usize(),
+            Some(tok.encode_text(text).len())
+        );
+    }
+    let list = call("tools/list", "");
+    let tools = list
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_arr()
+        .unwrap();
+    assert_eq!(tools.len(), 30);
+    assert!(!tools
+        .iter()
+        .any(|t| t.get("name").unwrap().as_str() == Some("babelea_stigmergic_pack")));
+    assert!(call("babelea_stigmergic_pack", "").get("result").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_stages_before_manifest_failure_and_preserves_literal_backslashes() {
+    use std::fs;
+    let tmp = TempDirGuard::new("sync_staging");
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src/a")).unwrap();
+    fs::write(dir.join("src/a/b.txt"), "Violet lives in Kyoto.").unwrap();
+    let literal = dir.join(r"src/a\b.txt");
+    fs::write(&literal, "Amber lives in Osaka.").unwrap();
+    let sync = ["sync", "src", "p.bpack"];
+    run_store_cli(dir, &sync, "", true);
+    let pack = dir.join("p.bpack");
+    let before = fs::read(&pack).unwrap();
+    let manifest = "x".repeat(250);
+    fs::copy(dir.join("p.bpack.bsync"), dir.join(&manifest)).unwrap();
+    fs::write(&literal, "Amber lives in Tokyo.").unwrap();
+    let error = run_store_cli(
+        dir,
+        &["sync", "src", "p.bpack", "--manifest", &manifest],
+        "",
+        false,
+    );
+    assert!(error.contains("cannot save manifest"), "{error}");
+    assert_eq!(fs::read(&pack).unwrap(), before);
+    assert!(!pack.with_extension("btomb").exists());
+    run_store_cli(dir, &sync, "", true);
+    assert!(!pack.with_extension("bmanifest").exists());
+    let bp = Bpack::open_verified(&pack).unwrap();
+    let titles: HashSet<_> = (0..bp.num_facts())
+        .filter_map(|d| bp.fact_title(d))
+        .collect();
+    assert_eq!(titles, HashSet::from(["a/b.txt", r"a\b.txt"]));
 }

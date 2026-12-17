@@ -213,6 +213,12 @@ impl ResearchView<'_> {
 
     pub(super) fn current(&self, id: u64) -> impl Iterator<Item = &super::ledger::EvidenceEvent> {
         self.ledger.current(id).filter(|e| {
+            if !self.scope.is_empty()
+                && !e.revision.scope.is_empty()
+                && e.revision.scope != self.scope
+            {
+                return false;
+            }
             !matches!(
                 &e.governance,
                 Some((

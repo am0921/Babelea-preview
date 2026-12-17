@@ -132,6 +132,10 @@ pub fn phonetic_bridge_disabled() -> bool {
 /// Returns the active cross-script phonetic score multiplier from CLI override,
 /// `BABELEA_PHONETIC_WEIGHT` env var, or [`DEFAULT_PHONETIC_WEIGHT`].
 pub fn phonetic_weight_multiplier() -> f64 {
+    phonetic_weight_or(DEFAULT_PHONETIC_WEIGHT)
+}
+
+pub(crate) fn phonetic_weight_or(default: f64) -> f64 {
     let bits = RUNTIME_PHONETIC_WEIGHT_BITS.load(std::sync::atomic::Ordering::Relaxed);
     if bits != u64::MAX {
         return f64::from_bits(bits);
@@ -143,7 +147,7 @@ pub fn phonetic_weight_multiplier() -> f64 {
             }
         }
     }
-    DEFAULT_PHONETIC_WEIGHT
+    default
 }
 
 /// Returns the active upper bound (`1..=5`) for Stigmergy multi-wave search from CLI override,

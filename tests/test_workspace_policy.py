@@ -135,11 +135,25 @@ class WorkspacePolicy(unittest.TestCase):
             self.revision("src/helper.rs", f"#[cfg({marker})]\nfn helper() {{}}")
             self.assertEqual(self.selections("", "pull_request")["cross_os"], "true")
         self.revision("src/helper.rs", "fn helper() {}")
+        self.assertEqual(self.selections("", "pull_request")["cross_os"], "true")
+        self.revision("src/helper.rs", "fn helper() { return; }")
         self.assertEqual(self.selections("", "pull_request")["cross_os"], "false")
+        self.revision("src/helper.rs", '#[cfg(any(windows, target_os = "freebsd"))]\nfn helper() {}')
+        self.assertEqual(self.selections("", "pull_request")["cross_os"], "true")
+        self.revision("src/helper.rs", "#[cfg(windows)]\nfn helper() {}")
+        self.revision("src/helper.rs", "fn helper() {}")
+        self.assertEqual(self.selections("", "pull_request")["cross_os"], "true")
         for path in ("crates/new/Cargo.toml", "crates/babelea-core/src/bpack.rs",
                      "crates/babelea-research/src/research/resident.rs", ".github/workflows/scorecard.yml"):
             self.revision(path, "changed")
             self.assertEqual(self.selections("", "pull_request")["cross_os"], "true")
+
+    def test_deleted_binary_classified_platform_source(self):
+        self.git("init", "-q")
+        base = self.revision("src/platform.rs", "// \0\n#[cfg(windows)]\nfn helper() {}")
+        self.git("rm", "-q", "src/platform.rs")
+        self.git("commit", "-qm", "remove platform helper")
+        self.assertEqual(self.selections(base)["cross_os"], "true")
 
     def test_ci_gate_checks_raw_outputs_and_exact_results(self):
         gate = CI.split("\n  ci-gate:", 1)[1]

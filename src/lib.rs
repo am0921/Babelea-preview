@@ -113,7 +113,7 @@ fn swarm_request_in(
         };
         if args
             .keys()
-            .any(|k| !matches!(k.as_str(), "targets" | "requires"))
+            .any(|k| !matches!(k.as_str(), "targets" | "requires" | "limit"))
         {
             return Err("invalid research field".into());
         }
@@ -127,8 +127,12 @@ fn swarm_request_in(
             .parse()?;
         let index = ResearchIndex::open(&pack)?;
         let ledger = EvidenceLedger::open(&ledger)?;
-        let input = J::Obj(args);
-        let frontier = index.view(&ledger, scope.clone()).frontier(&input)?;
+        let mut input = J::Obj(args);
+        let frontier = index.view(&ledger, scope.clone()).swarm_frontier(&input)?;
+        // Changing the agenda size does not invalidate completed work.
+        if let J::Obj(fields) = &mut input {
+            fields.remove("limit");
+        }
         let J::Obj(fields) = &mut request else {
             unreachable!()
         };

@@ -134,11 +134,18 @@ jobs:
                       source = Path(os.fsdecode(path))
                       if source.is_symlink():
                           return True
-                      if not source.is_file():
-                          return False
-                      contents = source.read_bytes()
-                      return any(marker in contents for marker in
-                                 (b"cfg(windows", b"cfg(unix", b"cfg(not(unix", b"cfg(target_os"))
+                      contents = source.read_bytes() if source.is_file() else b""
+                      # A binary-classified deletion has no patch text to inspect.
+                      try:
+                          old_blob = subprocess.check_output(
+                              ["git", "cat-file", "blob", base.encode() + b":" + path],
+                              stderr=subprocess.PIPE)
+                      except subprocess.CalledProcessError:  # newly added source
+                          old_blob = b""
+                      diff = git("--literal-pathspecs", "diff", "--no-renames", base, "HEAD", "--", path)
+                      return any(re.search(rb"\bcfg(?:_attr)?\s*!?\s*\(", data)
+                                 and re.search(rb"\b(?:windows|unix|target_os|target_family)\b", data)
+                                 for data in (contents, old_blob, diff))
 
                   cross_os = any(map(platform_sensitive, paths))
                   if event in ("pull_request", "merge_group"):
