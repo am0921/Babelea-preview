@@ -13,6 +13,8 @@ pub const UNRESOLVED_REF: u16 = 2;
 pub const PROOF_LOCAL: u16 = 4;
 pub const TRUNCATED_SPAN: u16 = 8;
 pub const MACRO_UNEXPANDED: u16 = 16;
+pub const UNPROVED_HOLE: u16 = 32;
+pub const UNTRUSTED_AXIOM: u16 = 64;
 pub const STRUCTURE_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -158,7 +160,7 @@ fn theorem_env(env: &str) -> bool {
     )
 }
 fn formal_env(env: &str) -> bool {
-    theorem_env(env) || matches!(env, "assumption" | "definition")
+    theorem_env(env) || matches!(env, "assumption" | "definition" | "case")
 }
 fn prerequisite_noun(word: &str) -> bool {
     formal_env(word) || word == "assumptions"
@@ -181,6 +183,9 @@ fn explicit_requirement(prefix: &str) -> bool {
 }
 impl ResearchDocIR {
     pub fn parse(doc_id: &str, source: &str) -> Result<Self, String> {
+        if doc_id.to_ascii_lowercase().ends_with(".lean") {
+            return Ok(super::lean::project(&[(doc_id, source)])?.remove(0));
+        }
         let (mut doc, adapter) = Self::scan(doc_id, source, None)?;
         adapter.labels.resolve(&mut doc, adapter.refs)?;
         Ok(doc)
@@ -570,6 +575,7 @@ impl Adapter<'_> {
                             && o.scope_path.len() == pos
                             && match env {
                                 "assumption" | "definition" => o.is_hypothesis(),
+                                "case" => o.role == OccurrenceRole::CaseClause,
                                 "remark" | "example" => true,
                                 _ => {
                                     o.role == OccurrenceRole::Claim
@@ -651,6 +657,8 @@ impl Adapter<'_> {
             (ProofStep, false)
         } else if cell {
             (TableCell, false)
+        } else if frame.env == "case" && frame.start == doc.occurrences.len() {
+            (CaseClause, false)
         } else {
             classify(statement, &frame.env)
         };
@@ -1149,7 +1157,7 @@ fn note_at(s: &str, depth: u8) -> Option<usize> {
     }
     None
 }
-fn key(s: &str) -> bool {
+pub(super) fn key(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 160
         && s.bytes()
@@ -1816,8 +1824,21 @@ pub(super) fn project_docs(inputs: BTreeMap<String, String>) -> Result<Vec<Resea
     let mut pending = Vec::new();
     let mut docs = Vec::new();
     let (mut count, mut edges, mut refs) = (0, 0, 0);
+    let lean = inputs
+        .iter()
+        .filter(|(id, _)| id.to_ascii_lowercase().ends_with(".lean"))
+        .map(|(id, src)| (id.as_str(), src.as_str()))
+        .collect::<Vec<_>>();
+    for doc in super::lean::project(&lean)? {
+        count += doc.occurrences.len();
+        edges += doc.edges.len();
+        if count > 250_000 || edges > 1_000_000 {
+            return Err("research graph exceeds import limits".into());
+        }
+        docs.push(doc);
+    }
     for (id, source) in inputs {
-        if id.to_ascii_lowercase().ends_with(".sty") {
+        if id.to_ascii_lowercase().ends_with(".sty") || id.to_ascii_lowercase().ends_with(".lean") {
             continue;
         }
         let doc = if project.members.contains(&id) {

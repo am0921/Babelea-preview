@@ -47,8 +47,8 @@ use crate::fact::{
     TokenId,
 };
 use crate::index::Index;
-use crate::normalize::normalize_text;
-use crate::resolve::{days_from_civil, find_dates};
+use crate::normalize::normalize_statement;
+use crate::resolve::{days_from_civil, scan_dates};
 use crate::store::Store;
 use crate::tokenizer::Tokenizer;
 
@@ -685,6 +685,34 @@ pub fn remove_patch<T: Tokenizer>(
     removed
 }
 
+fn code_source(name: &str) -> bool {
+    let path = name
+        .rsplit_once(':')
+        .filter(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(name, |(path, _)| path);
+    matches!(
+        path.rsplit_once('.').map(|(_, ext)| ext),
+        Some(
+            "rs" | "py"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "go"
+                | "lean"
+                | "c"
+                | "cc"
+                | "cpp"
+                | "h"
+                | "hpp"
+                | "java"
+                | "kt"
+                | "rb"
+                | "sh"
+        )
+    )
+}
+
 /// Ingest one source text into the store and index. `recorded_at` is
 /// the base day relative dates resolve against, and the facts' record
 /// time. Returns the ids of the facts created, in atomization order.
@@ -736,7 +764,9 @@ pub fn ingest_raw_facts<T: Tokenizer>(
 ) -> Vec<FactId> {
     let mut ids = Vec::new();
     for raw in raws {
-        let statement = normalize_text(&raw.statement, recorded_at);
+        let code = raw.title.as_deref().is_some_and(code_source) || code_source(source_pack);
+        let base = (!code).then_some(recorded_at);
+        let statement = normalize_statement(&raw.statement, base);
         if statement.trim().is_empty() {
             continue;
         }
@@ -820,7 +850,7 @@ pub fn ingest_raw_facts<T: Tokenizer>(
                 }
             }
         }
-        let date_matches = find_dates(&statement, recorded_at);
+        let date_matches = scan_dates(&statement, base);
         // Validity: an explicit clause stated by the source wins
         // over the statement-date rule. Its span joins the spans the
         // predicate signature abstracts away, so two values of one
@@ -1029,3 +1059,50 @@ pub fn ingest_raw_facts<T: Tokenizer>(
 }
 
 pub mod html_clean;
+
+#[test]
+fn code_facts_are_calendar_invariant() {
+    use crate::tokenizer::NaiveTokenizer;
+    let ingest_one = |title: Option<&str>, pack: &str, day| {
+        let mut store = Store::new();
+        let raw = RawFact {
+            statement:
+                "mentions today tomorrow yesterday 今日 明日 昨日 3 days ago in 2 days １２３４５"
+                    .into(),
+            title: title.map(str::to_owned),
+            aliases: vec![],
+            source_span: (0, 0),
+        };
+        let id = ingest_raw_facts(
+            &mut store,
+            &mut Index::new(),
+            &NaiveTokenizer,
+            &[raw],
+            pack,
+            day,
+        )[0];
+        let fact = store.get(id).unwrap();
+        (id, fact.valid_from, fact.block.tokens.clone())
+    };
+    for (title, pack) in [
+        (Some("src/main.rs:42"), "repo"),
+        (None, "src/X.lean"),
+        (Some("name"), "app.tsx:1"),
+    ] {
+        let result = ingest_one(title, pack, 0);
+        assert_eq!(result, ingest_one(title, pack, 100));
+        assert_eq!(result.1, None);
+        assert_eq!(
+            result.2,
+            NaiveTokenizer.encode_text(
+                "mentions today tomorrow yesterday 今日 明日 昨日 3 days ago in 2 days 12,345"
+            )
+        );
+    }
+    for title in [None, Some("notes.md"), Some("test.rs:abc")] {
+        assert_ne!(
+            ingest_one(title, "chat", 0).0,
+            ingest_one(title, "chat", 100).0
+        );
+    }
+}

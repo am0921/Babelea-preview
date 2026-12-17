@@ -1112,7 +1112,7 @@ fn sync_dir_inner<T: Tokenizer>(
     {
         return Err("pack and .bsync manifest paths must differ".into());
     }
-    let old_manifest = SyncManifest::load(manifest_p)
+    let (old_manifest, old_symbols) = SyncManifest::load_with_symbols(manifest_p)
         .map_err(|e| format!("cannot load manifest {manifest_path}: {e}"))?;
     let storage_manifest = babelea::overlay::manifest_path_for(pack_p);
     if storage_manifest.try_exists().map_err(|e| e.to_string())? {
@@ -1125,30 +1125,40 @@ fn sync_dir_inner<T: Tokenizer>(
 
     let rec_day = today();
 
-    let needs_ingest = !pack_p.exists() || !diff.added.is_empty() || !diff.modified.is_empty();
-    let mut known = std::collections::HashSet::new();
-    if needs_ingest {
-        for rel in new_manifest.files.keys() {
-            let full = root.join(rel);
-            let content = std::fs::read_to_string(&full)
-                .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
-            collect_file_symbols_for_sync(rel, &content, &mut known);
-        }
+    let cold = !pack_p.try_exists().map_err(|e| e.to_string())?;
+    let unchanged = diff.added.is_empty() && diff.modified.is_empty() && diff.deleted.is_empty();
+    if !cold && unchanged && manifest_p.try_exists().map_err(|e| e.to_string())? {
+        return Ok((0, 0, 0, new_manifest.files.len()));
     }
-
-    if !pack_p.exists() {
+    // Complete and validate the scan before mutating any overlay state.
+    let mut known = std::collections::HashSet::new();
+    let mut sources = std::collections::BTreeMap::new();
+    for (rel, &hash) in &new_manifest.files {
+        let full = root.join(rel);
+        let content = std::fs::read_to_string(&full)
+            .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
+        if babelea::fact::fnv1a(content.as_bytes()) != hash {
+            return Err(format!("file changed during sync: {rel}"));
+        }
+        collect_file_symbols_for_sync(rel, &content, &mut known);
+        sources.insert(rel, content);
+    }
+    if cold {
         let mut store = Store::new();
         let mut index = Index::new();
-        for rel in new_manifest.files.keys() {
-            let full = root.join(rel);
-            let content = std::fs::read_to_string(&full)
-                .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
+        for (rel, content) in sources {
             let raws = build_synced_file_raw_facts(rel, &content, &known);
             ingest_raw_facts(&mut store, &mut index, tok, &raws, rel, rec_day);
         }
         write_bpack(pack_p, &store, &index, tok, &BuildOptions::default())
             .map_err(|e| format!("cannot write {pack_path}: {e}"))?;
-    } else if !diff.added.is_empty() || !diff.modified.is_empty() || !diff.deleted.is_empty() {
+    } else if !unchanged {
+        let changed = old_symbols.as_ref().map(|prior| {
+            prior
+                .symmetric_difference(&known)
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+        });
         let auto_tomb = pack_p.with_extension("btomb");
         let auto_wal = pack_p.with_extension("bwal");
         let tomb_opt = if auto_tomb.exists() {
@@ -1167,10 +1177,22 @@ fn sync_dir_inner<T: Tokenizer>(
             eng.refresh_file_raw_facts(tok, rel, rel, &[])
                 .map_err(|e| format!("cannot remove facts for {rel}: {e}"))?;
         }
-        for rel in diff.added.iter().chain(diff.modified.iter()) {
-            let full = root.join(rel);
-            let content = std::fs::read_to_string(&full)
-                .map_err(|e| format!("cannot read {}: {e}", full.display()))?;
+        for (rel, content) in sources {
+            // Only the presence of a target in the global name set affects
+            // fallback extraction. Duplicated definitions survive independently.
+            if old_manifest.files.get(rel) == new_manifest.files.get(rel)
+                && changed.as_ref().is_some_and(|names| {
+                    names.is_empty()
+                        || !content
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .any(|w| names.contains(w))
+                        || !extract_call_edges(rel, &content, names)
+                            .iter()
+                            .any(|edge| names.contains(&edge.callee))
+                })
+            {
+                continue;
+            }
             let raws = build_synced_file_raw_facts(rel, &content, &known);
             eng.refresh_file_raw_facts(tok, rel, rel, &raws)
                 .map_err(|e| format!("cannot refresh facts for {rel}: {e}"))?;
@@ -1180,7 +1202,7 @@ fn sync_dir_inner<T: Tokenizer>(
     }
 
     new_manifest
-        .save(manifest_p)
+        .save_with_symbols(manifest_p, Some(&known))
         .map_err(|e| format!("cannot save manifest {manifest_path}: {e}"))?;
     Ok((
         diff.added.len(),
@@ -2208,12 +2230,21 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
                 } else {
                     digest("context_sha256")?.or(ledger.state(&revision).subject_sha256)
                 };
-                let verdict = ledger.gate(
+                let mut verdict = ledger.gate(
                     &revision,
                     context,
                     digest("subject_sha256")?,
                     digest("plan_sha256")?,
                 );
+                if let Some(idx) = index {
+                    let view = idx.view(&ledger, revision.scope.clone());
+                    if revision.occ_ids.iter().any(|&n| view.vacuous(n)) {
+                        if let J::Obj(fields) = &mut verdict {
+                            fields.insert("ok".into(), J::Bool(false));
+                            fields.insert("reason".into(), J::Str("vacuous_premises".into()));
+                        }
+                    }
+                }
                 println!("{}", verdict.to_json_string());
                 return Ok(verdict.get("ok") == Some(&J::Bool(true)));
             }

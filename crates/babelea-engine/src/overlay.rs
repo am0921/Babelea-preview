@@ -416,6 +416,7 @@ pub struct OverlayEngine {
     wal_read_offset: u64,
     reload: ReloadState,
     has_dead_relations: bool,
+    defer_support: bool,
     auto_compact: Option<(usize, PathBuf)>,
     auto_flush_memory: Option<usize>,
     mem_repo_path: Option<PathBuf>,
@@ -938,6 +939,7 @@ impl OverlayEngine {
             wal_read_offset: 0,
             reload: ReloadState::Current,
             has_dead_relations: false,
+            defer_support: false,
             auto_compact: None,
             auto_flush_memory: None,
             mem_repo_path: None,
@@ -1161,6 +1163,7 @@ impl OverlayEngine {
             wal_read_offset: 0,
             reload: ReloadState::Current,
             has_dead_relations: false,
+            defer_support: false,
             auto_compact: None,
             auto_flush_memory: None,
             mem_repo_path: None,
@@ -1760,7 +1763,7 @@ impl OverlayEngine {
         let wal_title = raw.title.clone();
         let wal_aliases = raw.aliases.clone();
         let ids = self.upsert_raw_fact_internal(tokenizer, raw, pack, day);
-        if self.has_dead_relations {
+        if self.has_dead_relations && !self.defer_support {
             self.refresh_support(Some(tokenizer));
         }
         if let Some(pending) = self.pending_compaction.as_mut() {
@@ -2324,10 +2327,27 @@ impl OverlayEngine {
     ) -> io::Result<(usize, usize)> {
         let _lock = StoreLockGuard::acquire(self.lock_anchor_path().as_deref())?;
         let _ = self.sync_external_changes_locked(tokenizer)?;
+        let path = file_path.replace('\\', "/");
+        let matches_file = |title: &str| {
+            let normalized;
+            let title = if title.contains('\\') {
+                normalized = title.replace('\\', "/");
+                normalized.as_str()
+            } else {
+                title
+            };
+            title == path
+                || title
+                    .strip_prefix(&path)
+                    .and_then(|suffix| suffix.strip_prefix(':'))
+                    .is_some_and(|line| {
+                        !line.is_empty() && line.bytes().all(|c| c.is_ascii_digit())
+                    })
+        };
         let mut to_remove: Vec<FactId> = Vec::new();
         for sh in &self.shards {
             for d in 0..sh.bpack.num_facts() {
-                if !sh.tombstone.is_dead(d) && sh.bpack.fact_title(d) == Some(file_path) {
+                if !sh.tombstone.is_dead(d) && sh.bpack.fact_title(d).is_some_and(matches_file) {
                     if let Some(m) = sh.bpack.fact_meta(d) {
                         to_remove.push(m.fact_id_hash);
                     }
@@ -2335,13 +2355,34 @@ impl OverlayEngine {
             }
         }
         for fact in self.delta_store.all_facts() {
-            if fact.source.title.as_deref() == Some(file_path) {
+            if fact.source.title.as_deref().is_some_and(matches_file) {
                 to_remove.push(fact.id);
             }
         }
+        // Keep eager updates for durable writes and background snapshots.
+        // Never defer support across WAL, tombstone or compaction publication.
+        struct Batch<'a> {
+            engine: &'a mut OverlayEngine,
+            tokenizer: &'a dyn Tokenizer,
+        }
+        impl Drop for Batch<'_> {
+            fn drop(&mut self) {
+                self.engine.defer_support = false;
+                self.engine.refresh_support(Some(self.tokenizer));
+            }
+        }
+        self.defer_support = self.shards.len() == 1
+            && self.wal_path.is_none()
+            && self.pending_compaction.is_none()
+            && self.auto_compact.is_none()
+            && self.shards.iter().all(|s| s.tombstone_path.is_none());
+        let batch = Batch {
+            engine: self,
+            tokenizer,
+        };
         let mut removed = 0usize;
         for fid in to_remove {
-            if self.tombstone_fact_locked(fid, Some(tokenizer))? {
+            if batch.engine.tombstone_fact_locked(fid, Some(tokenizer))? {
                 removed += 1;
             }
         }
@@ -2353,7 +2394,9 @@ impl OverlayEngine {
                 aliases: raw.aliases.clone(),
                 title: raw.title.clone().or_else(|| Some(file_path.to_string())),
             };
-            let ids = self.upsert_raw_fact_locked(tokenizer, owned, pack, None)?;
+            let ids = batch
+                .engine
+                .upsert_raw_fact_locked(tokenizer, owned, pack, None)?;
             inserted += ids.len();
         }
         Ok((removed, inserted))
@@ -2506,6 +2549,9 @@ impl OverlayEngine {
             self.remove_delta_upsert_id(fact_id);
             touched = true;
         }
+        if !self.defer_support {
+            self.refresh_support(tokenizer);
+        }
         if touched {
             if let Some(pending) = self.pending_compaction.as_mut() {
                 pending.concurrent_tombstones.insert(fact_id);
@@ -2517,7 +2563,6 @@ impl OverlayEngine {
                 }
             }
         }
-        self.refresh_support(tokenizer);
         Ok(touched)
     }
 
@@ -2737,16 +2782,15 @@ impl OverlayEngine {
             let mut delta_scores: HashMap<FactId, f64> = HashMap::new();
             for &tok in &uniq_q {
                 if let Some(fids) = self.delta_index.postings.get(&tok) {
-                    let base_s = if allowed_shard_indices.len() == 1 {
-                        self.shards[allowed_shard_indices[0]]
-                            .bpack
-                            .token_surprisal(tok)
-                    } else if global_base_docs == 0 {
+                    let base_s = if global_base_docs == 0 {
                         0.0
                     } else {
                         let g_df: u64 = allowed_shard_indices
                             .iter()
-                            .map(|&idx| self.shards[idx].bpack.token_df(tok) as u64)
+                            .map(|&idx| {
+                                let sh = &self.shards[idx];
+                                u64::from(sh.bpack.live_token_df(tok, sh.visible_tombstone()))
+                            })
                             .sum();
                         if g_df > 0 {
                             (global_base_docs.max(g_df) as f64 / g_df as f64).log2()

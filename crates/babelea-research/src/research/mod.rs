@@ -1,6 +1,7 @@
 //! Source-preserving research ingestion, retrieval and evidence tracking.
 pub mod cold_start;
 pub mod ir;
+mod lean;
 pub mod ledger;
 pub mod math_rel;
 pub mod packer;
@@ -166,6 +167,7 @@ impl<'a> ResearchView<'a> {
             .collect();
         let revision = ClaimRevision::scoped(vec![id], self.scope.clone())?;
         let state = self.inspect_state(&revision);
+        let core = self.vacuous_core(id);
         let eligible = state.get("proof_eligible").unwrap().clone();
         Ok(obj(vec![
             ("snapshot", self.snapshot()),
@@ -173,6 +175,8 @@ impl<'a> ResearchView<'a> {
             ("scope", self.scope.json()),
             ("tombstoned", J::Bool(self.dead(id))),
             ("proof_eligible", eligible),
+            ("vacuous", J::Bool(!core.is_empty())),
+            ("vacuous_core", ids(core)),
             ("doc_id", J::Str(doc.doc_id.clone())),
             ("occ_id", J::Str(id.to_string())),
             ("source_sha256", J::Str(hex_encode_32(&doc.source_sha256))),
@@ -208,6 +212,7 @@ impl<'a> ResearchView<'a> {
     fn supported(&self, id: u64, covered: bool) -> bool {
         let state = self.state(id);
         !self.dead(id)
+            && !self.vacuous(id)
             && self
                 .index
                 .lookup(id)

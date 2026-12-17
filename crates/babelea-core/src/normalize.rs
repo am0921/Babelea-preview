@@ -2,7 +2,7 @@
 
 use crate::fact::Day;
 use crate::resolve::{
-    civil_from_days, find_dates, month_abbr, shift_months, shift_years, valid_ymd,
+    civil_from_days, month_abbr, scan_dates, shift_months, shift_years, valid_ymd,
 };
 
 /// Full-width -> half-width for ASCII letters, digits, and space.
@@ -66,16 +66,9 @@ fn contains_bracketed_iso_date(s: &str) -> bool {
 }
 
 fn contains_ascii_word_phrase(lower: &str, phrase: &str) -> bool {
-    let bytes = lower.as_bytes();
-    for (idx, _) in lower.match_indices(phrase) {
-        let lead_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-        let end = idx + phrase.len();
-        let trail_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if lead_ok && trail_ok {
-            return true;
-        }
-    }
-    false
+    lower
+        .match_indices(phrase)
+        .any(|(i, _)| crate::resolve::date_boundary(lower, i, i + phrase.len()))
 }
 
 fn parse_relative_n_days(line: &str, lower: &str) -> Option<i64> {
@@ -246,9 +239,13 @@ fn group_numbers(text: &str) -> String {
 
 /// Normalize statement text for tokenization.
 pub fn normalize_text(text: &str, base: Day) -> String {
+    normalize_statement(text, Some(base))
+}
+
+pub(crate) fn normalize_statement(text: &str, base: Option<Day>) -> String {
     let half = to_halfwidth(text);
     let mut out = half.clone();
-    for m in find_dates(&half, base).iter().rev() {
+    for m in scan_dates(&half, base).iter().rev() {
         out.replace_range(m.start..m.end, &canonical_date(m.day));
     }
     group_numbers(&out)
@@ -330,5 +327,27 @@ mod tests {
             resolve_relative_date_additive("Deploy in 2 days", base),
             "Deploy in 2 days [2026-12-16]"
         );
+    }
+}
+
+#[test]
+fn identifier_dates_are_not_prose() {
+    for word in ["today", "yesterday", "tomorrow"] {
+        for name in [
+            format!("{word}_day"),
+            format!("{word}_iso"),
+            format!("foo_{word}"),
+            format!("overlay::{word}_day"),
+            format!("A::{word}"),
+            format!("{word}::foo"),
+            format!("{word}2"),
+            format!("α{word}"),
+        ] {
+            assert_eq!(normalize_text(&name, 0), name);
+            assert_eq!(resolve_relative_date_additive(&name, 0), name);
+        }
+        let prose = format!("updated {word}.");
+        assert_ne!(normalize_text(&prose, 0), prose);
+        assert_ne!(resolve_relative_date_additive(&prose, 0), prose);
     }
 }

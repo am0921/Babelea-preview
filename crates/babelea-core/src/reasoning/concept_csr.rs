@@ -563,32 +563,7 @@ impl ConceptPivotFst {
             }
         }
         // Basic European/Russian/Arabic inflection fallback (plural -s/-en/-es, Arabic definite/conjunction proclitics).
-        for ar_pre in [
-            "و", "ف", "ب", "ل", "ك", "ال", "وال", "بال", "فال", "كال", "لل",
-        ] {
-            if let Some(stripped) = norm.strip_prefix(ar_pre) {
-                if stripped.chars().count() >= 3 {
-                    let ar = self.lookup_exact(stripped);
-                    if !ar.is_empty() {
-                        return ar;
-                    }
-                }
-            }
-        }
-        for suf in [
-            "en", "es", "er", "s", "а", "ы", "и", "ов", "들", "은", "는", "이", "가", "을", "를",
-            "의", "에",
-        ] {
-            if let Some(stem) = norm.strip_suffix(suf) {
-                if stem.chars().count() >= 2 {
-                    let hit = self.lookup_exact(stem);
-                    if !hit.is_empty() {
-                        return hit;
-                    }
-                }
-            }
-        }
-        ConceptLookupResult::empty()
+        self.lookup_inflections(&norm)
     }
 
     /// Scans arbitrary multilingual text (both whitespace-delimited EN/DE/FR/ES/RU/KO/AR and
@@ -1003,6 +978,9 @@ impl ConceptPivotFst {
             }
             return ConceptLookupResult::empty();
         }
+        self.lookup_inflections(norm)
+    }
+    fn lookup_inflections(&self, norm: &str) -> ConceptLookupResult {
         for ar_pre in [
             "و", "ف", "ب", "ل", "ك", "ال", "وال", "بال", "فال", "كال", "لل",
         ] {

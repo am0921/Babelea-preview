@@ -1588,3 +1588,418 @@ fn repository_children_only_and_frontier_metadata() {
         assert_eq!(single.docs.len(), 1);
     }
 }
+
+#[test]
+fn lean_project_triage_and_context() {
+    use babelea::research::{
+        ingest,
+        ir::{UNPROVED_HOLE as HOLE, UNTRUSTED_AXIOM as AX},
+    };
+    let dir = Temp::new();
+    let source = dir.0.join("src");
+    fs::create_dir(&source).unwrap();
+    for name in ["Main", "Defs", "Adversarial", "Blind"] {
+        let file = format!("{name}.lean");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/research/lean")
+                .join(&file),
+            source.join(&file),
+        )
+        .unwrap();
+    }
+    let path = dir.0.join("library.bpack");
+    let build = || {
+        ingest(&source, &path, "lean", &NaiveTokenizer).unwrap();
+        ResearchIndex::open(&path).unwrap()
+    };
+    let idx = build();
+    assert_eq!(idx.dense_ids().len(), 34);
+    let mut transit = 0;
+    for d in &idx.docs {
+        assert_eq!(d.extractor_id, "research-lean/1");
+        for o in &d.occurrences {
+            let raw = d.raw(o);
+            let name = raw.split_whitespace().nth(1).unwrap();
+            let expected = match name {
+                "lem_sorry" | "missing" | "escaped" | "washed" | "transit" | "fullyQualified"
+                | "hole" | "use" | "unicode" | "project" | "interpolated" => HOLE,
+                "magic" | "sealed" | "compiled" | "external" | "stub" | "collatz" | "hidden"
+                | "implicitUse" => AX,
+                ":" => PROOF_LOCAL,
+                _ => 0,
+            };
+            assert_eq!(o.uncertainty_flags, expected, "{raw}");
+            assert!(!raw.contains("9876") && !raw.contains(":=") && !raw.contains("where"));
+            match name {
+                "delta" => assert_eq!(o.scope_path, ["Lab", "Bounds"]),
+                "shadow" => assert!(idx.dependencies(o.occ_id).is_empty()),
+                ":" => assert!(o.is_local() && idx.closure(o.occ_id).is_none()),
+                "transit" => {
+                    transit = o.occ_id;
+                    assert_eq!(idx.closure(transit).unwrap().len(), 3)
+                }
+                "magic" | "hidden" | "sealed" => assert_eq!(o.role, StandingAssumption),
+                "Sized" | "Point" | "Shade" | "UnitAlias" => assert_eq!(o.role, Definition),
+                _ => (),
+            }
+        }
+    }
+    let rev = ClaimRevision::new(vec![transit], "");
+    let defs = source.join("Defs.lean");
+    let fixed = fs::read_to_string(&defs)
+        .unwrap()
+        .replace("by sorry", "by trivial");
+    fs::write(&defs, &fixed).unwrap();
+    let repaired = build();
+    assert_eq!(repaired.lookup(transit).unwrap().1.uncertainty_flags, 0);
+    assert_ne!(idx.context_sha256(&rev), repaired.context_sha256(&rev));
+    fs::write(&defs, fixed.replace("by trivial", "by exact True.intro")).unwrap();
+    assert_ne!(build().context_sha256(&rev), repaired.context_sha256(&rev));
+    let fixture = r#"axiom magic : Nat
+axiom x : Nat
+axiom inst : Nat
+def bound (magic : Nat) {x : Nat} [inst : C] := magic + x
+def splice := m!"{sorry}"
+def hole := s!"{sorry}"
+def safe := s!"sorry {{admit}}"
+"#;
+    let d = doc("src/X.lean", fixture);
+    assert_eq!(d, doc(r"src\X.lean", fixture));
+    assert!(d.edges.is_empty());
+    assert_eq!(
+        d.occurrences
+            .iter()
+            .map(|o| o.uncertainty_flags)
+            .collect::<Vec<_>>(),
+        [AX, AX, AX, 0, HOLE, HOLE, 0]
+    );
+    for broken in ["/-", "def x := \"", "namespace A\nend B"] {
+        assert!(ResearchDocIR::parse("x.lean", broken).is_err())
+    }
+}
+
+#[test]
+fn lean_kernel_fixture_when_available() {
+    if !Command::new("lean")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let dir = Temp::new();
+    let run = |args: &[&str]| {
+        let out = Command::new("lean")
+            .current_dir("tests/research/lean")
+            .env("LEAN_PATH", &dir.0)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{text} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        text
+    };
+    run(&[
+        "-o",
+        dir.0.join("Defs.olean").to_str().unwrap(),
+        "Defs.lean",
+    ]);
+    let main = run(&["Main.lean"]);
+    assert!(main.contains("Lab.magic") && main.contains("sorryAx"));
+    let blind = run(&["Blind.lean"]);
+    assert!(blind.contains("sorryAx") && blind.contains("shadow"));
+}
+
+#[test]
+fn vacuous_premises_block_formal_pass_across_surfaces() {
+    use babelea::{overlay::OverlayEngine, serve::sigma_rpc::handle_sigma_rpc_method};
+    let dir = Temp::new();
+    let path = dir.0.join("guards.bpack");
+    let idx =
+        index(&["Assume $p ≤ 14.5$.\nAssume $y = 3$.\nAssume $p ≥ 15$.\nTheorem: Bound holds."]);
+    let root = id(&idx, 0);
+    let rev = ClaimRevision::new(vec![root], "");
+    let mut ledger = EvidenceLedger::default();
+    check(&idx, &mut ledger, rev.clone(), CheckOutcome::FormalPass);
+    assert!(ledger.state(&rev).proof_eligible());
+    let view = idx.view(&ledger, Default::default());
+    assert!(!view.proof_eligible(root));
+    let inspect = view.inspect_claim(root).unwrap();
+    assert_eq!(inspect.get("vacuous"), Some(&JsonVal::Bool(true)));
+    let core = inspect.get("vacuous_core").unwrap().as_arr().unwrap();
+    assert_eq!(core.len(), 2);
+    for o in idx.docs[0].occurrences.iter().step_by(2) {
+        assert!(core.contains(&JsonVal::Str(o.occ_id.to_string())))
+    }
+    let empty = parse_json("{}").unwrap();
+    let frontier = view.frontier(&empty).unwrap();
+    assert_eq!(
+        frontier.get("vacuous").unwrap().as_arr().unwrap(),
+        &[JsonVal::Str(root.to_string())]
+    );
+    assert!(frontier
+        .get("actions")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .is_empty());
+    idx.save(&path, "guards", &NaiveTokenizer).unwrap();
+    let log = path.with_extension("jsonl");
+    let bytes = ledger
+        .events()
+        .iter()
+        .map(|e| format!("{}\n", e.json().to_json_string()))
+        .collect::<String>();
+    fs::write(&log, bytes).unwrap();
+    let gate = Command::new(env!("CARGO_BIN_EXE_babelea"))
+        .args([
+            "research-check",
+            log.to_str().unwrap(),
+            "--gate",
+            "--occ",
+            &root.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gate.status.code(), Some(1), "{gate:?}");
+    let verdict = parse_json(&String::from_utf8(gate.stdout).unwrap()).unwrap();
+    assert_eq!(
+        verdict.get("reason").unwrap().as_str(),
+        Some("vacuous_premises")
+    );
+    assert_eq!(verdict.get("ok"), Some(&JsonVal::Bool(false)));
+    let mut engine = OverlayEngine::open(&path, None).unwrap();
+    let params = parse_json(&format!(r#"{{"occ_id":"{root}"}}"#)).unwrap();
+    for (method, args, expected) in [
+        ("inspect_claim", &params, &inspect),
+        ("frontier", &empty, &frontier),
+    ] {
+        let got = handle_sigma_rpc_method(
+            &mut engine,
+            &NaiveTokenizer,
+            &format!("babelea_research_{method}"),
+            args,
+        )
+        .unwrap();
+        assert_eq!(&got, expected);
+    }
+    engine
+        .tombstone_fact(idx.docs[0].occurrences[0].occ_id)
+        .unwrap();
+    let got = handle_sigma_rpc_method(
+        &mut engine,
+        &NaiveTokenizer,
+        "babelea_research_inspect_claim",
+        &params,
+    )
+    .unwrap();
+    assert_eq!(got.get("vacuous"), Some(&JsonVal::Bool(false)));
+}
+
+#[test]
+fn guard_abstention_and_typed_cases() {
+    for (source, expected) in [
+        ("Assume z = 8. z = 9.", false),
+        ("Assume x = 1. Assume x ≠ 1. Result.", true),
+        ("Assume x > 0. Assume x < 0.000000000001. Result.", false),
+        (
+            "Assume x = 1. Assume x = 2. Assume something unknown. Result.",
+            false,
+        ),
+        (
+            "Assume @gpu/precision/fp16. Case @gpu/precision/fp32. Result.",
+            true,
+        ),
+        (
+            "Assume @gpu/regime/fp16. Case @gpu/precision/fp32. Result.",
+            false,
+        ),
+        ("Assume p = 1.\n# Nested\nAssume p = 2. Result.", true),
+    ] {
+        let idx = index(&[source]);
+        let ledger = EvidenceLedger::default();
+        let view = idx.view(&ledger, Default::default());
+        let info = view.inspect_claim(id(&idx, 0)).unwrap();
+        assert_eq!(
+            info.get("vacuous"),
+            Some(&JsonVal::Bool(expected)),
+            "{source} {info:?}"
+        );
+        assert_eq!(
+            info.get("vacuous_core")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .is_empty(),
+            !expected
+        );
+    }
+}
+
+#[test]
+fn premise_limits_and_hypothetical_edges_abstain_safely() {
+    use babelea::research::ir::DependencyEdge;
+    let ledger = EvidenceLedger::default();
+    let mut paper = doc("guards.md", "Assume x = 1. Assume x = 2. Result.");
+    let ids = paper
+        .occurrences
+        .iter()
+        .map(|o| o.occ_id)
+        .collect::<Vec<_>>();
+    paper.edges.retain(|e| e.to_occ != ids[1]);
+    let i = ResearchIndex::build(vec![paper]).unwrap();
+    let view = i.view(&ledger, Default::default());
+    assert!(!view.vacuous(ids[2]));
+    let extra = parse_json(&format!(
+        r#"{{"requires":[{{"claim":"{}","premise":"{}"}}]}}"#,
+        ids[2], ids[1]
+    ))
+    .unwrap();
+    assert_eq!(
+        view.frontier(&extra)
+            .unwrap()
+            .get("vacuous")
+            .unwrap()
+            .as_arr()
+            .unwrap(),
+        &[JsonVal::Str(ids[2].to_string())]
+    );
+    assert!(!view.vacuous(ids[2]));
+    for (n, guards, expected) in [(512, 128, true), (512, 129, false), (513, 128, false)] {
+        let mut d = doc(
+            "limit.md",
+            &format!(
+                "Assume x = 1. Assume x = 2. {}{}",
+                "Assume y = 3. ".repeat(guards - 2),
+                "Step. ".repeat(n - guards)
+            ),
+        );
+        assert_eq!(d.occurrences.len(), n);
+        d.edges = d
+            .occurrences
+            .windows(2)
+            .map(|w| DependencyEdge {
+                from_occ: w[1].occ_id,
+                to_occ: w[0].occ_id,
+                kind: DependencyKind::Requires,
+            })
+            .collect();
+        let root = d.occurrences.last().unwrap().occ_id;
+        let idx = ResearchIndex::build(vec![d]).unwrap();
+        assert_eq!(
+            idx.view(&ledger, Default::default()).vacuous(root),
+            expected
+        );
+    }
+}
+
+#[test]
+fn labeled_guards_and_hypothesis_chains() {
+    use babelea::research::ir::DependencyEdge;
+    let ledger = EvidenceLedger::default();
+    let mut d = doc(
+        "chain.tex",
+        r"\begin{assumption}\label{ass:p_upper}
+Assume $p \le 14.5$.
+\end{assumption}
+\section{Derived}
+\begin{assumption}
+Assume $y = 10$.
+\end{assumption}
+\begin{case}
+Assume $p > 15$\label{case:lower}.
+Result.
+\end{case}",
+    );
+    assert_eq!(d.occurrences.len(), 4, "{d:?}");
+    assert_eq!(d.occurrences[2].role, CaseClause);
+    let ids = d.occurrences.iter().map(|o| o.occ_id).collect::<Vec<_>>();
+    let edge = |a: usize, b: usize| DependencyEdge {
+        from_occ: ids[a],
+        to_occ: ids[b],
+        kind: if b == 1 {
+            DependencyKind::CaseOf
+        } else {
+            DependencyKind::Requires
+        },
+    };
+    for (edges, expected) in [
+        (vec![edge(3, 2), edge(2, 1), edge(1, 0)], true),
+        (vec![edge(3, 2), edge(3, 0)], false),
+    ] {
+        d.edges = edges;
+        let idx = ResearchIndex::build(vec![d.clone()]).unwrap();
+        let view = idx.view(&ledger, Default::default());
+        assert_eq!(view.vacuous(ids[3]), expected, "{d:?}");
+        let request = parse_json(&format!(r#"{{"roots":["{}","{}"]}}"#, ids[0], ids[2])).unwrap();
+        let result = view.compose(&request).unwrap();
+        assert!(
+            result
+                .get("unsupported")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .is_empty(),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn lean_structural_commands_and_chars() {
+    let d = doc(
+        "Commands.lean",
+        r#"noncomputable section
+namespace N
+mutual
+def quote_char : Char := '"'
+def chars' := ['a', '\n', '\\', '日']
+end
+universe u
+end N
+set_option pp.all true
+end
+notation "foo" => True
+@[implemented_by foo]
+instance : Inhabited Nat := ⟨0⟩
+theorem clean : True := by trivial
+theorem hole : True := by
+  set_option pp.all true in
+    sorry"#,
+    );
+    assert_eq!(d.occurrences.len(), 4);
+    assert_ne!(
+        d.occurrences[3].uncertainty_flags & babelea::research::ir::UNPROVED_HOLE,
+        0
+    );
+    assert_eq!(d.occurrences[0].scope_path, ["_", "N", "_"]);
+    assert!(d.occurrences[2].scope_path.is_empty());
+    assert_eq!(d.occurrences[2].uncertainty_flags, 0);
+}
+
+#[test]
+fn ambiguous_hypothesis_bindings_survive_intermediate_guards() {
+    use babelea::research::ir::DependencyEdge;
+    let mut d = doc(
+        "diamond.md",
+        "Assume x = 1. Assume x = 2. Assume y = 3. Assume z = 4. Assume x = 5. Result.",
+    );
+    let ids = d.occurrences.iter().map(|o| o.occ_id).collect::<Vec<_>>();
+    d.edges = [(5, 4), (4, 3), (3, 2), (2, 0), (2, 1)]
+        .into_iter()
+        .map(|(a, b)| DependencyEdge {
+            from_occ: ids[a],
+            to_occ: ids[b],
+            kind: DependencyKind::Requires,
+        })
+        .collect();
+    let idx = ResearchIndex::build(vec![d]).unwrap();
+    assert!(!idx
+        .view(&EvidenceLedger::default(), Default::default())
+        .vacuous(ids[5]));
+}

@@ -3370,107 +3370,19 @@ pub fn merge_bmem_shards<T: Tokenizer>(
 
             // Copy (or widen u24 -> u32) BPE token slice with bounds verification without panicking!
             let (new_tok_off, new_tok_len) = if emit_tokens {
-                if use_u24 && sh_has_u24 {
-                    let cnt = meta.tok_len as usize;
-                    let bs = usize::try_from(meta.tok_off)
-                        .ok()
-                        .and_then(|o| o.checked_mul(3))
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "overflow in .bmem v3 u24 token offset",
-                            )
-                        })?;
-                    let byte_len = cnt.checked_mul(3).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "overflow in .bmem v3 u24 token length",
-                        )
-                    })?;
-                    let be = bs.checked_add(byte_len).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "overflow in .bmem v3 u24 token bounds",
-                        )
-                    })?;
-                    let tok_slice = src_arena.get(bs..be).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "out-of-bounds .bmem v3 u24 token slice",
-                        )
-                    })?;
-                    token_arena.extend_from_slice(tok_slice);
-                    let off = cur_tok_off;
-                    cur_tok_off += cnt as u64;
-                    (off, meta.tok_len)
-                } else if !use_u24 && sh_has_u32 {
-                    let cnt = meta.tok_len as usize;
-                    let bs = usize::try_from(meta.tok_off)
-                        .ok()
-                        .and_then(|o| o.checked_mul(4))
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "overflow in .bmem v3 u32 token offset",
-                            )
-                        })?;
-                    let byte_len = cnt.checked_mul(4).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "overflow in .bmem v3 u32 token length",
-                        )
-                    })?;
-                    let be = bs.checked_add(byte_len).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "overflow in .bmem v3 u32 token bounds",
-                        )
-                    })?;
-                    let tok_slice = src_arena.get(bs..be).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "out-of-bounds .bmem v3 u32 token slice",
-                        )
-                    })?;
-                    token_arena.extend_from_slice(tok_slice);
-                    let off = cur_tok_off;
-                    cur_tok_off += cnt as u64;
-                    (off, meta.tok_len)
-                } else if !use_u24 && sh_has_u24 {
-                    let cnt = meta.tok_len as usize;
-                    let bs = usize::try_from(meta.tok_off)
-                        .ok()
-                        .and_then(|o| o.checked_mul(3))
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "overflow in .bmem v3 u24 token offset",
-                            )
-                        })?;
-                    let byte_len = cnt.checked_mul(3).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "overflow in .bmem v3 u24 token length",
-                        )
-                    })?;
-                    let be = bs.checked_add(byte_len).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "overflow in .bmem v3 u24 token bounds",
-                        )
-                    })?;
-                    let tok_slice = src_arena.get(bs..be).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "out-of-bounds .bmem v3 u24 token slice",
-                        )
-                    })?;
-                    token_arena.reserve(cnt * 4);
-                    for chunk in tok_slice.chunks_exact(3) {
-                        token_arena.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 0]);
+                if sh_has_u24 || (!use_u24 && sh_has_u32) {
+                    let slice =
+                        checked_token_slice(src_arena, &meta, if sh_has_u24 { 3 } else { 4 })?;
+                    if !use_u24 && sh_has_u24 {
+                        token_arena.reserve(meta.tok_len as usize * 4);
+                        for chunk in slice.chunks_exact(3) {
+                            token_arena.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 0]);
+                        }
+                    } else {
+                        token_arena.extend_from_slice(slice);
                     }
                     let off = cur_tok_off;
-                    cur_tok_off += cnt as u64;
+                    cur_tok_off += u64::from(meta.tok_len);
                     (off, meta.tok_len)
                 } else if let Some(tok) = tokenizer {
                     let tv = sh.turn_tokens_or_encode(ti, tok);
@@ -4748,6 +4660,35 @@ fn select_excerpts<'a, K: Copy + Eq + std::hash::Hash, T: Tokenizer>(
         total_tokens: out.len(),
         tokens: out,
     }
+}
+
+fn checked_token_slice<'a>(
+    arena: &'a [u8],
+    meta: &TurnMetaV3,
+    width: usize,
+) -> std::io::Result<&'a [u8]> {
+    use std::io::{Error, ErrorKind::InvalidData};
+    let bits = width * 8;
+    let overflow = |part: &str| {
+        Error::new(
+            InvalidData,
+            format!("overflow in .bmem v3 u{bits} token {part}"),
+        )
+    };
+    let start = usize::try_from(meta.tok_off)
+        .ok()
+        .and_then(|off| off.checked_mul(width))
+        .ok_or_else(|| overflow("offset"))?;
+    let len = usize::from(meta.tok_len)
+        .checked_mul(width)
+        .ok_or_else(|| overflow("length"))?;
+    let end = start.checked_add(len).ok_or_else(|| overflow("bounds"))?;
+    arena.get(start..end).ok_or_else(|| {
+        Error::new(
+            InvalidData,
+            format!("out-of-bounds .bmem v3 u{bits} token slice"),
+        )
+    })
 }
 
 #[cfg(test)]

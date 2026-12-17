@@ -299,6 +299,28 @@ fn affirmative(lead: &str) -> Option<bool> {
     Some(true)
 }
 
+// Preserve token boundaries and leave malformed commands for the parser to reject.
+fn guard_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some((prefix, arg)) = rest.split_once(r"\label{") {
+        let Some((label, tail)) = arg.split_once('}') else {
+            break;
+        };
+        if !super::ir::key(label) || prefix.ends_with('\\') {
+            break;
+        }
+        out.push_str(prefix);
+        out.push(' ');
+        rest = tail;
+    }
+    if out.is_empty() {
+        return text.into();
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 fn inline_start(s: &str) -> Option<usize> {
     s.char_indices()
         .find_map(|(i, c)| (c == '$' || s[i..].starts_with(r"\(")).then_some(i))
@@ -307,7 +329,7 @@ fn inline_start(s: &str) -> Option<usize> {
 // The additional introductory words alone are ambiguous in ordinary prose.
 // Recognize them as guards only with a complete inline condition.
 pub(super) fn inline_guard(text: &str) -> bool {
-    conjunction(0, text).is_ok()
+    conjunction(0, &guard_text(text)).is_ok()
 }
 
 fn conjunction(id: u64, text: &str) -> Result<(Vec<Atom>, bool), &'static str> {
@@ -352,10 +374,10 @@ fn conjunction(id: u64, text: &str) -> Result<(Vec<Atom>, bool), &'static str> {
 
 // Lexical matches inside prose are insufficient. Consume the entire guard,
 // including interval delimiters, with the same operator vocabulary as the IR.
-fn extract(id: u64, text: &str) -> Result<Vec<Atom>, &'static str> {
+fn guard_body(text: &str) -> &str {
     let text = text.trim();
     let text = text.strip_suffix('.').unwrap_or(text);
-    let body = [
+    [
         "Assume ",
         "Suppose ",
         "We assume ",
@@ -366,7 +388,10 @@ fn extract(id: u64, text: &str) -> Result<Vec<Atom>, &'static str> {
     .iter()
     .find_map(|p| text.strip_prefix(p))
     .unwrap_or(text)
-    .trim();
+    .trim()
+}
+fn extract(id: u64, text: &str) -> Result<Vec<Atom>, &'static str> {
+    let body = guard_body(text);
     let body = body
         .strip_prefix('$')
         .and_then(|t| t.strip_suffix('$'))
@@ -480,7 +505,7 @@ fn formula(id: u64, body: &str, chain: bool) -> Result<Vec<Atom>, &'static str> 
     Ok(rows)
 }
 impl ResearchView<'_> {
-    fn mandatory(&self, roots: &BTreeSet<u64>) -> Result<Vec<u64>, String> {
+    fn mandatory(&self, roots: &BTreeSet<u64>, extra: &Extra) -> Result<Vec<u64>, String> {
         let mut stack: Vec<_> = roots.iter().map(|&n| (n, false)).collect();
         let mut ordered = vec![];
         let mut seen = BTreeSet::new();
@@ -503,6 +528,7 @@ impl ResearchView<'_> {
             self.index.lookup(n).ok_or("unknown occurrence")?;
             path.insert(n);
             stack.push((n, true));
+            stack.extend(extra.get(&n).into_iter().flatten().map(|&k| (k, false)));
             for e in self.index.dependencies(n) {
                 if matches!(e.kind, D::Requires | D::CaseOf) {
                     stack.push((e.to_occ, false))
@@ -518,7 +544,7 @@ impl ResearchView<'_> {
         if roots.len() < 2 || roots.len() != input.len() {
             return Err("expected 2..=32 distinct roots".into());
         }
-        let ordered = self.mandatory(&roots)?;
+        let ordered = self.mandatory(&roots, &Extra::new())?;
         let closure = ordered.iter().copied().collect::<BTreeSet<_>>();
         let mut open = BTreeSet::new();
         let mut unsupported = BTreeSet::new();
@@ -552,6 +578,11 @@ impl ResearchView<'_> {
                 }
             }
             let text = doc.text(o);
+            let text = if guard {
+                guard_text(&text)
+            } else {
+                text.into()
+            };
             let extracted = if guard && inline_start(&text).is_some() {
                 conjunction(n, &text)
             } else {
@@ -700,18 +731,7 @@ impl ResearchView<'_> {
         }
         // Categories live in distinct variables. Only equality within one
         // (slot, dimension) can constrain these variables.
-        let mut slots = BTreeMap::new();
-        let mut values = BTreeMap::new();
-        for (n, b) in &scopes {
-            let var = X(vars.len() + slots.len());
-            let val = N(values.len() as i128);
-            rows.push(Row(
-                *n,
-                *slots.entry((&b.slot, &b.dimension)).or_insert(var),
-                Eq,
-                *values.entry(&b.value).or_insert(val),
-            ));
-        }
+        scope_rows(&mut rows, vars.len(), scopes.iter().map(|(n, b)| (*n, b)));
         if rows.iter().map(|r| r.0).collect::<BTreeSet<_>>().len() > 128 {
             return Err("more than 128 constraint source groups".into());
         }
@@ -753,5 +773,230 @@ impl ResearchView<'_> {
             ),
             ("unmapped", J::Arr(unmapped)),
         ]))
+    }
+}
+// Parsed once per immutable generation. Never cache an overlay-dependent
+// decision or a request's additional Requires edges in the shared index.
+#[derive(Debug, Default)]
+pub(super) struct Guard {
+    atoms: Vec<Atom>,
+    bindings: Vec<Binding>,
+    unknown: bool,
+    vacuous: std::sync::OnceLock<bool>,
+}
+impl Guard {
+    pub(super) fn parse(doc: &super::ResearchDocIR, o: &super::ir::Occurrence) -> Self {
+        let mut guard = Self::default();
+        if !matches!(o.role, Role::StandingAssumption | Role::CaseClause) {
+            return guard;
+        }
+        if o.uncertainty_flags != 0 {
+            guard.unknown = true;
+            return guard;
+        }
+        let text = doc.text(o);
+        let text = guard_text(&text);
+        let text = text.trim();
+        let body = guard_body(text);
+        // Require a complete, explicitly typed guard. Never infer a slot
+        // from a heading, a different ledger revision, or surrounding prose.
+        let typed = if let Some(rest) = body.strip_prefix('@') {
+            let mut parts = rest.split('/');
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(slot), Some(dim), Some(val), None)
+                    if [slot, dim, val]
+                        .iter()
+                        .all(|s| babelea_core::identity::key(s)) =>
+                {
+                    Some(format!("{slot}.{dim}={val}"))
+                }
+                _ => None,
+            }
+        } else if body
+            .split_once('=')
+            .is_some_and(|(name, _)| name.starts_with(char::is_alphabetic) && name.contains('.'))
+        {
+            Some(body.to_owned())
+        } else {
+            None
+        };
+        if let Some(scope) = typed.and_then(|s| s.parse::<super::Scope>().ok()) {
+            guard.bindings = scope.bindings().to_vec();
+        } else {
+            let parsed = if inline_start(text).is_some() {
+                conjunction(o.occ_id, text)
+            } else {
+                extract(o.occ_id, text).map(|a| (a, false))
+            };
+            match parsed {
+                Ok((atoms, false)) => guard.atoms = atoms,
+                _ => guard.unknown = true,
+            }
+        }
+        guard
+    }
+}
+
+fn scope_rows<'a>(
+    rows: &mut Vec<Row>,
+    offset: usize,
+    scopes: impl Iterator<Item = (u64, &'a Binding)>,
+) {
+    let mut slots = BTreeMap::new();
+    let mut values = BTreeMap::new();
+    for (n, b) in scopes {
+        let var = X(offset + slots.len());
+        let val = N(values.len() as i128);
+        rows.push(Row(
+            n,
+            *slots.entry((&b.slot, &b.dimension)).or_insert(var),
+            Eq,
+            *values.entry(&b.value).or_insert(val),
+        ));
+    }
+}
+
+type Extra = BTreeMap<u64, Vec<u64>>;
+impl ResearchView<'_> {
+    fn premise_rows(&self, root: u64, extra: &Extra) -> Option<Vec<Row>> {
+        let ordered = self.mandatory(&BTreeSet::from([root]), extra).ok()?;
+        self.bound_rows(root, &ordered, extra)
+    }
+    fn bound_rows<'a>(&'a self, root: u64, ordered: &[u64], extra: &Extra) -> Option<Vec<Row>> {
+        // Missing names are fresh. None records a conflict, even through
+        // intervening hypotheses that do not mention the name.
+        type Env<'a> = BTreeMap<&'a str, Option<Term>>;
+        let mut environments = BTreeMap::<u64, Env>::new();
+        let mut next = 0;
+        let mut scopes = vec![];
+        let mut rows = vec![];
+        let mut groups = 0;
+        for &n in ordered {
+            let (_, o) = self.index.lookup(n)?;
+            if self.dead(n) || o.is_local() || o.uncertainty_flags != 0 {
+                return None;
+            }
+            if n == root || !matches!(o.role, Role::StandingAssumption | Role::CaseClause) {
+                continue;
+            }
+            let g = &self.index.guards[&n];
+            groups += 1;
+            if g.unknown || groups > 128 {
+                return None;
+            }
+            scopes.extend(g.bindings.iter().map(|b| (n, b)));
+            let mut env = Env::new();
+            for parent in self
+                .index
+                .dependencies(n)
+                .iter()
+                .filter(|e| matches!(e.kind, D::Requires | D::CaseOf))
+                .map(|e| e.to_occ)
+                .chain(extra.get(&n).into_iter().flatten().copied())
+            {
+                if let Some(inherited) = environments.get(&parent) {
+                    for (&name, &binding) in inherited {
+                        env.entry(name)
+                            .and_modify(|old| {
+                                if *old != binding {
+                                    *old = None;
+                                }
+                            })
+                            .or_insert(binding);
+                    }
+                }
+            }
+            let mut term = |scalar: &'a Scalar| -> Option<Term> {
+                let Scalar::Variable(symbol) = scalar else {
+                    let Scalar::Literal(s) = scalar else {
+                        unreachable!()
+                    };
+                    return decimal(s);
+                };
+                *env.entry(&symbol.1).or_insert_with(|| {
+                    let fresh = X(next);
+                    next += 1;
+                    Some(fresh)
+                })
+            };
+            for atom in &g.atoms {
+                rows.push(Row(n, term(&atom.1)?, atom.2, term(&atom.3)?));
+            }
+            environments.insert(n, env);
+        }
+        scope_rows(&mut rows, next, scopes.into_iter());
+        Some(rows)
+    }
+
+    /// True only for a proven conflict in live mandatory guards. Unknown
+    /// fragments, cycles and resource limits abstain.
+    pub fn vacuous(&self, id: u64) -> bool {
+        self.vacuous_with(id, &Extra::new())
+    }
+    pub(super) fn vacuous_with(&self, id: u64, extra: &Extra) -> bool {
+        let Some(g) = self.index.guards.get(&id) else {
+            return false;
+        };
+        if extra.is_empty() && g.vacuous.get() == Some(&false) {
+            return false;
+        }
+        let check = || {
+            self.premise_rows(id, extra)
+                .is_some_and(|rows| !rows.is_empty() && !consistent(&rows))
+        };
+        if !extra.is_empty()
+            || self
+                .overlay
+                .into_iter()
+                .chain(self.index.tombstone.as_ref())
+                .any(|t| t.dead_count() > 0)
+        {
+            check()
+        } else {
+            *g.vacuous.get_or_init(check)
+        }
+    }
+    pub(super) fn vacuous_core(&self, id: u64) -> Vec<u64> {
+        if !self.vacuous(id) {
+            return vec![];
+        }
+        self.premise_rows(id, &Extra::new())
+            .map_or_else(Vec::new, |r| core(&r))
+    }
+}
+
+impl super::ResearchIndex {
+    /// Prime common closures at assembly, without paying an unbounded all-pairs
+    /// cost on deep graphs. Remaining roots use the same lazy decision cache.
+    pub(super) fn prime_guards(&self) {
+        if !self
+            .guards
+            .values()
+            .any(|g| !g.atoms.is_empty() || !g.bindings.is_empty())
+        {
+            return;
+        }
+        let ledger = super::EvidenceLedger::default();
+        let view = self.view(&ledger, Default::default());
+        let extra = Extra::new();
+        let mut budget = 65_536usize;
+        for &root in &self.dense {
+            if budget == 0 {
+                break;
+            }
+            self.guards[&root].vacuous.get_or_init(|| {
+                let Ok(ordered) = view.mandatory(&BTreeSet::from([root]), &extra) else {
+                    budget = budget.saturating_sub(512);
+                    return false;
+                };
+                for &n in &ordered {
+                    budget = budget.saturating_sub(
+                        1 + self.dependencies(n).len() + self.guards[&n].atoms.len(),
+                    );
+                }
+                view.bound_rows(root, &ordered, &extra)
+                    .is_some_and(|rows| !rows.is_empty() && !consistent(&rows))
+            });
+        }
     }
 }

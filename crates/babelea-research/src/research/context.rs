@@ -115,6 +115,10 @@ impl ResearchIndex {
                 h.update(&hash256(d.extractor_id.as_bytes()));
                 h.update(&d.structure_version.to_le_bytes());
                 h.update(&d.extracted_sha256);
+                // Lean headers omit the implementation and proof terms.
+                if d.extractor_id == super::lean::EXTRACTOR {
+                    h.update(&d.source_sha256);
+                }
                 h.update(&(o.scope_path.len() as u64).to_le_bytes());
                 for part in &o.scope_path {
                     h.update(&hash256(part.as_bytes()));

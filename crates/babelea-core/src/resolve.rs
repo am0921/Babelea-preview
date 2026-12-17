@@ -273,6 +273,15 @@ fn match_absolute_at(text: &str, pos: usize) -> Option<(Day, usize)> {
     None
 }
 
+pub(crate) fn date_boundary(text: &str, start: usize, end: usize) -> bool {
+    let ident = |c: char| c == '_' || c.is_alphanumeric();
+    let (left, right) = (&text[..start], &text[end..]);
+    !left.ends_with("::")
+        && !right.starts_with("::")
+        && !left.ends_with(ident)
+        && !right.starts_with(ident)
+}
+
 /// Try to match a relative date expression at byte `pos` against `base`.
 /// Returns (day, end) on success.
 fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> {
@@ -316,23 +325,16 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
     }
     // English fixed expressions, case-insensitive, word-bounded on BOTH sides.
     let bytes = text.as_bytes();
-    let leading_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphabetic();
-    if leading_ok {
-        let rem = &bytes[pos..];
-        for (pat, delta) in [
-            (b"today".as_slice(), 0i64),
-            (b"yesterday".as_slice(), -1),
-            (b"tomorrow".as_slice(), 1),
-        ] {
-            if rem.len() >= pat.len() && rem[..pat.len()].eq_ignore_ascii_case(pat) {
-                let after = pos + pat.len();
-                let boundary_ok = bytes
-                    .get(after)
-                    .map(|b| !b.is_ascii_alphabetic())
-                    .unwrap_or(true);
-                if boundary_ok {
-                    return Some((base.saturating_add(delta), after));
-                }
+    let rem = &bytes[pos..];
+    for (pat, delta) in [
+        (b"today".as_slice(), 0i64),
+        (b"yesterday".as_slice(), -1),
+        (b"tomorrow".as_slice(), 1),
+    ] {
+        if rem.len() >= pat.len() && rem[..pat.len()].eq_ignore_ascii_case(pat) {
+            let after = pos + pat.len();
+            if date_boundary(text, pos, after) {
+                return Some((base.saturating_add(delta), after));
             }
         }
     }
@@ -342,6 +344,11 @@ fn match_relative_at(text: &str, pos: usize, base: Day) -> Option<(Day, usize)> 
 /// Find all date expressions in `text`, resolved against `base`.
 /// Matches are non-overlapping and in text order.
 pub fn find_dates(text: &str, base: Day) -> Vec<DateMatch> {
+    scan_dates(text, Some(base))
+}
+
+// Without a calendar anchor only absolute dates are meaningful.
+pub(crate) fn scan_dates(text: &str, base: Option<Day>) -> Vec<DateMatch> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < text.len() {
@@ -358,7 +365,7 @@ pub fn find_dates(text: &str, base: Day) -> Vec<DateMatch> {
             pos = end;
             continue;
         }
-        if let Some((day, end)) = match_relative_at(text, pos, base) {
+        if let Some((day, end)) = base.and_then(|day| match_relative_at(text, pos, day)) {
             out.push(DateMatch {
                 start: pos,
                 end,

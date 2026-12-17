@@ -24,6 +24,7 @@ pub struct ResearchIndex {
     pub math: MathRelIndex,
     pub cold: ColdStartIndex,
     pub shard_digest: [u8; 32],
+    pub(super) guards: HashMap<u64, super::compose::Guard>,
     pub(super) dense: Vec<u64>,
     pub(super) locations: HashMap<u64, (usize, usize, usize)>,
     pub(super) deps: HashMap<u64, Vec<DependencyEdge>>,
@@ -61,6 +62,7 @@ impl ResearchIndex {
             }
         }
         idx.cold = ColdStartIndex::build(keys);
+        idx.prime_guards();
         Ok(idx)
     }
 
@@ -71,6 +73,7 @@ impl ResearchIndex {
             math: MathRelIndex::default(),
             cold: ColdStartIndex::default(),
             shard_digest: [0; 32],
+            guards: HashMap::new(),
             dense: Vec::new(),
             locations: HashMap::new(),
             deps: HashMap::new(),
@@ -95,6 +98,8 @@ impl ResearchIndex {
                 {
                     return Err("invalid research occurrence or ID collision".into());
                 }
+                idx.guards
+                    .insert(o.occ_id, super::compose::Guard::parse(d, o));
                 let text = d.text(o);
                 for w in terms(&text) {
                     idx.words.entry(w).or_default().push(o.occ_id)
@@ -495,7 +500,7 @@ fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
             && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 matches!(
                     e.to_ascii_lowercase().as_str(),
-                    "md" | "markdown" | "tex" | "latex" | "sty" | "txt" | "html" | "htm"
+                    "lean" | "md" | "markdown" | "tex" | "latex" | "sty" | "txt" | "html" | "htm"
                 )
             })
         {

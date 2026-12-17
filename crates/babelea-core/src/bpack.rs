@@ -2788,6 +2788,42 @@ impl Bpack {
             .map_or(0, |e| e.df)
     }
 
+    /// Count only live postings when scoring delta hits against the base.
+    pub fn live_token_df(&self, token: TokenId, tomb: &Tombstone) -> u32 {
+        self.lookup_dict(TAG_TOKEN_DICT, token as u64)
+            .map_or(0, |e| self.live_df(&e, Some(tomb)))
+    }
+
+    fn live_df(&self, entry: &PostingDictEntryV2, tomb: Option<&Tombstone>) -> u32 {
+        let Some(tomb) = tomb.filter(|t| t.dead_count() > 0) else {
+            return entry.df;
+        };
+        let Ok(start) = usize::try_from(entry.offset) else {
+            return 0;
+        };
+        let Some(bytes) = self
+            .section_slice(TAG_TOKEN_POSTINGS)
+            .get(start..start.saturating_add(entry.byte_len as usize))
+        else {
+            return 0;
+        };
+        let mut cursor = BlockCursor::new(
+            bytes,
+            entry.num_blocks as usize,
+            entry.df as usize,
+            entry.max_score(),
+            1.0,
+            self.has_separated_skip(),
+        );
+        let mut stats = SearchStats::default();
+        let mut live = 0;
+        while cursor.has_doc() {
+            live += u32::from(!tomb.is_dead(cursor.cur_doc()));
+            cursor.advance_one(&mut stats);
+        }
+        live
+    }
+
     pub fn token_surprisal(&self, token: TokenId) -> f64 {
         if self.header.doc_count == 0 {
             return 0.0;
@@ -3223,6 +3259,26 @@ impl Bpack {
         tombstone: Option<&Tombstone>,
         top_k: usize,
     ) -> (Vec<BpackHit>, SearchStats) {
+        // Tombstones change both IDF and the stored upper bounds. Reuse
+        // the global scorer, which rescales bounds against live frequencies.
+        if tombstone.is_some_and(|t| t.dead_count() > 0) {
+            let (hits, stats) = search_multi_shard_block_max_wand(
+                &[(self, tombstone)],
+                query_tokens,
+                facet_filter,
+                top_k,
+            );
+            return (
+                hits.into_iter()
+                    .map(|h| BpackHit {
+                        dense_id: h.dense_id,
+                        fact_id: h.fact_id,
+                        score: h.score,
+                    })
+                    .collect(),
+                stats.stats,
+            );
+        }
         let mut stats = SearchStats::default();
         if top_k == 0 || query_tokens.is_empty() || self.header.num_facts == 0 {
             return (Vec::new(), stats);
@@ -4999,7 +5055,7 @@ pub fn search_multi_shard_block_max_wand(
         return (Vec::new(), mstats);
     }
 
-    if shards.len() == 1 {
+    if shards.len() == 1 && shards[0].1.is_none_or(|t| t.dead_count() == 0) {
         let (pack, tomb) = shards[0];
         if !pack.bloom_might_match_tokens(query_tokens) {
             if pack.num_facts() > 0 {
@@ -5058,9 +5114,7 @@ pub fn search_multi_shard_block_max_wand(
             }
             if let Some(entry) = pack.lookup_dict(TAG_TOKEN_DICT, tok as u64) {
                 if entry.df > 0 && entry.num_blocks > 0 {
-                    // Cap each shard's df contribution by its live document count so
-                    // tombstoned shards cannot inflate global_df past global_doc_count.
-                    let df_contrib = (entry.df as u64).min(live);
+                    let df_contrib = u64::from(pack.live_df(&entry, shards[s_idx].1));
                     global_df[q_idx] = global_df[q_idx].saturating_add(df_contrib);
                     matched_terms.push((q_idx, entry));
                 }

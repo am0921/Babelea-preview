@@ -150,10 +150,13 @@ impl ResearchView<'_> {
                 },
             );
         }
+        let mut extra = std::collections::BTreeMap::<_, Vec<_>>::new();
         for edge in array(request, "requires", 1_000_000)? {
             closed(edge, &["claim", "premise"])?;
             let i = get(field(edge, "claim")?)?;
-            deps[i].push(get(field(edge, "premise")?)?);
+            let p = get(field(edge, "premise")?)?;
+            deps[i].push(p);
+            extra.entry(keys[i]).or_default().push(keys[p]);
         }
         let targets = array(request, "targets", keys.len())?;
         let mut selected = vec![targets.is_empty(); keys.len()];
@@ -165,6 +168,13 @@ impl ResearchView<'_> {
         }
         // Disabled nodes are permanent blockers, but a withdrawal is not a
         // refutation. Propagate disability separately from the two threat flags.
+        let mut vacuous = vec![];
+        for (i, &n) in keys.iter().enumerate() {
+            if selected[i] && !retired[i] && self.vacuous_with(n, &extra) {
+                vacuous.push(n);
+                retired[i] = true;
+            }
+        }
         let mut reverse = vec![vec![]; keys.len()];
         for (i, row) in deps.iter().enumerate() {
             for &p in row {
@@ -259,6 +269,7 @@ impl ResearchView<'_> {
             .collect();
         Ok(obj(vec![
             ("actions", J::Arr(actions)),
+            ("vacuous", ids(vacuous)),
             ("threatened", J::Arr(threatened)),
             (
                 "unsupported",

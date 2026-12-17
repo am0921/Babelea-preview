@@ -482,6 +482,59 @@ fn resolve_facet_mask(
     }
 }
 
+struct SearchOptions {
+    top_k: usize,
+    dedup: bool,
+    multihop: bool,
+}
+fn search_and_pack<T: Tokenizer>(
+    engine: &OverlayEngine,
+    tokenizer: &T,
+    query: &str,
+    anchors: &[String],
+    args: &JsonVal,
+    options: SearchOptions,
+) -> Result<(crate::overlay::OverlayPack, crate::pack::ConfidenceReport), DispatchError> {
+    let top_k = args
+        .get("top_k")
+        .and_then(JsonVal::as_usize)
+        .unwrap_or(options.top_k)
+        .min(MAX_TOP_K);
+    let budget = args
+        .get("budget_tokens")
+        .and_then(JsonVal::as_usize)
+        .unwrap_or(256)
+        .min(MAX_BUDGET_TOKENS);
+    let facet_mask = resolve_facet_mask(engine, args)?;
+    let multihop = args
+        .get("multihop")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(options.multihop);
+    let dedup_threshold = args
+        .get("dedup_threshold")
+        .and_then(JsonVal::as_f64)
+        .unwrap_or(DEFAULT_DEDUP_THRESHOLD);
+    let (hits, stats) = if multihop {
+        engine.search_multihop(tokenizer, query, anchors, facet_mask, top_k)
+    } else {
+        engine.search(tokenizer, query, anchors, facet_mask, top_k)
+    };
+    let packed = if options.dedup {
+        engine.pack_hits_dedup(tokenizer, &hits, budget, 0.0, dedup_threshold, stats)
+    } else {
+        engine.pack_hits(tokenizer, &hits, budget, 0.0, stats)
+    };
+
+    let scored_items: Vec<(f64, Vec<u32>)> = packed
+        .hits
+        .iter()
+        .take(8)
+        .map(|h| (h.score, engine.hit_tokens(h)))
+        .collect();
+    let conf = assess_hit_confidence(tokenizer, query, &scored_items);
+    Ok((packed, conf))
+}
+
 fn dispatch_tool<T: Tokenizer>(
     engine: &mut OverlayEngine,
     tokenizer: &T,
@@ -522,59 +575,34 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("query")
                 .and_then(JsonVal::as_str)
                 .ok_or_else(|| "missing required string 'query'".to_string())?;
-            let top_k = args
-                .get("top_k")
-                .and_then(JsonVal::as_usize)
-                .unwrap_or(16)
-                .min(MAX_TOP_K);
-            let budget = args
-                .get("budget_tokens")
-                .and_then(JsonVal::as_usize)
-                .unwrap_or(256)
-                .min(MAX_BUDGET_TOKENS);
-            let facet_mask = resolve_facet_mask(engine, args)?;
             let anchors = str_list(args.get("anchors"));
 
             let reason = args
                 .get("reason")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
-            let multihop = args
-                .get("multihop")
-                .and_then(JsonVal::as_bool)
-                .unwrap_or(reason);
             let dedup = args
                 .get("dedup")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
-            let dedup_threshold = args
-                .get("dedup_threshold")
-                .and_then(JsonVal::as_f64)
-                .unwrap_or(DEFAULT_DEDUP_THRESHOLD);
             let gate = args.get("gate").and_then(JsonVal::as_bool).unwrap_or(false);
             let emit_slots = args
                 .get("emit_slots")
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
 
-            let (hits, stats) = if multihop {
-                engine.search_multihop(tokenizer, query, &anchors, facet_mask, top_k)
-            } else {
-                engine.search(tokenizer, query, &anchors, facet_mask, top_k)
-            };
-            let packed = if dedup {
-                engine.pack_hits_dedup(tokenizer, &hits, budget, 0.0, dedup_threshold, stats)
-            } else {
-                engine.pack_hits(tokenizer, &hits, budget, 0.0, stats)
-            };
-
-            let scored_items: Vec<(f64, Vec<u32>)> = packed
-                .hits
-                .iter()
-                .take(8)
-                .map(|h| (h.score, engine.hit_tokens(h)))
-                .collect();
-            let conf = assess_hit_confidence(tokenizer, query, &scored_items);
+            let (packed, conf) = search_and_pack(
+                engine,
+                tokenizer,
+                query,
+                &anchors,
+                args,
+                SearchOptions {
+                    top_k: 16,
+                    dedup,
+                    multihop: reason,
+                },
+            )?;
             let raw_slots = split_pack_tokens_into_slots(tokenizer, &packed.tokens);
             let reasoning_opt = if reason {
                 Some(reason_over_pack(query, &raw_slots))
@@ -692,47 +720,22 @@ fn dispatch_tool<T: Tokenizer>(
                 .get("query")
                 .and_then(JsonVal::as_str)
                 .ok_or_else(|| "missing required string 'query'".to_string())?;
-            let top_k = args
-                .get("top_k")
-                .and_then(JsonVal::as_usize)
-                .unwrap_or(24)
-                .min(MAX_TOP_K);
-            let budget = args
-                .get("budget_tokens")
-                .and_then(JsonVal::as_usize)
-                .unwrap_or(256)
-                .min(MAX_BUDGET_TOKENS);
-            let facet_mask = resolve_facet_mask(engine, args)?;
             let anchors = str_list(args.get("anchors"));
-            let multihop = args
-                .get("multihop")
-                .and_then(JsonVal::as_bool)
-                .unwrap_or(true);
             let dedup = args.get("dedup").and_then(JsonVal::as_bool).unwrap_or(true);
-            let dedup_threshold = args
-                .get("dedup_threshold")
-                .and_then(JsonVal::as_f64)
-                .unwrap_or(DEFAULT_DEDUP_THRESHOLD);
             let gate = args.get("gate").and_then(JsonVal::as_bool).unwrap_or(false);
 
-            let (hits, stats) = if multihop {
-                engine.search_multihop(tokenizer, query, &anchors, facet_mask, top_k)
-            } else {
-                engine.search(tokenizer, query, &anchors, facet_mask, top_k)
-            };
-            let packed = if dedup {
-                engine.pack_hits_dedup(tokenizer, &hits, budget, 0.0, dedup_threshold, stats)
-            } else {
-                engine.pack_hits(tokenizer, &hits, budget, 0.0, stats)
-            };
-
-            let scored_items: Vec<(f64, Vec<u32>)> = packed
-                .hits
-                .iter()
-                .take(8)
-                .map(|h| (h.score, engine.hit_tokens(h)))
-                .collect();
-            let conf = assess_hit_confidence(tokenizer, query, &scored_items);
+            let (packed, conf) = search_and_pack(
+                engine,
+                tokenizer,
+                query,
+                &anchors,
+                args,
+                SearchOptions {
+                    top_k: 24,
+                    dedup,
+                    multihop: true,
+                },
+            )?;
             let slots = split_pack_tokens_into_slots(tokenizer, &packed.tokens);
             let r = reason_over_pack(query, &slots);
             let premise = render_intrinsic_premise(query, &slots, &conf, &r);

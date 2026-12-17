@@ -2480,6 +2480,14 @@ pub struct SyncManifest {
 
 impl SyncManifest {
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        Self::load_with_symbols(path).map(|(manifest, _)| manifest)
+    }
+
+    /// The optional symbol inventory is committed atomically with the hashes.
+    /// Older manifests have no inventory and require a conservative refresh.
+    pub fn load_with_symbols(
+        path: &std::path::Path,
+    ) -> std::io::Result<(Self, Option<std::collections::HashSet<String>>)> {
         use std::io::{Error, ErrorKind};
         if path
             .extension()
@@ -2498,7 +2506,7 @@ impl SyncManifest {
         }
         let bytes = match std::fs::read(path) {
             Ok(data) => data,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Self::default(), None)),
             Err(e) => return Err(e),
         };
         if bytes.starts_with(b"BMAN") {
@@ -2510,7 +2518,22 @@ impl SyncManifest {
         let text =
             std::str::from_utf8(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         let mut files = std::collections::BTreeMap::new();
-        for line in text.lines() {
+        let mut symbols = None;
+        for (i, line) in text.lines().enumerate() {
+            if let Some(names) = line.strip_prefix("#symbols-v1\t") {
+                if i != 0
+                    || !names
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' '))
+                {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid .bsync symbol inventory",
+                    ));
+                }
+                symbols = Some(names.split_ascii_whitespace().map(str::to_owned).collect());
+                continue;
+            }
             let (h, rel) = line
                 .split_once('\t')
                 .and_then(|(hex, rel)| Some((u64::from_str_radix(hex.trim(), 16).ok()?, rel)))
@@ -2520,12 +2543,27 @@ impl SyncManifest {
                 })?;
             files.insert(rel.to_string(), h);
         }
-        Ok(Self { files })
+        Ok((Self { files }, symbols))
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.save_with_symbols(path, None)
+    }
+
+    pub fn save_with_symbols(
+        &self,
+        path: &std::path::Path,
+        symbols: Option<&std::collections::HashSet<String>>,
+    ) -> std::io::Result<()> {
         Self::load(path)?;
         let mut out = String::new();
+        if let Some(names) = symbols {
+            let mut names = names.iter().map(String::as_str).collect::<Vec<_>>();
+            names.sort_unstable();
+            out.push_str("#symbols-v1\t");
+            out.push_str(&names.join(" "));
+            out.push('\n');
+        }
         for (rel, h) in &self.files {
             out.push_str(&format!("{h:016x}\t{rel}\n"));
         }
@@ -2564,7 +2602,10 @@ fn collect_sync_files(
     out: &mut std::collections::BTreeMap<String, u64>,
 ) -> std::io::Result<()> {
     if depth >= MAX_SYNC_DEPTH {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "sync directory nesting limit",
+        ));
     }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -2586,16 +2627,15 @@ fn collect_sync_files(
                 ext.as_str(),
                 "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go" | "md" | "txt" | "html" | "htm"
             ) {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let rel = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    out.insert(rel, crate::fact::fnv1a(&bytes));
-                }
+                let bytes = std::fs::read(&path)?;
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.insert(rel, crate::fact::fnv1a(&bytes));
             }
         }
     }

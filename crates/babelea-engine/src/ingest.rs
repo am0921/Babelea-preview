@@ -402,41 +402,46 @@ mod tests {
     }
 
     #[test]
-    fn disjoint_explicit_intervals_never_supersede() {
-        // The production capital case (SPEC §11.6): a historical
-        // capital and the current one are both true at different
-        // times. Neither may supersede the other.
-        let mut store = Store::new();
-        let mut index = Index::new();
-        let tok = NaiveTokenizer;
-        let base = days_from_civil(2026, 12, 9);
-        let vichy = ingest(
-            &mut store,
-            &mut index,
-            &SentenceAtomizer,
-            &tok,
-            "The capital of France is Vichy (from 1940 to 1944).",
-            "pack-a",
-            base,
-        )[0];
-        let paris = ingest(
-            &mut store,
-            &mut index,
-            &SentenceAtomizer,
-            &tok,
-            "The capital of France is Paris (from 1945).",
-            "pack-a",
-            base,
-        )[0];
-        assert_eq!(store.get(vichy).unwrap().superseded_by, None);
-        assert_eq!(store.get(paris).unwrap().superseded_by, None);
-        assert_eq!(
-            store.get(vichy).unwrap().valid_to,
-            Some(days_from_civil(1944, 12, 31))
-        );
-        assert_eq!(store.active_facts().count(), 2);
+    fn explicit_interval_succession() {
+        babelea_core::pbt::check("explicit interval succession", 81, 1000, 4, |bytes| {
+            let mut vars = bytes
+                .iter()
+                .map(|v| i64::from(*v))
+                .chain(std::iter::repeat(0));
+            let start = 1800 + vars.next().unwrap();
+            let end = start + 1 + vars.next().unwrap() % 30;
+            let next = start + 1 + vars.next().unwrap() % 40;
+            let mut store = Store::new();
+            let mut index = Index::new();
+            let mut add = |name: &str, span: String| {
+                ingest(
+                    &mut store,
+                    &mut index,
+                    &SentenceAtomizer,
+                    &NaiveTokenizer,
+                    &format!("The capital of France is {name} (from {span})."),
+                    "A",
+                    days_from_civil(2026, 12, 9),
+                )[0]
+            };
+            let old = add("Vichy", format!("{start} to {end}"));
+            let new = add("Paris", next.to_string());
+            let f = store.get(old).unwrap();
+            if f.superseded_by != (next <= end).then_some(new) {
+                return Err("overlap");
+            }
+            if f.valid_to != Some(days_from_civil(end, 12, 31)) {
+                return Err("end changed");
+            }
+            if store.get(new).unwrap().superseded_by.is_some() {
+                return Err("successor");
+            }
+            if store.active_facts().count() != 1 + usize::from(next > end) {
+                return Err("count");
+            }
+            Ok(())
+        })
     }
-
     #[test]
     fn contained_exception_does_not_supersede_open_span() {
         // The production Paris case (SPEC §11.6): the current
@@ -481,41 +486,6 @@ mod tests {
         assert_eq!(store.get(paris).unwrap().superseded_by, Some(paris58));
         // The bounded exception is untouched by that succession.
         assert_eq!(store.get(algiers).unwrap().superseded_by, None);
-    }
-
-    #[test]
-    fn overlapping_explicit_intervals_still_supersede() {
-        // The guard is only about disjoint intervals: overlapping
-        // explicit intervals keep the ordinary succession rule, and
-        // supersession does not overwrite the explicit end.
-        let mut store = Store::new();
-        let mut index = Index::new();
-        let tok = NaiveTokenizer;
-        let base = days_from_civil(2026, 12, 9);
-        let kyoto = ingest(
-            &mut store,
-            &mut index,
-            &SentenceAtomizer,
-            &tok,
-            "Alice Smith works in Kyoto (from 2020 to 2030).",
-            "pack-a",
-            base,
-        )[0];
-        let osaka = ingest(
-            &mut store,
-            &mut index,
-            &SentenceAtomizer,
-            &tok,
-            "Alice Smith works in Osaka (from 2025).",
-            "pack-a",
-            base,
-        )[0];
-        assert_eq!(store.get(kyoto).unwrap().superseded_by, Some(osaka));
-        assert_eq!(
-            store.get(kyoto).unwrap().valid_to,
-            Some(days_from_civil(2030, 12, 31)),
-            "the explicit end stated by the source survives supersession"
-        );
     }
 
     #[test]

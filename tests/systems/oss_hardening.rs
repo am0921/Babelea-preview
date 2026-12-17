@@ -1554,3 +1554,260 @@ fn core_pinned_memory_is_grounded_in_hook_and_mcp() {
         assert_eq!(text.contains("Kyoto"), !core);
     }
 }
+
+#[test]
+fn incremental_sync_matches_cold_after_edit_and_deletion() {
+    use std::fs;
+    let temp = TempDirGuard::new("sync_parity");
+    let dir = temp.path().join("project");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("identity.rs");
+    fs::write(&file, "pub fn anonymous() {}\npub fn validate() {}\n").unwrap();
+    fs::write(dir.join("caller.rs"),"pub fn apply() { validate(); anonymous(); wave_h_nonce(); }\npub fn today_day() {}\npub fn clock() { today_day(); }\n").unwrap();
+    let pack = temp.path().join("live.bpack");
+    let sync = |p: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .arg("sync")
+            .arg(&dir)
+            .arg(p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    sync(&pack);
+    let manifest = pack.with_extension("bpack.bsync");
+    let timestamp = fs::metadata(&manifest).unwrap().modified().unwrap();
+    sync(&pack);
+    assert_eq!(
+        timestamp,
+        fs::metadata(&manifest).unwrap().modified().unwrap()
+    );
+    let tok = super::token_fixture();
+    let queries = [
+        "anonymous",
+        "identity",
+        "validate",
+        "apply",
+        "wave_h_nonce",
+        "clock",
+        "today_day",
+        "depends on",
+        "located at",
+        "caller.rs",
+        "identity.rs",
+        "pub fn",
+        "apply validate",
+        "anonymous validate",
+        "clock today",
+        "caller apply",
+        "wave nonce",
+        "function",
+        "today day",
+        "apply depends on wave_h_nonce",
+    ];
+    for stage in ["edit", "delete"] {
+        if stage == "edit" {
+            fs::write(&file, "pub fn wave_h_nonce() {}\npub fn validate() {}\n").unwrap();
+        } else {
+            fs::remove_file(&file).unwrap()
+        }
+        let cold = temp.path().join(format!("{stage}.bpack"));
+        sync(&pack);
+        sync(&cold);
+        let ids = |p: &Path| {
+            let bp = Bpack::open(p).unwrap();
+            let mut ids = (0..bp.num_facts())
+                .map(|i| bp.fact_meta(i).unwrap().fact_id_hash)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(&pack), ids(&cold), "{stage}");
+        let a = OverlayEngine::open(&pack, None).unwrap();
+        let b = OverlayEngine::open(&cold, None).unwrap();
+        for q in queries {
+            let search = |engine: &OverlayEngine| {
+                let (hits, stats) = engine.search(tok, q, &[], None, 5);
+                let text = engine.pack_hits(tok, &hits, 4096, 0., stats).text;
+                (
+                    hits.iter()
+                        .map(|h| (h.fact_id, h.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    text,
+                )
+            };
+            assert_eq!(search(&a), search(&b), "{stage} {q}");
+            let direct = |p: &Path| {
+                let out = Command::new(env!("CARGO_BIN_EXE_babelea"))
+                    .arg("query-pack")
+                    .arg(p)
+                    .args([q, "--top-k", "5", "--budget", "4096", "--show-pack"])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .split_once("pack text:")
+                    .unwrap()
+                    .1
+                    .to_owned()
+            };
+            assert_eq!(direct(&pack), direct(&cold), "{stage} {q}");
+        }
+    }
+}
+
+#[test]
+fn tombstones_remove_only_dead_postings_from_document_frequency() {
+    use babelea::bpack::{search_multi_shard_block_max_wand, Tombstone};
+    let tok = super::token_fixture();
+    let temp = TempDirGuard::new("live_df");
+    let build = |name: &str, lines: &[&str]| {
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for line in lines {
+            ingest(
+                &mut store,
+                &mut index,
+                &SentenceAtomizer,
+                tok,
+                line,
+                "words",
+                0,
+            );
+        }
+        let path = temp.path().join(name);
+        write_bpack(&path, &store, &index, tok, &BuildOptions::default()).unwrap();
+        Bpack::open(&path).unwrap()
+    };
+    let live = ["Alpha is red.", "Beta is blue.", "Delta is green."];
+    let old = build("old.bpack", &[live[0], live[1], live[2], "Alpha is white."]);
+    let cold = build("cold.bpack", &live);
+    let empty = build("empty.bpack", &[]);
+    let mut tomb = Tombstone::new(old.num_facts());
+    for i in 0..old.num_facts() {
+        if tok.decode(&old.fact_tokens(i)).contains("white") {
+            tomb.mark_dead(i);
+        }
+    }
+    assert_eq!(tomb.dead_count(), 1);
+    let query = tok.encode_text("Alpha is blue");
+    let search = |p: &Bpack, t| {
+        p.search_block_max_wand(&query, None, t, 5)
+            .0
+            .into_iter()
+            .map(|h| (h.fact_id, h.score))
+            .collect::<Vec<_>>()
+    };
+    let expected = search(&cold, None);
+    assert!(!expected.is_empty());
+    assert_eq!(search(&old, Some(&tomb)), expected);
+    let actual =
+        search_multi_shard_block_max_wand(&[(&old, Some(&tomb)), (&empty, None)], &query, None, 5)
+            .0;
+    assert_eq!(
+        actual
+            .into_iter()
+            .map(|h| (h.fact_id, h.score))
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn file_refresh_restores_support_on_unwind_and_matches_only_location_suffixes() {
+    struct FailInsert(O200kTokenizer);
+    impl Tokenizer for FailInsert {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+        fn encode_fact(&self, _: &str) -> TokenBlock {
+            panic!("injected failure")
+        }
+        fn encode_text(&self, s: &str) -> Vec<TokenId> {
+            self.0.encode_text(s)
+        }
+        fn decode(&self, t: &[TokenId]) -> String {
+            self.0.decode(t)
+        }
+        fn delimiter(&self) -> TokenId {
+            self.0.delimiter()
+        }
+    }
+    let tok = super::token_fixture();
+    let tmp = TempDirGuard::new("refresh_support");
+    let path = tmp.path().join("graph.bpack");
+    let mut engine = OverlayEngine::open_or_create_with_wal(&path, None, None, tok).unwrap();
+    engine
+        .upsert_fact(
+            tok,
+            "Albert Einstein was born in Ulm.",
+            "bio",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+    engine
+        .upsert_fact(
+            tok,
+            "Ulm is located in Germany.",
+            "geo",
+            Some("src/geo.rs:24"),
+            vec![],
+            None,
+        )
+        .unwrap();
+    engine.compact_to_path(tok, &path).unwrap();
+    let derived = (0..engine.base().num_facts())
+        .find(|&d| engine.base().is_fact_derived(d))
+        .unwrap();
+    let survivor = engine
+        .upsert_fact(
+            tok,
+            "An unrelated fact.",
+            "geo",
+            Some("src/geo.rs:24x"),
+            vec![],
+            None,
+        )
+        .unwrap()[0];
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine.refresh_file_raw_facts(
+            &FailInsert(*tok),
+            r"src\geo.rs",
+            "geo",
+            &[RawFact {
+                statement: "Replacement fact.".into(),
+                title: None,
+                aliases: vec![],
+                source_span: (0, 0),
+            }],
+        );
+    }));
+    assert!(panic.is_err());
+    assert!(engine.tombstone().is_dead(derived));
+    assert!(engine.delta_store().get(survivor).is_some());
+    engine
+        .refresh_file_raw_facts(
+            tok,
+            "src/geo.rs",
+            "geo",
+            &[RawFact {
+                statement: "Ulm is located in Germany.".into(),
+                title: Some(r"src\geo.rs:37".into()),
+                aliases: vec![],
+                source_span: (0, 0),
+            }],
+        )
+        .unwrap();
+    assert!(!engine.tombstone().is_dead(derived));
+    assert_eq!(
+        engine
+            .refresh_file_raw_facts(tok, "src/geo.rs", "geo", &[])
+            .unwrap()
+            .0,
+        1
+    );
+    assert!(engine.tombstone().is_dead(derived));
+}
