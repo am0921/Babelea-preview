@@ -169,8 +169,6 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,8 +207,6 @@ jobs:
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.hermes == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
-    env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
