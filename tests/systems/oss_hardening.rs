@@ -258,81 +258,6 @@ fn wal_torn_tail_truncates_and_subsequent_appends_survive_reopen() {
 }
 
 #[test]
-fn async_compaction_preserves_concurrent_refresh_and_wal_only_tombstones() {
-    let tmp = TempDirGuard::new("async_compact");
-    let tok: &O200kTokenizer = super::token_fixture();
-    let bp = tmp.path().join("code.bpack");
-    let wal = tmp.path().join("code.bwal");
-
-    // WAL-only engine (no .btomb sidecar file).
-    let mut eng = OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wal), tok).unwrap();
-    let base_ids = eng
-        .upsert_fact(
-            tok,
-            "Legacy module uses MD5 hashing.",
-            "legacy.rs",
-            Some("legacy.rs"),
-            vec![],
-            None,
-        )
-        .unwrap();
-    eng.upsert_fact(
-        tok,
-        "Auth handler checks JWT.",
-        "auth.rs",
-        Some("auth.rs"),
-        vec![],
-        None,
-    )
-    .unwrap();
-    eng.compact_to_path(tok, &bp).unwrap();
-
-    // Add a delta fact, start async compaction, concurrently tombstone base_ids[0] AND refresh auth.rs
-    // with the exact same statement (tombstone + re-upsert race).
-    eng.upsert_fact(
-        tok,
-        "Cache layer uses Valkey.",
-        "cache.rs",
-        Some("cache.rs"),
-        vec![],
-        None,
-    )
-    .unwrap();
-    eng.start_async_compaction(Arc::new(O200kTokenizer::new()), bp.clone())
-        .unwrap();
-    eng.tombstone_fact(base_ids[0]).unwrap();
-    eng.refresh_file_facts(
-        tok,
-        "auth.rs",
-        "auth.rs",
-        &["Auth handler checks JWT.".to_string()],
-    )
-    .unwrap();
-    eng.wait_compaction().unwrap();
-
-    // Verify in-memory AND after reopen from disk.
-    let (legacy_hits, _) = eng.search(tok, "Legacy module MD5", &[], None, 8);
-    assert!(
-        legacy_hits.iter().all(|h| h.fact_id != base_ids[0]),
-        "WAL-only tombstone during async compaction must stay dead"
-    );
-    let (auth_hits, _) = eng.search(tok, "Auth handler checks JWT", &[], None, 8);
-    assert!(
-        !auth_hits.is_empty(),
-        "concurrent refresh_file_facts re-insert must not be tombstoned"
-    );
-
-    let reopened = OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wal), tok).unwrap();
-    let (re_legacy, _) = reopened.search(tok, "Legacy module MD5", &[], None, 8);
-    assert!(
-        re_legacy.iter().all(|h| h.fact_id != base_ids[0]),
-        "WAL-only tombstone must persist across reopen"
-    );
-    let (re_auth, _) = reopened.search(tok, "Auth handler checks JWT", &[], None, 8);
-    assert!(!re_auth.is_empty());
-}
-
-#[test]
 fn session_turn_respects_exact_budget_for_resident_plus_tail() {
     let tmp = TempDirGuard::new("session_budget");
     let tok: &O200kTokenizer = super::token_fixture();
@@ -915,7 +840,18 @@ fn cli_help_version_and_claude_code_hook_json() {
 
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("babelea "));
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        concat!(
+            "babelea ",
+            env!("CARGO_PKG_VERSION"),
+            " (bpack=v2, btomb=v2, bmanifest=v3, bmem=v3, ledger=v3)"
+        )
+    );
+    assert_eq!(
+        Command::new(bin).arg("-V").output().unwrap().stdout,
+        ver.stdout
+    );
 
     // `babelea init --help` must exit 0 and MUST NOT create a `./--help` file.
     let help = Command::new(bin)
@@ -1494,9 +1430,6 @@ fn sync_and_both_compaction_paths_reject_misplaced_manifests() {
         fs::write(&m, data).unwrap();
         assert!(OverlayEngine::open(&pack, None).is_err());
         assert!(engine.compact_to_path(&*tok, &pack).is_err());
-        assert!(engine
-            .start_async_compaction(tok.clone(), pack.clone())
-            .is_err());
         assert_eq!(fs::read_to_string(&m).unwrap(), data);
         assert_eq!(fs::read(&pack).unwrap(), before);
     }

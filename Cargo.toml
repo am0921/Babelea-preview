@@ -1,11 +1,12 @@
 [package]
 name = "babelea"
-version = "0.2.0"
+version = "0.3.0-am0921"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 description = "A deterministic token-space knowledge layer one level above RAG: write-time atomization, zero-copy mmap retrieval, pre-existing cognitive memory state, and fixed-budget packing."
-repository = "https://github.com/Babelea/Babelea"
+repository = "https://github.com/am0921/Babelea-preview"
+publish = false
 readme = "README.md"
 keywords = ["rag", "memory", "knowledge-graph", "mcp", "bpe"]
 categories = ["algorithms", "database-implementations", "text-processing"]
@@ -21,9 +22,9 @@ members = [".", "crates/babelea-core", "crates/babelea-engine", "crates/babelea-
 resolver = "2"
 
 [dependencies]
-babelea-core = { path = "crates/babelea-core", version = "0.2.0" }
-babelea-engine = { path = "crates/babelea-engine", version = "0.2.0" }
-babelea-research = { path = "crates/babelea-research", version = "0.2.0" }
+babelea-core = { path = "crates/babelea-core", version = "0.3.0-am0921" }
+babelea-engine = { path = "crates/babelea-engine", version = "0.3.0-am0921" }
+babelea-research = { path = "crates/babelea-research", version = "0.3.0-am0921" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -11,8 +11,8 @@
 //! - `babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]`
 //! - `babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]`
 //! - `babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]`
-//! - `babelea research-witness <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
-//! - `babelea research-check <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
+//! - `babelea research-witness <ledger.jsonl> [--expected-head HEX] [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
+//! - `babelea research-check <ledger.jsonl> [--expected-head HEX] [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
 //! - `babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]`
 //! - `babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]`
 //! - `babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]`
@@ -1989,10 +1989,10 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]\n  \
      babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
-     babelea research-witness <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
+     babelea research-witness <ledger.jsonl> [--expected-head HEX] [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
      Omit --action for an observational report. Only research-check can certify proof. Serve and witness also read BABELEA_RESEARCH_ACTOR.\n  \
-     babelea research-check <ledger.jsonl> (--occ ID[,ID...] | --task SLUG) [--scope SCOPE] --gate [--pack FILE.bpack] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]\n  \
-     babelea research-check <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
+     babelea research-check <ledger.jsonl> [--expected-head HEX] (--occ ID[,ID...] | --task SLUG) [--scope SCOPE] --gate [--pack FILE.bpack] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]\n  \
+     babelea research-check <ledger.jsonl> [--expected-head HEX] [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
      babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]\n  \
      babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]\n  \
      babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]\n  \
@@ -2159,6 +2159,7 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
                 "--pack",
                 "--occ",
                 "--task",
+                "--expected-head",
                 "--subject-file",
                 "--context-sha256",
                 "--json",
@@ -2182,6 +2183,7 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
                 "--pack",
                 "--occ",
                 "--task",
+                "--expected-head",
                 "--subject-file",
                 "--context-sha256",
                 "--json",
@@ -2311,6 +2313,12 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
         }
         "research-witness" | "research-check" => {
             let check = cmd == "research-check";
+            let expected_head = flags
+                .get("--expected-head")
+                .map(|raw| {
+                    babelea::crypto::hex_decode_32(raw).map_err(|_| "invalid --expected-head")
+                })
+                .transpose()?;
             let task = flags.contains_key("--task");
             let revision = match (flags.get("--task"), flags.get("--occ")) {
                 (Some(slug), None) => ClaimRevision::task(slug, scope)?,
@@ -2351,7 +2359,7 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
             for (&key, &raw) in &flags {
                 let (name, v) = match key {
                     "--pack" | "--occ" | "--task" | "--actor" | "--scope" | "--action"
-                    | "--gate" | "--json" => continue,
+                    | "--expected-head" | "--gate" | "--json" => continue,
                     "--require-review" => ("require_review".into(), J::Bool(true)),
                     "--answers" => ("answers".to_owned(), list(raw)?),
                     "--artifact" => ("artifact_sha256".into(), J::Str(raw.into())),
@@ -2412,6 +2420,9 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
                         .transpose()
                 };
                 let ledger = EvidenceLedger::open(path)?;
+                if expected_head.is_some_and(|head| head != ledger.head()) {
+                    return Err("stale ledger snapshot".into());
+                }
                 let context = digest("context_sha256")?;
                 let subject = digest("subject_sha256")?;
                 let plan = digest("plan_sha256")?;
@@ -2435,7 +2446,8 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
                 None => Action::parse(&J::Obj(event), false)?,
             };
             let mut ledger = EvidenceLedger::default();
-            let event = ledger.append_action(path, revision.clone(), actor, action, None)?;
+            let event =
+                ledger.append_action(path, revision.clone(), actor, action, expected_head)?;
             let J::Obj(mut saved) = event.json() else {
                 unreachable!()
             };
@@ -2530,7 +2542,10 @@ fn main() {
         usage();
     }
     if matches!(args[0].as_str(), "-V" | "--version") {
-        println!("babelea {}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "babelea {} (bpack=v2, btomb=v2, bmanifest=v3, bmem=v3, ledger=v3)",
+            env!("CARGO_PKG_VERSION")
+        );
         return;
     }
     if matches!(args[0].as_str(), "-h" | "--help" | "help")

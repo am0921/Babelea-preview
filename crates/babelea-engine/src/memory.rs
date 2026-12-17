@@ -167,6 +167,10 @@ impl MemoryIndex {
         self.turns.is_empty()
     }
 
+    pub(crate) fn named_turn_index(&self, sid: &str, tid: &str) -> Option<usize> {
+        self.named.get(sid)?.get(tid).copied()
+    }
+
     /// Read `(day, session_id, turn_id, norm_text)` for live turn `idx`.
     pub fn turn_view(&self, idx: usize) -> Option<(Day, &str, &str, &str)> {
         let t = self.turns.get(idx).filter(|t| !t.superseded)?;
@@ -2873,7 +2877,7 @@ impl MappedMemoryPack {
         TurnMetaV3::decode_at(self.section_slice(SEC_MEM_TURN_META), idx)
     }
 
-    fn session_indices(&self, sid: &str) -> &[u32] {
+    pub(crate) fn session_indices(&self, sid: &str) -> &[u32] {
         let sessions = self.session_order.get_or_init(|| {
             let mut map: HashMap<String, Vec<u32>> = HashMap::new();
             for ti in 0..self.num_turns() {

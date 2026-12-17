@@ -19,7 +19,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "babelea"
-version = "0.2.0"
+version = "0.3.0-am0921"
 dependencies = [
  "babelea-core",
  "babelea-engine",
@@ -28,21 +28,21 @@ dependencies = [
 
 [[package]]
 name = "babelea-core"
-version = "0.2.0"
+version = "0.3.0-am0921"
 dependencies = [
  "tiktoken-rs",
 ]
 
 [[package]]
 name = "babelea-engine"
-version = "0.2.0"
+version = "0.3.0-am0921"
 dependencies = [
  "babelea-core",
 ]
 
 [[package]]
 name = "babelea-research"
-version = "0.2.0"
+version = "0.3.0-am0921"
 dependencies = [
  "babelea-core",
 ]

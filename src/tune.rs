@@ -6,7 +6,6 @@ use crate::fact::TokenId;
 use crate::federated::{FederatedMount, PackDomain};
 use crate::index::Index;
 use crate::ingest::{ingest_raw_facts, RawFact};
-use crate::memory::{MemoryConfig, MemoryIndex};
 use crate::overlay::OverlayEngine;
 use crate::pack::{
     assess_hit_confidence, ConfidenceReport, PackConfidence, INSUFFICIENT_EVIDENCE_SENTINEL,
@@ -529,70 +528,6 @@ fn apply_profile_delta(p: &mut BpackTuningProfile, param_id: usize, delta: f64) 
         6 => p.u4_min_query_coverage = (p.u4_min_query_coverage + delta).clamp(0.0, 0.90),
         _ => {}
     }
-}
-
-pub fn tune_memory_config<T: Tokenizer>(
-    mem: &MemoryIndex,
-    tokenizer: &T,
-    cases: &[(String, Vec<String>)],
-    initial: MemoryConfig,
-    rounds: usize,
-) -> (MemoryConfig, f64, f64) {
-    let eval = |cfg: &MemoryConfig| -> f64 {
-        if cases.is_empty() {
-            return 0.0;
-        }
-        let mut acc = 0.0f64;
-        for (q, gold_ids) in cases {
-            let pack = mem.retrieve_and_pack(tokenizer, q, cfg);
-            if gold_ids.is_empty() {
-                continue;
-            }
-            let hit_ids: HashSet<&str> = pack.hits.iter().map(|h| h.turn_id.as_str()).collect();
-            let found = gold_ids
-                .iter()
-                .filter(|g| hit_ids.contains(g.as_str()))
-                .count();
-            acc += (found as f64) / (gold_ids.len() as f64);
-        }
-        acc / (cases.len() as f64)
-    };
-
-    let init_recall = eval(&initial);
-    let mut best = initial;
-    let mut best_recall = init_recall;
-
-    for r in 0..rounds.max(1) {
-        let scale = 1.0 / ((r + 1) as f64);
-        let mut improved = false;
-        for param_id in 0..6 {
-            let base = best;
-            for &d in &[-0.20, -0.10, 0.10, 0.20] {
-                let mut cand = base;
-                let step = d * scale;
-                match param_id {
-                    0 => cand.neighbor_weight = (cand.neighbor_weight + step).clamp(0.0, 1.5),
-                    1 => cand.session_weight = (cand.session_weight + step).clamp(0.0, 1.5),
-                    2 => cand.bridge_weight = (cand.bridge_weight + step).clamp(0.0, 1.5),
-                    3 => cand.bigram_weight = (cand.bigram_weight + step).clamp(0.0, 2.0),
-                    4 => cand.coverage_weight = (cand.coverage_weight + step * 2.0).clamp(0.1, 5.0),
-                    5 => cand.coverage_gamma = (cand.coverage_gamma + step * 0.5).clamp(0.05, 0.95),
-                    _ => {}
-                }
-                let rec = eval(&cand);
-                if rec > best_recall + 1e-6 {
-                    best_recall = rec;
-                    best = cand;
-                    improved = true;
-                }
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-
-    (best, init_recall, best_recall)
 }
 
 #[derive(Clone, Debug)]

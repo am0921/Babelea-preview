@@ -1107,7 +1107,7 @@ pub fn retract_derived(store: &mut Store, index: &mut Index, dead: &HashSet<Fact
     retract_derived_with_external(store, index, dead, |_| None)
 }
 
-/// A frozen premise may have moved out of L0 during async compaction.
+/// A premise can reside in a mapped shard outside the live L0 store.
 /// Local facts, including superseded ones, shadow any external copy.
 pub fn retract_derived_with_external(
     store: &mut Store,

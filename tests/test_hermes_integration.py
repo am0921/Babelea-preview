@@ -10,6 +10,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "integrations"))
@@ -34,12 +35,15 @@ def _find_test_binary() -> str | None:
     if cargo_target:
         target_roots.append(Path(cargo_target))
     target_roots.append(REPO_ROOT / "target")
+    found = []
     for root in target_roots:
-        for profile in ("debug", "release"):
+        for profile in ("release", "debug"):
             for exe in exe_names:
                 cand = root / profile / exe
                 if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
-                    return str(cand)
+                    found.append(cand)
+    if found:
+        return str(max(found, key=lambda p: p.stat().st_mtime))
     return resolve_babelea_binary()
 
 
@@ -190,6 +194,92 @@ class HermesProviderEndToEndTests(unittest.TestCase):
         rec = json.loads(self.prov.handle_tool_call("babelea_recall", {"query": unrelated}))
         self.assertTrue(rec["passthrough"])
         self.assertEqual(rec["hits"], [])
+
+    def test_user_core_replace_and_remove(self) -> None:
+        query = "Which notebooks does the user prefer for Orion research?"
+        old = "The user prefers cobalt notebooks for Orion research."
+        new = old.replace("cobalt", "amber")
+
+        def recalled():
+            injected = self.prov._client.call_tool("babelea_neveremem_inject", {"query": query})
+            return (injected["core_fused"], self.prov.prefetch(query),
+                    self.prov.handle_tool_call("babelea_recall", {"query": query}))
+
+        self.prov.on_memory_write("add", "user", old)
+        self.prov.queue_prefetch(query)
+        self.prov.on_memory_write("replace", "user", new, {"previous_content": old})
+        for text in recalled():
+            self.assertNotIn("cobalt", text)
+            self.assertIn("amber", text)
+        self.prov.on_memory_write("remove", "user", "", {"previous_content": new})
+        for text in recalled():
+            self.assertNotIn("amber", text)
+        self.prov.handle_tool_call("babelea_remember", {"text": old, "pin_core": True})
+        self.prov.on_memory_write("remove", "user", old)
+        for text in recalled():
+            self.assertNotIn("cobalt", text)
+
+    def test_removed_preference_survives_checkpoint_compaction_and_restart(self) -> None:
+        old = "The user prefers magenta notebooks for Orion research."
+        query = "Which notebooks does the user prefer for Orion research?"
+        messages = [{"role": "user", "content": old}]
+        self.prov.on_memory_write("add", "user", old)
+        self.assertIn("magenta", self.prov.prefetch(query))
+        self.prov.on_memory_write("remove", "user", old)
+        self.prov.on_pre_compress(messages, require_checkpoint=True)
+
+        def recall():
+            return json.loads(self.prov.handle_tool_call("babelea_recall", {"query": query}))
+
+        def check_deleted():
+            self.assertNotIn("magenta", self.prov.prefetch(query))
+            result = recall()
+            self.assertNotIn("magenta", result["intrinsic_premise"])
+            self.assertNotIn("magenta", result["episodic_pack"])
+
+        check_deleted()
+        self.prov._client.call_tool("babelea_compact", {})
+        self.prov.shutdown()
+        store = self.home / "babelea"
+        self.assertTrue((store / "memory.bmem").is_file())
+        subprocess.run([self.binary, "mem-index", str(store / "mem_repo")],
+                       check=True, capture_output=True)
+        self.prov.initialize("sess-test", hermes_home=str(self.home))
+        self.prov.on_pre_compress(messages, require_checkpoint=True)
+        self.assertEqual(self.prov._client.call_tool("babelea_stats", {})["memory_turns"], 1)
+        check_deleted()
+        self.prov.on_memory_write("add", "user", old)
+        self.assertIn("magenta", self.prov.prefetch(query))
+        self.assertIn("magenta", recall()["episodic_pack"])
+
+    def test_checkpoint_retries_after_lost_append_response(self) -> None:
+        messages = [{"role": "user", "content": "Orion uses Redis."}]
+        client = self.prov._client
+        rpc = client.call_tool
+
+        def lose_response(name, args):
+            result = rpc(name, args)
+            if name == "babelea_memory_append":
+                raise TimeoutError("lost response")
+            return result
+
+        with mock.patch.object(client, "call_tool", side_effect=lose_response):
+            with self.assertRaisesRegex(TimeoutError, "lost response"):
+                self.prov.on_pre_compress(messages, require_checkpoint=True)
+        self.assertEqual(rpc("babelea_stats", {})["memory_turns"], 1)
+        self.prov.on_pre_compress(messages, require_checkpoint=True)
+        self.assertEqual(rpc("babelea_stats", {})["memory_turns"], 1)
+
+    def test_checkpoint_is_scoped_to_home(self) -> None:
+        messages = [{"role": "user", "content": "Orion uses Redis."}]
+        for home in (self.home, self.home / "second", self.home):
+            if home != self.home:
+                home.mkdir()
+                (home / "babelea.json").write_bytes((self.home / "babelea.json").read_bytes())
+            self.prov.initialize("sess-test", hermes_home=str(home))
+            for _ in range(2):
+                self.prov.on_pre_compress(messages, require_checkpoint=True)
+            self.assertEqual(self.prov._client.call_tool("babelea_stats", {})["memory_turns"], 1)
 
     def test_prefetch_passthrough_on_unrelated_query(self) -> None:
         self.prov.handle_tool_call(

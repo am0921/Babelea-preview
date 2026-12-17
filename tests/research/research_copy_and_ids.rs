@@ -2,7 +2,6 @@ use babelea::research::{EvidenceLedger, QueryOptions, ResearchDocIR, ResearchInd
 use babelea::serve::{parse_json, sigma_rpc};
 use babelea::tokenizer::O200kTokenizer;
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -180,9 +179,8 @@ fn research_schemas_advertise_the_same_id_types_for_singles_and_lists() {
 
 #[test]
 fn research_mcp_accepts_mixed_radices_without_partial_writes() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("target/research-id-test-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let temp = super::Temp::new();
+    let dir = &temp.0;
     let pack = dir.join("ids.bpack");
     let idx = ResearchIndex::build(vec![ResearchDocIR::parse(
         "a",
@@ -231,7 +229,6 @@ fn research_mcp_accepts_mixed_radices_without_partial_writes() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     let ledger = EvidenceLedger::open(&pack.with_extension("jsonl")).unwrap();
-    fs::remove_dir_all(dir).unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().count(), calls.len());
     for (i, line) in stdout.lines().enumerate() {

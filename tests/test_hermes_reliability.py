@@ -284,17 +284,60 @@ class WorkerTests(unittest.TestCase):
         client.call_tool.assert_called_once()
         self.assertIsNone(provider._prefetched)
 
-    def test_checkpoint_hashes_stored_slice_and_bounds_caches(self):
+    def test_checkpoint_hashes_full_message_and_bounds_caches(self):
         provider = BabeleaMemoryProvider()
         provider._client = mock.Mock()
         provider.on_pre_compress([{"role": "assistant", "content": "z" * 2000 + s}
                                   for s in ("first", "second")], require_checkpoint=True)
-        provider._client.call_tool.assert_called_once()
-        self.assertEqual(len(provider._client.call_tool.call_args.args[1]["text"]), 2000)
+        calls = provider._client.call_tool.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0].args[1]["turn_id"], calls[1].args[1]["turn_id"])
+        self.assertEqual(len(calls[0].args[1]["text"]), 2000)
         for i in range(4097):
             provider.on_pre_compress([{"role": "assistant", "content": str(i)}], require_checkpoint=True)
         self.assertEqual(len(provider._archived_msg_digests), 4096)
         self.assertEqual(len(provider._checkpoint_digests), 4096)
+
+    def test_non_user_edits_retire_transcript_copies_without_pinning_replacement(self):
+        for action in ("remove", "replace"):
+            with self.subTest(action=action):
+                provider = BabeleaMemoryProvider()
+                provider._client = mock.Mock()
+                rpc = provider._client.call_tool
+                rpc.return_value = {}
+                provider.on_memory_write(action, "memory", "Orion uses Valkey.",
+                                         {"previous_content": "Orion uses Redis."})
+                rpc.assert_any_call("babelea_neveremem_ingest", {
+                    "text": "", "remove_core_text": "Orion uses Redis.",
+                    "force_core": True, "pin": True,
+                })
+                if action == "replace":
+                    rpc.assert_any_call("babelea_upsert", {
+                        "text": "Orion uses Valkey.", "pack": "memory", "auto_supersede": True,
+                    })
+
+    def test_checkpoint_retries_failed_writes(self):
+        for failed in ("babelea_neveremem_ingest", "babelea_memory_append"):
+            with self.subTest(failed=failed):
+                provider = BabeleaMemoryProvider()
+                provider._client = mock.Mock()
+                rpc = provider._client.call_tool
+                messages = [{"role": "user", "content": "Orion uses Redis."}]
+
+                def fail(name, _args):
+                    if name == failed:
+                        raise RuntimeError(name)
+
+                rpc.side_effect = fail
+                with self.assertRaisesRegex(RuntimeError, failed):
+                    provider.on_pre_compress(messages, require_checkpoint=True)
+                self.assertFalse(provider._archived_msg_digests)
+                self.assertFalse(provider._checkpoint_digests)
+                rpc.reset_mock(side_effect=True)
+                receipt = provider.on_pre_compress(messages, require_checkpoint=True)
+                self.assertEqual(provider.on_pre_compress(messages, require_checkpoint=True), receipt)
+                self.assertCountEqual([c.args[0] for c in rpc.call_args_list],
+                                      ["babelea_neveremem_ingest", "babelea_memory_append"])
 
     def test_join_timeout_keeps_one_worker_and_one_stop_marker(self):
         provider = BabeleaMemoryProvider()

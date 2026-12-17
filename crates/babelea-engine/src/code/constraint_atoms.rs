@@ -1,5 +1,5 @@
 //! Phase 7A (#25): `TAG_CONSTRAINT_ATOMS = 18` — 24-byte fixed-width
-//! [`TypedConstraintAtom`] wire format, K-way compaction merge remapper, and
+//! [`TypedConstraintAtom`] wire format and
 //! deterministic zero-LLM SI/binary-unit + Allen temporal interval compiler.
 //!
 //! Layout (`#[repr(C)]`, 24 bytes exact, little-endian wire encoding):
@@ -15,8 +15,6 @@
 use crate::fact::fnv1a;
 use crate::ingest::parse_validity_clause;
 use crate::resolve::days_from_civil;
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::fmt;
 
 /// `.bpack` section directory tag for 24-byte [`TypedConstraintAtom`] arrays.
@@ -407,157 +405,6 @@ impl TypedConstraintAtom {
             valid_to_day,
         })
     }
-}
-
-/// Serialize a slice of [`TypedConstraintAtom`]s into a `TAG_CONSTRAINT_ATOMS = 18` binary payload.
-pub fn encode_constraint_atoms_section(atoms: &[TypedConstraintAtom]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(atoms.len() * CONSTRAINT_ATOM_BYTES);
-    for atom in atoms {
-        out.extend_from_slice(&atom.to_le_bytes());
-    }
-    out
-}
-
-/// Deserialize a `TAG_CONSTRAINT_ATOMS = 18` binary payload back into validated [`TypedConstraintAtom`]s.
-pub fn decode_constraint_atoms_section(
-    bytes: &[u8],
-) -> Result<Vec<TypedConstraintAtom>, AtomCodecError> {
-    if bytes.len() % CONSTRAINT_ATOM_BYTES != 0 {
-        return Err(AtomCodecError::UnalignedLength {
-            byte_len: bytes.len(),
-        });
-    }
-    let count = bytes.len() / CONSTRAINT_ATOM_BYTES;
-    let mut out = Vec::with_capacity(count);
-    for chunk in bytes.chunks_exact(CONSTRAINT_ATOM_BYTES) {
-        let mut arr = [0u8; CONSTRAINT_ATOM_BYTES];
-        arr.copy_from_slice(chunk);
-        out.push(TypedConstraintAtom::from_le_bytes(arr)?);
-    }
-    Ok(out)
-}
-
-#[derive(Clone, Copy)]
-struct HeapCursor {
-    atom: TypedConstraintAtom,
-    shard_idx: usize,
-    next_idx: usize,
-}
-
-impl PartialEq for HeapCursor {
-    fn eq(&self, other: &Self) -> bool {
-        self.sort_key() == other.sort_key()
-    }
-}
-
-impl Eq for HeapCursor {}
-
-impl HeapCursor {
-    #[inline]
-    fn sort_key(&self) -> (u32, u32, u16, i16, i16, usize) {
-        (
-            self.atom.dense_id,
-            self.atom.subj_hash32,
-            self.atom.prop_id,
-            self.atom.valid_from_day,
-            self.atom.valid_to_day,
-            self.shard_idx,
-        )
-    }
-}
-
-impl PartialOrd for HeapCursor {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapCursor {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse order so BinaryHeap pops the smallest `dense_id` first.
-        other.sort_key().cmp(&self.sort_key())
-    }
-}
-
-fn advance_shard_cursor(
-    atoms: &[TypedConstraintAtom],
-    remap: &[Option<u32>],
-    start_idx: usize,
-) -> Option<(TypedConstraintAtom, usize)> {
-    let mut idx = start_idx;
-    while idx < atoms.len() {
-        let mut atom = atoms[idx];
-        idx += 1;
-        if let Some(Some(new_dense_id)) = remap.get(atom.dense_id as usize).copied() {
-            atom.dense_id = new_dense_id;
-            return Some((atom, idx));
-        }
-    }
-    None
-}
-
-/// K-way merge and `dense_id` remap for `.bpack` compaction of `TAG_CONSTRAINT_ATOMS = 18` sections.
-///
-/// Each shard supplies `(atoms, dense_id_remap)` where `dense_id_remap[old_dense_id]` yields
-/// `Some(new_dense_id)` for live facts and `None` for tombstoned/superseded facts.
-/// When input shards are ordered by remapped `dense_id`, the min-heap streams in $O(N \log K)$;
-/// out-of-order remaps are finalized into strict `(dense_id, subj_hash32, prop_id)` order.
-pub fn merge_remap_constraint_atoms(
-    shards: &[(&[TypedConstraintAtom], &[Option<u32>])],
-) -> Vec<TypedConstraintAtom> {
-    let total_upper: usize = shards.iter().map(|(a, _)| a.len()).sum();
-    let mut out: Vec<TypedConstraintAtom> = Vec::with_capacity(total_upper);
-    let mut heap = BinaryHeap::with_capacity(shards.len());
-
-    for (shard_idx, &(atoms, remap)) in shards.iter().enumerate() {
-        if let Some((atom, next_idx)) = advance_shard_cursor(atoms, remap, 0) {
-            heap.push(HeapCursor {
-                atom,
-                shard_idx,
-                next_idx,
-            });
-        }
-    }
-
-    let mut strictly_sorted = true;
-    while let Some(cur) = heap.pop() {
-        if let Some(prev) = out.last() {
-            if (cur.atom.dense_id, cur.atom.subj_hash32, cur.atom.prop_id)
-                < (prev.dense_id, prev.subj_hash32, prev.prop_id)
-            {
-                strictly_sorted = false;
-            }
-        }
-        out.push(cur.atom);
-        let (atoms, remap) = shards[cur.shard_idx];
-        if let Some((next_atom, next_idx)) = advance_shard_cursor(atoms, remap, cur.next_idx) {
-            heap.push(HeapCursor {
-                atom: next_atom,
-                shard_idx: cur.shard_idx,
-                next_idx,
-            });
-        }
-    }
-
-    if !strictly_sorted {
-        out.sort_by(|a, b| {
-            (
-                a.dense_id,
-                a.subj_hash32,
-                a.prop_id,
-                a.valid_from_day,
-                a.valid_to_day,
-            )
-                .cmp(&(
-                    b.dense_id,
-                    b.subj_hash32,
-                    b.prop_id,
-                    b.valid_from_day,
-                    b.valid_to_day,
-                ))
-        });
-    }
-    out
 }
 
 // ============================================================================
@@ -1688,20 +1535,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn size_and_section_roundtrip_are_exact_24_bytes() {
+    fn atom_size_is_exactly_24_bytes() {
         assert_eq!(core::mem::size_of::<TypedConstraintAtom>(), 24);
         assert_eq!(TAG_CONSTRAINT_ATOMS, 18);
-
-        let a1 = compile_constraint_atoms(
-            7,
-            "ValveA.max_pressure <= 14.82 MPa (from 2026-01 to 2026-06)",
-        )[0];
-        let a2 = compile_constraint_atoms(9, "cache_limit >= 2.5 GiB")[0];
-        let bytes = encode_constraint_atoms_section(&[a1, a2]);
-        assert_eq!(bytes.len(), 48);
-
-        let decoded = decode_constraint_atoms_section(&bytes).unwrap();
-        assert_eq!(decoded, vec![a1, a2]);
     }
 
     #[test]
@@ -1728,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn japanese_comparators_and_k_way_merge_remap() {
+    fn japanese_comparators() {
         let jp_lt = compile_constraint_atoms(
             10,
             "バルブAの最大圧力は 14.82 MPa 未満 2026年1月1日から2026年6月30日",
@@ -1740,22 +1576,6 @@ mod tests {
         assert_eq!(jp_ge.op(), ConstraintOp::Ge);
         assert!(!jp_ge.is_strict_lo());
         assert!(jp_lt.temporally_overlaps(&jp_ge));
-
-        let shard0 = vec![jp_lt];
-        let remap0 = vec![None; 10]
-            .into_iter()
-            .chain([Some(2u32)])
-            .collect::<Vec<_>>();
-        let shard1 = vec![jp_ge];
-        let remap1 = vec![None; 11]
-            .into_iter()
-            .chain([Some(0u32)])
-            .collect::<Vec<_>>();
-
-        let merged = merge_remap_constraint_atoms(&[(&shard0, &remap0), (&shard1, &remap1)]);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].dense_id, 0);
-        assert_eq!(merged[1].dense_id, 2);
     }
 
     #[test]

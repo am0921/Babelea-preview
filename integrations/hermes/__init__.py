@@ -541,7 +541,10 @@ class BabeleaMemoryProvider(MemoryProvider):
         except BaseException:
             client.close()
             raise
-        self._client = client
+        with self._state_lock:
+            self._archived_msg_digests.clear()
+            self._checkpoint_digests.clear()
+            self._client = client
 
     def system_prompt_block(self) -> str:
         # Unlabeled pre-existing memories arrive dynamically via `prefetch()`; no static prompt bloat.
@@ -843,7 +846,7 @@ class BabeleaMemoryProvider(MemoryProvider):
         if not text_rows:
             return "babelea-checkpoint:empty"
 
-        payload = "\n".join(f"{r}: {t}" for r, t in text_rows)
+        payload = json.dumps(text_rows, ensure_ascii=False, separators=(",", ":"))
         digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         with self._state_lock:
             if digest in self._checkpoint_digests:
@@ -851,43 +854,40 @@ class BabeleaMemoryProvider(MemoryProvider):
 
         try:
             today_day = _current_utc_day()
-            new_user_rows: List[str] = []
+            # Distill first so an ingest failure never leaves duplicate turns on retry.
+            pending: Dict[str, Tuple[str, str]] = {}
             for role, txt in text_rows:
-                row = f"{role}: {txt}"[:2000]
-                msg_hash = hashlib.sha256(row.encode("utf-8")).hexdigest()[:16]
+                row = f"{role}: {txt}"
+                key = hashlib.sha256(row.encode("utf-8")).hexdigest()
                 with self._state_lock:
-                    already = msg_hash in self._archived_msg_digests
-                if already:
-                    continue
-                client.call_tool(
-                    "babelea_memory_append",
-                    {
-                        "session_id": self._session_id,
-                        "turn_id": f"ckpt-{msg_hash}",
-                        "day": today_day,
-                        "text": row,
-                    },
-                )
-                with self._state_lock:
-                    _remember_digest(self._archived_msg_digests, msg_hash)
-                if role == "user":
-                    new_user_rows.append(txt)
+                    if key not in self._archived_msg_digests:
+                        pending[key] = (row[:2000], txt[:4000] if role == "user" else "")
 
-            # Chunk user utterances into <=4000 char batches for Neveremem distillation.
             batch: List[str] = []
             batch_len = 0
-            for u in new_user_rows:
-                if batch and batch_len + len(u) + 1 > 4000:
+            for _, user_text in pending.values():
+                if not user_text:
+                    continue
+                if batch and batch_len + len(user_text) > 4000:
                     client.call_tool("babelea_neveremem_ingest", {"text": "\n".join(batch)})
-                    batch = []
+                    batch.clear()
                     batch_len = 0
-                batch.append(u[:4000])
-                batch_len += len(batch[-1]) + 1
+                batch.append(user_text)
+                batch_len += len(user_text) + 1
             if batch:
                 client.call_tool("babelea_neveremem_ingest", {"text": "\n".join(batch)})
 
+            for key, (row, _) in pending.items():
+                client.call_tool("babelea_memory_append", {
+                    "session_id": self._session_id, "turn_id": f"ckpt-{key}",
+                    "day": today_day, "text": row,
+                })
+                with self._state_lock:
+                    if self._client is client:
+                        _remember_digest(self._archived_msg_digests, key)
             with self._state_lock:
-                _remember_digest(self._checkpoint_digests, digest)
+                if self._client is client:
+                    _remember_digest(self._checkpoint_digests, digest)
             return f"babelea-checkpoint:{digest[:12]}"
         except Exception:
             if require_checkpoint:
@@ -909,6 +909,16 @@ class BabeleaMemoryProvider(MemoryProvider):
         if isinstance(metadata, dict):
             prev = str(metadata.get("previous_content") or "").strip()
         try:
+            if action == "remove" and not prev:
+                prev = (content or "").strip()
+            if target == "user" or (prev and action in ("remove", "replace")):
+                new_text = ((content or "").strip()
+                            if target == "user" and action in ("add", "replace") else "")
+                args: Dict[str, Any] = {"text": new_text, "force_core": True, "pin": True}
+                if prev and action in ("remove", "replace"):
+                    args["remove_core_text"] = prev
+                if new_text or "remove_core_text" in args:
+                    client.call_tool("babelea_neveremem_ingest", args)
             if prev and action in ("replace", "remove"):
                 q = client.call_tool("babelea_query", {"query": prev, "top_k": 4})
                 for h in q.get("hits") or []:
@@ -916,23 +926,15 @@ class BabeleaMemoryProvider(MemoryProvider):
                         fid = h.get("fact_id")
                         if isinstance(fid, int) or (isinstance(fid, str) and fid.isdigit()):
                             client.call_tool("babelea_tombstone", {"fact_id": str(fid)})
-            if action in ("add", "replace") and (content or "").strip():
-                if target == "user":
-                    client.call_tool(
-                        "babelea_neveremem_ingest",
-                        {"text": content.strip(), "force_core": True, "pin": True},
-                    )
-                else:
-                    client.call_tool(
-                        "babelea_upsert",
-                        {
-                            "text": content.strip(),
-                            "pack": target or "memory",
-                            "auto_supersede": True,
-                        },
-                    )
+            if target != "user" and action in ("add", "replace") and (content or "").strip():
+                client.call_tool("babelea_upsert", {
+                    "text": content.strip(), "pack": target or "memory", "auto_supersede": True,
+                })
         except Exception as exc:
             logger.debug("Babelea on_memory_write mirror skipped: %s", exc)
+        finally:
+            with self._prefetch_lock:
+                self._invalidate_prefetch_locked()
 
     def on_session_switch(
         self,

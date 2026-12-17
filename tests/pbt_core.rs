@@ -642,7 +642,7 @@ fn wand_zero_ties_and_missing_attributes() {
 }
 
 #[test]
-fn dropping_compaction_cleans_staged_files_and_corrupt_tombs_fail_closed() {
+fn compaction_cleans_staged_files_and_corrupt_tombs_fail_closed() {
     let (pack, _) = build(&["atlas ships every crate from Turin."]);
     let dir = Temp::new();
     let path = dir.0.join("base.bpack");
@@ -657,9 +657,8 @@ fn dropping_compaction_cleans_staged_files_and_corrupt_tombs_fail_closed() {
         None,
     )
     .unwrap();
-    assert!(eng
-        .start_async_compaction(shared_tokenizer().clone(), dir.0.join("other.bpack"))
-        .unwrap());
+    eng.compact_to_path(tok(), &dir.0.join("other.bpack"))
+        .unwrap();
     drop(eng);
     for f in std::fs::read_dir(&dir.0).unwrap() {
         assert!(!f.unwrap().file_name().to_string_lossy().ends_with(".tmp"));
@@ -676,6 +675,16 @@ fn dropping_compaction_cleans_staged_files_and_corrupt_tombs_fail_closed() {
         .tombstone_fact(pack.fact_meta_v2(0).unwrap().fact_id_hash)
         .is_err());
     assert_eq!(std::fs::read(&side).unwrap(), corrupt);
+    let legacy = b"BTOMB\x00\x01\x00\x01\0\0\0\x01";
+    std::fs::write(&side, legacy).unwrap();
+    for err in [
+        Tombstone::load_from_path(&side).unwrap_err(),
+        Tombstone::for_pack(&path, &pack).unwrap_err(),
+    ] {
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "unsupported legacy .btomb v1 sidecar: rebuild pack from source rather than deleting .btomb so tombstoned facts are not resurrected");
+    }
+    assert_eq!(std::fs::read(&side).unwrap(), legacy);
     std::fs::write(path.with_extension("btomb"), b"corrupt").unwrap();
     assert!(Tombstone::for_pack(&path, &pack).is_err());
 }
@@ -1353,9 +1362,8 @@ mod overlay_model {
             std::mem::take(&mut self.live[k])
         }
         fn append(&mut self, row: Row) {
-            if !row.2.is_empty() {
-                self.turns
-                    .retain(|r| (r.1.as_str(), r.2.as_str()) != (row.1.as_str(), row.2.as_str()));
+            if !row.2.is_empty() && self.turns.iter().any(|r| r.1 == row.1 && r.2 == row.2) {
+                return;
             }
             self.turns.push(row)
         }
@@ -1427,17 +1435,20 @@ mod overlay_model {
         if found != m.orchid() {
             return Err("search-live-set".into());
         }
+        if e.total_memory_turns() != m.turns.len() {
+            return Err("physical-turn-count".into());
+        }
         let mut actual = Model::default();
-        // Reduce physical rows newest-wins independently of the engine's ranking.
+        // Inspect physical rows independently of the engine's ranking.
         for sh in e.memory_shards() {
             for i in 0..sh.num_turns() {
                 let (day, sid, tid, txt) = sh.bmem.turn_view(i).unwrap();
-                actual.append((day, sid.into(), tid.into(), txt.into()));
+                actual.turns.push((day, sid.into(), tid.into(), txt.into()));
             }
         }
         for i in 0..e.memory().len() {
             if let Some((day, sid, tid, txt)) = e.memory().turn_view(i) {
-                actual.append((day, sid.into(), tid.into(), txt.into()));
+                actual.turns.push((day, sid.into(), tid.into(), txt.into()));
             }
         }
         if actual.turns != m.turns {
@@ -1588,12 +1599,6 @@ mod overlay_model {
                     }
                     m.append(r);
                 }
-                's' => {
-                    e.start_async_compaction(l.t.clone(), base.clone()).unwrap();
-                }
-                'w' => {
-                    e.wait_compaction().unwrap();
-                }
                 'm' => {
                     e.flush_memory_shard(t).unwrap();
                 }
@@ -1601,7 +1606,6 @@ mod overlay_model {
                     e.flush_delta_shard(t).unwrap();
                 }
                 'k' => {
-                    e.wait_compaction().unwrap();
                     e.sync_external_changes(t).unwrap();
                     e.compact_to_path(t, &base).unwrap();
                     complete = true;
@@ -1643,19 +1647,7 @@ mod overlay_model {
                 }
                 _ => panic!("unknown operation {c}"),
             }
-            if external && e.is_compacting() {
-                continue;
-            }
             if external {
-                if matches!(c, 'w' | 'm' | 'g' | 'k') {
-                    // Immutable reads must already agree before an explicit sync.
-                    observe(l, &e, &m, complete, c == 'p').map_err(|why| (i + 1, why))?;
-                    assert!(fs::read_dir(&l.root).unwrap().all(|entry| !entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .contains(".async.")));
-                }
                 e.sync_external_changes(t).unwrap();
                 external = false
             }
@@ -1684,13 +1676,13 @@ mod overlay_model {
         }
     }
 
-    // s/w start and wait, I/X and u/v write through a sibling, g/m flush,
+    // I/X and u/v write through a sibling, g/m flush,
     // k compacts, r reopens, x/y tear the tail and p mounts an isolated peer.
     #[test]
     fn regression_traces() {
         check_sequences(
             &[
-                "sIaAwr", "sIAwr", "asXawr", "su1wr", "su5gr", "efErk", "efkErk", "esfwErk",
+                "kIaAr", "kIAr", "akXar", "ku1r", "ku5gr", "efErk", "efkErk", "ekfErk",
             ]
             .map(String::from),
         );
@@ -1702,9 +1694,9 @@ mod overlay_model {
         const CASES_PER_ALPHABET: usize = if cfg!(debug_assertions) { 16 } else { 32 };
         let mut seed = 0xe130cafe_u64;
         for (_, alphabet) in [
-            ("local", "abcdabcdABCD12345123mgskwrxypsw"),
-            ("sibling", "abAB1234512345uvuvmgskwrxypsw"),
-            ("relation", "efefEFefgkswrrx12mp"),
+            ("local", "abcdabcdABCD12345123mgkrxypk"),
+            ("sibling", "abAB1234512345uvuvmgkrxypk"),
+            ("relation", "efefEFefgkrrx12mp"),
         ] {
             for _ in 0..CASES_PER_ALPHABET {
                 let mut seq = String::new();
@@ -1714,7 +1706,7 @@ mod overlay_model {
                     seed ^= seed << 17;
                     seq.push(alphabet.as_bytes()[seed as usize % alphabet.len()] as char);
                 }
-                seq.push_str("wkr");
+                seq.push_str("kr");
                 cases.push(seq);
             }
         }
@@ -1776,10 +1768,8 @@ fn mapped_alternate_paths_revive_without_persisting_virtual_deletes() {
     assert!(e.is_fact_alive(id));
     e.flush_delta_shard(tok()).unwrap();
     assert!(open().is_fact_alive(id));
-    e.start_async_compaction(shared_tokenizer().clone(), base.clone())
-        .unwrap();
+    e.compact_to_path(tok(), &base).unwrap();
     assert!(e.tombstone_fact(second).unwrap());
-    e.wait_compaction().unwrap();
     assert!(!e.is_fact_alive(id));
     assert!(!open().is_fact_alive(id));
 }
@@ -2056,15 +2046,14 @@ mod overlay_support {
         let mut e = open(&base);
         put(&mut e, BIRTH);
         let mapped = put(&mut e, LOCATION);
-        assert!(e
-            .start_async_compaction(shared_tokenizer().clone(), base.clone())
-            .unwrap());
+        e.compact_to_path(tok(), &base).unwrap();
         put(&mut e, "RomanRealm is located in Europe.");
+        // Materialize the cross-shard conclusion before deleting an unrelated live fact.
+        e.flush_delta_shard(tok()).unwrap();
         let unrelated = put(&mut e, "A separate note.");
-        e.wait_compaction().unwrap();
         let conclusion = derived("Lutetia is located in Europe.");
         assert!(e.find_shard_location(mapped).is_some());
-        assert!(e.delta_store().get(conclusion).is_some());
+        assert!(e.find_shard_location(conclusion).is_some());
         assert!(e.tombstone_fact(unrelated).unwrap());
         assert!(e.is_fact_alive(conclusion));
         assert!(e.is_fact_alive(derived("Ada was born in Europe.")));
@@ -2257,4 +2246,48 @@ fn multi_shard_ranking_and_budget_packing_match_exhaustive_selection() {
         }
     }
     assert!(saw_anchor && saw_phonetic);
+}
+
+#[test]
+fn verify_claims_respects_serialized_budget_and_citations() {
+    let first = "Orion gateway port is 8443.";
+    let second = "Orion backup port is 9443.";
+    let mut engine = OverlayEngine::from_bpack(build(&[first, second]).0);
+    let one = tok().encode_text("#s0 ").len() + tok().encode_text(first).len();
+    for source in [
+        format!(r#""spans":["{first}","{second}"]"#),
+        r#""query":"Orion gateway backup port 8443""#.to_string(),
+    ] {
+        for (budget, draft, valid) in [
+            (0, "Orion gateway port is 8443 [#s0].", false),
+            (one - 1, "Orion gateway port is 8443 [#s0].", false),
+            (one, "Orion gateway port is 8443 [#s0].", true),
+            (one, "Orion backup port is 9443 [#s1].", false),
+            (100, "Orion backup port is 9443 [#s0].", true),
+            (100, "Orion backup port is 9443 [#s1].", false),
+        ] {
+            let args = parse_json(&format!(
+                r#"{{{source},"draft_response":"{draft}","budget_tokens":{budget}}}"#
+            ))
+            .unwrap();
+            let reply = handle_sigma_rpc_method(&mut engine, tok(), "babelea_verify_claims", &args)
+                .unwrap();
+            let info = format!("{source} {budget} {draft} {}", reply.to_json_string());
+            assert_eq!(
+                reply.get("budget_tokens").unwrap().as_usize(),
+                Some(budget),
+                "{info}"
+            );
+            let used = reply.get("used_tokens").unwrap().as_usize().unwrap();
+            assert!(used <= budget, "{info}");
+            let ids = reply.get("emitted_span_ids").unwrap().as_arr().unwrap();
+            if budget < one {
+                assert!(ids.is_empty() && used == 0, "{info}");
+            } else {
+                assert_eq!(ids.len(), 1, "{info}");
+                assert_eq!(ids[0].as_str(), Some("#s0"), "{info}");
+            }
+            assert_eq!(reply.get("valid").unwrap().as_bool(), Some(valid), "{info}");
+        }
+    }
 }

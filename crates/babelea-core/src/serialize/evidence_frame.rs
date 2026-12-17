@@ -797,6 +797,35 @@ pub struct SerializedEvidenceFrame {
 }
 
 impl SerializedEvidenceFrame {
+    /// Restrict resolved evidence to the headers and bodies the reader actually received.
+    pub fn project(&self, original: &EvidenceFrame) -> EvidenceFrame {
+        let mut projected = EvidenceFrame::no_certified_evidence();
+        for block in &self.emitted_blocks {
+            let Some(source) = original.entry_by_span_id(&block.span_id) else {
+                return EvidenceFrame::no_certified_evidence();
+            };
+            if matches!(
+                block.status,
+                FrameStatus::Active | FrameStatus::L0Unverified
+            ) {
+                projected.certification = Certified;
+            }
+            projected
+                .by_span_id
+                .insert(block.span_id.clone(), projected.entries.len());
+            projected.entries.push(EvidenceEntry {
+                status: block.status,
+                tokens: block.tokens.clone(),
+                verbatim_text: block.verbatim_text.clone(),
+                ..source.clone()
+            });
+        }
+        if projected.certification == NoCertifiedEvidence {
+            return EvidenceFrame::no_certified_evidence();
+        }
+        projected
+    }
+
     #[inline]
     pub fn total_tokens(&self) -> usize {
         self.tokens.len()
@@ -1133,6 +1162,26 @@ mod tests {
         assert_eq!(lexicon_spans[0].span_id, "#s0");
         assert!(lexicon_spans[0].verbatim_text.contains("8443"));
         assert!(lexicon_spans[0].verbatim_text.contains("9443"));
+        let projected = ser.project(&frame);
+        assert!(projected.entry_by_num(1).is_none());
+        let block = projected.entry_by_num(0).unwrap();
+        assert_eq!(block.verbatim_text, lexicon_spans[0].verbatim_text);
+        assert_eq!(block.tokens, ser.emitted_blocks[0].tokens);
+        for status in [
+            FrameStatus::L0Unverified,
+            FrameStatus::UnsatConflict(1),
+            FrameStatus::PrevSupersededBy(1),
+        ] {
+            let mut frame = frame.clone();
+            frame.entries.truncate(1);
+            frame.entries[0].status = status;
+            let projected = serialize_evidence_frame(&frame, &tok, 100).project(&frame);
+            if status == FrameStatus::L0Unverified {
+                assert_eq!(projected.entry_by_num(0).unwrap().status, status);
+            } else {
+                assert!(projected.is_no_certified_evidence());
+            }
+        }
     }
 
     #[test]

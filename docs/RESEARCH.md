@@ -35,15 +35,17 @@ With the alias, `x < 1` and `1 ≤ y` conflict. The minimal unsatisfiable core (
 babelea research-ingest INPUT PACK [--pack NAME]
 babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
-babelea research-witness LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
-babelea research-check LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
-babelea research-check LEDGER (--occ IDS | --task SLUG) [--scope SCOPE] --gate [--pack PACK] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]
+babelea research-witness LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
+babelea research-check LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-check LEDGER [--expected-head HEX] (--occ IDS | --task SLUG) [--scope SCOPE] --gate [--pack PACK] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]
 babelea research-compose PACK [--ledger FILE] [--scope SCOPE] [--roots IDS] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]
 babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]
 babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [--requires JSON] [--limit N] [--json JSON|-]
 ```
 
 `PACK` is a `.bpack`. Ingestion defaults to pack name `research`. Single-pack read commands use the sibling `<stem>.jsonl` unless `--ledger` overrides it. A missing ledger is empty. Pass `--ledger` to include evidence in `research-diff`. Both append commands take the ledger path directly, create it as needed and print the event plus `state`.
+
+Pass `--expected-head HEX` to `research-witness` or `research-check` (including `--gate`) to require a specific ledger snapshot. Use the last trusted event’s 64-digit `sha256`, or 64 zeros for an empty ledger. A malformed or stale head fails without appending. Keep the trusted digest separately to detect rollback.
 
 For `--occ`, `research-witness --action propose` and `research-check` open `--pack PACK` or the ledger’s sibling `<stem>.bpack` to bind `context_sha256` to the current prerequisites. The other witness actions (`report`, `challenge`, `accept` and `withdraw`) open the pack when specified or when the sibling exists. Without a pack, `state` reflects ledger history alone and cannot verify current prerequisites.
 

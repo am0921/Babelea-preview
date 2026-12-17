@@ -1546,8 +1546,6 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
     let mut agent_b = OverlayEngine::open_with_wal(&bp, Some(&tp), Some(&wp), tok).unwrap();
     assert_eq!(agent_b.stats().memory_turns, 100);
 
-    // Auto-flush live L0 memory every 2 turns into immutable L1 `.bmem` v3 shards.
-    agent_a.set_auto_flush_memory(2);
     for batch in 0..3usize {
         for sub in 0..2usize {
             let k = batch * 2 + sub + 1;
@@ -1561,6 +1559,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
                 )
                 .unwrap();
         }
+        agent_a.flush_memory_shard(tok).unwrap();
         assert_eq!(
             std::fs::metadata(&wp).unwrap().len(),
             8,
@@ -1610,6 +1609,7 @@ fn phase4_bmem_v3_lsm_flush_eliminates_wal_turn_growth_and_tiered_merges_without
             "Alice: Streamed L1 memory turn 8 mentions telescopeprism8.",
         )
         .unwrap();
+    agent_a.flush_memory_shard(tok).unwrap();
 
     assert_eq!(agent_a.num_memory_shards(), 2);
     assert_eq!(agent_a.memory_shard_levels(), vec![2, 2]);
@@ -1862,7 +1862,7 @@ fn phase4_bmem_v3_zero_reencode_binary_merge_shard_bloom_pruning_and_cross_scrip
 }
 
 #[test]
-fn phase4_legacy_bmem_v2_upgrade_and_async_compaction_concurrent_turns() {
+fn phase4_legacy_bmem_v2_upgrade_and_compaction_followed_by_new_turns() {
     use babelea::memory::{merge_bmem_shards, MappedMemoryPack, MemoryConfig, BMEM_VERSION};
     use babelea::overlay::{Bmanifest, BmanifestEntry, BmemManifestEntry, OverlayEngine};
     use babelea::tokenizer::O200kTokenizer;
@@ -1922,9 +1922,9 @@ fn phase4_legacy_bmem_v2_upgrade_and_async_compaction_concurrent_turns() {
     assert!(upgraded_v3.is_u24_token_arena());
     assert_eq!(upgraded_v3.num_turns(), 1);
 
-    // 2) Async double-buffer compaction preserves concurrent `append_memory_turn` writes while moving frozen turns to `.bmem`.
+    // 2) Compaction moves earlier turns to .bmem and leaves new turns in the WAL.
     let dir = std::env::temp_dir().join(format!(
-        "babelea_p4_async_{}_{}",
+        "babelea_p4_compact_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1932,9 +1932,9 @@ fn phase4_legacy_bmem_v2_upgrade_and_async_compaction_concurrent_turns() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let bp = dir.join("async1.bpack");
-    let bp2 = dir.join("async2.bpack");
-    let wp = dir.join("async.bwal");
+    let bp = dir.join("base1.bpack");
+    let bp2 = dir.join("base2.bpack");
+    let wp = dir.join("chat.bwal");
 
     let mut eng =
         OverlayEngine::open_or_create_with_wal(&bp, None, Some(&wp), tok.as_ref()).unwrap();
@@ -1946,11 +1946,7 @@ fn phase4_legacy_bmem_v2_upgrade_and_async_compaction_concurrent_turns() {
         "Alice: Frozen turn mentions sapphire lantern.",
     )
     .unwrap();
-    assert!(eng
-        .start_async_compaction(std::sync::Arc::clone(&tok), bp2.clone())
-        .unwrap());
-
-    // Append concurrent turn while background compaction is running.
+    eng.compact_to_path(tok.as_ref(), &bp2).unwrap();
     eng.append_memory_turn(
         tok.as_ref(),
         "s1",
@@ -1959,7 +1955,6 @@ fn phase4_legacy_bmem_v2_upgrade_and_async_compaction_concurrent_turns() {
         "Bob: Concurrent turn mentions titanium compass.",
     )
     .unwrap();
-    eng.wait_compaction().unwrap();
     assert_eq!(eng.num_memory_shards(), 1);
     assert_eq!(eng.mapped_memory_turns(), 1);
     assert_eq!(eng.memory().len(), 1);
@@ -1990,7 +1985,7 @@ fn phase4_legacy_bmem_v2_upgrade_and_async_compaction_concurrent_turns() {
         entries: vec![BmanifestEntry {
             shard_id: 0,
             level: 2,
-            bpack_rel: "async2.bpack".to_string(),
+            bpack_rel: "base2.bpack".to_string(),
             btomb_rel: String::new(),
         }],
         next_mem_shard_id: 2,

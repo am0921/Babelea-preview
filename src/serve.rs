@@ -11,13 +11,15 @@
 //! - Direct RPC shortcuts: `babelea/query`, `babelea/repack`,
 //!   `babelea/upsert`, `babelea/tombstone`, `babelea/compact`, `babelea/stats`
 
-use crate::memory::MemoryConfig;
+use crate::memory::{MemoryConfig, MemoryPack};
 use crate::neveremem::{
-    apply_deterministic_decay, ingest_raw_text_to_repo, inject_within_budget_with_tokenizer,
+    apply_deterministic_decay, edit_memory_repo, inject_within_budget_with_tokenizer,
     load_memory_repo, refresh_repository_index_after_decay, IngestOptions,
     DEFAULT_NEVEREMEM_BUDGET,
 };
-use crate::normalize::canonical_iso_date;
+use crate::normalize::{
+    canonical_iso_date, normalize_text, parse_iso_day, resolve_relative_date_additive,
+};
 use crate::overlay::{OverlayEngine, OverlaySource};
 use crate::pack::{
     assess_hit_confidence, gate_pack_text, PackConfidence, INSUFFICIENT_EVIDENCE_SENTINEL,
@@ -348,6 +350,7 @@ fn tool_registry() -> &'static [JsonVal] {
                     ("subject", "string", "Optional subject override (self | counterpart | world | auto)."),
                     ("salience", "integer", "Optional salience override (1..5)."),
                     ("audience", "string", "Optional 'for' audience tag."),
+                    ("remove_core_text", "string", "Retire matching pinned statements before ingest. Supply empty text for removal only."),
                     ("force_core", "boolean", "Force entry depth to 'core' (locked environmental premise)."),
                     ("pin", "boolean", "Pin entry in the always-on layer."),
                 ],
@@ -1065,7 +1068,8 @@ fn dispatch_tool<T: Tokenizer>(
             if let Some(m) = args.get("max_excerpt_tokens").and_then(JsonVal::as_usize) {
                 cfg.max_excerpt_tokens = m.min(MAX_BUDGET_TOKENS);
             }
-            let pack = engine.memory_pack(tokenizer, query, query_day, &cfg);
+            let mut pack = engine.memory_pack(tokenizer, query, query_day, &cfg);
+            filter_removed_turns(engine, tokenizer, &mut pack)?;
             let hits_json: Vec<JsonVal> = pack
                 .hits
                 .iter()
@@ -1180,7 +1184,15 @@ fn dispatch_tool<T: Tokenizer>(
                     .unwrap_or(false),
                 pin: args.get("pin").and_then(JsonVal::as_bool).unwrap_or(false),
             };
-            let rep = ingest_raw_text_to_repo(&repo_path, text, &opts)?;
+            let remove = args
+                .get("remove_core_text")
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "invalid remove_core_text".to_string())
+                })
+                .transpose()?;
+            let rep = edit_memory_repo(&repo_path, text, &opts, remove)?;
             Ok(obj(vec![
                 (
                     "repo_dir",
@@ -1563,6 +1575,72 @@ fn resolve_compact_out_path(
         }
     }
     Ok(bound.to_path_buf())
+}
+
+// Keep the immutable transcript intact. Check full named turns because an excerpt
+// may contain only part of a removed statement.
+fn filter_removed_turns<T: Tokenizer>(
+    engine: &OverlayEngine,
+    tokenizer: &T,
+    pack: &mut MemoryPack,
+) -> Result<(), String> {
+    let Some(repo) = engine.mem_repo() else {
+        return Ok(());
+    };
+    if pack.hits.is_empty() || !repo.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let entries = load_memory_repo(repo)?;
+    let active: std::collections::HashSet<_> = entries
+        .iter()
+        .filter(|e| e.status == "active")
+        .map(|e| e.body.as_str())
+        .collect();
+    let removed: Vec<_> = entries
+        .iter()
+        .filter(|e| {
+            e.status == "removed" && !e.body.is_empty() && !active.contains(e.body.as_str())
+        })
+        .map(|e| {
+            // The transcript predates any ISO annotation added during distillation.
+            if let (Some(day), Some((raw, _))) =
+                (parse_iso_day(&e.event_date), e.body.rsplit_once(" ["))
+            {
+                if resolve_relative_date_additive(raw, day) == e.body {
+                    return raw;
+                }
+            }
+            e.body.as_str()
+        })
+        .collect();
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let before = pack.hits.len();
+    pack.hits.retain(|hit| {
+        let excerpt;
+        let (day, text) = match engine.named_memory_turn(&hit.session_id, &hit.turn_id) {
+            Some((_, day, text)) => (day, text),
+            None => {
+                excerpt = tokenizer.decode(&hit.excerpt_tokens);
+                (0, excerpt.as_str())
+            }
+        };
+        !removed
+            .iter()
+            .any(|body| text.contains(body) || text.contains(&normalize_text(body, day)))
+    });
+    if pack.hits.len() != before {
+        pack.tokens.clear();
+        for (i, hit) in pack.hits.iter().enumerate() {
+            if i > 0 {
+                pack.tokens.push(tokenizer.delimiter());
+            }
+            pack.tokens.extend_from_slice(&hit.excerpt_tokens);
+        }
+        pack.total_tokens = pack.tokens.len();
+    }
+    Ok(())
 }
 
 fn resolve_mem_repo_arg(

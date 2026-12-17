@@ -1744,10 +1744,11 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
             };
 
             let frame = EvidenceFrame::resolve(cands);
-            let _ = serialize_evidence_frame(&frame, tokenizer, budget);
-            let lexicon = SubClaimRepair::build_lexicon_for_frame(tokenizer, &frame);
-            let verifier =
-                SubClaimRepair::new(&frame, &lexicon).with_mode(RepairMode::ReplaceWithBsrcOrPrune);
+            let serialized = serialize_evidence_frame(&frame, tokenizer, budget);
+            let projected = serialized.project(&frame);
+            let lexicon = SubClaimRepair::build_lexicon_for_frame(tokenizer, &projected);
+            let verifier = SubClaimRepair::new(&projected, &lexicon)
+                .with_mode(RepairMode::ReplaceWithBsrcOrPrune);
             let rep = verifier.verify_and_repair(draft);
             let clauses_json: Vec<JsonVal> = rep
                 .clauses
@@ -1778,7 +1779,29 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
             Ok(obj(vec![
                 (
                     "valid",
-                    JsonVal::Bool(!rep.clauses.is_empty() && rep.total_violations == 0),
+                    JsonVal::Bool(
+                        !projected.is_no_certified_evidence()
+                            && !rep.clauses.is_empty()
+                            && rep.total_violations == 0,
+                    ),
+                ),
+                (
+                    "used_tokens",
+                    JsonVal::UInt(serialized.total_tokens() as u64),
+                ),
+                (
+                    "budget_tokens",
+                    JsonVal::UInt(serialized.budget_tokens as u64),
+                ),
+                (
+                    "emitted_span_ids",
+                    JsonVal::Arr(
+                        serialized
+                            .emitted_span_ids
+                            .into_iter()
+                            .map(JsonVal::Str)
+                            .collect(),
+                    ),
                 ),
                 (
                     "total_violations",

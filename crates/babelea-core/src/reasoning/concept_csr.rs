@@ -1,18 +1,13 @@
-//! Static Double-Array Concept-Pivot FST and `TAG_CONCEPT_CSR = 17` Block-Max WAND
-//! cross-lingual inverted index for Babelea Sigma Phase 5B (Sub-Issue #14).
+//! Static double-array concept-pivot FST for cross-lingual retrieval.
 //!
 //! Resolves normalized surface tokens across 9+ languages (EN, JA, ZH, DE, FR, ES, KO, RU, AR)
 //! into 24-bit language-neutral [`ConceptId`] pivots in $O(|w|)$ time (`< 50 µs` per query)
-//! with zero external crates and zero neural weights, returning original-language verbatim
-//! `.bsrc` spans without machine-translation loss.
+//! for cross-lingual query expansion.
 
-use crate::text_norm::{bm25_term_score, is_kanji, is_katakana, light_stem};
+use crate::text_norm::{is_kanji, is_katakana, light_stem};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-
-/// `.bpack` Sigma section tag for the Concept-Pivot Block-Max CSR inverted index.
-pub const TAG_CONCEPT_CSR: u32 = 17;
 
 /// Maximum 24-bit unsigned `ConceptId` value (`0x00FF_FFFF` = `16,777,215`).
 pub const CONCEPT_ID_MAX: u32 = 0x00FF_FFFF;
@@ -38,13 +33,8 @@ pub const SHARD_BLOOM_CONCEPT_DOMAIN: u8 = 7;
 /// Domain discriminator used when folding [`ConceptId`]s into 40-bit `FactMetaV2::content_bloom40`.
 pub const FACT_BLOOM40_CONCEPT_TAG: u8 = 7;
 
-/// Block size (in postings) for Block-Max WAND skip headers in [`ConceptCsrIndex`].
-pub const CONCEPT_WAND_BLOCK_SIZE: usize = 128;
-
 const FST_MAGIC: [u8; 4] = *b"BCFS";
 const FST_VERSION: u32 = 1;
-const CSR_MAGIC: [u8; 4] = *b"BCCS";
-const CSR_VERSION: u32 = 1;
 const NO_TERMINAL: u32 = u32::MAX;
 const BLOOM40_MASK: u64 = (1u64 << 40) - 1;
 
@@ -188,12 +178,11 @@ impl ConceptLookupResult {
     }
 }
 
-/// Deserialization and validation error for `ConceptPivotFst` and `ConceptCsrIndex`.
+/// Deserialization and validation error for `ConceptPivotFst`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConceptCsrError {
     InvalidMagic,
     UnsupportedVersion(u32),
-    UnexpectedTag(u32),
     TruncatedInput,
     ChecksumMismatch,
     CorruptAutomaton(&'static str),
@@ -205,12 +194,9 @@ impl fmt::Display for ConceptCsrError {
         match self {
             Self::InvalidMagic => write!(f, "invalid concept binary magic"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported concept format version {v}"),
-            Self::UnexpectedTag(t) => {
-                write!(f, "unexpected section tag {t} (expected {TAG_CONCEPT_CSR})")
-            }
             Self::TruncatedInput => write!(f, "truncated concept binary payload"),
             Self::ChecksumMismatch => write!(f, "concept binary FNV-1a checksum mismatch"),
-            Self::CorruptAutomaton(msg) => write!(f, "corrupt concept FST/CSR: {msg}"),
+            Self::CorruptAutomaton(msg) => write!(f, "corrupt concept FST: {msg}"),
             Self::OutOfRangeConceptId(id) => write!(f, "concept ID {id:#x} exceeds 24-bit limit"),
         }
     }
@@ -570,64 +556,6 @@ impl ConceptPivotFst {
     /// unsegmented JA/ZH runs + multi-word phrases like `"base de données"` / `"قاعدة البيانات"`)
     /// in linear $O(|T|)$ time, returning deduplicated [`ConceptMatch`]es sorted deterministically.
     pub fn resolve_text_concepts(&self, text: &str) -> Vec<ConceptMatch> {
-        self.scan_text_concepts(text, true)
-    }
-
-    /// Scans document text in linear $O(|T|)$ time, preserving every matched token/compound
-    /// occurrence so per-document BM25 term frequency (`tf`) reflects repeated mentions.
-    pub fn resolve_document_concept_occurrences(&self, text: &str) -> Vec<ConceptMatch> {
-        self.scan_text_concepts(text, false)
-    }
-
-    #[inline]
-    fn longest_fst_prefix_match(
-        &self,
-        norm: &str,
-        start_idx: usize,
-        start_ch: char,
-    ) -> Option<(usize, ConceptLookupResult)> {
-        let bytes = norm.as_bytes();
-        let mut state = 0usize;
-        let mut longest: Option<(usize, ConceptLookupResult)> = None;
-        let mut cur = start_idx;
-        while cur < bytes.len() {
-            let b = bytes[cur];
-            let b_off = (self.base[state] as isize) + (b as isize) + 1;
-            if b_off <= 0 {
-                break;
-            }
-            let next = b_off as usize;
-            if next >= self.check.len() || self.check[next] != state as i32 {
-                break;
-            }
-            state = next;
-            cur += 1;
-            if norm.is_char_boundary(cur) {
-                let tid = self.term_idx[state];
-                if (tid as usize) < self.outputs.len() {
-                    let end_is_cjk = if bytes[cur - 1] < 0x80 {
-                        false
-                    } else {
-                        is_cjk_or_kana_char(norm[..cur].chars().next_back().unwrap_or(start_ch))
-                    };
-                    let next_is_non_cjk_word = if cur >= bytes.len() {
-                        false
-                    } else if bytes[cur] < 0x80 {
-                        bytes[cur].is_ascii_alphanumeric()
-                    } else {
-                        norm[cur..].chars().next().is_some_and(is_word_char_non_cjk)
-                    };
-                    if end_is_cjk || !next_is_non_cjk_word {
-                        let res = self.outputs[tid as usize].to_lookup_result();
-                        longest = Some((cur, res));
-                    }
-                }
-            }
-        }
-        longest
-    }
-
-    fn scan_text_concepts(&self, text: &str, deduplicate: bool) -> Vec<ConceptMatch> {
         if text.is_empty() || self.base.is_empty() {
             return Vec::new();
         }
@@ -652,7 +580,7 @@ impl ConceptPivotFst {
 
             if valid_start {
                 if let Some((end_pos, res)) = self.longest_fst_prefix_match(&norm, idx, ch) {
-                    emit_lookup_matches(&mut out, res, deduplicate);
+                    record_lookup_matches_vec(&mut out, res);
                     let next_idx = end_pos.max(idx + ch_len);
                     prev_non_cjk_word = false;
                     idx = next_idx;
@@ -703,7 +631,7 @@ impl ConceptPivotFst {
                             }
                         }
                         if let Some((end_pos, res)) = best_ar_compound {
-                            emit_lookup_matches(&mut out, res, deduplicate);
+                            record_lookup_matches_vec(&mut out, res);
                             prev_non_cjk_word = false;
                             idx = end_pos.max(w_end);
                             continue;
@@ -712,7 +640,7 @@ impl ConceptPivotFst {
 
                     // Fallback single-word morphological / suffix lookup.
                     let res = self.lookup_token_normalized(word);
-                    emit_lookup_matches(&mut out, res, deduplicate);
+                    record_lookup_matches_vec(&mut out, res);
                     prev_non_cjk_word = false;
                     idx = w_end;
                     continue;
@@ -723,14 +651,60 @@ impl ConceptPivotFst {
             idx += ch_len;
         }
 
-        if deduplicate {
-            out.sort_by(|a, b| {
-                b.decay_alpha
-                    .total_cmp(&a.decay_alpha)
-                    .then_with(|| a.concept_id.0.cmp(&b.concept_id.0))
-            });
-        }
+        out.sort_by(|a, b| {
+            b.decay_alpha
+                .total_cmp(&a.decay_alpha)
+                .then_with(|| a.concept_id.0.cmp(&b.concept_id.0))
+        });
         out
+    }
+
+    #[inline]
+    fn longest_fst_prefix_match(
+        &self,
+        norm: &str,
+        start_idx: usize,
+        start_ch: char,
+    ) -> Option<(usize, ConceptLookupResult)> {
+        let bytes = norm.as_bytes();
+        let mut state = 0usize;
+        let mut longest: Option<(usize, ConceptLookupResult)> = None;
+        let mut cur = start_idx;
+        while cur < bytes.len() {
+            let b = bytes[cur];
+            let b_off = (self.base[state] as isize) + (b as isize) + 1;
+            if b_off <= 0 {
+                break;
+            }
+            let next = b_off as usize;
+            if next >= self.check.len() || self.check[next] != state as i32 {
+                break;
+            }
+            state = next;
+            cur += 1;
+            if norm.is_char_boundary(cur) {
+                let tid = self.term_idx[state];
+                if (tid as usize) < self.outputs.len() {
+                    let end_is_cjk = if bytes[cur - 1] < 0x80 {
+                        false
+                    } else {
+                        is_cjk_or_kana_char(norm[..cur].chars().next_back().unwrap_or(start_ch))
+                    };
+                    let next_is_non_cjk_word = if cur >= bytes.len() {
+                        false
+                    } else if bytes[cur] < 0x80 {
+                        bytes[cur].is_ascii_alphanumeric()
+                    } else {
+                        norm[cur..].chars().next().is_some_and(is_word_char_non_cjk)
+                    };
+                    if end_is_cjk || !next_is_non_cjk_word {
+                        let res = self.outputs[tid as usize].to_lookup_result();
+                        longest = Some((cur, res));
+                    }
+                }
+            }
+        }
+        longest
     }
 
     /// Serializes the compiled Double-Array FST into a compact, self-verifying binary blob.
@@ -1011,15 +985,6 @@ impl ConceptPivotFst {
 }
 
 #[inline]
-fn emit_lookup_matches(out: &mut Vec<ConceptMatch>, res: ConceptLookupResult, deduplicate: bool) {
-    if deduplicate {
-        record_lookup_matches_vec(out, res);
-    } else {
-        out.extend_from_slice(res.as_slice());
-    }
-}
-
-#[inline]
 fn record_lookup_matches_vec(out: &mut Vec<ConceptMatch>, res: ConceptLookupResult) {
     for &m in res.as_slice() {
         if let Some(existing) = out.iter_mut().find(|x| x.concept_id == m.concept_id) {
@@ -1227,757 +1192,6 @@ pub fn shard_bloom64k_may_contain_any(bloom: &[u8], concepts: &[ConceptId]) -> b
     concepts
         .iter()
         .any(|&c| shard_bloom64k_may_contain_concept(bloom, c))
-}
-
-// ============================================================================
-// `TAG_CONCEPT_CSR = 17` Block-Max WAND Inverted Index
-// ============================================================================
-
-/// Original-language fact record stored in [`ConceptCsrIndex`] without translation loss.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConceptFactRecord {
-    pub fact_id: u64,
-    pub span_start: u64,
-    pub span_len: u32,
-    pub doc_len: u32,
-    pub content_bloom40: u64,
-    pub verbatim_text: String,
-}
-
-/// Cross-lingual search hit returning the original-language fact ID and verbatim `.bsrc` span.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConceptSearchHit {
-    pub dense_doc_id: u32,
-    pub fact_id: u64,
-    pub score: f64,
-    pub matched_concepts: Vec<ConceptId>,
-    pub span_start: u64,
-    pub span_len: u32,
-}
-
-/// Telemetry counters returned by Block-Max WAND execution on [`ConceptCsrIndex`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ConceptWandStats {
-    pub shard_bloom_checked: bool,
-    pub shard_bloom_passed: bool,
-    pub blocks_skipped: usize,
-    pub postings_evaluated: usize,
-    pub bloom40_filtered: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ConceptPosting {
-    doc_id: u32,
-    tf_weighted: f32,
-    score: f32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct ConceptBlockSkip {
-    max_doc_id: u32,
-    max_score: f32,
-    start_idx: u32,
-    end_idx: u32,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct ConceptPostingList {
-    concept_id: ConceptId,
-    idf: f32,
-    max_score: f32,
-    blocks: Vec<ConceptBlockSkip>,
-    postings: Vec<ConceptPosting>,
-}
-
-/// Block-Max WAND BM25 inverted index (`TAG_CONCEPT_CSR = 17`) keyed by 24-bit [`ConceptId`]s,
-/// preserving 100% untranslated original-language fact IDs and `.bsrc` byte spans.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ConceptCsrIndex {
-    facts: Vec<ConceptFactRecord>,
-    raw_tf: BTreeMap<ConceptId, Vec<(u32, f32)>>,
-    lists: BTreeMap<ConceptId, ConceptPostingList>,
-    shard_bloom: Vec<u8>,
-    avgdl: f64,
-    finalized: bool,
-}
-
-impl Default for ConceptCsrIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ConceptCsrIndex {
-    /// Creates an empty [`ConceptCsrIndex`].
-    pub fn new() -> Self {
-        Self {
-            facts: Vec::new(),
-            raw_tf: BTreeMap::new(),
-            lists: BTreeMap::new(),
-            shard_bloom: vec![0u8; SHARD_BLOOM_64K_BYTES],
-            avgdl: 1.0,
-            finalized: true,
-        }
-    }
-
-    /// Indexes an original-language fact statement without translating or mutating its text.
-    /// Returns the assigned dense document ID (`0..num_facts`).
-    pub fn add_fact(
-        &mut self,
-        fact_id: u64,
-        verbatim_text: &str,
-        span_start: u64,
-        span_len: u32,
-        fst: &ConceptPivotFst,
-    ) -> u32 {
-        let matches = fst.resolve_document_concept_occurrences(verbatim_text);
-        self.add_fact_with_concepts(fact_id, verbatim_text, span_start, span_len, &matches)
-    }
-
-    /// Indexes an original-language fact with pre-resolved [`ConceptMatch`] pivots.
-    pub fn add_fact_with_concepts(
-        &mut self,
-        fact_id: u64,
-        verbatim_text: &str,
-        span_start: u64,
-        span_len: u32,
-        matches: &[ConceptMatch],
-    ) -> u32 {
-        let dense_id = self.facts.len() as u32;
-        let doc_len = estimate_multilingual_unit_count(verbatim_text).max(1) as u32;
-        let cids: Vec<ConceptId> = matches.iter().map(|m| m.concept_id).collect();
-        let bloom40 = fold_concepts_into_bloom40(0, &cids);
-
-        for m in matches {
-            fold_concept_into_shard_bloom64k(&mut self.shard_bloom, m.concept_id);
-            let list = self.raw_tf.entry(m.concept_id).or_default();
-            if let Some(last) = list.last_mut().filter(|(d, _)| *d == dense_id) {
-                last.1 += clamp_pivot_decay(m.decay_alpha);
-            } else {
-                list.push((dense_id, clamp_pivot_decay(m.decay_alpha)));
-            }
-        }
-
-        self.facts.push(ConceptFactRecord {
-            fact_id,
-            span_start,
-            span_len,
-            doc_len,
-            content_bloom40: bloom40,
-            verbatim_text: verbatim_text.to_string(),
-        });
-        self.finalized = false;
-        dense_id
-    }
-
-    /// Compiles per-concept Okapi BM25 scores and 128-posting Block-Max WAND skip headers.
-    pub fn finalize(&mut self) {
-        let n_docs = self.facts.len();
-        if n_docs == 0 {
-            self.lists.clear();
-            self.avgdl = 1.0;
-            self.finalized = true;
-            return;
-        }
-        let total_len: u64 = self.facts.iter().map(|f| f.doc_len as u64).sum();
-        self.avgdl = (total_len as f64 / n_docs as f64).max(1.0);
-
-        self.lists.clear();
-        let n_f = n_docs as f64;
-        for (&cid, raw_postings) in &self.raw_tf {
-            if raw_postings.is_empty() {
-                continue;
-            }
-            let df = raw_postings.len() as f64;
-            let idf = ((n_f - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
-
-            let mut postings = Vec::with_capacity(raw_postings.len());
-            let mut list_max_score = 0.0f32;
-            for &(doc_id, tf_w) in raw_postings {
-                let dl = self.facts[doc_id as usize].doc_len as f64;
-                let s = bm25_term_score(tf_w as f64, dl, self.avgdl, idf, 1.2, 0.75) as f32;
-                if s > list_max_score {
-                    list_max_score = s;
-                }
-                postings.push(ConceptPosting {
-                    doc_id,
-                    tf_weighted: tf_w,
-                    score: s,
-                });
-            }
-
-            let mut blocks = Vec::with_capacity(postings.len().div_ceil(CONCEPT_WAND_BLOCK_SIZE));
-            let mut start = 0usize;
-            while start < postings.len() {
-                let end = (start + CONCEPT_WAND_BLOCK_SIZE).min(postings.len());
-                let max_doc_id = postings[end - 1].doc_id;
-                let max_score = postings[start..end]
-                    .iter()
-                    .map(|p| p.score)
-                    .fold(0.0f32, f32::max);
-                blocks.push(ConceptBlockSkip {
-                    max_doc_id,
-                    max_score,
-                    start_idx: start as u32,
-                    end_idx: end as u32,
-                });
-                start = end;
-            }
-
-            self.lists.insert(
-                cid,
-                ConceptPostingList {
-                    concept_id: cid,
-                    idf: idf as f32,
-                    max_score: list_max_score,
-                    blocks,
-                    postings,
-                },
-            );
-        }
-        self.finalized = true;
-    }
-
-    #[inline]
-    pub fn num_facts(&self) -> usize {
-        self.facts.len()
-    }
-
-    #[inline]
-    pub fn num_concepts(&self) -> usize {
-        if self.finalized {
-            self.lists.len()
-        } else {
-            self.raw_tf.len()
-        }
-    }
-
-    /// Returns a reference to the 64-Kbit (`8,192`-byte) shard Bloom filter.
-    #[inline]
-    pub fn shard_bloom_bytes(&self) -> &[u8] {
-        &self.shard_bloom
-    }
-
-    /// Returns the original-language fact metadata for `dense_doc_id`.
-    #[inline]
-    pub fn fact_record(&self, dense_doc_id: u32) -> Option<&ConceptFactRecord> {
-        self.facts.get(dense_doc_id as usize)
-    }
-
-    /// Returns the 100% untranslated original-language fact statement for `dense_doc_id`.
-    #[inline]
-    pub fn verbatim_fact_text(&self, dense_doc_id: u32) -> Option<&str> {
-        self.facts
-            .get(dense_doc_id as usize)
-            .map(|r| r.verbatim_text.as_str())
-    }
-
-    /// Slices the exact untranslated original-language `.bsrc` byte span for `hit`.
-    #[inline]
-    pub fn extract_bsrc_span<'a>(&self, bsrc: &'a str, hit: &ConceptSearchHit) -> Option<&'a str> {
-        let start = usize::try_from(hit.span_start).ok()?;
-        let end = start.checked_add(hit.span_len as usize)?;
-        if end <= bsrc.len() && bsrc.is_char_boundary(start) && bsrc.is_char_boundary(end) {
-            Some(&bsrc[start..end])
-        } else {
-            None
-        }
-    }
-
-    /// Resolves `query` via `fst` and executes Block-Max WAND retrieval over `TAG_CONCEPT_CSR`.
-    /// Must call [`Self::finalize`] after adding facts (or use [`Self::search_concepts`]).
-    pub fn search(
-        &self,
-        query: &str,
-        fst: &ConceptPivotFst,
-        top_k: usize,
-    ) -> Vec<ConceptSearchHit> {
-        let q_concepts = fst.resolve_text_concepts(query);
-        self.search_concepts(&q_concepts, top_k).0
-    }
-
-    /// Executes Block-Max WAND retrieval over pre-resolved query [`ConceptMatch`] pivots,
-    /// using the 64-Kbit shard Bloom filter and 40-bit per-fact Bloom filter as zero-false-negative prefilters.
-    pub fn search_concepts(
-        &self,
-        query_concepts: &[ConceptMatch],
-        top_k: usize,
-    ) -> (Vec<ConceptSearchHit>, ConceptWandStats) {
-        let mut stats = ConceptWandStats::default();
-        if query_concepts.is_empty() || top_k == 0 || self.facts.is_empty() {
-            return (Vec::new(), stats);
-        }
-        debug_assert!(
-            self.finalized,
-            "ConceptCsrIndex::finalize() must be called before search"
-        );
-
-        // Deduplicate query concepts (retaining max decay_alpha per ConceptId).
-        let mut dedup_q: Vec<ConceptMatch> = Vec::with_capacity(query_concepts.len());
-        for qm in query_concepts {
-            let clamped = clamp_pivot_decay(qm.decay_alpha);
-            if let Some(existing) = dedup_q.iter_mut().find(|x| x.concept_id == qm.concept_id) {
-                if clamped > existing.decay_alpha {
-                    existing.decay_alpha = clamped;
-                }
-            } else {
-                dedup_q.push(ConceptMatch {
-                    concept_id: qm.concept_id,
-                    decay_alpha: clamped,
-                });
-            }
-        }
-
-        let q_ids: Vec<ConceptId> = dedup_q.iter().map(|m| m.concept_id).collect();
-        stats.shard_bloom_checked = true;
-        if !shard_bloom64k_may_contain_any(&self.shard_bloom, &q_ids) {
-            stats.shard_bloom_passed = false;
-            return (Vec::new(), stats);
-        }
-        stats.shard_bloom_passed = true;
-
-        struct WandCursor<'a> {
-            list: &'a ConceptPostingList,
-            q_weight: f64,
-            upper_bound: f64,
-            block_idx: usize,
-            post_idx: usize,
-            cur_doc: u32,
-        }
-
-        impl<'a> WandCursor<'a> {
-            #[inline]
-            fn advance_to(&mut self, target_doc: u32, stats: &mut ConceptWandStats) {
-                if self.cur_doc >= target_doc {
-                    return;
-                }
-                while self.block_idx < self.list.blocks.len()
-                    && self.list.blocks[self.block_idx].max_doc_id < target_doc
-                {
-                    self.block_idx += 1;
-                    stats.blocks_skipped += 1;
-                }
-                if self.block_idx >= self.list.blocks.len() {
-                    self.cur_doc = u32::MAX;
-                    return;
-                }
-                let blk = &self.list.blocks[self.block_idx];
-                if self.post_idx < blk.start_idx as usize {
-                    self.post_idx = blk.start_idx as usize;
-                }
-                let end = blk.end_idx as usize;
-                while self.post_idx < end && self.list.postings[self.post_idx].doc_id < target_doc {
-                    self.post_idx += 1;
-                }
-                if self.post_idx < self.list.postings.len() {
-                    self.cur_doc = self.list.postings[self.post_idx].doc_id;
-                    while self.block_idx < self.list.blocks.len()
-                        && (self.post_idx as u32) >= self.list.blocks[self.block_idx].end_idx
-                    {
-                        self.block_idx += 1;
-                    }
-                } else {
-                    self.cur_doc = u32::MAX;
-                }
-            }
-
-            #[inline]
-            fn step_next(&mut self) {
-                self.post_idx += 1;
-                if self.post_idx < self.list.postings.len() {
-                    self.cur_doc = self.list.postings[self.post_idx].doc_id;
-                    if self.block_idx < self.list.blocks.len()
-                        && (self.post_idx as u32) >= self.list.blocks[self.block_idx].end_idx
-                    {
-                        self.block_idx += 1;
-                    }
-                } else {
-                    self.cur_doc = u32::MAX;
-                }
-            }
-
-            #[inline]
-            fn current_block_upper_bound(&self) -> f64 {
-                if self.block_idx < self.list.blocks.len() {
-                    (self.list.blocks[self.block_idx].max_score as f64) * self.q_weight
-                } else {
-                    0.0
-                }
-            }
-        }
-
-        let mut cursors: Vec<WandCursor<'_>> = Vec::with_capacity(dedup_q.len());
-        for qm in &dedup_q {
-            if let Some(list) = self.lists.get(&qm.concept_id) {
-                if !list.postings.is_empty() {
-                    let qw = qm.decay_alpha as f64;
-                    cursors.push(WandCursor {
-                        list,
-                        q_weight: qw,
-                        upper_bound: (list.max_score as f64) * qw,
-                        block_idx: 0,
-                        post_idx: 0,
-                        cur_doc: list.postings[0].doc_id,
-                    });
-                }
-            }
-        }
-        if cursors.is_empty() {
-            return (Vec::new(), stats);
-        }
-
-        let mut top_hits: Vec<(u32, f64, Vec<ConceptId>)> = Vec::with_capacity(top_k.min(4096) + 1);
-        let mut threshold = 0.0f64;
-
-        loop {
-            cursors.sort_by_key(|c| (c.cur_doc, c.list.concept_id));
-            if cursors[0].cur_doc == u32::MAX {
-                break;
-            }
-
-            // Find WAND pivot cursor where cumulative list upper bounds surpass `threshold`.
-            let mut cum_ub = 0.0f64;
-            let mut pivot_idx = None;
-            for (i, c) in cursors.iter().enumerate() {
-                if c.cur_doc == u32::MAX {
-                    break;
-                }
-                cum_ub += c.upper_bound;
-                if top_hits.len() < top_k || cum_ub > threshold {
-                    pivot_idx = Some(i);
-                    break;
-                }
-            }
-            let Some(p_idx) = pivot_idx else {
-                break;
-            };
-            let pivot_doc = cursors[p_idx].cur_doc;
-
-            if cursors[0].cur_doc == pivot_doc {
-                // Check tighter Block-Max sum across all cursors positioned at `pivot_doc`.
-                let mut block_ub = 0.0f64;
-                let mut end_same = p_idx + 1;
-                while end_same < cursors.len() && cursors[end_same].cur_doc == pivot_doc {
-                    end_same += 1;
-                }
-                for c in &cursors[..end_same] {
-                    block_ub += c.current_block_upper_bound();
-                }
-
-                if top_hits.len() >= top_k && block_ub <= threshold {
-                    // Block-Max skip: clamp skip target by `next_cursor_doc` so skipping a
-                    // non-competitive block never jumps over an intermediate doc where another
-                    // concept cursor joins (`src/bpack.rs:3043` invariant).
-                    let mut next_doc = u32::MAX;
-                    for c in &cursors[..end_same] {
-                        if c.block_idx < c.list.blocks.len() {
-                            let cand = c.list.blocks[c.block_idx].max_doc_id.saturating_add(1);
-                            if cand < next_doc {
-                                next_doc = cand;
-                            }
-                        }
-                    }
-                    let next_cursor_doc = cursors.get(end_same).map_or(u32::MAX, |c| c.cur_doc);
-                    let target = next_doc
-                        .min(next_cursor_doc)
-                        .max(pivot_doc.saturating_add(1));
-                    for c in &mut cursors[..end_same] {
-                        c.advance_to(target, &mut stats);
-                    }
-                    continue;
-                }
-
-                // Verify 40-bit per-fact Bloom filter before scoring.
-                let fact = &self.facts[pivot_doc as usize];
-                if !bloom40_may_contain_any_concept(fact.content_bloom40, &q_ids) {
-                    stats.bloom40_filtered += 1;
-                    for c in &mut cursors[..end_same] {
-                        if c.cur_doc == pivot_doc {
-                            c.step_next();
-                        }
-                    }
-                    continue;
-                }
-
-                let mut score = 0.0f64;
-                let mut matched = Vec::with_capacity(end_same);
-                for c in &mut cursors[..end_same] {
-                    if c.cur_doc == pivot_doc {
-                        let posting = c.list.postings[c.post_idx];
-                        score += (posting.score as f64) * c.q_weight;
-                        matched.push(c.list.concept_id);
-                        stats.postings_evaluated += 1;
-                        c.step_next();
-                    }
-                }
-                matched.sort_unstable();
-
-                if top_hits.len() < top_k || score > threshold {
-                    top_hits.push((pivot_doc, score, matched));
-                    top_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    if top_hits.len() > top_k {
-                        top_hits.truncate(top_k);
-                    }
-                    if top_hits.len() == top_k {
-                        threshold = top_hits[top_k - 1].1;
-                    }
-                }
-            } else {
-                // Advance leading cursors directly to `pivot_doc`.
-                for c in &mut cursors[..p_idx] {
-                    c.advance_to(pivot_doc, &mut stats);
-                }
-            }
-        }
-
-        let results = top_hits
-            .into_iter()
-            .map(|(dense_doc_id, score, matched_concepts)| {
-                let f = &self.facts[dense_doc_id as usize];
-                ConceptSearchHit {
-                    dense_doc_id,
-                    fact_id: f.fact_id,
-                    score,
-                    matched_concepts,
-                    span_start: f.span_start,
-                    span_len: f.span_len,
-                }
-            })
-            .collect();
-        (results, stats)
-    }
-
-    /// Serializes this `TAG_CONCEPT_CSR = 17` Block-Max CSR section into a self-verifying binary payload.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut owned_copy;
-        let idx_ref = if self.finalized {
-            self
-        } else {
-            owned_copy = self.clone();
-            owned_copy.finalize();
-            &owned_copy
-        };
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&CSR_MAGIC);
-        buf.extend_from_slice(&CSR_VERSION.to_le_bytes());
-        buf.extend_from_slice(&TAG_CONCEPT_CSR.to_le_bytes());
-        buf.extend_from_slice(&(idx_ref.facts.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(idx_ref.lists.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&idx_ref.avgdl.to_bits().to_le_bytes());
-        buf.extend_from_slice(&idx_ref.shard_bloom);
-
-        for f in &idx_ref.facts {
-            buf.extend_from_slice(&f.fact_id.to_le_bytes());
-            buf.extend_from_slice(&f.span_start.to_le_bytes());
-            buf.extend_from_slice(&f.span_len.to_le_bytes());
-            buf.extend_from_slice(&f.doc_len.to_le_bytes());
-            buf.extend_from_slice(&f.content_bloom40.to_le_bytes());
-            let tb = f.verbatim_text.as_bytes();
-            buf.extend_from_slice(&(tb.len() as u32).to_le_bytes());
-            buf.extend_from_slice(tb);
-        }
-
-        for list in idx_ref.lists.values() {
-            buf.extend_from_slice(&list.concept_id.raw().to_le_bytes());
-            buf.extend_from_slice(&list.idf.to_bits().to_le_bytes());
-            buf.extend_from_slice(&list.max_score.to_bits().to_le_bytes());
-            buf.extend_from_slice(&(list.blocks.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&(list.postings.len() as u32).to_le_bytes());
-            for blk in &list.blocks {
-                buf.extend_from_slice(&blk.max_doc_id.to_le_bytes());
-                buf.extend_from_slice(&blk.max_score.to_bits().to_le_bytes());
-                buf.extend_from_slice(&blk.start_idx.to_le_bytes());
-                buf.extend_from_slice(&blk.end_idx.to_le_bytes());
-            }
-            for p in &list.postings {
-                buf.extend_from_slice(&p.doc_id.to_le_bytes());
-                buf.extend_from_slice(&p.tf_weighted.to_bits().to_le_bytes());
-                buf.extend_from_slice(&p.score.to_bits().to_le_bytes());
-            }
-        }
-
-        let checksum = fnv1a64(&buf);
-        buf.extend_from_slice(&checksum.to_le_bytes());
-        buf
-    }
-
-    /// Deserializes and validates a `TAG_CONCEPT_CSR = 17` index from bytes.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConceptCsrError> {
-        let min_header = 28 + SHARD_BLOOM_64K_BYTES + 8;
-        if bytes.len() < min_header {
-            return Err(ConceptCsrError::TruncatedInput);
-        }
-        if bytes[0..4] != CSR_MAGIC {
-            return Err(ConceptCsrError::InvalidMagic);
-        }
-        let version = read_u32_le(bytes, 4);
-        if version != CSR_VERSION {
-            return Err(ConceptCsrError::UnsupportedVersion(version));
-        }
-        let tag = read_u32_le(bytes, 8);
-        if tag != TAG_CONCEPT_CSR {
-            return Err(ConceptCsrError::UnexpectedTag(tag));
-        }
-        let stored_checksum = read_u64_le(bytes, bytes.len() - 8);
-        let payload = &bytes[..bytes.len() - 8];
-        if stored_checksum != fnv1a64(payload) {
-            return Err(ConceptCsrError::ChecksumMismatch);
-        }
-
-        let num_facts = read_u32_le(payload, 12) as usize;
-        let num_lists = read_u32_le(payload, 16) as usize;
-        let avgdl = f64::from_bits(read_u64_le(payload, 20));
-        let mut pos = 28usize;
-        let shard_bloom = payload[pos..pos + SHARD_BLOOM_64K_BYTES].to_vec();
-        pos += SHARD_BLOOM_64K_BYTES;
-
-        let mut facts = Vec::with_capacity(num_facts.min(65_536));
-        for _ in 0..num_facts {
-            if pos.checked_add(36).is_none_or(|end| end > payload.len()) {
-                return Err(ConceptCsrError::TruncatedInput);
-            }
-            let fact_id = read_u64_le(payload, pos);
-            let span_start = read_u64_le(payload, pos + 8);
-            let span_len = read_u32_le(payload, pos + 16);
-            let doc_len = read_u32_le(payload, pos + 20);
-            let content_bloom40 = read_u64_le(payload, pos + 24) & BLOOM40_MASK;
-            let text_len = read_u32_le(payload, pos + 32) as usize;
-            pos += 36;
-            let text_end = pos
-                .checked_add(text_len)
-                .ok_or(ConceptCsrError::TruncatedInput)?;
-            if text_end > payload.len() {
-                return Err(ConceptCsrError::TruncatedInput);
-            }
-            let verbatim_text = std::str::from_utf8(&payload[pos..text_end])
-                .map_err(|_| ConceptCsrError::CorruptAutomaton("invalid UTF-8 verbatim text"))?
-                .to_string();
-            pos = text_end;
-            facts.push(ConceptFactRecord {
-                fact_id,
-                span_start,
-                span_len,
-                doc_len,
-                content_bloom40,
-                verbatim_text,
-            });
-        }
-
-        let mut lists = BTreeMap::new();
-        let mut raw_tf = BTreeMap::new();
-        for _ in 0..num_lists {
-            if pos.checked_add(20).is_none_or(|end| end > payload.len()) {
-                return Err(ConceptCsrError::TruncatedInput);
-            }
-            let cid_raw = read_u32_le(payload, pos);
-            let concept_id =
-                ConceptId::new(cid_raw).ok_or(ConceptCsrError::OutOfRangeConceptId(cid_raw))?;
-            let idf = f32::from_bits(read_u32_le(payload, pos + 4));
-            let max_score = f32::from_bits(read_u32_le(payload, pos + 8));
-            let num_blocks = read_u32_le(payload, pos + 12) as usize;
-            let num_postings = read_u32_le(payload, pos + 16) as usize;
-            pos += 20;
-
-            let blk_bytes = num_blocks
-                .checked_mul(16)
-                .ok_or(ConceptCsrError::TruncatedInput)?;
-            let post_bytes = num_postings
-                .checked_mul(12)
-                .ok_or(ConceptCsrError::TruncatedInput)?;
-            let list_end = pos
-                .checked_add(blk_bytes)
-                .and_then(|v| v.checked_add(post_bytes))
-                .ok_or(ConceptCsrError::TruncatedInput)?;
-            if list_end > payload.len() {
-                return Err(ConceptCsrError::TruncatedInput);
-            }
-
-            let mut blocks = Vec::with_capacity(num_blocks);
-            for _ in 0..num_blocks {
-                let max_doc_id = read_u32_le(payload, pos);
-                let blk_max_score = f32::from_bits(read_u32_le(payload, pos + 4));
-                let start_idx = read_u32_le(payload, pos + 8);
-                let end_idx = read_u32_le(payload, pos + 12);
-                if start_idx > end_idx || (end_idx as usize) > num_postings {
-                    return Err(ConceptCsrError::CorruptAutomaton(
-                        "invalid block posting range",
-                    ));
-                }
-                blocks.push(ConceptBlockSkip {
-                    max_doc_id,
-                    max_score: blk_max_score,
-                    start_idx,
-                    end_idx,
-                });
-                pos += 16;
-            }
-
-            let mut postings = Vec::with_capacity(num_postings);
-            let mut tf_pairs = Vec::with_capacity(num_postings);
-            for _ in 0..num_postings {
-                let doc_id = read_u32_le(payload, pos);
-                if (doc_id as usize) >= num_facts {
-                    return Err(ConceptCsrError::CorruptAutomaton(
-                        "posting doc_id out of bounds",
-                    ));
-                }
-                let tf_weighted = f32::from_bits(read_u32_le(payload, pos + 4));
-                let score = f32::from_bits(read_u32_le(payload, pos + 8));
-                postings.push(ConceptPosting {
-                    doc_id,
-                    tf_weighted,
-                    score,
-                });
-                tf_pairs.push((doc_id, tf_weighted));
-                pos += 12;
-            }
-
-            raw_tf.insert(concept_id, tf_pairs);
-            lists.insert(
-                concept_id,
-                ConceptPostingList {
-                    concept_id,
-                    idf,
-                    max_score,
-                    blocks,
-                    postings,
-                },
-            );
-        }
-
-        if pos != payload.len() {
-            return Err(ConceptCsrError::CorruptAutomaton("trailing unparsed bytes"));
-        }
-
-        Ok(Self {
-            facts,
-            raw_tf,
-            lists,
-            shard_bloom,
-            avgdl,
-            finalized: true,
-        })
-    }
-}
-
-fn estimate_multilingual_unit_count(text: &str) -> usize {
-    let mut units = 0usize;
-    let mut in_word = false;
-    for c in text.chars() {
-        if is_cjk_or_kana_char(c) {
-            units += 1;
-            in_word = false;
-        } else if c.is_alphanumeric() {
-            if !in_word {
-                units += 1;
-                in_word = true;
-            }
-        } else {
-            in_word = false;
-        }
-    }
-    units.max(1)
 }
 
 #[inline]
@@ -3087,7 +2301,7 @@ mod tests {
     }
 
     #[test]
-    fn fst_and_csr_roundtrip_bytes_and_reject_corruption() {
+    fn fst_roundtrip_bytes_and_reject_corruption() {
         let fst = ConceptPivotFst::builtin();
         let bytes = fst.to_bytes();
         let restored = ConceptPivotFst::from_bytes(&bytes).expect("valid FST bytes");
@@ -3100,104 +2314,6 @@ mod tests {
             ConceptPivotFst::from_bytes(&bad),
             Err(ConceptCsrError::ChecksumMismatch)
         );
-    }
-
-    #[test]
-    fn block_max_wand_never_skips_intermediate_joining_cursor_and_matches_exhaustive_bm25() {
-        let fst = ConceptPivotFst::builtin();
-        let mut csr = ConceptCsrIndex::new();
-
-        // Doc 0: 5-word "server" doc establishing initial threshold (~0.59).
-        csr.add_fact(10_000, "server alpha beta gamma delta", 0, 10, &fst);
-        // Doc 1: 20-word "server" doc starting a low-max-score block.
-        csr.add_fact(
-            10_001,
-            "server w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19",
-            0,
-            10,
-            &fst,
-        );
-        // Doc 2: 5-word doc matching BOTH "server" AND "database" (true top-1 hit!).
-        csr.add_fact(10_002, "server database alpha beta gamma", 0, 10, &fst);
-        // Docs 3..127: 20-word "server" docs filling out block 0.
-        for i in 3..128u64 {
-            csr.add_fact(
-                10_000 + i,
-                "server w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19",
-                0,
-                10,
-                &fst,
-            );
-        }
-        // Doc 128: 1-word "server" doc in block 1.
-        csr.add_fact(10_128, "server", 0, 6, &fst);
-        // Docs 129..255: 20-word "database" docs.
-        for i in 129..256u64 {
-            csr.add_fact(
-                10_000 + i,
-                "database w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19",
-                0,
-                10,
-                &fst,
-            );
-        }
-        csr.finalize();
-
-        let hits = csr.search("server database", &fst, 1);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(
-            hits[0].fact_id, 10_002,
-            "Block-Max WAND must not skip past intermediate multi-concept join doc 10_002"
-        );
-        assert_eq!(
-            hits[0].matched_concepts,
-            vec![concepts::DATABASE, concepts::SERVER]
-        );
-
-        // Verify exact Top-10 equivalence against exhaustive brute-force scoring over all docs.
-        let q = fst.resolve_text_concepts("server database");
-        let (wand_top10, _) = csr.search_concepts(&q, 10);
-        let mut brute: Vec<(u32, f64)> = (0..csr.num_facts() as u32)
-            .filter_map(|doc_id| {
-                let mut s = 0.0f64;
-                for qm in &q {
-                    if let Some(list) = csr.lists.get(&qm.concept_id) {
-                        if let Ok(idx) = list.postings.binary_search_by_key(&doc_id, |p| p.doc_id) {
-                            s += (list.postings[idx].score as f64) * (qm.decay_alpha as f64);
-                        }
-                    }
-                }
-                (s > 0.0).then_some((doc_id, s))
-            })
-            .collect();
-        brute.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        brute.truncate(10);
-        let wand_pairs: Vec<(u32, f64)> = wand_top10
-            .iter()
-            .map(|h| (h.dense_doc_id, h.score))
-            .collect();
-        assert_eq!(wand_pairs.len(), brute.len());
-        for ((wd, ws), (bd, bs)) in wand_pairs.iter().zip(brute.iter()) {
-            assert_eq!(wd, bd);
-            assert!((ws - bs).abs() < 1e-9);
-        }
-    }
-
-    #[test]
-    fn document_indexing_preserves_repeated_concept_term_frequency() {
-        let fst = ConceptPivotFst::builtin();
-        let mut csr = ConceptCsrIndex::new();
-        csr.add_fact(1, "database cache cache", 0, 20, &fst);
-        csr.add_fact(2, "database database cache", 0, 23, &fst);
-        csr.finalize();
-
-        let hits = csr.search("database", &fst, 2);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(
-            hits[0].fact_id, 2,
-            "document with 2 occurrences of 'database' must outscore same-length doc with 1 occurrence"
-        );
-        assert!(hits[0].score > hits[1].score);
     }
 
     #[test]

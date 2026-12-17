@@ -14,24 +14,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-struct Temp(PathBuf);
-impl Temp {
-    fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "target/research-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use super::Temp;
 fn doc(id: &str, text: &str) -> ResearchDocIR {
     ResearchDocIR::parse(id, text).unwrap()
 }
@@ -2141,4 +2124,85 @@ fn audited_reproduction_gate_checks_the_entire_graph() {
     let mut ledger = audited(&idx);
     check(&idx, &mut ledger, leaf, CheckOutcome::FormalPass);
     cli(&ledger, "uncertain_occurrence");
+}
+
+#[test]
+fn expected_head_rejects_rollback_without_modifying_the_ledger() {
+    let dir = Temp::new();
+    let path = dir.0.join("work.jsonl");
+    let ledger = path.to_str().unwrap();
+    let subject = "12".repeat(32);
+    let propose = [
+        "research-witness",
+        ledger,
+        "--task",
+        "audit",
+        "--action",
+        "propose",
+        "--actor",
+        "alpha:writer:proposer",
+        "--subject-sha256",
+        &subject,
+    ];
+    let check = [
+        "research-check",
+        ledger,
+        "--task",
+        "audit",
+        "--proposal",
+        "1",
+        "--subject-sha256",
+        &subject,
+        "--plan-sha256",
+        &subject,
+        "--result-sha256",
+        &subject,
+        "--outcome",
+        "formal_pass",
+    ];
+    let gate = ["research-check", ledger, "--task", "audit", "--gate"];
+    let run = |args: &[&str], head: &str| {
+        Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .args(args)
+            .args(["--expected-head", head])
+            .output()
+            .unwrap()
+    };
+    let head = || babelea::crypto::hex_encode_32(&EvidenceLedger::open(&path).unwrap().head());
+    assert!(run(&propose, &"0".repeat(64)).status.success());
+    let prefix = fs::read(&path).unwrap();
+    assert!(run(&check, &head()).status.success());
+    let committed = head();
+    fs::write(&path, &prefix).unwrap();
+    for args in [&propose[..], &check, &gate] {
+        for (expected, reason) in [
+            (committed.as_str(), "stale ledger snapshot"),
+            ("zz", "invalid --expected-head"),
+        ] {
+            let out = run(args, expected);
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(reason),
+                "{out:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), prefix);
+        }
+    }
+}
+
+#[test]
+fn import_reports_input_size_before_reading_or_writing() {
+    let temp = Temp::new();
+    let input = temp.0.join("big.md");
+    let output = temp.0.join("out.bpack");
+    fs::File::create(&input)
+        .unwrap()
+        .set_len(67_108_865)
+        .unwrap();
+    let err = babelea::research::ingest(&input, &output, "research", &NaiveTokenizer).unwrap_err();
+    assert_eq!(
+        err,
+        "research import limit exceeded: input_bytes observed=67108865 max=67108864 doc_id=big.md"
+    );
+    assert!(!output.exists());
 }

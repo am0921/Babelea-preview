@@ -63,6 +63,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
+      - name: Test the release commit
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --release --locked
       - run: cargo build --locked --release --bin babelea --target "$TARGET"
       - name: Package binary and license
         run: |

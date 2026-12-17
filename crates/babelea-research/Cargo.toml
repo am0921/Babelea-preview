@@ -1,10 +1,11 @@
 [package]
 name = "babelea-research"
-version = "0.2.0"
+version = "0.3.0-am0921"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-repository = "https://github.com/Babelea/Babelea"
+repository = "https://github.com/am0921/Babelea-preview"
+publish = false
 
 [dependencies]
-babelea-core = { path = "../babelea-core", version = "0.2.0" }
+babelea-core = { path = "../babelea-core", version = "0.3.0-am0921" }

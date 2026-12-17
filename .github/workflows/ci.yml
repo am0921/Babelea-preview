@@ -208,6 +208,8 @@ jobs:
     steps:
       - name: Require successful classification and all selected checks
         env:
+          RUST_SELECTED: ${{ needs.changes.outputs.rust == 'true' }}
+          HERMES_SELECTED: ${{ needs.changes.outputs.hermes == 'true' }}
           CHANGES: ${{ needs.changes.result }}
           LINT: ${{ needs.lint.result }}
           MSRV: ${{ needs.msrv.result }}
@@ -216,6 +218,12 @@ jobs:
         run: |
           echo "changes=$CHANGES lint=$LINT msrv=$MSRV test=$TEST hermes=$HERMES"
           [[ "$CHANGES" == success ]] || exit 1
+          if [[ "$RUST_SELECTED" == true ]]; then
+            [[ "$LINT" == success && "$MSRV" == success && "$TEST" == success ]] || exit 1
+          fi
+          if [[ "$HERMES_SELECTED" == true ]]; then
+            [[ "$HERMES" == success ]] || exit 1
+          fi
           for result in "$LINT" "$MSRV" "$TEST" "$HERMES"; do
             [[ "$result" == success || "$result" == skipped ]] || exit 1
           done

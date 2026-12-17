@@ -181,10 +181,29 @@ fn explicit_requirement(prefix: &str) -> bool {
         .next()
         .is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "not" | "never" | "without"))
 }
+pub(super) fn check_limit(
+    doc_id: &str,
+    dimension: &str,
+    observed: u64,
+    max: u64,
+) -> Result<(), String> {
+    if observed > max {
+        return Err(format!("research import limit exceeded: {dimension} observed={observed} max={max} doc_id={doc_id}"));
+    }
+    Ok(())
+}
+
+fn check_graph(doc_id: &str, occurrences: usize, dependencies: usize) -> Result<(), String> {
+    check_limit(doc_id, "occurrences", occurrences as u64, 250_000)?;
+    check_limit(doc_id, "dependencies", dependencies as u64, 1_000_000)
+}
+
 impl ResearchDocIR {
     pub fn parse(doc_id: &str, source: &str) -> Result<Self, String> {
         if doc_id.to_ascii_lowercase().ends_with(".lean") {
-            return Ok(super::lean::project(&[(doc_id, source)])?.remove(0));
+            let doc = super::lean::project(&[(doc_id, source)])?.remove(0);
+            check_graph(doc_id, doc.occurrences.len(), doc.edges.len())?;
+            return Ok(doc);
         }
         let (mut doc, adapter) = Self::scan(doc_id, source, None)?;
         adapter.labels.resolve(&mut doc, adapter.refs)?;
@@ -620,13 +639,13 @@ impl Adapter<'_> {
         start: usize,
         end: usize,
         cell: bool,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>, String> {
         use DependencyKind::*;
         use OccurrenceRole::*;
         let raw = &doc.extracted[start..end];
         let text = raw.trim();
         if text.is_empty() {
-            return None;
+            return Ok(None);
         }
         let start = start + raw.len() - raw.trim_start().len();
         let mut occ = Occurrence {
@@ -827,19 +846,24 @@ impl Adapter<'_> {
                 _ => {}
             }
         }
+        check_graph(
+            &doc.doc_id,
+            doc.occurrences.len() + 1,
+            doc.edges.len() + self.refs.len(),
+        )?;
         doc.occurrences.push(occ);
-        Some(id)
+        Ok(Some(id))
     }
 
-    fn table(&mut self, doc: &mut ResearchDocIR, start: usize, end: usize) {
+    fn table(&mut self, doc: &mut ResearchDocIR, start: usize, end: usize) -> Result<(), String> {
         let line = &doc.extracted[start..end];
         if line.chars().all(|c| "| :-\t\r".contains(c)) {
-            return;
+            return Ok(());
         }
         let mut cells = vec![];
         let bars: Vec<_> = line.match_indices('|').map(|(k, _)| start + k).collect();
         for pair in bars.windows(2) {
-            let cell = self.emit(doc, pair[0] + 1, pair[1], true);
+            let cell = self.emit(doc, pair[0] + 1, pair[1], true)?;
             if let Some(id) = cell {
                 for &target in self
                     .table_header
@@ -860,6 +884,11 @@ impl Adapter<'_> {
         if self.table_header.is_empty() {
             self.table_header = cells
         }
+        check_graph(
+            &doc.doc_id,
+            doc.occurrences.len(),
+            doc.edges.len() + self.refs.len(),
+        )
     }
     fn scan(
         &mut self,
@@ -874,12 +903,7 @@ impl Adapter<'_> {
         // following label. Structural boundaries reset this association.
         let mut postfix_target = None;
         while i < doc.extracted.len() {
-            if doc.occurrences.len() > 250_000
-                || doc.edges.len() + self.refs.len() > 1_000_000
-                || self.scopes.len() > 128
-            {
-                return Err("research document exceeds structural limits".into());
-            }
+            check_limit(&doc.doc_id, "scopes", self.scopes.len() as u64, 128)?;
             let s = &doc.extracted[i..];
             let c = s.chars().next().unwrap();
             if line_start && !matches!(c, ' ' | '\t' | '\r') {
@@ -917,13 +941,13 @@ impl Adapter<'_> {
                 {
                     postfix_target = None;
                     let end = i + s.find('\n').unwrap_or(s.len());
-                    self.emit(doc, start, i, false);
+                    self.emit(doc, start, i, false)?;
                     if heading {
                         let name = doc.extracted[i + hashes..end].to_owned();
                         self.heading(doc, hashes, &name);
                         i = end;
                     } else if table {
-                        self.table(doc, i, end);
+                        self.table(doc, i, end)?;
                         i = end
                     }
                     start = i;
@@ -959,7 +983,7 @@ impl Adapter<'_> {
                     {
                         let key = word.to_owned();
                         let name = if marker { env } else { arg }.to_owned();
-                        self.emit(doc, start, i, false);
+                        self.emit(doc, start, i, false)?;
                         if key != "label" {
                             postfix_target = None;
                         }
@@ -1018,7 +1042,7 @@ impl Adapter<'_> {
                             .trim_end_matches([' ', '\t'])
                             .ends_with('\n')
                     {
-                        self.emit(doc, start, i, false);
+                        self.emit(doc, start, i, false)?;
                         postfix_target = None;
                         if begin {
                             self.begin(doc, "proof")
@@ -1042,11 +1066,11 @@ impl Adapter<'_> {
                     || !c.is_ascii())
                 && (c != '.' || !continues_after_period(&doc.extracted, i - 1))
             {
-                postfix_target = self.emit(doc, start, i, false);
+                postfix_target = self.emit(doc, start, i, false)?;
                 start = i;
             }
         }
-        self.emit(doc, start, i, false);
+        self.emit(doc, start, i, false)?;
         if let Some(f) = self.scopes.iter().find(|s| !s.env.is_empty()) {
             Self::flag_from(doc, f.start)
         }
@@ -1064,12 +1088,18 @@ impl Adapter<'_> {
             }
             self.refs.push((i, label.into(), RefIntent::Directive));
         }
-        Ok(())
+        check_limit(&doc.doc_id, "scopes", self.scopes.len() as u64, 128)?;
+        check_graph(
+            &doc.doc_id,
+            doc.occurrences.len(),
+            doc.edges.len() + self.refs.len(),
+        )
     }
 }
 
 impl Labels {
     fn resolve(&self, doc: &mut ResearchDocIR, refs: Vec<Reference>) -> Result<(), String> {
+        let occurrences = doc.occurrences.len();
         for (i, label, intent) in refs {
             let o = &mut doc.occurrences[i];
             if let Some(binding) = self
@@ -1090,9 +1120,7 @@ impl Labels {
                 } else {
                     DependencyKind::RefersTo
                 };
-                if doc.edges.len() + targets.len() > 1_000_000 {
-                    return Err("reference fanout".into());
-                }
+                check_graph(&doc.doc_id, occurrences, doc.edges.len() + targets.len())?;
                 for &target in targets {
                     doc.edges.push(DependencyEdge {
                         from_occ: o.occ_id,
@@ -1832,9 +1860,7 @@ pub(super) fn project_docs(inputs: BTreeMap<String, String>) -> Result<Vec<Resea
     for doc in super::lean::project(&lean)? {
         count += doc.occurrences.len();
         edges += doc.edges.len();
-        if count > 250_000 || edges > 1_000_000 {
-            return Err("research graph exceeds import limits".into());
-        }
+        check_graph(&doc.doc_id, count, edges)?;
         docs.push(doc);
     }
     for (id, source) in inputs {
@@ -1855,18 +1881,33 @@ pub(super) fn project_docs(inputs: BTreeMap<String, String>) -> Result<Vec<Resea
         };
         count += doc.occurrences.len();
         edges += doc.edges.len();
-        if count > 250_000 || edges + refs > 1_000_000 {
-            return Err("research graph exceeds import limits".into());
-        }
+        check_graph(&doc.doc_id, count, edges + refs)?;
         docs.push(doc);
     }
     for (i, refs) in pending {
         edges -= docs[i].edges.len();
         labels.resolve(&mut docs[i], refs)?;
         edges += docs[i].edges.len();
-        if edges > 1_000_000 {
-            return Err("research graph exceeds import limits".into());
-        }
+        check_graph(&docs[i].doc_id, count, edges)?;
     }
     Ok(docs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_unterminated_statement_checks_import_limits() {
+        let mut doc = ResearchDocIR::parse("last.md", "Final statement").unwrap();
+        doc.occurrences.resize(250_000, doc.occurrences[0].clone());
+        let err = Adapter::default().scan(&mut doc, vec![]).unwrap_err();
+        assert_eq!(
+            err,
+            "research import limit exceeded: occurrences observed=250001 max=250000 doc_id=last.md"
+        );
+        check_graph("last.md", 250_000, 1_000_000).unwrap();
+        assert_eq!(check_graph("last.md", 1, 1_000_001).unwrap_err(),
+            "research import limit exceeded: dependencies observed=1000001 max=1000000 doc_id=last.md");
+    }
 }

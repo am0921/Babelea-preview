@@ -524,6 +524,13 @@ impl Tombstone {
             other => other?,
         };
         if !meta.is_file() || meta.len() != Self::encoded_len(num_facts) as u64 {
+            // Check the legacy prefix even on size mismatch, without reading an unbounded file.
+            if meta.is_file() && meta.len() >= 8 {
+                use std::io::Read;
+                let mut header = [0; 8];
+                std::fs::File::open(&side)?.read_exact(&mut header)?;
+                Self::reject_legacy(&header)?;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid .btomb sidecar",
@@ -543,9 +550,17 @@ impl Tombstone {
         Self::from_bytes(&std::fs::read(path)?)
     }
 
+    fn reject_legacy(bytes: &[u8]) -> io::Result<()> {
+        if bytes.starts_with(b"BTOMB\x00\x01\x00") {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported legacy .btomb v1 sidecar: rebuild pack from source rather than deleting .btomb so tombstoned facts are not resurrected"));
+        }
+        Ok(())
+    }
+
     /// Reject incomplete, noncanonical or corrupt bitmaps, including unchecked v1 files.
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+        Self::reject_legacy(bytes)?;
         if bytes.len() < 12 || bytes[..8] != BTOMB_MAGIC {
             return Err(invalid("invalid .btomb header"));
         }

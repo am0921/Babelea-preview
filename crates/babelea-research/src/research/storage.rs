@@ -486,7 +486,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+fn files(root: &Path, input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
     for entry in fs::read_dir(input).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let typ = entry.file_type().map_err(|e| e.to_string())?;
@@ -495,7 +495,7 @@ fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
         }
         let path = entry.path();
         if typ.is_dir() {
-            files(&path, out)?
+            files(root, &path, out)?
         } else if typ.is_file()
             && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 matches!(
@@ -504,10 +504,9 @@ fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
                 )
             })
         {
+            let id = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+            super::ir::check_limit(&id, "documents", out.len() as u64 + 1, 4096)?;
             out.insert(path);
-            if out.len() > 4096 {
-                return Err("too many research documents".into());
-            }
         }
     }
     Ok(())
@@ -594,7 +593,7 @@ pub fn ingest<T: Tokenizer>(
     let mut paths = BTreeSet::new();
     let directory = input.is_dir();
     let root = if directory {
-        files(input, &mut paths)?;
+        files(input, input, &mut paths)?;
         input
     } else {
         paths.insert(input.to_path_buf());
@@ -614,7 +613,8 @@ pub fn ingest<T: Tokenizer>(
     for output in &mut outputs {
         *output = normalized_output(output).map_err(|e| e.to_string())?;
     }
-    let mut remaining = 64 * 1024 * 1024_u64;
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let mut used = 0u64;
     for file in paths {
         // Document IDs are hashed and matched against literal TeX import names.
         let id = file
@@ -643,16 +643,18 @@ pub fn ingest<T: Tokenizer>(
             }
         }
         use std::io::Read;
-        if meta.len() > remaining {
-            return Err("research import exceeds 64 MiB".into());
-        }
+        super::ir::check_limit(
+            &id,
+            "input_bytes",
+            used.saturating_add(meta.len()),
+            MAX_BYTES,
+        )?;
         let mut source = String::new();
         fs::File::open(&src)
-            .and_then(|f| f.take(remaining + 1).read_to_string(&mut source))
+            .and_then(|f| f.take(MAX_BYTES - used + 1).read_to_string(&mut source))
             .map_err(|e| format!("{id}: {e}"))?;
-        remaining = remaining
-            .checked_sub(source.len() as u64)
-            .ok_or("research import exceeds 64 MiB")?;
+        used += source.len() as u64;
+        super::ir::check_limit(&id, "input_bytes", used, MAX_BYTES)?;
         inputs.insert(id, source);
     }
     let docs = super::ir::project_docs(inputs)?;

@@ -1,10 +1,8 @@
 //! Compiled constraints, conflict traces, and counterfactual impact.
 
 use babelea::code::constraint_atoms::{
-    compile_batch_constraint_atoms, compile_constraint_atoms, decode_constraint_atoms_section,
-    encode_constraint_atoms_section, merge_remap_constraint_atoms, AtomCodecError, ConstraintOp,
-    TypedConstraintAtom, UnitDimension, CONSTRAINT_ATOM_BYTES, TAG_CONSTRAINT_ATOMS, VALID_DAY_MAX,
-    VALID_DAY_MIN,
+    compile_batch_constraint_atoms, compile_constraint_atoms, ConstraintOp, TypedConstraintAtom,
+    UnitDimension, CONSTRAINT_ATOM_BYTES, TAG_CONSTRAINT_ATOMS, VALID_DAY_MAX, VALID_DAY_MIN,
 };
 
 #[test]
@@ -25,16 +23,6 @@ fn issue25_typed_constraint_atom_layout_and_codec_validation() {
     ];
     let atoms = compile_batch_constraint_atoms(&records);
     assert_eq!(atoms.len(), 5);
-
-    let encoded = encode_constraint_atoms_section(&atoms);
-    assert_eq!(encoded.len(), 5 * 24);
-
-    let decoded = decode_constraint_atoms_section(&encoded).expect("valid 24B records");
-    assert_eq!(decoded, atoms);
-
-    // Truncated byte slice must fail cleanly with UnalignedLength.
-    let err = decode_constraint_atoms_section(&encoded[..25]).unwrap_err();
-    assert_eq!(err, AtomCodecError::UnalignedLength { byte_len: 25 });
 }
 
 #[test]
@@ -77,25 +65,6 @@ fn issue25_si_binary_and_japanese_normalization_equivalence() {
     assert_eq!(unbounded.valid_from_day, VALID_DAY_MIN);
     assert_eq!(unbounded.valid_to_day, VALID_DAY_MAX);
     assert!(unbounded.temporally_overlaps(jp1));
-}
-
-#[test]
-fn issue25_k_way_merge_remap_drops_tombstoned_and_sorts_dense_ids() {
-    let s0 = compile_batch_constraint_atoms(&[
-        (0, "Alpha.limit <= 100 MiB"),
-        (1, "Alpha.limit >= 10 MiB"),
-    ]);
-    let s1 =
-        compile_batch_constraint_atoms(&[(0, "Beta.timeout <= 50 ms"), (1, "Gamma.temp <= 80 °C")]);
-
-    let remap0 = [None, Some(10u32)];
-    let remap1 = [Some(3u32), Some(7u32)];
-
-    let merged = merge_remap_constraint_atoms(&[(&s0, &remap0), (&s1, &remap1)]);
-    let ids: Vec<u32> = merged.iter().map(|a| a.dense_id).collect();
-    assert_eq!(ids, vec![3, 7, 10]);
-    assert_eq!(merged[1].unit(), UnitDimension::TempKelvin);
-    assert!((merged[1].val_hi - 353.15).abs() < 1e-2);
 }
 
 #[test]

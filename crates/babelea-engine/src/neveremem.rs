@@ -849,7 +849,8 @@ pub fn apply_deterministic_decay(
     let mut archived_count = 0usize;
 
     for mut e in entries {
-        if e.locked {
+        // Deletion markers must outlive the transcript they suppress.
+        if e.locked || e.status == "removed" {
             continue;
         }
         let ref_date = if !e.decayed.is_empty() {
@@ -1220,6 +1221,7 @@ pub fn build_repository_index(repo_dir: &Path) -> Result<usize, String> {
 fn build_index_at_root(root_dir: &Path) -> Result<usize, String> {
     ensure_index_destinations_safe(root_dir)?;
     let mut entries = load_entries(root_dir, true)?;
+    entries.retain(|e| e.status != "removed");
     entries.sort_by(|a, b| b.salience.cmp(&a.salience).then_with(|| a.id.cmp(&b.id)));
 
     let mut index_md = String::from("# INDEX\n\n");
@@ -1326,6 +1328,16 @@ pub fn ingest_raw_text_to_repo(
     raw_text: &str,
     opts: &IngestOptions,
 ) -> Result<IngestReport, String> {
+    edit_memory_repo(repo_dir, raw_text, opts, None)
+}
+
+/// Retire exact active statements and ingest their replacement under one repository lock.
+pub fn edit_memory_repo(
+    repo_dir: &Path,
+    raw_text: &str,
+    opts: &IngestOptions,
+    remove_core_text: Option<&str>,
+) -> Result<IngestReport, String> {
     let root_dir = &checked_repo_root(repo_dir, true)?;
     let _lock = lock_repository(root_dir)?;
     let entries_dir = root_dir.join("entries");
@@ -1335,6 +1347,24 @@ pub fn ingest_raw_text_to_repo(
     let mut report = IngestReport::default();
     let base_day = parse_iso_day(&opts.today_iso);
 
+    if let Some(previous) = remove_core_text {
+        let prior = extract_ingest_statements(previous);
+        for entry in &mut existing {
+            if entry.status != "active" {
+                continue;
+            }
+            let day = parse_iso_day(&entry.event_date);
+            if prior.iter().any(|s| {
+                s == &entry.body
+                    || day.is_some_and(|d| resolve_relative_date_additive(s, d) == entry.body)
+            }) {
+                entry.pin = false;
+                entry.status = "removed".into();
+                update_entry(root_dir, entry)?;
+                report.superseded_ids.push(entry.id.clone());
+            }
+        }
+    }
     let statements = extract_ingest_statements(raw_text);
     for stmt in statements {
         let etype = classify_ingest_type(&stmt);
@@ -1359,16 +1389,32 @@ pub fn ingest_raw_text_to_repo(
         };
         let new_sig = DedupSignature::from_text(&grounded_preview);
 
-        let mut confirmed_idx = None;
-        for (idx, old) in existing.iter().enumerate() {
-            let old_sig = DedupSignature::from_text(&old.body);
-            if is_near_duplicate(&new_sig, std::slice::from_ref(&old_sig)) {
-                confirmed_idx = Some(idx);
-                break;
-            }
+        let explicit = opts.force_core || opts.pin;
+        let matches = |old: &MemoryEntry| {
+            old.body == grounded_preview
+                || (!explicit
+                    && is_near_duplicate(&new_sig, &[DedupSignature::from_text(&old.body)]))
+        };
+        // Check every tombstone before confirming a near-duplicate active entry.
+        if !explicit
+            && existing
+                .iter()
+                .any(|old| old.status == "removed" && matches(old))
+        {
+            continue;
         }
+        // Prefer a live copy when a historical duplicate is still retired.
+        let confirmed_idx = existing
+            .iter()
+            .position(|old| old.status == "active" && matches(old))
+            .or_else(|| existing.iter().position(matches));
         if let Some(idx) = confirmed_idx {
             let old = &mut existing[idx];
+            if old.status == "removed" {
+                old.pin = opts.pin;
+                old.depth = Depth::Core;
+                old.locked = true;
+            }
             old.updated = opts.today_iso.clone();
             old.salience = old.salience.max(salience);
             if old.status != "active" {
@@ -1376,6 +1422,10 @@ pub fn ingest_raw_text_to_repo(
             }
             if old.depth == Depth::Settled && depth == Depth::Surface {
                 old.depth = Depth::Surface;
+            }
+            if opts.force_core {
+                old.depth = Depth::Core;
+                old.locked = true;
             }
             if opts.pin {
                 old.pin = true;
@@ -1392,7 +1442,7 @@ pub fn ingest_raw_text_to_repo(
         let new_topic = extract_statement_topic_head(&stmt);
 
         let mut related_ids: Vec<String> = Vec::new();
-        for old in &mut existing {
+        for old in existing.iter_mut().filter(|e| e.status != "removed") {
             let mut linked = false;
             if etype != EntryType::Intention
                 && old.etype != EntryType::Intention
@@ -2159,6 +2209,52 @@ fn generate_deterministic_entry_id(
 mod tests {
     use super::*;
     use crate::tokenizer::O200kTokenizer;
+
+    #[test]
+    fn removal_retires_all_copies_and_only_explicit_ingest_restores_one() {
+        let tmp = std::env::temp_dir().join(format!("babelea_retire_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let text = "The user prefers magenta notebooks for Orion research.";
+        let opts = IngestOptions {
+            today_iso: "2026-10-01".into(),
+            ..Default::default()
+        };
+        ingest_raw_text_to_repo(&tmp, text, &opts).unwrap();
+        let mut copy = load_memory_repo(&tmp).unwrap().pop().unwrap();
+        copy.id = "copy".into();
+        copy.pin = true;
+        copy.depth = Depth::Core;
+        fs::write(tmp.join("entries/copy.md"), serialize_entry_markdown(&copy)).unwrap();
+        let report = edit_memory_repo(&tmp, "", &opts, Some(text)).unwrap();
+        assert_eq!(report.superseded_ids.len(), 2);
+        assert_eq!(
+            ingest_raw_text_to_repo(&tmp, text, &opts)
+                .unwrap()
+                .total_active,
+            0
+        );
+        assert_eq!(
+            ingest_raw_text_to_repo(&tmp, &text.to_lowercase(), &opts)
+                .unwrap()
+                .total_active,
+            0
+        );
+        assert_eq!(
+            apply_deterministic_decay(&tmp, "2028-10-01").unwrap(),
+            (0, 0)
+        );
+        let explicit = IngestOptions { pin: true, ..opts };
+        let report = ingest_raw_text_to_repo(&tmp, text, &explicit).unwrap();
+        assert!(report.created_ids.is_empty());
+        assert_eq!(report.updated_ids.len(), 1);
+        let entries = load_memory_repo(&tmp).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.status == "removed" && !e.pin));
+        assert!(entries
+            .iter()
+            .any(|e| e.status == "active" && e.pin && e.locked && e.depth == Depth::Core));
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn neveremem_ingest_supersedes_packs_within_exact_budget_and_decays() {
