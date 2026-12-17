@@ -25,11 +25,12 @@ env:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       hermes: ${{ steps.filter.outputs.hermes }}
+      cross_os: ${{ steps.filter.outputs.cross_os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,10 +39,12 @@ jobs:
       - name: Check dependency policy and select jobs
         id: filter
         env:
+          PUSH_BEFORE: ${{ github.event.before }}
           MERGE_BASE: ${{ github.event.merge_group.base_sha }}
         run: |
           python3 -I - <<'PY'
           import os
+          import re
           import subprocess
           import tomllib
           from pathlib import Path
@@ -93,44 +96,81 @@ jobs:
           def git(*args):
               return subprocess.check_output(["git", *args])
 
-          rust = hermes = True
+          rust = hermes = cross_os = True
           event = os.environ["GITHUB_EVENT_NAME"]
-          if event in ("pull_request", "merge_group"):
+          if event in ("push", "pull_request", "merge_group"):
               try:
-                  base = (git("rev-parse", "HEAD^1").strip().decode()
-                          if event == "pull_request" else os.environ["MERGE_BASE"])
+                  if event == "push":
+                      base = os.environ.get("PUSH_BEFORE", "")
+                  elif event == "merge_group":
+                      base = os.environ.get("MERGE_BASE", "")
+                  else:
+                      base = git("rev-parse", "HEAD^1").strip().decode()
+                  if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base) or not base.strip("0"):
+                      raise ValueError("invalid diff base")
                   git("cat-file", "-e", f"{base}^{{commit}}")
                   # NUL delimiters handle arbitrary file names. Count both ends of moves.
-                  paths = git("diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--").split(b"\0")
-              except subprocess.CalledProcessError:
+                  paths = [p for p in git("diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--").split(b"\0") if p]
+              except (ValueError, subprocess.CalledProcessError):
                   print("::warning::Cannot verify the diff base. Running all jobs.")
               else:
-                  # Only known docs, metadata and Hermes paths may skip Rust.
-                  metadata = (b"LICENSE", b".gitignore", b".github/dependabot.yml",
-                              b".github/workflows/scorecard.yml")
-                  skipped_dirs = (b"assets/", b"integrations/claude-code/", b"integrations/codex/")
-                  rust = hermes = False
-                  for path in filter(None, paths):
-                      python_test = (path.startswith(b"tests/test_") and path.endswith(b".py")
-                                     and path.count(b"/") == 1)
-                      if path.startswith(b"integrations/hermes/") or python_test:
-                          hermes = True
-                      elif path.endswith(b".md") or path in metadata or path.startswith(skipped_dirs):
-                          continue
-                      else:
-                          rust = hermes = True
-                          break
+                  os_sensitive_exact = {
+                      b"Cargo.toml",
+                      b"Cargo.lock",
+                      b"src/main.rs",
+                      b"crates/babelea-core/src/bpack.rs",
+                      b"crates/babelea-research/src/research/resident.rs",
+                      b"crates/babelea-core/src/fs_lock.rs",
+                      b"crates/babelea-core/src/reader.rs",
+                      b"crates/babelea-engine/src/overlay.rs",
+                      b"crates/babelea-engine/src/neveremem.rs",
+                  }
+                  def platform_sensitive(path):
+                      if (path in os_sensitive_exact or path.startswith(b".github/workflows/")
+                              or re.fullmatch(rb"crates/[^/]+/Cargo\.toml", path)):
+                          return True
+                      if not path.endswith(b".rs"):
+                          return False
+                      source = Path(os.fsdecode(path))
+                      if source.is_symlink():
+                          return True
+                      if not source.is_file():
+                          return False
+                      contents = source.read_bytes()
+                      return any(marker in contents for marker in
+                                 (b"cfg(windows", b"cfg(unix", b"cfg(not(unix", b"cfg(target_os"))
+
+                  cross_os = any(map(platform_sensitive, paths))
+                  if event in ("pull_request", "merge_group"):
+                      # Only known docs, metadata and Hermes paths may skip Rust.
+                      metadata = (b"LICENSE", b".gitignore", b".github/dependabot.yml",
+                                  b".github/workflows/scorecard.yml")
+                      skipped_dirs = (b"assets/", b"integrations/claude-code/", b"integrations/codex/")
+                      rust = hermes = False
+                      for path in paths:
+                          python_test = (path.startswith(b"tests/test_") and path.endswith(b".py")
+                                         and path.count(b"/") == 1)
+                          if path.startswith(b"integrations/hermes/") or python_test:
+                              hermes = True
+                          elif path.endswith(b".md") or path in metadata or path.startswith(skipped_dirs):
+                              continue
+                          else:
+                              rust = hermes = True
+                              break
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print(f"rust={str(rust).lower()}", file=out)
               print(f"hermes={str(hermes).lower()}", file=out)
+              print(f"cross_os={str(cross_os).lower()}", file=out)
           PY
 
   lint:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,6 +179,9 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
+          shared-key: lint-arm64
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps
@@ -146,7 +189,7 @@ jobs:
   msrv:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,73 +200,92 @@ jobs:
           toolchain: "1.85"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: msrv-1.85
+          cache-all-crates: true
+          shared-key: msrv-1.85-arm64
       - run: cargo check --workspace --locked --all-targets
 
   test:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.hermes == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-all-crates: true
+          shared-key: test-ci-arm64
+      - name: Run Rust workspace test suite (opt-level=1 + debug assertions)
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo test --workspace --locked --profile ci --all-targets
+      - name: Build CLI binary for Hermes-only changes
+        if: needs.changes.outputs.rust != 'true' && needs.changes.outputs.hermes == 'true'
+        run: cargo build --locked --profile ci --bin babelea
+      - name: Run Hermes Python compile and test suite
+        if: needs.changes.outputs.hermes == 'true'
+        env:
+          BABELEA_BIN: ${{ github.workspace }}/target/ci/babelea
+        run: |
+          python3 -m py_compile integrations/hermes/__init__.py integrations/hermes/cli.py
+          python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  cross-os:
+    needs: changes
+    if: needs.changes.outputs.cross_os == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked --release --all-targets
-      - name: Exercise debug assertions and overflow checks
-        if: matrix.os == 'ubuntu-24.04-arm'
-        run: cargo test --locked --test pbt_core --test pbt_research
-
-  hermes:
-    needs: changes
-    if: needs.changes.outputs.hermes == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-      - run: cargo build --locked --release --bin babelea
-      - run: python3 -m py_compile integrations/hermes/__init__.py integrations/hermes/cli.py
-      - run: python3 -m unittest discover -s tests -p "test_*.py" -v
-        env:
-          BABELEA_BIN: ${{ github.workspace }}/target/release/babelea
+          cache-all-crates: true
+          shared-key: cross-ci-${{ matrix.os }}
+      - run: cargo test --workspace --locked --profile ci --all-targets
 
   ci-gate:
     if: always()
-    needs: [changes, lint, msrv, test, hermes]
-    runs-on: ubuntu-latest
+    needs: [changes, lint, msrv, test, cross-os]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:
       - name: Require successful classification and all selected checks
         env:
-          RUST_SELECTED: ${{ needs.changes.outputs.rust == 'true' }}
-          HERMES_SELECTED: ${{ needs.changes.outputs.hermes == 'true' }}
+          RUST_OUT: ${{ needs.changes.outputs.rust }}
+          HERMES_OUT: ${{ needs.changes.outputs.hermes }}
+          CROSS_OS_OUT: ${{ needs.changes.outputs.cross_os }}
           CHANGES: ${{ needs.changes.result }}
           LINT: ${{ needs.lint.result }}
           MSRV: ${{ needs.msrv.result }}
           TEST: ${{ needs.test.result }}
-          HERMES: ${{ needs.hermes.result }}
+          CROSS_OS: ${{ needs.cross-os.result }}
         run: |
-          echo "changes=$CHANGES lint=$LINT msrv=$MSRV test=$TEST hermes=$HERMES"
+          echo "changes=$CHANGES lint=$LINT msrv=$MSRV test=$TEST cross_os=$CROSS_OS"
           [[ "$CHANGES" == success ]] || exit 1
-          if [[ "$RUST_SELECTED" == true ]]; then
-            [[ "$LINT" == success && "$MSRV" == success && "$TEST" == success ]] || exit 1
-          fi
-          if [[ "$HERMES_SELECTED" == true ]]; then
-            [[ "$HERMES" == success ]] || exit 1
-          fi
-          for result in "$LINT" "$MSRV" "$TEST" "$HERMES"; do
-            [[ "$result" == success || "$result" == skipped ]] || exit 1
+          for selection in "$RUST_OUT" "$HERMES_OUT" "$CROSS_OS_OUT"; do
+            [[ "$selection" == true || "$selection" == false ]] || exit 1
           done
+          require_result() {
+            if [[ "$1" == true ]]; then
+              [[ "$2" == success ]] || exit 1
+            else
+              [[ "$2" == skipped ]] || exit 1
+            fi
+          }
+          require_result "$RUST_OUT" "$LINT"
+          require_result "$RUST_OUT" "$MSRV"
+          test_selected="$RUST_OUT"
+          if [[ "$HERMES_OUT" == true ]]; then test_selected=true; fi
+          require_result "$test_selected" "$TEST"
+          require_result "$CROSS_OS_OUT" "$CROSS_OS"

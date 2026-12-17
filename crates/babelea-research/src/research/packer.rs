@@ -1,9 +1,12 @@
 //! Retrieve before truncation, then pack dependency-complete, costed bundles.
 use super::cold_start::named_anchors;
-use super::ir::{inline_condition, DependencyKind, OccurrenceRole, UNRESOLVED_REF};
+use super::ir::{
+    inline_condition, DependencyKind, OccurrenceRole, UNPROVED_HOLE, UNRESOLVED_REF,
+    UNTRUSTED_AXIOM,
+};
 use super::ledger::{EvidenceEvent, EvidenceLedger, Outcome, ResearchFeatures10};
 use super::math_rel::{extract_relations, number_len, operator, subscripts, symbol, MathRelation};
-use super::{ResearchIndex, ResearchView};
+use super::{Action, CheckOutcome, ClaimRevision, ResearchIndex, ResearchView};
 use crate::text_norm::content_stems;
 use crate::tokenizer::Tokenizer;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -158,7 +161,7 @@ fn negative(o: Outcome) -> bool {
 }
 
 fn event_text(e: &EvidenceEvent) -> String {
-    use super::ledger::{Action, ReportOutcome};
+    use super::ledger::ReportOutcome;
     let mut text = match &e.governance {
         None => format!("LegacyReport({:?})", e.outcome),
         Some((_, action)) => match action {
@@ -293,6 +296,16 @@ impl ResearchIndex {
             }
         }
         let projection = self.resident_projection(view.ledger);
+        let exploring = matches!(
+            options.mode,
+            ResearchMode::Explore | ResearchMode::MlExperiment
+        );
+        let has_negatives = exploring
+            && view.ledger.epoch() != 0
+            && projection
+                .epistemic_mask
+                .iter()
+                .any(|m| m & Outcome::CounterexampleFound as u16 != 0);
         let mut candidates = vec![];
         for (id, hits) in matches {
             let (_, o) = self.lookup(id).unwrap();
@@ -316,7 +329,19 @@ impl ResearchIndex {
                 }
                 _ => 0,
             };
-            if mask & preferred != 0 {
+            let refuted = has_negatives
+                && (view.refuted(id)
+                    || !self.dependencies(id).is_empty()
+                        && self.closure(id).is_some_and(|chain| {
+                            chain.into_iter().any(|n| n != id && view.refuted(n))
+                        }));
+            if exploring && mask != 0 {
+                let divisor = 1 + view.stall_count(id);
+                score /= (divisor * divisor) as f64;
+            }
+            if refuted {
+                score /= 16.0;
+            } else if mask & preferred != 0 {
                 score *= 3.0
             }
             if options.mode == ResearchMode::MlExperiment
@@ -487,7 +512,12 @@ impl ResearchIndex {
                     _ => "Claim",
                 }
             };
-            let mut line = format!("[{tag} occ={id}] {text}");
+            let flags = view.badges(id, o.uncertainty_flags);
+            let mut line = if flags.is_empty() {
+                format!("[{tag} occ={id}] {text}")
+            } else {
+                format!("[{tag} occ={id}] [{}] {text}", flags.join(" "))
+            };
             for e in view.current(id) {
                 if i >= direct && !negative(e.outcome) {
                     continue;
@@ -592,6 +622,95 @@ impl ResearchIndex {
     }
 }
 impl ResearchView<'_> {
+    fn refuted(&self, id: u64) -> bool {
+        self.ledger.conflicting_refutation(id, &self.scope)
+            || self.ledger.current(id).any(|e| {
+                // Auditor objections and candidate reports share the negative bit.
+                e.outcome == Outcome::CounterexampleFound
+                    && e.revision.occ_ids.len() == 1
+                    && (self.scope.is_empty()
+                        || e.revision.scope.is_empty()
+                        || e.revision.scope == self.scope)
+                    && matches!(
+                        e.governance,
+                        None | Some((
+                            _,
+                            Action::Check {
+                                outcome: CheckOutcome::Refuted,
+                                ..
+                            }
+                        ))
+                    )
+            })
+    }
+
+    fn stall_count(&self, id: u64) -> usize {
+        let revision = ClaimRevision {
+            occ_ids: vec![id],
+            scope: self.scope.clone(),
+        };
+        let state = self.ledger.state(&revision);
+        let mut stalls = 0usize;
+        let mut observations = 0usize;
+        let mut context = None;
+        // A later challenge can hide an earlier pass from current(). Keep
+        // that boundary when the receipt still matches the live graph.
+        for e in self.ledger.for_occ(id).filter(|e| e.revision == revision) {
+            match &e.governance {
+                Some((
+                    _,
+                    Action::Check {
+                        outcome: CheckOutcome::FormalPass | CheckOutcome::Reproduced,
+                        context_sha256,
+                        ..
+                    },
+                )) if *context.get_or_insert_with(|| self.index.context_sha256(&revision))
+                    == Some(*context_sha256) =>
+                {
+                    stalls = 0;
+                    observations = 0;
+                }
+                Some((_, Action::Challenge { .. })) if state.pending.contains(&e.epoch) => {
+                    stalls += 1
+                }
+                Some((
+                    _,
+                    Action::Check {
+                        outcome: CheckOutcome::CheckFailed,
+                        ..
+                    },
+                )) => stalls += 1,
+                Some((_, Action::Report { .. })) if e.outcome == Outcome::Inconclusive => {
+                    stalls += 1
+                }
+                None if e.outcome == Outcome::Inconclusive => observations += 1,
+                None if e.outcome == Outcome::Revoked => observations = 0,
+                _ => {}
+            }
+        }
+        (stalls + observations).min(5)
+    }
+
+    fn badges(&self, id: u64, uncertainty: u16) -> Vec<&'static str> {
+        let (state, stale) = self.revision_state(&ClaimRevision {
+            occ_ids: vec![id],
+            scope: self.scope.clone(),
+        });
+        [
+            (uncertainty & UNPROVED_HOLE != 0, "unproved_hole"),
+            (uncertainty & UNTRUSTED_AXIOM != 0, "untrusted_axiom"),
+            (uncertainty & UNRESOLVED_REF != 0, "unresolved_ref"),
+            (self.vacuous(id), "vacuous"),
+            (stale, "stale"),
+            (!state.pending.is_empty(), "challenged"),
+            (self.refuted(id), "refuted"),
+            (self.stall_count(id) >= 2, "stalled"),
+        ]
+        .into_iter()
+        .filter_map(|(active, label)| active.then_some(label))
+        .collect()
+    }
+
     pub fn query<T: Tokenizer>(&self, query: &str, options: QueryOptions, tok: &T) -> String {
         self.pack(query, options, tok, |_, f| f)
     }

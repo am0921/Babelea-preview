@@ -2889,10 +2889,59 @@ impl OverlayEngine {
         facet_filter: impl Into<FacetFilter<'f>>,
         top_k: usize,
     ) -> (Vec<OverlayHit>, OverlaySearchStats) {
-        let facet_filter = facet_filter.into();
+        self.search_exploration(
+            tokenizer,
+            query_text,
+            anchor_texts,
+            facet_filter.into(),
+            top_k,
+            true,
+            None,
+        )
+    }
+
+    /// Filter before selecting bridge seeds and at each subsequent hop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_exploration<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        query_text: &str,
+        anchor_texts: &[String],
+        facet_filter: FacetFilter<'_>,
+        top_k: usize,
+        multihop: bool,
+        hints: Option<&babelea_core::swarm::Hints>,
+    ) -> (Vec<OverlayHit>, OverlaySearchStats) {
         let t0 = Instant::now();
-        let (hop1, mut stats) =
-            self.search(tokenizer, query_text, anchor_texts, facet_filter, top_k);
+        let search = |q: &str, anchors: &[String], k: usize| {
+            let pool = hints.map_or(k, |h| h.candidate_limit(k));
+            let (mut hits, stats) = self.search(tokenizer, q, anchors, facet_filter, pool);
+            if let Some(hints) = hints {
+                hits.retain_mut(|hit| {
+                    if !hints.anchored(hit.fact_id) {
+                        return true;
+                    }
+                    let Some(d) =
+                        hints.divisor("primary", hit.fact_id, &self.hit_text(tokenizer, hit))
+                    else {
+                        return false;
+                    };
+                    hit.score /= d;
+                    true
+                });
+                hits.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.fact_id.cmp(&b.fact_id))
+                });
+                hits.truncate(k);
+            }
+            (hits, stats)
+        };
+        let (hop1, mut stats) = search(query_text, anchor_texts, top_k);
+        if !multihop {
+            return (hop1, stats);
+        }
         if hop1.is_empty() || top_k == 0 {
             return (hop1, stats);
         }
@@ -2911,7 +2960,7 @@ impl OverlayEngine {
                     continue;
                 }
                 queried_bridges.push(b1.clone());
-                let (cand2, st2) = self.search(tokenizer, &b1, &[], facet_filter, 8);
+                let (cand2, st2) = search(&b1, &[], 8);
                 stats.base_stats.docs_scored += st2.base_stats.docs_scored;
                 stats.base_stats.blocks_skipped += st2.base_stats.blocks_skipped;
                 stats.base_stats.blocks_decoded += st2.base_stats.blocks_decoded;
@@ -2950,7 +2999,7 @@ impl OverlayEngine {
                 }
                 queried_bridges.push(b2.clone());
                 hop3_queries += 1;
-                let (cand3, st3) = self.search(tokenizer, &b2, &[], facet_filter, 8);
+                let (cand3, st3) = search(&b2, &[], 8);
                 stats.base_stats.docs_scored += st3.base_stats.docs_scored;
                 stats.base_stats.blocks_skipped += st3.base_stats.blocks_skipped;
                 stats.base_stats.blocks_decoded += st3.base_stats.blocks_decoded;
@@ -5085,6 +5134,28 @@ impl OverlayEngine {
         top_k: usize,
         max_waves: usize,
     ) -> OverlayStigmergyResult {
+        self.stigmergic_pack_with_hints(
+            tokenizer,
+            query,
+            anchors,
+            budget_tokens,
+            top_k,
+            max_waves,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stigmergic_pack_with_hints<T: Tokenizer>(
+        &self,
+        tokenizer: &T,
+        query: &str,
+        anchors: &[String],
+        budget_tokens: usize,
+        top_k: usize,
+        max_waves: usize,
+        hints: Option<&babelea_core::swarm::Hints>,
+    ) -> OverlayStigmergyResult {
         let t0 = Instant::now();
         if query.trim().is_empty() || budget_tokens == 0 || top_k == 0 {
             return OverlayStigmergyResult {
@@ -5150,13 +5221,21 @@ impl OverlayEngine {
             {
                 let mult = crate::federated::FederatedMount::domain_multiplier(q, m_dom);
                 let m_live = m_eng.stats().total_live;
-                let (m_hits, _) = m_eng.search(tokenizer, q, anc, None, k);
+                let pool = hints.map_or(k, |h| h.candidate_limit(top_k));
+                let (m_hits, _) = m_eng.search(tokenizer, q, anc, None, pool);
                 for mut h in m_hits {
                     let raw_sc = h.score;
                     let toks = m_eng.hit_tokens(&h);
                     let dec = tokenizer.decode(&toks);
                     let (boosted, gate_sc) = score_adjust(raw_sc, mult, m_live, &dec);
-                    h.score = boosted;
+                    h.score = if let Some(hints) = hints {
+                        let Some(d) = hints.divisor(m_name, h.fact_id, &dec) else {
+                            continue;
+                        };
+                        boosted / d
+                    } else {
+                        boosted
+                    };
                     out.push((m_name.to_owned(), h, gate_sc, toks));
                 }
             }
@@ -5165,6 +5244,9 @@ impl OverlayEngine {
                     .partial_cmp(&a.1.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            if hints.is_some() {
+                out.truncate(top_k);
+            }
             out
         };
 
@@ -5288,7 +5370,13 @@ impl OverlayEngine {
         let final_scored: Vec<(f64, Vec<TokenId>)> = coalition
             .iter()
             .take(8)
-            .map(|(_, h, toks, _)| (h.score, toks.clone()))
+            .map(|(mount, h, toks, text)| {
+                // Pressure affects exploration order, never evidence confidence.
+                let d = hints
+                    .and_then(|policy| policy.divisor(mount, h.fact_id, text))
+                    .unwrap_or(1.0);
+                (h.score * d, toks.clone())
+            })
             .collect();
         let final_conf = crate::pack::assess_hit_confidence(tokenizer, query, &final_scored);
         if final_conf.level == crate::pack::PackConfidence::Insufficient {

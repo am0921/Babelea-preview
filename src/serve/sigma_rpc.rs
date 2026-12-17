@@ -417,8 +417,82 @@ pub fn sigma_tool_schemas() -> Vec<JsonVal> {
             &[],
         ),
     ];
+    schemas.push(tool_schema(
+        "babelea_swarm",
+        "Plan a worker wave, get assignments, report a ticket outcome or seal a complete wave.",
+        vec![
+            ("swarm_path", "string", "Sibling .bswarm snapshot."),
+            ("op", "string", "plan, get, report or seal."),
+            ("expected_generation", "integer", "Required for plan and seal. Start at zero."),
+            ("wave", "integer", "Wave to get or seal."),
+            ("run", "string", "Run identifier."),
+            ("scope", "array", "Ordered run scope."),
+            ("context_sha256", "string", "Baseline digest in lowercase hex."),
+            ("workers", "array", "Distinct worker names."),
+            ("tasks", "array", "Branches with task, approach, basin, subject_sha256, plan_sha256 and optional gain, parents, locks and anchors."),
+            ("research", "object", "Frontier seed with pack, optional ledger, targets and requires."),
+            ("preview", "boolean", "Compute the plan without publication."),
+            ("ticket", "string", "Ticket for get or report."),
+            ("worker", "string", "Expected ticket owner."),
+            ("outcome", "string", "progress, completed, ceiling, inconclusive, challenge, check_failed, exhausted, env_fail, timeout or release."),
+            ("reason", "string", "Short reason label."),
+            ("artifact_sha256", "string", "Artifact digest in lowercase hex."),
+            ("accept", "array", "Reported tickets to reduce."),
+            ("abandon", "array", "Tickets to fence."),
+        ],
+        &["swarm_path", "op"],
+    ));
     schemas.extend(research_schemas());
     schemas
+}
+
+pub(super) fn swarm_task_schema() -> JsonVal {
+    use JsonVal as J;
+    let field = |kind: &str| obj(vec![("type", J::Str(kind.into()))]);
+    let array = |items| obj(vec![("type", J::Str("array".into())), ("items", items)]);
+    let object = |required: &[&str], properties| {
+        obj(vec![
+            ("type", J::Str("object".into())),
+            (
+                "required",
+                J::Arr(required.iter().map(|s| J::Str((*s).into())).collect()),
+            ),
+            ("properties", obj(properties)),
+            ("additionalProperties", J::Bool(false)),
+        ])
+    };
+    let parent = object(
+        &["task", "approach"],
+        vec![("task", field("string")), ("approach", field("string"))],
+    );
+    let anchor = object(
+        &["fact_id", "content_sha256"],
+        vec![
+            ("mount", field("string")),
+            (
+                "fact_id",
+                obj(vec![(
+                    "type",
+                    J::Arr(vec![J::Str("integer".into()), J::Str("string".into())]),
+                )]),
+            ),
+            ("content_sha256", field("string")),
+        ],
+    );
+    object(
+        &["task", "approach", "basin", "subject_sha256", "plan_sha256"],
+        vec![
+            ("task", field("string")),
+            ("approach", field("string")),
+            ("basin", field("string")),
+            ("subject_sha256", field("string")),
+            ("plan_sha256", field("string")),
+            ("gain", field("integer")),
+            ("parents", array(parent)),
+            ("locks", array(field("string"))),
+            ("anchors", array(anchor)),
+        ],
+    )
 }
 
 fn research_schemas() -> Vec<JsonVal> {
@@ -500,6 +574,8 @@ fn research_schemas() -> Vec<JsonVal> {
             "Retrieve research claims with prerequisites and relevant evidence from the bound pack.",
             vec![
                 ("query", "string", "Research question or formula."),
+                ("swarm_path", "string", "Sibling .bswarm snapshot, requires swarm_ticket."),
+                ("swarm_ticket", "string", "Ticket for avoidance warnings, requires swarm_path."),
                 ("mode", "string", "proof, explore, counterexample or ml."),
                 ("budget_tokens", "integer", "Token limit for the rendered evidence."),
                 ("top_k", "integer", "Candidate limit after copy attenuation."),
@@ -873,13 +949,16 @@ fn research_rpc<T: Tokenizer>(
         }
         options.budget_tokens = limit("budget_tokens", options.budget_tokens, MAX_BUDGET_TOKENS)?;
         options.top_k = limit("top_k", options.top_k, MAX_TOP_K)?;
+        let hints = swarm_hints(engine, args)?;
+        fields.remove("swarm_path");
+        fields.remove("swarm_ticket");
         if fields
             .keys()
             .any(|k| !matches!(k.as_str(), "query" | "mode" | "budget_tokens" | "top_k"))
         {
             return Err("unknown query field".into());
         }
-        let rendered = view.query(query, options, tok);
+        let rendered = crate::research_query(&view, query, options, tok, hints.as_ref());
         return Ok(obj(vec![
             (
                 "total_tokens",
@@ -1155,6 +1234,23 @@ fn collect_ranked_hits_across_mounts<T: Tokenizer>(
     all
 }
 
+fn swarm_path(engine: &OverlayEngine, args: &JsonVal) -> Result<PathBuf, String> {
+    let raw = babelea_core::json::string(args, "swarm_path")?;
+    resolve_bound_sidecar_path(engine, raw, "swarm_path", "bswarm")
+}
+
+pub(super) fn swarm_hints(
+    engine: &OverlayEngine,
+    args: &JsonVal,
+) -> Result<Option<crate::swarm::Hints>, String> {
+    if args.get("swarm_path").is_none() && args.get("swarm_ticket").is_none() {
+        return Ok(None);
+    }
+    let path = swarm_path(engine, args)?;
+    let ticket = babelea_core::json::string(args, "swarm_ticket")?;
+    crate::swarm::Hints::load_in(&path, ticket, path.parent()).map(Some)
+}
+
 /// Handle a Sigma JSON-RPC method using process-env [`SigmaFeatureToggles`]
 pub fn handle_sigma_rpc_method<T: Tokenizer>(
     engine: &mut OverlayEngine,
@@ -1181,6 +1277,15 @@ pub fn handle_sigma_rpc_method<T: Tokenizer>(
     }
     let toggles = SigmaFeatureToggles::from_env();
     let effective_toggles = toggles.with_json_overrides(args.get("toggles"))?;
+    if matches!(method, "babelea_swarm" | "babelea/swarm") {
+        let path = swarm_path(engine, args)?;
+        let mut fields = args.as_obj().ok_or("expected object arguments")?.clone();
+        fields.remove("swarm_path");
+        fields.remove("toggles");
+        return crate::swarm_request_in(&path, JsonVal::Obj(fields), path.parent(), |raw, ext| {
+            resolve_bound_sidecar_path(engine, raw, "research", ext)
+        });
+    }
     if let Some(name) = research_method(method) {
         engine
             .sync_external_changes(tokenizer)

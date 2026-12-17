@@ -515,6 +515,53 @@ fn phonetic_groups_share_documents_independently_of_query_order() {
 }
 
 #[test]
+fn phonetic_aliases_count_as_one_key_and_share_coverage_in_either_order() {
+    let tok = Tok::new();
+    for second in ["Independent observation.", "バックアップ を保存する。"] {
+        let rows = [
+            "バックアップ を毎晩実行する。",
+            second,
+            "Red mountain.",
+            "Blue sky.",
+            "Green forest.",
+        ]
+        .map(String::from);
+        let (_, _, _, mapped) = build(&tok, &rows);
+        let (_, _, _, mut live) = build(&tok, &[]);
+        for row in &rows {
+            live.upsert_fact(&tok, row, "services", None, vec![], None)
+                .unwrap();
+        }
+        for engine in [&mapped, &live] {
+            let scores = |q| {
+                engine
+                    .search(&tok, q, &[], None, 5)
+                    .0
+                    .into_iter()
+                    .map(|h| (h.fact_id, h.score))
+                    .collect::<Vec<_>>()
+            };
+            let single = scores("backup");
+            assert_eq!(
+                single.len(),
+                if second.starts_with("バックアップ") {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(scores("backup backups"), single);
+            assert_eq!(scores("backups backup"), single);
+            // With df=2, lowercase backup is not a key, while Backups is named.
+            let named = scores("Backups");
+            assert_eq!(named.len(), single.len());
+            assert_eq!(scores("backup Backups"), named);
+            assert_eq!(scores("Backups backup"), named);
+        }
+    }
+}
+
+#[test]
 fn explicit_anchor_wins_beyond_first_pool_of_ties() {
     let tok = Tok::new();
     let mut rows: Vec<_> = (0..96)

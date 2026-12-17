@@ -2647,3 +2647,272 @@ See \ref{{ass:1}}.
         }
     }
 }
+
+#[test]
+fn inline_badges_are_atomic_and_costed() {
+    use babelea::research::ir::{UNPROVED_HOLE, UNRESOLVED_REF, UNTRUSTED_AXIOM};
+    let tok = O200kTokenizer::new();
+    let mut doc = ResearchDocIR::parse("subject.tex", "Entropy contracts.").unwrap();
+    let id = doc.occurrences[0].occ_id;
+    let clean = ResearchIndex::build(vec![doc.clone()]).unwrap();
+    let mut ledger = EvidenceLedger::default();
+    let revision = ClaimRevision::new(vec![id], "");
+    let check = |idx: &ResearchIndex, ledger: &EvidenceLedger, labels: &str| {
+        let expected = format!("[Claim occ={id}] {labels}Entropy contracts.");
+        let render = |budget_tokens| {
+            idx.query(
+                "entropy",
+                ledger,
+                QueryOptions {
+                    budget_tokens,
+                    ..Default::default()
+                },
+                &tok,
+            )
+        };
+        let full = render(1024);
+        assert_eq!(full.lines().next(), Some(expected.as_str()));
+        let cost = tok.encode_text(&full).len();
+        for budget in [0, 1, 16, 64, 128, 256, cost - 1, cost] {
+            let text = render(budget);
+            assert!(tok.encode_text(&text).len() <= budget);
+            assert_eq!(text, if budget < cost { "" } else { &full });
+        }
+        pbt::check("badge budget", 9851, 48, 2, |b| {
+            let budget = usize::from(b.first().copied().unwrap_or_default());
+            let text = render(budget);
+            if tok.encode_text(&text).len() > budget || !text.is_empty() && text != full {
+                return Err("partial or over-budget badge");
+            }
+            Ok(())
+        });
+    };
+    check(&clean, &ledger, "");
+    doc.occurrences[0].uncertainty_flags = UNPROVED_HOLE;
+    let hole = ResearchIndex::build(vec![doc.clone()]).unwrap();
+    check(&hole, &ledger, "[unproved_hole] ");
+    ledger
+        .record_action(
+            revision.clone(),
+            actor("writer:p:proposer"),
+            bound(&hole, &revision, propose(Default::default())),
+        )
+        .unwrap();
+    ledger
+        .record_action(
+            revision.clone(),
+            actor("other:q:auditor"),
+            Challenge {
+                proposal: 1,
+                objection: "missing proof".into(),
+            },
+        )
+        .unwrap();
+    check(&hole, &ledger, "[unproved_hole challenged] ");
+    ledger
+        .record_action(
+            revision.clone(),
+            actor("writer:p:proposer"),
+            Report {
+                outcome: ReportOutcome::Inconclusive,
+                note: String::new(),
+                artifact_sha256: None,
+            },
+        )
+        .unwrap();
+    check(&hole, &ledger, "[unproved_hole challenged stalled] ");
+    doc.occurrences[0].uncertainty_flags |= UNTRUSTED_AXIOM | UNRESOLVED_REF;
+    let changed = ResearchIndex::build(vec![doc]).unwrap();
+    check(
+        &changed,
+        &ledger,
+        "[unproved_hole untrusted_axiom unresolved_ref stale challenged stalled] ",
+    );
+    ledger
+        .record_action(
+            revision.clone(),
+            actor("host:runner:verifier"),
+            bound(&hole, &revision, receipt(1, CheckOutcome::Refuted)),
+        )
+        .unwrap();
+    check(
+        &hole,
+        &ledger,
+        "[unproved_hole challenged refuted stalled] ",
+    );
+}
+
+#[test]
+fn exploration_penalties_precede_truncation_and_reset_on_live_checks() {
+    let idx = graph(&["Entropy contraction estimate.", "Entropy rises."]);
+    let id = idx.docs[0].occurrences[0].occ_id;
+    let alternative = idx.docs[1].occurrences[0].occ_id;
+    let revision = ClaimRevision::new(vec![id], "");
+    let mut ledger = EvidenceLedger::default();
+    let query = "entropy contraction estimate";
+    let winner = |ledger: &EvidenceLedger, expected| {
+        for mode in [ResearchMode::Explore, ResearchMode::MlExperiment] {
+            let first = &idx.rank(
+                query,
+                ledger,
+                QueryOptions {
+                    mode,
+                    top_k: 1,
+                    ..Default::default()
+                },
+            )[0];
+            assert_eq!(first.occ_id, expected);
+        }
+    };
+    winner(&ledger, id);
+    for _ in 0..7 {
+        ledger
+            .record(
+                ClaimRevision::new(vec![id], "other"),
+                Outcome::Inconclusive,
+                Witness::default(),
+            )
+            .unwrap();
+    }
+    winner(&ledger, id);
+    for n in 1..=7 {
+        ledger
+            .record(revision.clone(), Outcome::Inconclusive, Witness::default())
+            .unwrap();
+        let rows = idx.rank(query, &ledger, Default::default());
+        assert_eq!(
+            rows.iter().find(|c| c.occ_id == id).unwrap().score,
+            3.0 / f64::from((1 + n.min(5)) * (1 + n.min(5)))
+        );
+    }
+    winner(&ledger, alternative);
+    let proposal = ledger
+        .record_action(
+            revision.clone(),
+            actor("writer:p:proposer"),
+            bound(&idx, &revision, propose(Default::default())),
+        )
+        .unwrap()
+        .epoch;
+    for outcome in [CheckOutcome::Reproduced, CheckOutcome::Refuted] {
+        ledger
+            .record_action(
+                revision.clone(),
+                actor("host:runner:verifier"),
+                bound(&idx, &revision, receipt(proposal, outcome)),
+            )
+            .unwrap();
+        winner(
+            &ledger,
+            if outcome == CheckOutcome::Reproduced {
+                id
+            } else {
+                alternative
+            },
+        );
+    }
+    let options = QueryOptions {
+        mode: ResearchMode::Counterexample,
+        top_k: 1,
+        budget_tokens: 1024,
+    };
+    assert_eq!(idx.rank(query, &ledger, options)[0].score, 9.0);
+    let text = idx.query(query, &ledger, options, &NaiveTokenizer);
+    assert!(
+        text.starts_with(&format!(
+            "[Claim occ={id}] [refuted] Entropy contraction estimate."
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn failed_checks_count_once_and_refuted_prerequisites_reduce_rank() {
+    let idx = graph(&[&dependency_source(21, true)]);
+    let occurrences = &idx.docs[0].occurrences;
+    let root = occurrences.last().unwrap().occ_id;
+    let premise = occurrences[1].occ_id;
+    assert!(idx.closure(root).unwrap().contains(&premise));
+    let mut ledger = EvidenceLedger::default();
+    let revision = ClaimRevision::new(vec![premise], "");
+    ledger
+        .record_action(
+            revision.clone(),
+            actor("writer:p:proposer"),
+            bound(&idx, &revision, propose(Default::default())),
+        )
+        .unwrap();
+    let score = |ledger: &EvidenceLedger| {
+        idx.rank("convergence", ledger, Default::default())
+            .into_iter()
+            .find(|c| c.occ_id == root)
+            .unwrap()
+            .score
+    };
+    let original = score(&ledger);
+    for (outcome, labels, divisor) in [
+        (CheckOutcome::CheckFailed, "challenged", 1.0),
+        (CheckOutcome::CheckFailed, "challenged stalled", 1.0),
+        (CheckOutcome::Refuted, "challenged refuted stalled", 16.0),
+    ] {
+        ledger
+            .record_action(
+                revision.clone(),
+                actor("host:runner:verifier"),
+                bound(&idx, &revision, receipt(1, outcome)),
+            )
+            .unwrap();
+        assert_eq!(score(&ledger), original / divisor);
+        let text = idx.query(
+            "convergence",
+            &ledger,
+            QueryOptions {
+                budget_tokens: 1024,
+                ..Default::default()
+            },
+            &NaiveTokenizer,
+        );
+        assert!(
+            text.contains(&format!("occ={premise}] [{labels}] ")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn failed_checks_penalize_the_claim_as_stalls_only() {
+    let idx = graph(&["Entropy contraction estimate."]);
+    let id = idx.docs[0].occurrences[0].occ_id;
+    let revision = ClaimRevision::new(vec![id], "");
+    let mut ledger = EvidenceLedger::default();
+    ledger
+        .record_action(
+            revision.clone(),
+            actor("writer:p:proposer"),
+            bound(&idx, &revision, propose(Default::default())),
+        )
+        .unwrap();
+    for (outcome, divisor) in [
+        (CheckOutcome::CheckFailed, 4.0),
+        (CheckOutcome::CheckFailed, 9.0),
+        (CheckOutcome::Refuted, 9.0 * 16.0),
+    ] {
+        ledger
+            .record_action(
+                revision.clone(),
+                actor("host:runner:verifier"),
+                bound(&idx, &revision, receipt(1, outcome)),
+            )
+            .unwrap();
+        for mode in [ResearchMode::Explore, ResearchMode::MlExperiment] {
+            let options = QueryOptions {
+                mode,
+                ..Default::default()
+            };
+            assert_eq!(
+                idx.rank("entropy", &ledger, options)[0].score,
+                1.0 / divisor
+            );
+        }
+    }
+}

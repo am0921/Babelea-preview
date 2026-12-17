@@ -6,3 +6,4 @@ fn token_fixture() -> &'static O200kTokenizer {
 mod ja_supersession;
 mod oss_hardening;
 mod overlay_bench;
+mod swarm_harness;

@@ -7,10 +7,11 @@
 //! - `babelea run <file> <query> [--budget N] [--show-pack]`
 //! - `babelea export <input.bfacts|input.txt> <out.bpack> [--pack NAME]`
 //! - `babelea inspect <file.bpack>`
-//! - `babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]`
+//! - `babelea swarm <run.bswarm> [--json JSON|-]`
+//! - `babelea query-pack <file.bpack> <query> [--swarm FILE.bswarm --ticket HEX] [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]`
 //! - `babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]`
 //! - `babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]`
-//! - `babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]`
+//! - `babelea research-query <file.bpack> <query> [--swarm FILE.bswarm --ticket HEX] [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]`
 //! - `babelea research-witness <ledger.jsonl> [--expected-head HEX] [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
 //! - `babelea research-check <ledger.jsonl> [--expected-head HEX] [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
 //! - `babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]`
@@ -20,7 +21,7 @@
 //! - `babelea diff <old.bpack> <new.bpack>`
 //! - `babelea merge <base.bpack> <ours.bpack> <theirs.bpack> <out.bpack>`
 //! - `babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]`
-//! - `babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]`
+//! - `babelea hook prefetch <file.bpack> [<query>] [--swarm FILE.bswarm --ticket HEX] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]`
 //! - `babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]`
 //! - `babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]`
 //! - `babelea sync <dir> <file.bpack> [--manifest FILE.bsync]`
@@ -59,6 +60,7 @@ use babelea::retrieve::candidates_for_query;
 use babelea::serialize::{serialize, split_pack_tokens_into_slots};
 use babelea::serve::{parse_json, serve_stdio};
 use babelea::store::Store;
+use babelea::swarm::Hints;
 use babelea::text_norm::{DedupSignature, DEFAULT_DEDUP_THRESHOLD};
 use babelea::tokenizer::{NaiveTokenizer, O200kTokenizer, Tokenizer};
 use babelea::tune::{
@@ -364,6 +366,7 @@ impl QueryStore {
         multihop: bool,
         phon: Option<&PhoneticBpackIndex>,
         bsrc: Option<&BsrcStore>,
+        hints: Option<&Hints>,
     ) -> QueryResult {
         match self {
             Self::Single(pack, tomb) => {
@@ -401,11 +404,8 @@ impl QueryStore {
                 }
             }
             Self::Overlay(engine) => {
-                let (hits, stats) = if multihop {
-                    engine.search_multihop(tok, query, &[], facet, top_k)
-                } else {
-                    engine.search(tok, query, &[], facet, top_k)
-                };
+                let (hits, stats) =
+                    engine.search_exploration(tok, query, &[], facet, top_k, multihop, hints);
                 let mut packed = if dedup {
                     engine.pack_hits_dedup(tok, &hits, budget, 0.0, DEFAULT_DEDUP_THRESHOLD, stats)
                 } else {
@@ -498,9 +498,22 @@ fn query_pack<T: Tokenizer>(
     profile_path: Option<&str>,
     show_pack: bool,
     note: &str,
+    hints: Option<&Hints>,
 ) {
     let t_open = Instant::now();
-    let store = QueryStore::open(tok, pack_path, tomb_path, profile_path);
+    let store = if hints.is_some() {
+        let engine = OverlayEngine::open_read_only_with_tomb(
+            Path::new(pack_path),
+            tok,
+            tomb_path.map(Path::new),
+        )
+        .unwrap_or_else(|e| swarm_error(e));
+        QueryStore::Overlay(Box::new(engine))
+    } else {
+        QueryStore::open(tok, pack_path, tomb_path, profile_path)
+    };
+    let (prefix, evidence_budget) =
+        hints.map_or_else(|| (String::new(), budget), |h| h.reserve(tok, budget));
     let open_us = t_open.elapsed().as_micros();
 
     if !store.base().verify_tokenizer(tok) {
@@ -531,7 +544,7 @@ fn query_pack<T: Tokenizer>(
                 pack,
                 tok,
                 query,
-                budget,
+                evidence_budget,
                 facet_filter,
                 tomb.as_ref(),
                 None,
@@ -547,12 +560,13 @@ fn query_pack<T: Tokenizer>(
                 tok,
                 query,
                 top_k.min(4096),
-                budget,
+                evidence_budget,
                 facet_filter,
                 dedup,
                 multihop || reason,
                 phon_idx.as_ref(),
                 None,
+                hints,
             );
             (
                 result.count,
@@ -572,10 +586,23 @@ fn query_pack<T: Tokenizer>(
             stats.docs_scored, stats.blocks_skipped, stats.blocks_decoded
         );
     }
-    println!("hits: {}, packed: {}", hits_len, packed_count);
-    println!("pack_tokens: {} (budget {})", packed_tokens.len(), budget);
+    let mut slots = if reason || hints.is_some() {
+        split_pack_tokens_into_slots(tok, &packed_tokens)
+    } else {
+        Vec::new()
+    };
+    let context = hints.map(|_| babelea::swarm_context(tok, &prefix, &mut slots, budget));
+    let count = if hints.is_some() {
+        slots.len()
+    } else {
+        packed_count
+    };
+    println!("hits: {hits_len}, packed: {count}");
+    let cost = context
+        .as_ref()
+        .map_or(packed_tokens.len(), |text| tok.encode_text(text).len());
+    println!("pack_tokens: {} (budget {})", cost, budget);
     if reason {
-        let slots = split_pack_tokens_into_slots(tok, &packed_tokens);
         if slots.is_empty() {
             println!("passthrough: true");
             println!("reasoning_abstain: false");
@@ -593,7 +620,11 @@ fn query_pack<T: Tokenizer>(
     }
     if show_pack {
         println!("pack text:");
-        println!("{}", tok.decode(&packed_tokens));
+        if let Some(text) = context {
+            print!("{text}")
+        } else {
+            println!("{}", tok.decode(&packed_tokens));
+        }
     }
 }
 
@@ -1083,6 +1114,7 @@ fn pipe_pack<T: Tokenizer>(
                     line_multihop,
                     phon_idx.as_ref(),
                     bsrc.as_ref(),
+                    None,
                 );
                 let packed_tokens = result.tokens;
                 let conf = assess_hit_confidence(tok, &query, &result.scored);
@@ -1877,6 +1909,7 @@ fn run_hook_prefetch<T: Tokenizer>(
     peer_mounts: &[String],
     session_id_opt: Option<&str>,
     budget: usize,
+    hints: Option<&Hints>,
 ) {
     let payload = hook_input(explicit_query).unwrap_or_else(|e| {
         eprintln!("hook prefetch: {e}");
@@ -1900,6 +1933,9 @@ fn run_hook_prefetch<T: Tokenizer>(
         return;
     }
 
+    let total_budget = budget;
+    let (prefix, budget) =
+        hints.map_or_else(|| (String::new(), budget), |h| h.reserve(tok, budget));
     let mut out_parts: Vec<String> = Vec::new();
     let nv_budget = if mem_repo.is_some() { budget / 3 } else { 0 };
     let mut nv_used = 0usize;
@@ -1943,10 +1979,21 @@ fn run_hook_prefetch<T: Tokenizer>(
     let pack_budget = budget.saturating_sub(nv_used);
     if pack_budget > 0 {
         if !peer_mounts.is_empty() {
-            let stig = engine.stigmergic_pack(tok, &query, &[], pack_budget, 24, 3);
+            let stig =
+                engine.stigmergic_pack_with_hints(tok, &query, &[], pack_budget, 24, 3, hints);
             if !stig.passthrough && !stig.intrinsic_premise.trim().is_empty() {
-                out_parts.push(stig.intrinsic_premise.trim().to_string());
+                if hints.is_some() {
+                    out_parts.extend(stig.slots)
+                } else {
+                    out_parts.push(stig.intrinsic_premise.trim().to_string());
+                }
             }
+        } else if hints.is_some() {
+            // Ticket-scoped evidence must not reuse an unfiltered session.
+            let (hits, stats) =
+                engine.search_exploration(tok, &query, &[], FacetFilter::All, 24, false, hints);
+            let packed = engine.pack_hits(tok, &hits, pack_budget, 0., stats);
+            out_parts.extend(packed.hits.iter().map(|h| engine.hit_text(tok, h)));
         } else {
             let turn = engine.session_turn(tok, session_id, &query, pack_budget, 0.55, 24);
             if !turn.passthrough && !turn.premise.premise_text.trim().is_empty() {
@@ -1955,7 +2002,10 @@ fn run_hook_prefetch<T: Tokenizer>(
         }
     }
 
-    if !out_parts.is_empty() {
+    if hints.is_some() {
+        let context = babelea::swarm_context(tok, &prefix, &mut out_parts, total_budget);
+        print!("{context}");
+    } else if !out_parts.is_empty() {
         println!("{}", out_parts.join(" "));
     }
 }
@@ -2069,10 +2119,11 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea run <file> <query> [--budget N] [--show-pack]\n  \
      babelea export <input.bfacts|input.txt> <out.bpack> [--pack NAME]\n  \
      babelea inspect <file.bpack>\n  \
-     babelea query-pack <file.bpack> <query> [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]\n  \
+     babelea swarm <run.bswarm> [--json JSON|-]\n  \
+     babelea query-pack <file.bpack> <query> [--swarm FILE.bswarm --ticket HEX] [--top-k N] [--budget N] [--facet NAME] [--tombstone FILE] [--dedup] [--multihop] [--reason] [--profile FILE] [--show-pack]\n  \
      babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]\n  \
-     babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
+     babelea research-query <file.bpack> <query> [--swarm FILE.bswarm --ticket HEX] [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
      babelea research-witness <ledger.jsonl> [--expected-head HEX] [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
      Omit --action for an observational report. Only research-check can certify proof. Serve and witness also read BABELEA_RESEARCH_ACTOR.\n  \
      babelea research-check <ledger.jsonl> [--expected-head HEX] (--occ ID[,ID...] | --task SLUG) [--scope SCOPE] --gate [--pack FILE.bpack] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]\n  \
@@ -2085,7 +2136,7 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea diff <old.bpack> <new.bpack>\n  \
      babelea merge <base.bpack> <ours.bpack> <theirs.bpack> <out.bpack>\n  \
      babelea eval-smoke <file.bpack> <cases.jsonl> [--mount [domain:]name=FILE] [--budget N] [--top-k N]\n  \
-     babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]\n  \
+     babelea hook prefetch <file.bpack> [<query>] [--swarm FILE.bswarm --ticket HEX] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]\n  \
      babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]\n  \
      babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]\n  \
      babelea sync <dir> <file.bpack> [--manifest FILE.bsync]\n  \
@@ -2212,7 +2263,12 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
     let (start, allowed): (_, &[_]) = match cmd {
         "research-diff" => (1, &["--old", "--new", "--ledger", "--json"]),
         "research-ingest" => (3, &["--pack"]),
-        "research-query" => (3, &["--ledger", "--mode", "--budget", "--top-k", "--scope"]),
+        "research-query" => (
+            3,
+            &[
+                "--ledger", "--mode", "--budget", "--top-k", "--scope", "--swarm", "--ticket",
+            ],
+        ),
         "research-inspect-claim" => (2, &["--ledger", "--occ", "--scope", "--json"]),
         "research-compose" => (
             2,
@@ -2385,13 +2441,20 @@ fn research_cli(args: &[String]) -> Result<bool, String> {
             if let Some(v) = flags.get("--top-k") {
                 options.top_k = v.parse().map_err(|_| "invalid --top-k")?
             }
+            let hints = SwarmFlags {
+                path: flags.get("--swarm").copied(),
+                ticket: flags.get("--ticket").copied(),
+            }
+            .try_load()?;
             // No unmeasured newline after the packed string.
             print!(
                 "{}",
-                idx.view(&ledger, scope).query(
+                babelea::research_query(
+                    &idx.view(&ledger, scope),
                     &args[2 + usize::from(literal)],
                     options,
-                    &O200kTokenizer::new()
+                    &O200kTokenizer::new(),
+                    hints.as_ref(),
                 )
             );
         }
@@ -2645,6 +2708,70 @@ fn today_arg(value: &str) -> String {
     value.to_owned()
 }
 
+fn swarm_error(error: impl std::fmt::Display) -> ! {
+    eprintln!("swarm: {error}");
+    std::process::exit(1)
+}
+
+fn swarm_cli(args: &[String]) -> Result<(), String> {
+    use std::io::Read;
+    let path = expand_tilde_path(require_positional(args, 1));
+    let input = match &args[2..] {
+        [] => "-",
+        [flag, value] if flag == "--json" => value.as_str(),
+        _ => usage(),
+    };
+    let mut buf = String::new();
+    let limit = babelea::swarm::MAX_BYTES;
+    let input = if input == "-" {
+        std::io::stdin()
+            .take(limit as u64 + 1)
+            .read_to_string(&mut buf)
+            .map_err(|e| e.to_string())?;
+        &buf
+    } else {
+        input
+    };
+    if input.len() > limit {
+        return Err("swarm request too large".into());
+    }
+    let result = babelea::swarm_request(Path::new(&path), parse_json(input)?, |raw, _| {
+        Ok(expand_tilde_path(raw).into())
+    })?;
+    println!("{}", result.to_json_string());
+    Ok(())
+}
+
+#[derive(Default)]
+struct SwarmFlags<'a> {
+    path: Option<&'a str>,
+    ticket: Option<&'a str>,
+}
+impl<'a> SwarmFlags<'a> {
+    fn read(&mut self, args: &'a [String], i: usize) {
+        let slot = if args[i] == "--swarm" {
+            &mut self.path
+        } else {
+            &mut self.ticket
+        };
+        if slot.replace(require_flag_value(args, i)).is_some() {
+            usage()
+        }
+    }
+    fn load(self) -> Option<Hints> {
+        self.try_load().unwrap_or_else(|e| swarm_error(e))
+    }
+    fn try_load(self) -> Result<Option<Hints>, String> {
+        match (self.path, self.ticket) {
+            (None, None) => Ok(None),
+            (Some(path), Some(ticket)) => {
+                Hints::load(Path::new(&expand_tilde_path(path)), ticket).map(Some)
+            }
+            _ => Err("--swarm and --ticket must be supplied together".into()),
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -2664,6 +2791,7 @@ fn main() {
         return;
     }
     match args[0].as_str() {
+        "swarm" => swarm_cli(&args).unwrap_or_else(|e| swarm_error(e)),
         "research-ingest"
         | "research-query"
         | "research-witness"
@@ -2736,9 +2864,14 @@ fn main() {
             let mut auto_compact: Option<usize> = None;
             let mut used_budget = false;
             let mut used_pack = false;
+            let mut swarm = SwarmFlags::default();
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--swarm" | "--ticket" if sub == "prefetch" => {
+                        swarm.read(&args, i);
+                        i += 2;
+                    }
                     "--tombstone" => {
                         tomb = Some(expand_tilde_path(require_flag_value(&args, i)));
                         i += 2;
@@ -2800,6 +2933,7 @@ fn main() {
                     mismatched.join(", ")
                 );
             }
+            let hints = swarm.load();
             match sub {
                 "prefetch" => match O200kTokenizer::try_new() {
                     Some(tok) => run_hook_prefetch(
@@ -2812,6 +2946,7 @@ fn main() {
                         &mounts,
                         session.as_deref(),
                         budget,
+                        hints.as_ref(),
                     ),
                     None => run_hook_prefetch(
                         &NaiveTokenizer,
@@ -2823,6 +2958,7 @@ fn main() {
                         &mounts,
                         session.as_deref(),
                         budget,
+                        hints.as_ref(),
                     ),
                 },
                 "ingest" => match O200kTokenizer::try_new() {
@@ -2909,9 +3045,14 @@ fn main() {
             let mut reason = false;
             let mut profile: Option<String> = None;
             let mut show_pack = false;
+            let mut swarm = SwarmFlags::default();
             let mut i = qi + 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--swarm" | "--ticket" => {
+                        swarm.read(&args, i);
+                        i += 2;
+                    }
                     "--top-k" => {
                         top_k = require_flag_value(&args, i)
                             .parse()
@@ -2956,6 +3097,10 @@ fn main() {
                     _ => usage(),
                 }
             }
+            let hints = swarm.load();
+            if profile.is_some() && hints.is_some() {
+                swarm_error("tuning profiles cannot apply swarm hints")
+            }
             if profile.is_some() {
                 let ignored =
                     ignored_profile_flags("query-pack", top_k_explicit, dedup, multihop, false);
@@ -2981,6 +3126,7 @@ fn main() {
                     profile.as_deref(),
                     show_pack,
                     "",
+                    hints.as_ref(),
                 ),
                 None => {
                     eprintln!("warning: o200k_base failed to load; falling back to NaiveTokenizer");
@@ -2998,6 +3144,7 @@ fn main() {
                         profile.as_deref(),
                         show_pack,
                         " (fallback)",
+                        hints.as_ref(),
                     );
                 }
             }

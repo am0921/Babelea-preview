@@ -33,7 +33,7 @@ With the alias, `x < 1` and `1 ≤ y` conflict. The minimal unsatisfiable core (
 
 ```text
 babelea research-ingest INPUT PACK [--pack NAME]
-babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
+babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N] [--swarm run.bswarm --ticket HEX]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
 babelea research-witness LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
 babelea research-check LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
@@ -69,6 +69,18 @@ For `--occ`, `research-witness --action propose` and `research-check` open `--pa
 | `proof` | Eligible roots and their supporting closure under the selected scope |
 
 The proof filter requires a live, unambiguous single-occurrence revision with a current proposal, `formal_pass`, no pending challenge and any required review. Non-hypothesis prerequisites must also qualify. Live, unambiguous hypotheses may be included as conditions if unblocked. A single-occurrence refutation conflicts with the same scope or an unscoped revision. An unscoped query checks all scopes. `OCR_AMBIGUOUS`, `UNRESOLVED_REF`, `PROOF_LOCAL`, `TRUNCATED_SPAN` and `MACRO_UNEXPANDED` block use as a premise.
+
+### Wave L · Swarm Harness
+
+`research-query` adds a second bracket only when a status applies, for example `[Claim occ=17] [unproved_hole challenged stalled]`. Labels count toward the token budget. Their order is `unproved_hole untrusted_axiom unresolved_ref vacuous stale challenged refuted stalled`. A stalled claim has at least two inconclusive reports, pending challenges or failed checks since the last valid formal or reproduction check for that occurrence and scope.
+
+Before family ranking and `--top-k`, `explore` and `ml` divide the score by `(1 + min(stalls, 5))²` and by another 16 if the claim or a mandatory prerequisite is refuted. Such branches lose the ML evidence boost. Use `counterexample` to prioritize negative evidence. Proof eligibility is unchanged.
+
+Send a JSON request on stdin to `babelea swarm run.bswarm --json -` or use MCP `babelea_swarm`. Workers share one atomic `.bswarm` file. Use `plan` to assign tickets, `get` to inspect the wave, `report` to submit results and `seal` to apply them in ticket order, independent of arrival order.
+
+Lean-Orange V2 favors the least occupied basin in each wave, then ranks branches by `(1 + min(g_eff, 31) + 8*prev_progress) / ((1 + p_branch) * (1 + p_basin)^2)`. Only branches in the current plan or research frontier compete. The progress bonus applies only in the wave immediately after a progress report is sealed. Changing the subject or plan digest resets that branch’s history. Changing the context digest resets the entire run’s scheduling history. Effective gain includes credit for unlocking mandatory descendants. Cuts propagate through mandatory dependencies while independent sibling approaches remain available.
+
+Add `--swarm run.bswarm --ticket <HEX>` to `research-query` to recall failed approaches as `[avoid approach=... reason=... ref=...]`. In MCP, pass both `swarm_path` and `swarm_ticket` to `babelea_research_query`. The snapshot must be a regular file beside the bound pack. Up to two complete warnings can use at most one fifth of the token budget, capped at 96 tokens combined.
 
 ## 3. Heterogeneous governance
 

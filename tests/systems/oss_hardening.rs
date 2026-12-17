@@ -386,7 +386,9 @@ fn json_parser_and_mcp_hardening_checks() {
                     if tool
                         .get("name")
                         .and_then(|n| n.as_str())
-                        .is_some_and(|name| name.starts_with("babelea_research_"))
+                        .is_some_and(|name| {
+                            name.starts_with("babelea_research_") || name == "babelea_swarm"
+                        })
                     {
                         let items = schema.get("items").unwrap();
                         match key.as_str() {
@@ -406,6 +408,31 @@ fn json_parser_and_mcp_hardening_checks() {
                                     .unwrap()
                                     .get("binder_occ")
                                     .is_some());
+                                continue;
+                            }
+                            "tasks" => {
+                                assert_eq!(items.get("type").unwrap().as_str(), Some("object"));
+                                assert_eq!(
+                                    items.get("required").unwrap(),
+                                    &parse_json(r#"["task","approach","basin","subject_sha256","plan_sha256"]"#).unwrap()
+                                );
+                                for field in ["parents", "anchors"] {
+                                    let nested = items
+                                        .get("properties")
+                                        .unwrap()
+                                        .get(field)
+                                        .unwrap()
+                                        .get("items")
+                                        .unwrap();
+                                    assert_eq!(
+                                        nested.get("type").unwrap().as_str(),
+                                        Some("object")
+                                    );
+                                    assert_eq!(
+                                        nested.get("required").unwrap().as_arr().unwrap().len(),
+                                        2
+                                    );
+                                }
                                 continue;
                             }
                             "scopes" | "confirmed_atoms" | "requires" => {

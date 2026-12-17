@@ -33,7 +33,7 @@ babelea research-inspect-claim library.bpack --occ "$A"
 
 ```text
 babelea research-ingest INPUT PACK [--pack NAME]
-babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
+babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N] [--swarm run.bswarm --ticket HEX]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
 babelea research-witness LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
 babelea research-check LEDGER [--expected-head HEX] [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
@@ -67,6 +67,18 @@ babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [
 | `proof` | 指定したスコープで証明の前提に使える主張と、その依存関係をたどった前提一式 |
 
 証明用の主張には、削除されていない曖昧さのない単一出現のリビジョン、現在の提案、`formal_pass`、未解決の異議がないこと、必要な査読の完了が求められます。仮定以外の前提にも同じ条件が適用されます。明確で有効な仮定は異議や反証などに阻まれていなければ条件として含められます。単一出現への反証は同一スコープまたはスコープ未指定の場合に競合します。スコープ未指定の検索では全スコープの反証を確認します。`OCR_AMBIGUOUS`、`UNRESOLVED_REF`、`PROOF_LOCAL`、`TRUNCATED_SPAN`、`MACRO_UNEXPANDED` のいずれかがあると前提に使えません。
+
+### Wave L · Swarm Harness
+
+`research-query` は注意すべき状態がある場合だけ、`[Claim occ=17] [unproved_hole challenged stalled]` のように 2 組目の角括弧を付けます。ラベルもトークン予算に含み、順序は `unproved_hole untrusted_axiom unresolved_ref vacuous stale challenged refuted stalled` です。同じ出現・スコープで最後に有効な形式検証または再現確認に成功してから、結論の出ない報告、未解決の異議、検証失敗の合計が 2 件以上になると `stalled` が付きます。
+
+`explore` と `ml` は類似グループ内の順位付けと `--top-k` の前に、スコアを `(1 + min(停滞件数, 5))²` で割ります。主張自体または必須の前提が反証された場合はさらに 16 で割り、ML の証拠による加点も省きます。反例を優先するには `counterexample` を使います。証明の適格条件は変わりません。
+
+`babelea swarm run.bswarm --json -` の標準入力に JSON を渡すか、MCP の `babelea_swarm` を使います。複数のワーカーが 1 つの `.bswarm` を共有し、更新はアトミックに行われます。`plan` でチケットを割り当て、`get` で状況を確認し、`report` で結果を提出します。`seal` は結果を到着順によらずチケット順に確定します。
+
+Lean-Orange V2 は同じウェーブ内で割り当ての少ない探索領域（basin）を優先し、次に `(1 + min(g_eff, 31) + 8*prev_progress) / ((1 + p_branch) * (1 + p_basin)^2)` で候補を比較します。割り当ての対象は今回の計画または研究フロンティアに含まれる枝に限ります。進捗による加点は、進捗報告を確定した直後の 1 ウェーブだけ有効です。対象または計画のダイジェストが変わるとその枝の履歴が、コンテキストのダイジェストが変わると実行全体の割り当て履歴がリセットされます。実効利得には、その枝を必須とする後続タスクを解放する効果も含みます。枝の除外は必須の依存関係を通じて伝播し、独立した別解は残ります。
+
+`research-query` に `--swarm run.bswarm --ticket <HEX>` を付けると、過去に失敗した手法を `[avoid approach=... reason=... ref=...]` として参照できます。MCP では `babelea_research_query` に `swarm_path` と `swarm_ticket` を両方渡します。スナップショットには、サーバーに紐付いたパックと同じディレクトリ内の通常ファイルを指定します。警告は全文が収まるものを最大 2 件表示し、合計でトークン予算の 5 分の 1 かつ 96 トークン以内に抑えます。
 
 ## 3. 異なるモデルによる提案と査読
 

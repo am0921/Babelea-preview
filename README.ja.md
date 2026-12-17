@@ -80,6 +80,10 @@ babelea research-check library.jsonl --occ "$A" --actor host:runner:verifier \
 babelea research-query library.bpack 'upper estimate' --mode proof --ledger library.jsonl
 ```
 
+### Wave L · Swarm Harness
+
+`research-query` は `[Claim occ=17] [unproved_hole challenged]` のように注意点を表示します。探索・ML モードでは上位候補を選ぶ前に、停滞した枝や反証された枝の順位を下げます。`babelea swarm run.bswarm --json -` または MCP の `babelea_swarm`（`plan`、`get`、`report`、`seal`）で複数のワーカーを連携させます。[Lean-Orange V2](docs/RESEARCH.ja.md#wave-l--swarm-harness) は探索領域を分散し、チケット順に結果を確定します。`research-query` に `--swarm run.bswarm --ticket <HEX>` を付けると、避けるべき手法を確認できます。
+
 ### 研究パックの更新を確認する
 
 研究用の 8 個のサブコマンドのうち、`research-diff` は 2 世代のパックを読み取り専用で比較します。更新後の資料を別名で取り込み、旧版の台帳を指定します。
@@ -107,7 +111,7 @@ babelea query-pack knowledge.bpack "What region is prod in?" --budget 256 --show
 
 ### 統合 MCP サーバー
 
-`babelea serve` は 6 個の `babelea_research_*` を含む [29 個のツール](docs/SPEC.md#7-unified-mcp-server)を公開します。任意の `--actor family:principal:role` でプロセスの役割を固定します。この引数と `BABELEA_RESEARCH_ACTOR` を省略すると、証拠台帳への追記は観察報告に限られます。
+`babelea serve` は 6 個の `babelea_research_*` を含む [30 個のツール](docs/SPEC.md#7-unified-mcp-server)を公開します。任意の `--actor family:principal:role` でプロセスの役割を固定します。この引数と `BABELEA_RESEARCH_ACTOR` を省略すると、証拠台帳への追記は観察報告に限られます。
 
 ```json
 {

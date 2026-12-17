@@ -1,7 +1,9 @@
 //! Text retrieval over the existing word and token channels. A posting in a
 //! group is a disjunction, including across case, boundary and alias forms.
 use super::*;
-use crate::reasoning::{extract_phonetic_tokens, PhoneticBpackIndex};
+use crate::reasoning::{
+    extract_phonetic_tokens, phonetic_skeletons_match, PhoneticBpackIndex, PhoneticToken,
+};
 use crate::retrieve::{is_function_word, query_anchors};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
@@ -500,6 +502,8 @@ struct Group<'a> {
     df: usize,
     gain: f64,
     key: bool,
+    phon_class: Option<usize>,
+    phonetic_only: bool,
 }
 
 impl Group<'_> {
@@ -627,17 +631,64 @@ fn same_cohort(
     true
 }
 
-fn contribution(groups: &[Group<'_>], keys: usize, mut weight: impl FnMut(usize) -> f64) -> f64 {
+// Skeleton similarity is not transitive. Visit every member of each
+// component, including tokens which bridge two otherwise disjoint groups.
+fn phonetic_classes(tokens: &[Vec<PhoneticToken>]) -> (Vec<usize>, usize) {
+    let mut classes = vec![usize::MAX; tokens.len()];
+    let mut count = 0;
+    let mut stack = Vec::new();
+    for root in 0..tokens.len() {
+        if classes[root] != usize::MAX {
+            continue;
+        }
+        classes[root] = count;
+        stack.push(root);
+        while let Some(i) = stack.pop() {
+            for (j, class) in classes.iter_mut().enumerate() {
+                if *class == usize::MAX
+                    && tokens[i].iter().any(|a| {
+                        tokens[j].iter().any(|b| {
+                            a.is_katakana == b.is_katakana
+                                && phonetic_skeletons_match(&a.skeleton, &b.skeleton)
+                        })
+                    })
+                {
+                    *class = count;
+                    stack.push(j);
+                }
+            }
+        }
+        count += 1;
+    }
+    (classes, count)
+}
+
+fn contribution(
+    groups: &[Group<'_>],
+    keys: usize,
+    phon_best: &mut [(f64, bool)],
+    mut weight: impl FnMut(usize) -> f64,
+) -> f64 {
     let mut score = 0.0;
     let mut covered = 0;
+    phon_best.fill((0.0, false));
     for (i, group) in groups.iter().enumerate() {
         if group.gain > 0.0 {
             let w = weight(i);
-            if w > 0.0 {
+            if w >= 1.0 {
                 score += group.gain * w;
                 covered += usize::from(group.key);
+            } else if w > 0.0 {
+                let (best, key) =
+                    &mut phon_best[group.phon_class.expect("phonetic match without tokens")];
+                *best = best.max(group.gain * w);
+                *key |= group.key;
             }
         }
+    }
+    for &(best, key) in phon_best.iter() {
+        score += best;
+        covered += usize::from(key);
     }
     if covered < keys {
         if covered == 0 {
@@ -674,9 +725,13 @@ pub fn search<T: Tokenizer>(
         return (vec![], stats);
     }
     let mut groups = Vec::new();
+    let mut phon_tokens = Vec::new();
     let all = matches!(facet, FacetFilter::All);
     let mut evaluated = vec![false; shards.len()];
-    for term in plan(tok, query, anchors) {
+    let mut terms = plan(tok, query, anchors);
+    // Keep component IDs and floating-point addition order stable across permutations.
+    terms.sort_unstable_by(|a, b| a.word.cmp(&b.word));
+    for term in terms {
         let mut lists = Vec::new();
         for (i, (s, excluded)) in shards.iter().zip(&hidden).enumerate() {
             // The Bloom filter covers BPE, not the independent word channel.
@@ -710,6 +765,8 @@ pub fn search<T: Tokenizer>(
             .map(|d| live(d, &term, tok, all))
             .unwrap_or_default();
         let mut df = lists.iter().map(|l| l.df).sum::<usize>() + live.df;
+        let phonetic_only = df == 0;
+        let mut phon_class = None;
         if (df == 0 || term.shaped)
             && !term.word.contains('_')
             && !term.word.chars().any(|c| c.is_ascii_digit())
@@ -780,6 +837,8 @@ pub fn search<T: Tokenizer>(
                     live.phonetic.sort_unstable();
                     phon_df += live.phonetic.len();
                 }
+                phon_class = Some(phon_tokens.len());
+                phon_tokens.push(phon);
                 if df == 0 && phon_df > 0 {
                     for l in &mut lists {
                         l.df = l.phonetic.len();
@@ -803,6 +862,8 @@ pub fn search<T: Tokenizer>(
             df,
             gain,
             key,
+            phon_class,
+            phonetic_only,
         });
     }
     for (i, s) in shards.iter().enumerate() {
@@ -861,7 +922,21 @@ pub fn search<T: Tokenizer>(
     }) {
         return (vec![], stats);
     }
-    let keys = groups.iter().filter(|g| g.key && g.gain > 0.0).count();
+    let (classes, count) = phonetic_classes(&phon_tokens);
+    let mut required = vec![false; count];
+    let mut keys = 0;
+    for g in &mut groups {
+        g.phon_class = g.phon_class.map(|i| classes[i]);
+        if g.key && g.gain > 0.0 {
+            if let Some(c) = g.phon_class.filter(|_| g.phonetic_only) {
+                required[c] = true;
+            } else {
+                keys += 1;
+            }
+        }
+    }
+    keys += required.into_iter().filter(|&key| key).count();
+    let mut phon_best = vec![(0.0, false); count];
     // Score explicit context anchors before any local or global top-k cut.
     let mut extras = anchors
         .iter()
@@ -929,7 +1004,7 @@ pub fn search<T: Tokenizer>(
             .filter_map(|(w, _)| w.head())
             .min()
         {
-            let score = contribution(&groups, keys, |j| {
+            let score = contribution(&groups, keys, &mut phon_best, |j| {
                 walks[j].take(d, groups[j].drives(keys), &mut stats.stats)
             });
             if score <= 0.0 || hidden[i].contains(&d) {
@@ -986,7 +1061,7 @@ pub fn search<T: Tokenizer>(
             else {
                 continue;
             };
-            let score = contribution(&groups, keys, |j| {
+            let score = contribution(&groups, keys, &mut phon_best, |j| {
                 let g = &groups[j];
                 if g.term.direct().is_some_and(|h| f.word_hashes.contains(&h))
                     || g.live.extra.binary_search(&id).is_ok()
@@ -1019,4 +1094,31 @@ pub fn search<T: Tokenizer>(
     hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
     hits.truncate(limit);
     (hits, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phonetic_components_include_bridges_and_late_classes() {
+        let token = |s: &str| {
+            vec![PhoneticToken {
+                skeleton: s.into(),
+                is_katakana: false,
+                byte_pos: 0,
+            }]
+        };
+        for order in [
+            ["bkp", "bkpst", "bkps"],
+            ["bkps", "bkp", "bkpst"],
+            ["bkpst", "bkps", "bkp"],
+        ] {
+            let mut tokens: Vec<_> = (0..70).map(|i| token(&format!("{i:02}"))).collect();
+            tokens.extend(order.map(token));
+            let (classes, count) = phonetic_classes(&tokens);
+            assert_eq!(count, 71);
+            assert_eq!(&classes[70..], &[70, 70, 70]);
+        }
+    }
 }

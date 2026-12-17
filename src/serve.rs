@@ -174,7 +174,9 @@ fn tool_schema(
             ("description", JsonVal::Str(pdesc.to_string())),
         ];
         if ptype == "array" {
-            let items = if (name, pname) == ("babelea_issue_proof", "spans") {
+            let items = if (name, pname) == ("babelea_swarm", "tasks") {
+                sigma_rpc::swarm_task_schema()
+            } else if (name, pname) == ("babelea_issue_proof", "spans") {
                 let field = |kind: &str| obj(vec![("type", JsonVal::Str(kind.to_owned()))]);
                 obj(vec![
                     ("type", JsonVal::Str("object".into())),
@@ -234,6 +236,8 @@ fn tool_registry() -> &'static [JsonVal] {
                 "babelea_query",
                 "Run deterministic Block-Max WAND + cross-script Katakana<->ASCII Metaphone + delta overlay retrieval over the resident .bpack (with optional 2-3 hop bridge expansion, conflict-safe DedupSignature, attribute/possessive U4 gate, non-shared slot output, and deterministic reasoning).",
                 vec![
+                    ("swarm_path", "string", "Sibling .bswarm snapshot for exploration hints."),
+                    ("swarm_ticket", "string", "Active or last-sealed ticket. Required with swarm_path."),
                     ("query", "string", "Search query text."),
                     ("top_k", "integer", "Max hits to return (default 16, max 4096)."),
                     ("budget_tokens", "integer", "Token budget for packed context (default 256, max 131072)."),
@@ -407,6 +411,8 @@ fn tool_registry() -> &'static [JsonVal] {
                 "babelea_stigmergy",
                 "Multi-Wave Stigmergic Blackboard associative recall across mounted .bpack shards (Memory -> Code -> Knowledge) and domains, posting Wave-1 callees/identifiers/RHS entities onto a shared blackboard to wake dormant downstream shards.",
                 vec![
+                    ("swarm_path", "string", "Sibling .bswarm snapshot for exploration hints."),
+                    ("swarm_ticket", "string", "Active or last-sealed ticket. Required with swarm_path."),
                     ("query", "string", "Query text."),
                     ("budget_tokens", "integer", "Exact token budget (default 256, max 131072)."),
                     ("top_k", "integer", "Max candidate pool per wave (default 24, max 4096)."),
@@ -422,6 +428,13 @@ fn tool_registry() -> &'static [JsonVal] {
                 &[],
             ),
         ];
+        let stigmergy = tools.iter().find(|tool| {
+            tool.get("name").and_then(JsonVal::as_str) == Some("babelea_stigmergy")
+        });
+        if let Some(JsonVal::Obj(mut schema)) = stigmergy.cloned() {
+            schema.insert("name".into(), JsonVal::Str("babelea_stigmergic_pack".into()));
+            tools.push(JsonVal::Obj(schema));
+        }
         tools.extend(sigma_rpc::sigma_tool_schemas());
         tools
     })
@@ -479,7 +492,15 @@ fn resolve_facet(args: &JsonVal) -> Result<crate::bpack::FacetFilter<'_>, Dispat
     }
 }
 
-struct SearchOptions {
+fn query_budget(args: &JsonVal) -> usize {
+    args.get("budget_tokens")
+        .and_then(JsonVal::as_usize)
+        .unwrap_or(256)
+        .min(MAX_BUDGET_TOKENS)
+}
+struct SearchOptions<'a> {
+    hints: Option<&'a crate::swarm::Hints>,
+    budget: usize,
     top_k: usize,
     dedup: bool,
     multihop: bool,
@@ -490,18 +511,14 @@ fn search_and_pack<T: Tokenizer>(
     query: &str,
     anchors: &[String],
     args: &JsonVal,
-    options: SearchOptions,
+    options: SearchOptions<'_>,
 ) -> Result<(crate::overlay::OverlayPack, crate::pack::ConfidenceReport), DispatchError> {
     let top_k = args
         .get("top_k")
         .and_then(JsonVal::as_usize)
         .unwrap_or(options.top_k)
         .min(MAX_TOP_K);
-    let budget = args
-        .get("budget_tokens")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(256)
-        .min(MAX_BUDGET_TOKENS);
+    let budget = options.budget;
     let facet = resolve_facet(args)?;
     let multihop = args
         .get("multihop")
@@ -511,11 +528,15 @@ fn search_and_pack<T: Tokenizer>(
         .get("dedup_threshold")
         .and_then(JsonVal::as_f64)
         .unwrap_or(DEFAULT_DEDUP_THRESHOLD);
-    let (hits, stats) = if multihop {
-        engine.search_multihop(tokenizer, query, anchors, facet, top_k)
-    } else {
-        engine.search(tokenizer, query, anchors, facet, top_k)
-    };
+    let (hits, stats) = engine.search_exploration(
+        tokenizer,
+        query,
+        anchors,
+        facet,
+        top_k,
+        multihop,
+        options.hints,
+    );
     let packed = if options.dedup {
         engine.pack_hits_dedup(tokenizer, &hits, budget, 0.0, dedup_threshold, stats)
     } else {
@@ -526,7 +547,15 @@ fn search_and_pack<T: Tokenizer>(
         .hits
         .iter()
         .take(8)
-        .map(|h| (h.score, engine.hit_tokens(h)))
+        .map(|h| {
+            let toks = engine.hit_tokens(h);
+            let divisor = options
+                .hints
+                .filter(|policy| policy.anchored(h.fact_id))
+                .and_then(|policy| policy.divisor("primary", h.fact_id, &tokenizer.decode(&toks)))
+                .unwrap_or(1.0);
+            (h.score * divisor, toks)
+        })
         .collect();
     let conf = assess_hit_confidence(tokenizer, query, &scored_items);
     Ok((packed, conf))
@@ -588,6 +617,11 @@ fn dispatch_tool<T: Tokenizer>(
                 .and_then(JsonVal::as_bool)
                 .unwrap_or(false);
 
+            let hints = sigma_rpc::swarm_hints(engine, args)?;
+            let budget = query_budget(args);
+            let (prefix, evidence_budget) = hints
+                .as_ref()
+                .map_or_else(|| (String::new(), budget), |h| h.reserve(tokenizer, budget));
             let (packed, conf) = search_and_pack(
                 engine,
                 tokenizer,
@@ -595,12 +629,17 @@ fn dispatch_tool<T: Tokenizer>(
                 &anchors,
                 args,
                 SearchOptions {
+                    hints: hints.as_ref(),
+                    budget: evidence_budget,
                     top_k: 16,
                     dedup,
                     multihop: reason,
                 },
             )?;
-            let raw_slots = split_pack_tokens_into_slots(tokenizer, &packed.tokens);
+            let mut raw_slots = split_pack_tokens_into_slots(tokenizer, &packed.tokens);
+            let context = hints
+                .as_ref()
+                .map(|_| crate::swarm_context(tokenizer, &prefix, &mut raw_slots, budget));
             let reasoning_opt = if reason {
                 Some(reason_over_pack(query, &raw_slots))
             } else {
@@ -609,7 +648,9 @@ fn dispatch_tool<T: Tokenizer>(
             let reason_abstain = reasoning_opt.as_ref().is_some_and(|r| r.abstain);
             let is_gated = gate && (conf.level == PackConfidence::Insufficient || reason_abstain);
             let passthrough = !gate
-                && (packed.total_tokens == 0 || (anchors.is_empty() && conf.query_coverage == 0.0));
+                && (packed.total_tokens == 0
+                    || (hints.is_some() && raw_slots.is_empty())
+                    || (anchors.is_empty() && conf.query_coverage == 0.0));
             let final_pack_text = if passthrough {
                 String::new()
             } else if is_gated {
@@ -620,12 +661,18 @@ fn dispatch_tool<T: Tokenizer>(
                 packed.text.clone()
             };
 
+            let count = if hints.is_some() {
+                raw_slots.len()
+            } else {
+                packed.hits.len()
+            };
             let hits_json: Vec<JsonVal> = if passthrough {
                 Vec::new()
             } else {
                 packed
                     .hits
                     .iter()
+                    .take(count)
                     .map(|h| {
                         let src = match h.source {
                             OverlaySource::Base { .. } | OverlaySource::Shard { .. } => "base",
@@ -641,11 +688,32 @@ fn dispatch_tool<T: Tokenizer>(
                     .collect()
             };
 
-            let out_tokens = if passthrough { 0 } else { packed.total_tokens };
-            let out_base_hits = if passthrough { 0 } else { packed.base_hits };
-            let out_delta_hits = if passthrough { 0 } else { packed.delta_hits };
+            let (final_pack_text, out_tokens) = if let Some(context) = context {
+                let text = if passthrough || is_gated {
+                    crate::swarm_context(tokenizer, &prefix, &mut vec![final_pack_text], budget)
+                } else {
+                    context
+                };
+                let cost = tokenizer.encode_text(&text).len();
+                (text, cost)
+            } else {
+                (
+                    final_pack_text,
+                    if passthrough { 0 } else { packed.total_tokens },
+                )
+            };
+            let out_delta_hits = packed
+                .hits
+                .iter()
+                .take(hits_json.len())
+                .filter(|h| matches!(h.source, OverlaySource::Delta))
+                .count();
+            let out_base_hits = hits_json.len() - out_delta_hits;
             let mut fields = vec![
-                ("passthrough", JsonVal::Bool(passthrough)),
+                (
+                    "passthrough",
+                    JsonVal::Bool(passthrough && final_pack_text.is_empty()),
+                ),
                 ("pack_text", JsonVal::Str(final_pack_text)),
                 ("total_tokens", JsonVal::Num(out_tokens as f64)),
                 ("base_hits", JsonVal::Num(out_base_hits as f64)),
@@ -728,6 +796,8 @@ fn dispatch_tool<T: Tokenizer>(
                 &anchors,
                 args,
                 SearchOptions {
+                    hints: None,
+                    budget: query_budget(args),
                     top_k: 24,
                     dedup,
                     multihop: true,
@@ -1427,7 +1497,7 @@ fn dispatch_tool<T: Tokenizer>(
                 ("elapsed_us", JsonVal::Num(res.elapsed_us as f64)),
             ]))
         }
-        "babelea_stigmergy" => {
+        "babelea_stigmergic_pack" | "babelea_stigmergy" => {
             let query = args
                 .get("query")
                 .and_then(JsonVal::as_str)
@@ -1449,7 +1519,25 @@ fn dispatch_tool<T: Tokenizer>(
                 .clamp(1, 5);
             let anchors = str_list(args.get("anchors"));
 
-            let res = engine.stigmergic_pack(tokenizer, query, &anchors, budget, top_k, max_waves);
+            let hints = sigma_rpc::swarm_hints(engine, args)?;
+            let (prefix, evidence_budget) = hints
+                .as_ref()
+                .map_or_else(|| (String::new(), budget), |h| h.reserve(tokenizer, budget));
+            let mut res = engine.stigmergic_pack_with_hints(
+                tokenizer,
+                query,
+                &anchors,
+                evidence_budget,
+                top_k,
+                max_waves,
+                hints.as_ref(),
+            );
+            if hints.is_some() {
+                res.intrinsic_premise =
+                    crate::swarm_context(tokenizer, &prefix, &mut res.slots, budget);
+                res.total_tokens = tokenizer.encode_text(&res.intrinsic_premise).len();
+                res.passthrough = res.intrinsic_premise.is_empty();
+            }
             let shards_json: Vec<JsonVal> = res
                 .activated_shards
                 .into_iter()

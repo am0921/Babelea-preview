@@ -80,6 +80,10 @@ babelea research-check library.jsonl --occ "$A" --actor host:runner:verifier \
 babelea research-query library.bpack 'upper estimate' --mode proof --ledger library.jsonl
 ```
 
+### Wave L · Swarm Harness
+
+`research-query` marks uncertain claims inline, for example `[Claim occ=17] [unproved_hole challenged]`. Explore and ML lower the rank of stalled or refuted branches before selecting the top results. Coordinate workers with `babelea swarm run.bswarm --json -` or MCP `babelea_swarm` (`plan`, `get`, `report`, `seal`). [Lean-Orange V2](docs/RESEARCH.md#wave-l--swarm-harness) spreads work across basins and seals reports in ticket order. Pass `--swarm run.bswarm --ticket <HEX>` to `research-query` to see which approaches to avoid.
+
 ### Compare research revisions
 
 Research Mode has eight CLI subcommands. Use the read-only `research-diff` after rebuilding your sources under a new pack name.
@@ -107,7 +111,7 @@ babelea query-pack knowledge.bpack "What region is prod in?" --budget 256 --show
 
 ### Unified MCP server
 
-`babelea serve` advertises [29 tools](docs/SPEC.md#7-unified-mcp-server), including the six `babelea_research_*` tools. The optional `--actor family:principal:role` binds the server process. Omit it and leave `BABELEA_RESEARCH_ACTOR` unset for report-only witness access.
+`babelea serve` advertises [30 tools](docs/SPEC.md#7-unified-mcp-server), including the six `babelea_research_*` tools. The optional `--actor family:principal:role` binds the server process. Omit it and leave `BABELEA_RESEARCH_ACTOR` unset for report-only witness access.
 
 ```json
 {

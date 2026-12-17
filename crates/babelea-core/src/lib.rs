@@ -21,6 +21,7 @@ pub mod resolve;
 pub mod retrieve;
 pub mod serialize;
 pub mod store;
+pub mod swarm;
 pub mod text_norm;
 pub mod tokenizer;
 

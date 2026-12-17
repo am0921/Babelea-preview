@@ -36,7 +36,7 @@ class WorkspacePolicy(unittest.TestCase):
         )
         if valid:
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(output.read_text(), "rust=true\nhermes=true\n")
+            self.assertEqual(output.read_text(), "rust=true\nhermes=true\ncross_os=true\n")
         else:
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(output.exists())
@@ -86,9 +86,81 @@ class WorkspacePolicy(unittest.TestCase):
     def test_workspace_and_release_commands(self):
         for command in ("clippy --workspace --locked --all-targets -- -D warnings",
                         "check --workspace --locked --all-targets",
-                        "test --workspace --locked --release --all-targets"):
+                        "test --workspace --locked --profile ci --all-targets"):
             self.assertIn("cargo " + command, CI)
-        self.assertIn("if: matrix.os == 'ubuntu-24.04-arm'\n"
-                      "        run: cargo test --locked --test pbt_core --test pbt_research", CI)
+        self.assertIn("cache-all-crates: true", CI)
         release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
         self.assertIn('cargo build --locked --release --bin babelea --target "$TARGET"', release)
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *args],
+            cwd=self.root, text=True,
+        ).strip()
+
+    def revision(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        self.git("add", "--", name)
+        self.git("commit", "-qm", name)
+        return self.git("rev-parse", "HEAD")
+
+    def selections(self, base, event="push"):
+        output = self.root / "output"
+        output.write_text("")
+        subprocess.run(
+            [sys.executable, "-I", "-"], input=FILTER, cwd=self.root, text=True,
+            capture_output=True, check=True,
+            env=dict(os.environ, GITHUB_EVENT_NAME=event, PUSH_BEFORE=base, GITHUB_OUTPUT=str(output)),
+        )
+        return dict(line.split("=") for line in output.read_text().splitlines())
+
+    def test_push_uses_full_range_or_runs_everything(self):
+        self.assertIn("fetch-depth: 0", CI)
+        self.assertIn("PUSH_BEFORE: ${{ github.event.before }}", CI)
+        self.git("init", "-q")
+        base = self.revision("README.md", "before")
+        middle = self.revision("src/main.rs", "fn main() {}")
+        self.revision("README.md", "after")
+        self.assertEqual(self.selections(middle)["cross_os"], "false")
+        for before in [base, "", "0" * 40, "f" * 40]:
+            with self.subTest(before=before):
+                self.assertEqual(self.selections(before), dict(rust="true", hermes="true", cross_os="true"))
+
+    def test_cross_os_platform_changes(self):
+        self.git("init", "-q")
+        self.revision("README.md", "before")
+        for marker in ["windows", "unix", "not(unix)", 'target_os = "linux"']:
+            self.revision("src/helper.rs", f"#[cfg({marker})]\nfn helper() {{}}")
+            self.assertEqual(self.selections("", "pull_request")["cross_os"], "true")
+        self.revision("src/helper.rs", "fn helper() {}")
+        self.assertEqual(self.selections("", "pull_request")["cross_os"], "false")
+        for path in ("crates/new/Cargo.toml", "crates/babelea-core/src/bpack.rs",
+                     "crates/babelea-research/src/research/resident.rs", ".github/workflows/scorecard.yml"):
+            self.revision(path, "changed")
+            self.assertEqual(self.selections("", "pull_request")["cross_os"], "true")
+
+    def test_ci_gate_checks_raw_outputs_and_exact_results(self):
+        gate = CI.split("\n  ci-gate:", 1)[1]
+        script = textwrap.dedent(gate.split("run: |\n", 1)[1])
+        for name in ("RUST", "HERMES", "CROSS_OS"):
+            self.assertIn(name + "_OUT: ${{ needs.changes.outputs." + name.lower() + " }}", gate)
+
+        def passes(env):
+            return subprocess.run(["bash", "-e", "-c", script], env=dict(os.environ, **env),
+                                  capture_output=True).returncode == 0
+
+        for rust, hermes, cross in [(False, False, False), (False, True, False),
+                                    (True, True, False), (True, True, True), (False, False, True)]:
+            def expected(selected):
+                return "success" if selected else "skipped"
+            env = dict(CHANGES="success", RUST_OUT=str(rust).lower(), HERMES_OUT=str(hermes).lower(),
+                       CROSS_OS_OUT=str(cross).lower(), LINT=expected(rust), MSRV=expected(rust),
+                       TEST=expected(rust or hermes), CROSS_OS=expected(cross))
+            self.assertTrue(passes(env))
+            for key, value in env.items():
+                invalid = ["", "TRUE", "invalid"] if key.endswith("_OUT") else [
+                    "failure", "cancelled", "skipped" if value == "success" else "success"]
+                for bad in invalid:
+                    self.assertFalse(passes({**env, key: bad}), (env, key, bad))
