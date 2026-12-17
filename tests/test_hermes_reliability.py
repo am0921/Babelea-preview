@@ -1,5 +1,8 @@
 """Regression tests for the stdio transport and session worker lifecycle."""
 
+import io
+import json
+import random
 import subprocess
 import sys
 import tempfile
@@ -9,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integrations"))
-from hermes import BabeleaMemoryProvider, _BabeleaRpcClient  # noqa: E402
+from hermes import BabeleaMemoryProvider, _BabeleaRpcClient, cli  # noqa: E402
 
 
 class RpcTests(unittest.TestCase):
@@ -45,6 +48,73 @@ class RpcTests(unittest.TestCase):
             provider.initialize("test")
             self.assertEqual(provider._client._rpc_timeout, 30.0)
 
+    def test_startup_failure_closes_unpublished_client(self):
+        provider = BabeleaMemoryProvider()
+        with (
+            mock.patch("hermes.resolve_babelea_binary", return_value="babelea"),
+            mock.patch("hermes._BabeleaRpcClient") as factory,
+        ):
+            factory.return_value.call_tool.side_effect = RuntimeError("startup failed")
+            with self.assertRaisesRegex(RuntimeError, "startup failed"):
+                provider.initialize("startup", hermes_home=self.client._bpack_path.parent)
+            self.assertIsNone(provider._client)
+            factory.return_value.close.assert_called_once()
+
+    def test_seeded_invalid_config_fails_before_launch(self):
+        rng = random.Random(5312)
+        home = self.client._bpack_path.parent
+        provider = BabeleaMemoryProvider()
+        fields = ["binary_path", "store_dir", "budget_tokens", "auto_compact",
+                  "stigmergy_max_waves", "mounts"]
+        with (
+            mock.patch.dict("os.environ", HERMES_HOME=str(home), BABELEA_BIN=sys.executable),
+            mock.patch("hermes.subprocess.Popen") as launch,
+        ):
+            for _ in range(80):
+                field = rng.choice(fields)
+                bad = rng.choice([True, False, 2.5, {}, {"x": 1}, [False], ["ok", None]])
+                if field in fields[2:5] and rng.randrange(2):
+                    bad = rng.choice([None, "0.5", "NaN", "", "1_2", "true"])
+                cfg = {"other": rng.randrange(100), "budget_tokens": "256", field: bad}
+                (home / "babelea.json").write_text(json.dumps(cfg))
+                with self.subTest(cfg=cfg):
+                    self.assertTrue(provider.is_available())
+                    with self.assertRaisesRegex(ValueError, field):
+                        provider.initialize("test", hermes_home=home)
+            launch.assert_not_called()
+
+    def test_cli_errors_are_json_on_stderr(self):
+        home = self.client._bpack_path.parent
+        for cfg in ('{"binary_path":true}', '{"store_dir":[]}', '{', '[]'):
+            (home / "babelea.json").write_text(cfg)
+            with (
+                mock.patch.object(cli, "_active_hermes_home", return_value=home),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                cli._run_cli(mock.Mock(babelea_cmd="status"))
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertFalse(json.loads(err.getvalue())["ok"])
+            self.assertEqual(out.getvalue(), "")
+
+    def test_explicit_recall_shares_budget_with_grounded_items_and_mounts(self):
+        provider = BabeleaMemoryProvider()
+        provider._mounts = ["docs=/tmp/docs.bpack"]
+        client = provider._client = mock.Mock()
+        client.call_tool.side_effect = [
+            {"passthrough": False, "used_tokens": 12, "core_fused": "Rust",
+             "grounded_items": ["Use cargo.", "Use cargo."]},
+            {"passthrough": False, "total_tokens": 13, "intrinsic_premise": "Compile."},
+            {"passthrough": False, "total_tokens": 10, "intrinsic_premise": "Test."},
+            {"pack_text": "Done."},
+        ]
+        result = json.loads(provider.handle_tool_call("babelea_recall", {"query": "Rust", "budget_tokens": 45}))
+        self.assertEqual(result["intrinsic_premise"], "Compile. Test. Rust Use cargo.")
+        self.assertEqual([hit["text"] for hit in result["hits"]], ["Rust", "Use cargo."])
+        self.assertEqual([c.args[1]["budget_tokens"] for c in client.call_tool.call_args_list],
+                         [15, 17, 20, 10])
+
     def test_mutations_stateful_and_unknown_tools_never_replay(self):
         for tool in (
             "babelea_upsert", "babelea_tombstone", "babelea_compact",
@@ -71,6 +141,11 @@ class RpcTests(unittest.TestCase):
             self.assertEqual(self.client.call_tool("babelea_stats", {}), {"ok": True})
         self.assertEqual(spawn.call_count, 2)
         first.stdout.close.assert_called_once()
+
+    def test_research_diff_retries_lost_reply(self):
+        second = self.child('{"id":1,"result":{"structuredContent":{"ok":true}}}\n')
+        with mock.patch("hermes.subprocess.Popen", side_effect=[self.child(), second]):
+            self.assertEqual(self.client.call_tool("babelea_research_diff", {}), {"ok": True})
 
     def test_bad_framing_resets_before_next_request(self):
         for frame in ('{"id":2}', '{}', '{"id":true}', '{"id":"1"}', '[]', '{'):
@@ -105,6 +180,122 @@ class RpcTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_seeded_prefetch_completion_order_and_switches(self):
+        rng = random.Random(799)
+        provider = BabeleaMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider._client = mock.Mock(_rpc_timeout=1)
+        for _ in range(12):
+            gates = {f"query {i}": threading.Event() for i in range(4)}
+            workers = []
+            latest = None
+
+            def compute(query, sid):
+                gates[query].wait(timeout=3)
+                return query, None
+
+            provider._compute_recall = compute
+            for query in gates:
+                provider.queue_prefetch(query)
+                workers.append((query, provider._prefetch_thread))
+                latest = query
+                if rng.randrange(3) == 0:
+                    provider.on_session_switch("default", **{rng.choice(["reset", "rewound"]): True})
+                    latest = None
+            rng.shuffle(workers)
+            for query, worker in workers:
+                gates[query].set()
+                worker.join(timeout=2)
+                self.assertFalse(worker.is_alive())
+            cached = provider._prefetched
+            self.assertEqual(cached[2] if cached else None, latest)
+            provider.on_session_switch("default", reset=True)
+
+    def test_same_query_joins_the_running_prefetch(self):
+        provider = BabeleaMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        provider._client = mock.Mock()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def compute(query, sid):
+            release.wait(timeout=3)
+            return "warm result", None
+
+        provider._compute_recall = mock.Mock(side_effect=compute)
+        provider.queue_prefetch("matching question")
+        with provider._prefetch_lock:
+            pending = provider._inflight[("default", "matching question")]
+        wait = pending.result
+
+        def join(timeout):
+            release.set()
+            return wait(timeout=timeout)
+
+        with mock.patch.object(pending, "result", side_effect=join) as joined:
+            self.assertEqual(provider.prefetch("matching question"), "warm result")
+            joined.assert_called_once()
+        provider._compute_recall.assert_called_once()
+        self.assertIsNone(provider._prefetched)
+
+    def test_prefetch_timeout_does_not_replay_session_turn(self):
+        provider = BabeleaMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        client = provider._client = mock.Mock(_rpc_timeout=0.01)
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def call(name, args):
+            if name == "babelea_session_turn":
+                started.set()
+                release.wait(timeout=3)
+                return {"passthrough": False, "premise_text": "one turn"}
+            return {}
+
+        client.call_tool.side_effect = call
+        provider.queue_prefetch("test turn")
+        self.assertTrue(started.wait(timeout=2))
+        provider.queue_prefetch("test turn")
+        self.assertEqual(provider.prefetch("test turn"), "")
+        release.set()
+        provider._prefetch_thread.join(timeout=2)
+        self.assertEqual(provider.prefetch("test turn"), "one turn")
+        self.assertEqual([c.args[0] for c in client.call_tool.call_args_list].count("babelea_session_turn"), 1)
+
+    def test_reset_during_injection_skips_obsolete_session_mutation(self):
+        provider = BabeleaMemoryProvider()
+        self.addCleanup(provider.shutdown)
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        client = provider._client = mock.Mock()
+
+        def inject(name, args):
+            started.set()
+            release.wait(timeout=3)
+            return {}
+
+        client.call_tool.side_effect = inject
+        provider.queue_prefetch("old question")
+        worker = provider._prefetch_thread
+        self.assertTrue(started.wait(timeout=2))
+        provider.on_session_switch("default", rewound=True)
+        release.set()
+        worker.join(timeout=2)
+        client.call_tool.assert_called_once()
+        self.assertIsNone(provider._prefetched)
+
+    def test_checkpoint_hashes_stored_slice_and_bounds_caches(self):
+        provider = BabeleaMemoryProvider()
+        provider._client = mock.Mock()
+        provider.on_pre_compress([{"role": "assistant", "content": "z" * 2000 + s}
+                                  for s in ("first", "second")], require_checkpoint=True)
+        provider._client.call_tool.assert_called_once()
+        self.assertEqual(len(provider._client.call_tool.call_args.args[1]["text"]), 2000)
+        for i in range(4097):
+            provider.on_pre_compress([{"role": "assistant", "content": str(i)}], require_checkpoint=True)
+        self.assertEqual(len(provider._archived_msg_digests), 4096)
+        self.assertEqual(len(provider._checkpoint_digests), 4096)
+
     def test_join_timeout_keeps_one_worker_and_one_stop_marker(self):
         provider = BabeleaMemoryProvider()
         provider._client = mock.Mock()

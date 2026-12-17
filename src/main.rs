@@ -45,7 +45,7 @@ use babelea::neveremem::{
     IngestOptions,
 };
 use babelea::normalize::canonical_iso_date;
-use babelea::overlay::OverlayEngine;
+use babelea::overlay::{OverlayEngine, OverlaySource};
 use babelea::pack::{
     assess_hit_confidence, gate_pack_text, pack, PackConfig, INSUFFICIENT_EVIDENCE_SENTINEL,
 };
@@ -278,6 +278,171 @@ fn inspect_pack(path: &str) {
     }
 }
 
+enum QueryStore {
+    Single(Box<Bpack>, Option<Tombstone>),
+    Overlay(Box<OverlayEngine>),
+}
+
+struct QueryResult {
+    tokens: Vec<TokenId>,
+    count: usize,
+    packed: usize,
+    stats: babelea::bpack::SearchStats,
+    scored: Vec<(f64, Vec<TokenId>)>,
+}
+
+impl QueryStore {
+    fn open<T: Tokenizer>(tok: &T, path: &str, tomb: Option<&str>, profile: Option<&str>) -> Self {
+        let open = || -> std::io::Result<Self> {
+            let anchor = Path::new(path);
+            if tomb.is_none() && profile.is_none() && OverlayEngine::has_overlay(anchor)? {
+                return Ok(Self::Overlay(Box::new(OverlayEngine::open_read_only(
+                    anchor, tok,
+                )?)));
+            }
+            let pack = Bpack::open(anchor)?;
+            let tomb = if let Some(tp) = tomb {
+                let bitmap = Tombstone::load_from_path(Path::new(tp))?;
+                if bitmap.num_facts != pack.num_facts() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "tombstone fact count mismatch",
+                    ));
+                }
+                Some(bitmap)
+            } else {
+                Tombstone::for_pack(anchor, &pack)?
+            };
+            Ok(Self::Single(Box::new(pack), tomb))
+        };
+        open().unwrap_or_else(|e| {
+            eprintln!("cannot open {path}: {e}");
+            std::process::exit(1);
+        })
+    }
+
+    fn base(&self) -> &Bpack {
+        match self {
+            Self::Single(pack, _) => pack,
+            Self::Overlay(engine) => engine.base(),
+        }
+    }
+
+    fn facet(&self, name: &str) -> Option<u64> {
+        match self {
+            Self::Single(pack, _) => pack.facet_mask_for_pack(name),
+            Self::Overlay(engine) => engine.facet_mask_for_pack(name),
+        }
+    }
+
+    fn phonetic_index<T: Tokenizer>(&self, tok: &T) -> Option<PhoneticBpackIndex> {
+        match self {
+            Self::Single(pack, _) if !pack.has_phonetic_index() => {
+                Some(PhoneticBpackIndex::build(pack, tok))
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search<T: Tokenizer>(
+        &self,
+        tok: &T,
+        query: &str,
+        top_k: usize,
+        budget: usize,
+        facet: Option<u64>,
+        dedup: bool,
+        multihop: bool,
+        phon: Option<&PhoneticBpackIndex>,
+        bsrc: Option<&BsrcStore>,
+    ) -> QueryResult {
+        match self {
+            Self::Single(pack, tomb) => {
+                let (hits, stats) = search_bpack_extended(
+                    pack,
+                    tok,
+                    phon,
+                    query,
+                    facet,
+                    tomb.as_ref(),
+                    top_k,
+                    multihop,
+                );
+                let (selected, tokens) = if bsrc.is_some() {
+                    (
+                        Vec::new(),
+                        pack.pack_with_verbatim_promotion(tok, &hits, budget, bsrc, 1),
+                    )
+                } else if dedup {
+                    pack_hits_with_dedup(pack, tok, &hits, budget)
+                } else {
+                    pack.pack_tokens_within_budget(&hits, tok.delimiter(), budget)
+                };
+                let scored = hits
+                    .iter()
+                    .take(8)
+                    .map(|h| (h.score, pack.fact_tokens(h.dense_id)))
+                    .collect();
+                QueryResult {
+                    tokens,
+                    count: hits.len(),
+                    packed: selected.len(),
+                    stats,
+                    scored,
+                }
+            }
+            Self::Overlay(engine) => {
+                let (hits, stats) = if multihop {
+                    engine.search_multihop(tok, query, &[], facet, top_k)
+                } else {
+                    engine.search(tok, query, &[], facet, top_k)
+                };
+                let mut packed = if dedup {
+                    engine.pack_hits_dedup(tok, &hits, budget, 0.0, DEFAULT_DEDUP_THRESHOLD, stats)
+                } else {
+                    engine.pack_hits(tok, &hits, budget, 0.0, stats)
+                };
+                // A supplied source file describes only the anchor, never a delta or L1 shard.
+                if let Some(src) = bsrc {
+                    let mut offset = 0;
+                    for hit in &packed.hits {
+                        let len = engine.hit_tokens(hit).len();
+                        if let OverlaySource::Base { dense_id } = hit.source {
+                            if let Some(text) = engine
+                                .base()
+                                .fact_span(dense_id)
+                                .and_then(|s| src.excerpt(s))
+                            {
+                                let promoted = tok.encode_text(text);
+                                if !promoted.is_empty()
+                                    && packed.tokens.len() - len + promoted.len() <= budget
+                                {
+                                    packed.tokens.splice(offset..offset + len, promoted);
+                                    break;
+                                }
+                            }
+                        }
+                        offset += len + 1;
+                    }
+                }
+                let scored = hits
+                    .iter()
+                    .take(8)
+                    .map(|h| (h.score, engine.hit_tokens(h)))
+                    .collect();
+                QueryResult {
+                    tokens: packed.tokens,
+                    count: hits.len(),
+                    packed: packed.hits.len(),
+                    stats: stats.base_stats,
+                    scored,
+                }
+            }
+        }
+    }
+}
+
 fn pack_hits_with_dedup<T: Tokenizer>(
     pack: &Bpack,
     tok: &T,
@@ -329,13 +494,10 @@ fn query_pack<T: Tokenizer>(
     note: &str,
 ) {
     let t_open = Instant::now();
-    let pack = Bpack::open(Path::new(pack_path)).unwrap_or_else(|e| {
-        eprintln!("cannot open {pack_path}: {e}");
-        std::process::exit(1);
-    });
+    let store = QueryStore::open(tok, pack_path, tomb_path, profile_path);
     let open_us = t_open.elapsed().as_micros();
 
-    if !pack.verify_tokenizer(tok) {
+    if !store.base().verify_tokenizer(tok) {
         eprintln!(
             "warning: tokenizer '{}' does not match pack header hash",
             tok.id()
@@ -343,15 +505,9 @@ fn query_pack<T: Tokenizer>(
     }
 
     let facet_filter = facet.map(|name| {
-        pack.facet_mask_for_pack(name).unwrap_or_else(|| {
+        store.facet(name).unwrap_or_else(|| {
             eprintln!("unknown facet '{name}'");
             std::process::exit(2);
-        })
-    });
-    let tomb = tomb_path.map(|tp| {
-        Tombstone::load_from_path(Path::new(tp)).unwrap_or_else(|e| {
-            eprintln!("cannot load tombstone {tp}: {e}");
-            std::process::exit(1);
         })
     });
     let profile = profile_path.map(|pp| {
@@ -362,44 +518,42 @@ fn query_pack<T: Tokenizer>(
     });
 
     let t_q = Instant::now();
-    let (hits_len, packed_count, packed_tokens, stats_opt) = if let Some(prof) = &profile {
-        let out = pack_bpack_with_profile(
-            &pack,
-            tok,
-            query,
-            budget,
-            facet_filter,
-            tomb.as_ref(),
-            None,
-            prof,
-            false,
-        );
-        let slot_cnt = split_pack_tokens_into_slots(tok, &out.tokens).len();
-        (out.hit_count, slot_cnt, out.tokens, None)
-    } else {
-        let need_phon = !extract_phonetic_tokens(query).is_empty() || multihop || reason;
-        let phon_idx = if need_phon && !pack.has_phonetic_index() {
-            Some(PhoneticBpackIndex::build(&pack, tok))
+    let (hits_len, packed_count, packed_tokens, stats_opt) =
+        if let (Some(prof), QueryStore::Single(pack, tomb)) = (&profile, &store) {
+            let out = pack_bpack_with_profile(
+                pack,
+                tok,
+                query,
+                budget,
+                facet_filter,
+                tomb.as_ref(),
+                None,
+                prof,
+                false,
+            );
+            let slot_cnt = split_pack_tokens_into_slots(tok, &out.tokens).len();
+            (out.hit_count, slot_cnt, out.tokens, None)
         } else {
-            None
+            let need_phon = !extract_phonetic_tokens(query).is_empty() || multihop || reason;
+            let phon_idx = need_phon.then(|| store.phonetic_index(tok)).flatten();
+            let result = store.search(
+                tok,
+                query,
+                top_k.min(4096),
+                budget,
+                facet_filter,
+                dedup,
+                multihop || reason,
+                phon_idx.as_ref(),
+                None,
+            );
+            (
+                result.count,
+                result.packed,
+                result.tokens,
+                Some(result.stats),
+            )
         };
-        let (hits, stats) = search_bpack_extended(
-            &pack,
-            tok,
-            phon_idx.as_ref(),
-            query,
-            facet_filter,
-            tomb.as_ref(),
-            top_k,
-            multihop || reason,
-        );
-        let (selected, packed_tokens) = if dedup {
-            pack_hits_with_dedup(&pack, tok, &hits, budget)
-        } else {
-            pack.pack_tokens_within_budget(&hits, tok.delimiter(), budget)
-        };
-        (hits.len(), selected.len(), packed_tokens, Some(stats))
-    };
     let query_us = t_q.elapsed().as_micros();
 
     println!("tokenizer: {}{}", tok.id(), note);
@@ -442,6 +596,13 @@ fn parse_mount_spec(spec: &str) -> (String, babelea::federated::PackDomain, Stri
         eprintln!("invalid --mount '{spec}' (expected [domain:]name=path.bpack)");
         std::process::exit(2);
     };
+    if lhs.rsplit(':').next().unwrap_or("").trim().is_empty()
+        || path.trim().is_empty()
+        || spec.len() > 4096
+    {
+        eprintln!("invalid --mount name or path");
+        std::process::exit(2);
+    }
     let expanded = expand_tilde_path(path);
     if let Some((dom_s, name)) = lhs.split_once(':') {
         let dom = match dom_s.to_ascii_lowercase().as_str() {
@@ -456,6 +617,17 @@ fn parse_mount_spec(spec: &str) -> (String, babelea::federated::PackDomain, Stri
     }
 }
 
+fn add_peer_mounts<T: Tokenizer>(engine: &mut OverlayEngine, tok: &T, mounts: &[String]) {
+    for spec in mounts {
+        let (name, domain, path) = parse_mount_spec(spec);
+        let peer = OverlayEngine::open_read_only(Path::new(&path), tok).unwrap_or_else(|e| {
+            eprintln!("cannot open --mount {name}={path}: {e}");
+            std::process::exit(1);
+        });
+        engine.add_peer_mount(name, domain, peer);
+    }
+}
+
 fn eval_smoke_pack<T: Tokenizer>(
     tok: &T,
     pack_path: &str,
@@ -464,19 +636,11 @@ fn eval_smoke_pack<T: Tokenizer>(
     budget_tokens: usize,
     top_k: usize,
 ) {
-    let mut engine = OverlayEngine::open(Path::new(pack_path), None).unwrap_or_else(|e| {
+    let mut engine = OverlayEngine::open_read_only(Path::new(pack_path), tok).unwrap_or_else(|e| {
         eprintln!("error: failed to open {pack_path}: {e}");
         std::process::exit(1);
     });
-    for mspec in peer_mounts {
-        let (mname, mdom, mpath) = parse_mount_spec(mspec);
-        let expanded = expand_tilde_path(&mpath);
-        let peer_eng = OverlayEngine::open(Path::new(&expanded), None).unwrap_or_else(|e| {
-            eprintln!("error: failed to open mount {mname}={expanded}: {e}");
-            std::process::exit(1);
-        });
-        engine.add_peer_mount(mname, mdom, peer_eng);
-    }
+    add_peer_mounts(&mut engine, tok, peer_mounts);
 
     let raw = std::fs::read_to_string(cases_path).unwrap_or_else(|e| {
         eprintln!("error: failed to read cases file {cases_path}: {e}");
@@ -502,7 +666,17 @@ fn eval_smoke_pack<T: Tokenizer>(
             eprintln!("FAIL line {}: missing string field 'query'", line_idx + 1);
             continue;
         };
-        let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("query");
+        let mode = match val.get("mode") {
+            None if peer_mounts.is_empty() => "query",
+            None => "stigmergy",
+            Some(value) => match value.as_str() {
+                Some(mode) => mode,
+                None => {
+                    eprintln!("FAIL line {} ({query:?}): unsupported mode (expected 'query' or 'stigmergy')", line_idx + 1);
+                    continue;
+                }
+            },
+        };
         let expect_top = val.get("expect_top_contains").and_then(|v| v.as_str());
         let forbid_top = val.get("forbid_top_contains").and_then(|v| v.as_str());
         let expect_pt = val.get("expect_passthrough").and_then(|v| v.as_bool());
@@ -618,14 +792,8 @@ fn serve_pack<T: Tokenizer>(
     if let Some(mr) = mem_repo {
         engine.set_mem_repo(Path::new(mr).to_path_buf());
     }
-    for mspec in peer_mounts {
-        let (mname, mdom, mpath) = parse_mount_spec(mspec);
-        let peer_eng = OverlayEngine::open(Path::new(&mpath), None).unwrap_or_else(|e| {
-            eprintln!("cannot open peer mount {mpath}: {e}");
-            std::process::exit(1);
-        });
-        engine.add_peer_mount(mname, mdom, peer_eng);
-    }
+    add_peer_mounts(&mut engine, tok, peer_mounts);
+
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     if let Err(e) = serve_stdio(&mut engine, tok, stdin.lock(), stdout.lock()) {
@@ -734,10 +902,7 @@ fn pipe_pack<T: Tokenizer>(
     profile_path: Option<&str>,
 ) {
     use std::io::Write;
-    let pack = Bpack::open(Path::new(pack_path)).unwrap_or_else(|e| {
-        eprintln!("cannot open {pack_path}: {e}");
-        std::process::exit(1);
-    });
+    let store = QueryStore::open(tok, pack_path, None, profile_path);
     let bsrc = bsrc_path.map(|p| {
         BsrcStore::open(Path::new(p)).unwrap_or_else(|e| {
             eprintln!("cannot open .bsrc {p}: {e}");
@@ -750,7 +915,7 @@ fn pipe_pack<T: Tokenizer>(
             std::process::exit(1);
         })
     });
-    let phon_idx = (!pack.has_phonetic_index()).then(|| PhoneticBpackIndex::build(&pack, tok));
+    let phon_idx = store.phonetic_index(tok);
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
@@ -759,8 +924,13 @@ fn pipe_pack<T: Tokenizer>(
     let mut input = stdin.lock();
     let mut buf = Vec::new();
     for line_idx in 0usize.. {
-        let Ok(Some(line_res)) = babelea::serve::read_bounded_rpc_line(&mut input, &mut buf) else {
-            break;
+        let line_res = match babelea::serve::read_bounded_rpc_line(&mut input, &mut buf) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("pipe read error: {e}");
+                std::process::exit(1);
+            }
         };
         let Ok(line) = line_res else {
             let _ = writeln!(out, r#"{{"error":"invalid or oversized input line"}}"#);
@@ -771,90 +941,95 @@ fn pipe_pack<T: Tokenizer>(
         if trimmed.is_empty() {
             continue;
         }
-        let (id_str, query, budget, top_k, facet_mask, line_multihop, line_reason) =
-            if trimmed.starts_with('{') {
-                match parse_json(trimmed) {
-                    Ok(v) => {
-                        let id = v
-                            .get("id")
-                            .and_then(|x| {
-                                x.as_str()
-                                    .map(str::to_string)
-                                    .or_else(|| x.as_u64().map(|n| n.to_string()))
-                            })
-                            .unwrap_or_else(|| line_idx.to_string());
-                        let q = v
-                            .get("query")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let b = v
-                            .get("budget")
-                            .and_then(|x| x.as_usize())
-                            .unwrap_or(default_budget);
-                        let k = v
-                            .get("top_k")
-                            .and_then(|x| x.as_usize())
-                            .unwrap_or(default_top_k);
-                        // Fail-closed facet resolution: non-empty unknown or non-string facet => Some(0).
-                        let fm = match v.get("facet") {
-                            None | Some(babelea::serve::JsonVal::Null) => None,
-                            Some(babelea::serve::JsonVal::Str(f)) if f.is_empty() => None,
-                            Some(babelea::serve::JsonVal::Str(f)) => {
-                                Some(pack.facet_mask_for_pack(f).unwrap_or(0))
-                            }
-                            Some(_) => Some(0),
-                        };
-                        let r = v
-                            .get("reason")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(default_reason);
-                        let mh = v
-                            .get("multihop")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(default_multihop || r);
-                        (id, q, b, k, fm, mh, r)
+        let (id_str, query, budget, top_k, facet_mask, line_multihop, line_reason) = if trimmed
+            .starts_with('{')
+        {
+            match parse_json(trimmed) {
+                Ok(v) => {
+                    let id = v
+                        .get("id")
+                        .and_then(|x| {
+                            x.as_str()
+                                .map(str::to_string)
+                                .or_else(|| x.as_u64().map(|n| n.to_string()))
+                        })
+                        .unwrap_or_else(|| line_idx.to_string());
+                    let q = v
+                        .get("query")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if id.len() > 4096
+                        || q.len() > 4096
+                        || v.get("facet")
+                            .and_then(|f| f.as_str())
+                            .is_some_and(|f| f.len() > 4096)
+                    {
+                        let _ = writeln!(out, r#"{{"error":"pipe metadata exceeds 4096 bytes"}}"#);
+                        let _ = out.flush();
+                        continue;
                     }
-                    Err(_) => (
-                        line_idx.to_string(),
-                        trimmed.to_string(),
-                        default_budget,
-                        default_top_k,
-                        None,
-                        default_multihop || default_reason,
-                        default_reason,
-                    ),
+                    let b = v
+                        .get("budget")
+                        .and_then(|x| x.as_usize())
+                        .unwrap_or(default_budget);
+                    let k = v
+                        .get("top_k")
+                        .and_then(|x| x.as_usize())
+                        .unwrap_or(default_top_k);
+                    // Fail-closed facet resolution: non-empty unknown or non-string facet => Some(0).
+                    let fm = match v.get("facet") {
+                        None | Some(babelea::serve::JsonVal::Null) => None,
+                        Some(babelea::serve::JsonVal::Str(f)) if f.is_empty() => None,
+                        Some(babelea::serve::JsonVal::Str(f)) => Some(store.facet(f).unwrap_or(0)),
+                        Some(_) => Some(0),
+                    };
+                    let r = v
+                        .get("reason")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(default_reason);
+                    let mh = v
+                        .get("multihop")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(default_multihop || r);
+                    (id, q, b, k, fm, mh, r)
                 }
-            } else {
-                (
-                    line_idx.to_string(),
-                    trimmed.to_string(),
-                    default_budget,
-                    default_top_k,
-                    None,
-                    default_multihop || default_reason,
-                    default_reason,
-                )
-            };
+                Err(_) => {
+                    let _ = writeln!(out, r#"{{"error":"invalid pipe JSON"}}"#);
+                    let _ = out.flush();
+                    continue;
+                }
+            }
+        } else {
+            (
+                line_idx.to_string(),
+                trimmed.to_string(),
+                default_budget,
+                default_top_k,
+                None,
+                default_multihop || default_reason,
+                default_reason,
+            )
+        };
 
         let t0 = Instant::now();
 
         let budget = budget.min(131_072);
         let top_k = top_k.min(4096);
         let (packed_tokens, final_text, hits_len, conf_str, coverage, gated) =
-            if let Some(prof) = &profile {
+            if let (Some(prof), QueryStore::Single(pack, tomb)) = (&profile, &store) {
                 let mut eff_prof = prof.clone();
                 if top_k != default_top_k {
                     eff_prof.top_k = top_k;
                 }
                 eff_prof.top_k = eff_prof.top_k.min(4096);
                 let res = pack_bpack_with_profile(
-                    &pack,
+                    pack,
                     tok,
                     &query,
                     budget,
                     facet_mask,
-                    None,
+                    tomb.as_ref(),
                     bsrc.as_ref(),
                     &eff_prof,
                     gate_insufficient,
@@ -870,32 +1045,19 @@ fn pipe_pack<T: Tokenizer>(
                     gate_insufficient && res.gated,
                 )
             } else {
-                let (hits, _stats) = search_bpack_extended(
-                    &pack,
+                let result = store.search(
                     tok,
-                    phon_idx.as_ref(),
                     &query,
-                    facet_mask,
-                    None,
                     top_k,
+                    budget,
+                    facet_mask,
+                    dedup,
                     line_multihop,
+                    phon_idx.as_ref(),
+                    bsrc.as_ref(),
                 );
-
-                let packed_tokens = if bsrc.is_some() {
-                    pack.pack_with_verbatim_promotion(tok, &hits, budget, bsrc.as_ref(), 1)
-                } else if dedup {
-                    pack_hits_with_dedup(&pack, tok, &hits, budget).1
-                } else {
-                    pack.pack_tokens_within_budget(&hits, tok.delimiter(), budget)
-                        .1
-                };
-
-                let scored_items: Vec<(f64, Vec<u32>)> = hits
-                    .iter()
-                    .take(8)
-                    .map(|h| (h.score, pack.fact_tokens(h.dense_id)))
-                    .collect();
-                let conf = assess_hit_confidence(tok, &query, &scored_items);
+                let packed_tokens = result.tokens;
+                let conf = assess_hit_confidence(tok, &query, &result.scored);
                 let raw_text = tok.decode(&packed_tokens);
                 let is_gated =
                     gate_insufficient && conf.level == babelea::pack::PackConfidence::Insufficient;
@@ -907,7 +1069,7 @@ fn pipe_pack<T: Tokenizer>(
                 (
                     packed_tokens,
                     final_text,
-                    hits.len(),
+                    result.count,
                     conf.level.as_str(),
                     conf.query_coverage,
                     is_gated,
@@ -1429,7 +1591,7 @@ fn checked_transcript_path(path: &Path) -> Option<std::path::PathBuf> {
     Some(canonical.join(absolute.file_name()?))
 }
 
-fn extract_from_transcript_jsonl(path: &str) -> Option<String> {
+fn read_transcript(path: &str) -> Option<String> {
     use std::io::Read;
     let expanded = expand_tilde_path(path);
     let path = Path::new(&expanded);
@@ -1457,94 +1619,158 @@ fn extract_from_transcript_jsonl(path: &str) -> Option<String> {
     file.take(MAX_TRANSCRIPT_BYTES)
         .read_to_string(&mut raw)
         .ok()?;
-    let lines: Vec<&str> = raw
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-        .take(16)
-        .collect();
-    let mut parts = Vec::new();
-    for line in lines.iter().rev() {
-        let Ok(v) = parse_json(line) else { continue };
-        let msg = v.get("message").unwrap_or(&v);
-        if let Some(content) = msg.get("content").and_then(extract_text_from_json_content) {
-            parts.push(content);
-        } else if let Some(text) = v.get("text").and_then(|x| x.as_str()) {
-            let t = text.trim();
-            if !t.is_empty() {
-                parts.push(t.to_string());
-            }
+    Some(raw)
+}
+
+#[derive(Default)]
+struct HookPayload {
+    text: String,
+    session_id: Option<String>,
+    // None denotes plain text, whose author explicitly requested fact ingestion.
+    user_messages: Option<Vec<String>>,
+}
+
+impl HookPayload {
+    fn push(&mut self, text: String, user: bool) {
+        if !self.text.is_empty() {
+            self.text.push('\n');
+        }
+        self.text.push_str(&text);
+        if user {
+            self.user_messages.get_or_insert_default().push(text);
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
+
+    fn push_message(&mut self, value: &babelea::serve::JsonVal) {
+        let msg = value.get("message").unwrap_or(value);
+        let role = msg
+            .get("role")
+            .or_else(|| value.get("role"))
+            .or_else(|| value.get("type"));
+        if let Some(text) = msg
+            .get("content")
+            .or_else(|| msg.get("text"))
+            .or_else(|| value.get("text"))
+            .and_then(extract_text_from_json_content)
+        {
+            self.push(text, role.and_then(|v| v.as_str()) == Some("user"));
+        }
+    }
+
+    fn facts(&self) -> Vec<RawFact> {
+        let Some(messages) = &self.user_messages else {
+            return SentenceAtomizer.atomize(&self.text);
+        };
+        let mut facts = Vec::new();
+        for message in messages {
+            let mut fence = None;
+            for line in message.lines() {
+                if let Some(marker) = ["```", "~~~"].into_iter().find(|m| line.contains(m)) {
+                    if fence.is_none() && line.matches(marker).count() == 1 {
+                        fence = Some(marker);
+                    } else if fence == Some(marker) {
+                        fence = None;
+                    }
+                    continue;
+                }
+                if fence.is_none() {
+                    facts.extend(SentenceAtomizer.atomize(line).into_iter().filter(|r| {
+                        r.statement.trim().chars().count() <= 500
+                            && !r.statement.contains(['?', '？'])
+                    }));
+                }
+            }
+        }
+        facts
     }
 }
 
-fn extract_hook_payload(raw_stdin: &str) -> (String, Option<String>) {
+fn extract_hook_payload(raw_stdin: &str) -> Result<HookPayload, String> {
     let trimmed = raw_stdin.trim();
-    if trimmed.is_empty() {
-        return (String::new(), None);
+    if !trimmed.starts_with('{') {
+        return Ok(HookPayload {
+            text: trimmed.to_string(),
+            ..Default::default()
+        });
     }
-    if trimmed.starts_with('{') {
-        if let Ok(v) = parse_json(trimmed) {
-            let sid = v
-                .get("session_id")
-                .or_else(|| v.get("sessionId"))
-                .and_then(|x| x.as_str())
-                .map(str::to_string);
-            for key in [
-                "prompt",
-                "user_prompt",
-                "query",
-                "message",
-                "text",
-                "content",
-                "last_assistant_message",
-            ] {
-                if let Some(mut out) = v.get(key).and_then(extract_text_from_json_content) {
-                    for rkey in [
-                        "response",
-                        "assistant_response",
-                        "assistant",
-                        "output",
-                        "last_assistant_message",
-                    ] {
-                        if rkey == key {
-                            continue;
-                        }
-                        if let Some(r) = v.get(rkey).and_then(extract_text_from_json_content) {
-                            out.push('\n');
-                            out.push_str(&r);
-                            break;
-                        }
-                    }
-                    return (out, sid);
-                }
-            }
-            if let Some(msgs) = v.get("messages").and_then(|x| x.as_arr()) {
-                let mut parts = Vec::new();
-                for m in msgs.iter().rev().take(6).rev() {
-                    if let Some(c) = m.get("content").and_then(extract_text_from_json_content) {
-                        parts.push(c);
-                    }
-                }
-                if !parts.is_empty() {
-                    return (parts.join("\n"), sid);
-                }
-            }
-            if let Some(tp) = v.get("transcript_path").and_then(|x| x.as_str()) {
-                if let Some(txt) = extract_from_transcript_jsonl(tp) {
-                    return (txt, sid);
-                }
-            }
-            // Valid JSON hook envelope with no extractable text: do NOT ingest raw JSON metadata.
-            return (String::new(), sid);
+    let v = parse_json(trimmed).map_err(|e| format!("invalid hook JSON: {e}"))?;
+    let metadata = |key: &str| {
+        v.get(key)
+            .map(|field| {
+                field
+                    .as_str()
+                    .filter(|s| s.len() <= 4096 && !s.contains('\0'))
+                    .ok_or_else(|| format!("invalid hook {key}"))
+            })
+            .transpose()
+    };
+    let mut payload = HookPayload {
+        session_id: metadata("session_id")?
+            .or(metadata("sessionId")?)
+            .map(str::to_string),
+        user_messages: Some(Vec::new()),
+        ..Default::default()
+    };
+    if let Some(messages) = v.get("messages") {
+        let messages = messages.as_arr().ok_or("invalid hook messages")?;
+        for message in messages.iter().rev().take(6).rev() {
+            payload.push_message(message);
         }
     }
-    (trimmed.to_string(), None)
+    let role = v.get("role").and_then(|v| v.as_str());
+    if payload.text.is_empty() {
+        for key in ["prompt", "user_prompt", "user", "query"] {
+            if let Some(text) = v.get(key).and_then(extract_text_from_json_content) {
+                payload.push(text, role.is_none() || role == Some("user"));
+                break;
+            }
+        }
+    }
+    if payload.text.is_empty() {
+        if let Some(path) = metadata("transcript_path")? {
+            let raw = read_transcript(path).ok_or("cannot read bounded hook transcript")?;
+            let lines: Vec<_> = raw
+                .lines()
+                .rev()
+                .filter(|line| !line.trim().is_empty())
+                .take(16)
+                .collect();
+            for line in lines.into_iter().rev() {
+                let message =
+                    parse_json(line).map_err(|e| format!("invalid transcript JSON: {e}"))?;
+                payload.push_message(&message);
+            }
+        } else if let Some(text) = v.get("message").and_then(extract_text_from_json_content) {
+            payload.push(text, role == Some("user"));
+        } else {
+            payload.push_message(&v);
+        }
+    }
+    for key in [
+        "response",
+        "assistant_response",
+        "assistant",
+        "output",
+        "last_assistant_message",
+    ] {
+        if let Some(text) = v.get(key).and_then(extract_text_from_json_content) {
+            if !payload.text.ends_with(&text) {
+                payload.push(text, false);
+            }
+            break;
+        }
+    }
+    Ok(payload)
+}
+
+fn hook_input(explicit: Option<&str>) -> Result<HookPayload, String> {
+    match explicit {
+        Some(text) => Ok(HookPayload {
+            text: text.trim().to_string(),
+            ..Default::default()
+        }),
+        None => extract_hook_payload(&read_stdin_text()?),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1559,17 +1785,16 @@ fn run_hook_prefetch<T: Tokenizer>(
     session_id_opt: Option<&str>,
     budget: usize,
 ) {
-    let (query, stdin_sid) = if let Some(q) = explicit_query {
-        (q.trim().to_string(), None)
-    } else {
-        let Ok(buf) = read_stdin_text() else { return };
-        extract_hook_payload(&buf)
-    };
-    if query.is_empty() || budget == 0 {
+    let payload = hook_input(explicit_query).unwrap_or_else(|e| {
+        eprintln!("hook prefetch: {e}");
+        std::process::exit(1);
+    });
+    let query = payload.text;
+    if peer_mounts.is_empty() && (query.is_empty() || budget == 0) {
         return;
     }
     let session_id = session_id_opt
-        .or(stdin_sid.as_deref())
+        .or(payload.session_id.as_deref())
         .unwrap_or("agent-hook");
 
     let mut engine = OverlayEngine::open_or_create_with_wal(
@@ -1582,13 +1807,9 @@ fn run_hook_prefetch<T: Tokenizer>(
         eprintln!("cannot open {pack_path}: {e}");
         std::process::exit(1);
     });
-    for mspec in peer_mounts {
-        let (mname, mdom, mpath) = parse_mount_spec(mspec);
-        if Path::new(&mpath).exists() {
-            if let Ok(peer_eng) = OverlayEngine::open(Path::new(&mpath), None) {
-                engine.add_peer_mount(mname, mdom, peer_eng);
-            }
-        }
+    add_peer_mounts(&mut engine, tok, peer_mounts);
+    if query.is_empty() || budget == 0 {
+        return;
     }
 
     let mut out_parts: Vec<String> = Vec::new();
@@ -1597,30 +1818,36 @@ fn run_hook_prefetch<T: Tokenizer>(
 
     if let Some(mr) = mem_repo {
         let mr_path = Path::new(mr);
-        if nv_budget > 0 && mr_path.exists() {
-            if let Ok(entries) = load_memory_repo(mr_path) {
-                let inj = inject_within_budget_with_tokenizer(
-                    tok, &entries, &query, nv_budget, None, None,
-                );
-                let grounded: Vec<String> = inj
-                    .items
-                    .iter()
-                    .filter(|it| babelea::reasoning::fact_has_content_match(&query, it))
-                    .map(|it| babelea::reasoning::clean_premise_sentence(it))
-                    .filter(|it| !it.is_empty())
-                    .collect();
-                if inj.core_matches(&query) {
-                    let cf = babelea::reasoning::clean_premise_sentence(&inj.core_fused);
-                    if !cf.is_empty() {
-                        out_parts.push(cf);
-                    }
+        if nv_budget > 0
+            && mr_path.try_exists().unwrap_or_else(|e| {
+                eprintln!("cannot inspect memory repo {mr}: {e}");
+                std::process::exit(1);
+            })
+        {
+            let entries = load_memory_repo(mr_path).unwrap_or_else(|e| {
+                eprintln!("cannot load memory repo {mr}: {e}");
+                std::process::exit(1);
+            });
+            let inj =
+                inject_within_budget_with_tokenizer(tok, &entries, &query, nv_budget, None, None);
+            let grounded: Vec<String> = inj
+                .items
+                .iter()
+                .filter(|it| babelea::reasoning::fact_has_content_match(&query, it))
+                .map(|it| babelea::reasoning::clean_premise_sentence(it))
+                .filter(|it| !it.is_empty())
+                .collect();
+            if inj.core_matches(&query) {
+                let cf = babelea::reasoning::clean_premise_sentence(&inj.core_fused);
+                if !cf.is_empty() {
+                    out_parts.push(cf);
                 }
-                if !grounded.is_empty() {
-                    out_parts.push(babelea::reasoning::join_premise_sentences(&grounded));
-                }
-                if !out_parts.is_empty() {
-                    nv_used = tok.encode_text(&out_parts.join(" ")).len();
-                }
+            }
+            if !grounded.is_empty() {
+                out_parts.push(babelea::reasoning::join_premise_sentences(&grounded));
+            }
+            if !out_parts.is_empty() {
+                nv_used = tok.encode_text(&out_parts.join(" ")).len();
             }
         }
     }
@@ -1657,18 +1884,17 @@ fn run_hook_ingest_inner<T: Tokenizer>(
     pack_name: &str,
     auto_compact: Option<usize>,
 ) -> Result<(), String> {
-    let (raw_text, stdin_sid) = if let Some(t) = explicit_text {
-        (t.trim().to_string(), None)
-    } else {
-        let buf = read_stdin_text()?;
-        extract_hook_payload(&buf)
-    };
+    let payload = hook_input(explicit_text)?;
+    let raw_text = payload.text.as_str();
     if raw_text.is_empty() {
         return Ok(());
     }
     let session_id = session_id_opt
-        .or(stdin_sid.as_deref())
+        .or(payload.session_id.as_deref())
         .unwrap_or("agent-hook");
+    if session_id.len() > 4096 || pack_name.len() > 4096 {
+        return Err("hook metadata exceeds 4096 bytes".into());
+    }
 
     let pack_p = Path::new(pack_path);
     let mut engine = OverlayEngine::open_or_create_with_wal(
@@ -1691,10 +1917,10 @@ fn run_hook_ingest_inner<T: Tokenizer>(
             .unwrap_or(0)
     );
     engine
-        .append_memory_turn(tok, session_id, &turn_id, rec_day, &raw_text)
+        .append_memory_turn(tok, session_id, &turn_id, rec_day, raw_text)
         .map_err(|e| format!("cannot append memory turn to {pack_path}: {e}"))?;
 
-    for raw in SentenceAtomizer.atomize(&raw_text) {
+    for raw in payload.facts() {
         let st = raw.statement.trim();
         if st.chars().count() >= 6 && !st.ends_with('?') && !st.ends_with('？') {
             engine
@@ -1718,7 +1944,7 @@ fn run_hook_ingest_inner<T: Tokenizer>(
             force_core: false,
             pin: false,
         };
-        ingest_raw_text_to_repo(Path::new(mr), &raw_text, &opts)
+        ingest_raw_text_to_repo(Path::new(mr), raw_text, &opts)
             .map_err(|e| format!("cannot ingest into memory repo {mr}: {e}"))?;
     }
     Ok(())
@@ -3449,13 +3675,13 @@ mod tests {
     #[test]
     fn hook_reads_only_bounded_regular_transcript_files() {
         let dir = temp_test_dir("bounded_hook");
-        let read = |name: &str| extract_from_transcript_jsonl(dir.join(name).to_str().unwrap());
+        let read = |name: &str| read_transcript(dir.join(name).to_str().unwrap());
         let raw = r#"{"message":{"content":"permitted"}}"#;
         for name in ["log.json", "log.jsonl", "secret.txt"] {
             std::fs::write(dir.join(name), raw).unwrap();
         }
-        assert_eq!(read("log.json").as_deref(), Some("permitted"));
-        assert_eq!(read("log.jsonl").as_deref(), Some("permitted"));
+        assert_eq!(read("log.json").as_deref(), Some(raw));
+        assert_eq!(read("log.jsonl").as_deref(), Some(raw));
         assert_eq!(read("secret.txt"), None);
         std::fs::create_dir(dir.join("dir.json")).unwrap();
         assert_eq!(read("dir.json"), None);
@@ -3467,12 +3693,12 @@ mod tests {
             std::fs::create_dir_all(dir.join("real/nested")).unwrap();
             std::fs::write(dir.join("real/nested/log.jsonl"), raw).unwrap();
             symlink(dir.join("real"), dir.join("alias")).unwrap();
-            assert_eq!(read("real/nested/log.jsonl").as_deref(), Some("permitted"));
+            assert_eq!(read("real/nested/log.jsonl").as_deref(), Some(raw));
             assert_eq!(read("alias/nested/log.jsonl"), None);
             assert_eq!(read("alias/../log.json"), None);
             let transcript = dir.join("alias/nested/log.jsonl");
             let envelope = format!(r#"{{"transcript_path":"{}"}}"#, transcript.display());
-            assert_eq!(extract_hook_payload(&envelope), (String::new(), None));
+            assert!(extract_hook_payload(&envelope).is_err());
         }
         std::fs::OpenOptions::new()
             .write(true)

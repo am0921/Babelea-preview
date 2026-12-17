@@ -174,6 +174,23 @@ class HermesProviderEndToEndTests(unittest.TestCase):
         stats2 = self.prov._client.call_tool("babelea_stats", {})
         self.assertEqual(int(stats2["memory_turns"]), int(stats1["memory_turns"]) + 1)
 
+    def test_user_core_only_recalled_by_prefetch_and_tool(self) -> None:
+        text = "The user prefers cobalt notebooks for Orion research."
+        self.prov.on_memory_write("add", "user", text)
+        query = "Which notebooks does the user prefer for Orion research?"
+        self.assertIn("cobalt", self.prov.prefetch(query))
+        self.assertEqual(self.prov.recall_status().count, 1)
+        rec = json.loads(self.prov.handle_tool_call("babelea_recall", {"query": query}))
+        self.assertFalse(rec["passthrough"])
+        self.assertIn("cobalt", rec["intrinsic_premise"])
+        self.assertEqual(rec["hits"][0]["source"], "neveremem")
+        self.assertEqual(rec["fact_ids"], [])
+        unrelated = "How do I bake sourdough bread?"
+        self.assertEqual(self.prov.prefetch(unrelated), "")
+        rec = json.loads(self.prov.handle_tool_call("babelea_recall", {"query": unrelated}))
+        self.assertTrue(rec["passthrough"])
+        self.assertEqual(rec["hits"], [])
+
     def test_prefetch_passthrough_on_unrelated_query(self) -> None:
         self.prov.handle_tool_call(
             "babelea_remember",
@@ -367,6 +384,7 @@ class HermesIssue83RegressionTests(unittest.TestCase):
                 calls.append((name, dict(args)))
                 if name == "babelea_neveremem_inject":
                     return {
+                        "passthrough": False,
                         "grounded_items": [],
                         "core_fused": "User prefers Rust and concise summaries.",
                         "used_tokens": 30,

@@ -24,19 +24,15 @@ pub struct StoreLockGuard {
 }
 
 impl StoreLockGuard {
-    fn lock_path(anchor: &Path) -> io::Result<PathBuf> {
+    fn lock_path(anchor: &Path) -> PathBuf {
         let mut name = anchor.as_os_str().to_owned();
         name.push(".lock");
-        let path = PathBuf::from(name);
-        if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        Ok(path)
+        PathBuf::from(name)
     }
 
     #[cfg(any(unix, windows))]
-    fn open_lock(anchor: &Path) -> io::Result<File> {
-        let path = Self::lock_path(anchor)?;
+    fn open_lock(anchor: &Path, create: bool) -> io::Result<File> {
+        let path = Self::lock_path(anchor);
         match path.symlink_metadata() {
             Ok(meta) if !meta.is_file() => {
                 return Err(io::Error::new(
@@ -48,10 +44,10 @@ impl StoreLockGuard {
             _ => {}
         }
         let file = OpenOptions::new()
-            .create(true)
+            .create(create)
             .truncate(false)
             .read(true)
-            .write(true)
+            .write(create)
             .open(&path)?;
         #[cfg(unix)]
         {
@@ -86,7 +82,26 @@ impl StoreLockGuard {
         paths.iter().map(|p| Self::acquire(Some(p))).collect()
     }
 
+    /// Coordinate with an existing writer without creating a lock on read-only media.
+    pub fn acquire_existing(anchor: &Path) -> io::Result<Option<Self>> {
+        match Self::lock_path(anchor).symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+            #[cfg(any(unix, windows))]
+            Ok(_) => Self::acquire_inner(Some(anchor), false).map(Some),
+            #[cfg(not(any(unix, windows)))]
+            Ok(_) => Err(io::Error::new(io::ErrorKind::WouldBlock, "store is locked")),
+        }
+    }
+
     pub fn acquire(anchor: Option<&Path>) -> io::Result<Self> {
+        if let Some(p) = anchor {
+            std::fs::create_dir_all(anchor_parent_dir(p))?;
+        }
+        Self::acquire_inner(anchor, true)
+    }
+
+    fn acquire_inner(anchor: Option<&Path>, create: bool) -> io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -95,7 +110,7 @@ impl StoreLockGuard {
                 fn flock(fd: i32, operation: i32) -> i32;
             }
             if let Some(p) = anchor {
-                let f = Self::open_lock(p)?;
+                let f = Self::open_lock(p, create)?;
                 loop {
                     let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
                     if rc == 0 {
@@ -133,7 +148,7 @@ impl StoreLockGuard {
                 ) -> i32;
             }
             if let Some(p) = anchor {
-                let f = Self::open_lock(p)?;
+                let f = Self::open_lock(p, create)?;
                 let mut ov = Overlapped {
                     internal: 0,
                     internal_high: 0,
@@ -161,7 +176,7 @@ impl StoreLockGuard {
         #[cfg(all(not(unix), not(windows)))]
         {
             if let Some(p) = anchor {
-                let lock_path = Self::lock_path(p)?;
+                let lock_path = Self::lock_path(p);
                 let deadline = Instant::now() + std::time::Duration::from_secs(30);
                 loop {
                     match OpenOptions::new()

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import BabeleaMemoryProvider, load_provider_config, resolve_babelea_binary
+from . import BabeleaMemoryProvider
 
 
 def _active_hermes_home() -> Path:
@@ -22,66 +22,40 @@ def _active_hermes_home() -> Path:
 
 
 def _run_cli(args: Any) -> None:
-    home = _active_hermes_home()
-    cfg = load_provider_config(home)
-    binary = resolve_babelea_binary(cfg.get("binary_path"), home)
     sub = getattr(args, "babelea_cmd", None)
-
-    if sub not in ("status", "remember", "query", "compact"):
-        print("Usage: hermes babelea <status|remember|query|compact>", file=sys.stderr)
-        sys.exit(2)
-
-    if not binary:
-        print(
-            json.dumps(
-                {"ok": False, "provider": "babelea", "error": "babelea binary not found"},
-                indent=2,
-            )
-        )
-        sys.exit(1)
-
     prov = BabeleaMemoryProvider()
+    exit_code = 1
     try:
+        if sub not in ("status", "remember", "query", "compact"):
+            exit_code = 2
+            raise ValueError("Usage: hermes babelea <status|remember|query|compact>")
+
+        # Use the provider's validated paths for both startup and reporting.
+        prov.initialize(f"cli-{sub}", hermes_home=str(_active_hermes_home()))
+        client = prov._client
+        if client is None or prov._store_dir is None:
+            raise RuntimeError("Babelea provider did not initialize")
         if sub == "status":
-            store_dir = (
-                Path(cfg["store_dir"]).expanduser()
-                if cfg.get("store_dir")
-                else (home / "babelea")
-            )
-            prov.initialize("cli-status", hermes_home=str(home))
-            assert prov._client is not None
-            stats = prov._client.call_tool("babelea_stats", {})
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "provider": "babelea",
-                        "binary": binary,
-                        "store_dir": str(store_dir),
-                        "stats": stats,
-                    },
-                    indent=2,
-                    ensure_ascii=False,
-                )
+            result = {
+                "ok": True,
+                "provider": "babelea",
+                "binary": client._binary,
+                "store_dir": str(prov._store_dir),
+                "stats": client.call_tool("babelea_stats", {}),
+            }
+        elif sub == "compact":
+            result = client.call_tool(
+                "babelea_compact", {"out_path": str(prov._store_dir / "memory.bpack")}
             )
         elif sub == "remember":
-            prov.initialize("cli-remember", hermes_home=str(home))
-            out = prov.handle_tool_call(
+            result = json.loads(prov.handle_tool_call(
                 "babelea_remember", {"text": args.text, "pin_core": args.core}
-            )
-            print(out)
-        elif sub == "query":
-            prov.initialize("cli-query", hermes_home=str(home))
-            out = prov.handle_tool_call("babelea_recall", {"query": args.query})
-            print(out)
-        elif sub == "compact":
-            prov.initialize("cli-compact", hermes_home=str(home))
-            assert prov._client is not None and prov._store_dir is not None
-            out = prov._client.call_tool(
-                "babelea_compact",
-                {"out_path": str(prov._store_dir / "memory.bpack")},
-            )
-            print(json.dumps(out, indent=2, ensure_ascii=False))
+            ))
+        else:
+            result = json.loads(prov.handle_tool_call("babelea_recall", {"query": args.query}))
+        if "error" in result or result.get("ok") is False:
+            raise RuntimeError(result.get("error") or f"{sub} failed")
+        print(json.dumps(result, indent=2, ensure_ascii=False))
     except Exception as exc:
         print(
             json.dumps(
@@ -91,7 +65,7 @@ def _run_cli(args: Any) -> None:
             ),
             file=sys.stderr,
         )
-        sys.exit(1)
+        sys.exit(exit_code)
     finally:
         prov.shutdown()
 

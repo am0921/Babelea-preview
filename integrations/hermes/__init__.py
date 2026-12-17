@@ -34,6 +34,8 @@ import subprocess
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
+from concurrent.futures import CancelledError, Future, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -151,7 +153,7 @@ def resolve_babelea_binary(
     is_nt = _is_windows()
     exe_names = ("babelea.exe", "babelea") if is_nt else ("babelea",)
     candidates: List[Path] = []
-    if configured_bin:
+    if isinstance(configured_bin, str) and configured_bin.strip():
         cfg_path = Path(configured_bin).expanduser()
         candidates.append(cfg_path)
         if is_nt and cfg_path.suffix.lower() != ".exe":
@@ -183,13 +185,33 @@ def resolve_babelea_binary(
 
 def load_provider_config(hermes_home: Path) -> Dict[str, Any]:
     cfg_path = hermes_home / "babelea.json"
-    if not cfg_path.is_file():
-        return {}
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {}
+    if not isinstance(data, dict):
+        raise ValueError("babelea.json must contain a JSON object")
+    return data
+
+
+def _config_text(value: Any, key: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or "\x00" in value or len(value.encode("utf-8")) > 4096:
+        raise ValueError(f"{key} must be a string of at most 4096 bytes")
+    return value.strip()
+
+
+def _integer(value: Any, key: str) -> int:
+    if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value.strip())):
+        return int(value)
+    raise ValueError(f"{key} must be an integer")
+
+
+def _remember_digest(cache: OrderedDict, digest: str) -> None:
+    cache[digest] = None
+    if len(cache) > 4096:
+        cache.popitem(last=False)
 
 
 def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
@@ -219,7 +241,7 @@ class _BabeleaRpcClient:
         "babelea_stats", "babelea_query", "babelea_reason", "babelea_memory_pack",
         "babelea_hybrid_pack", "babelea_neveremem_inject", "babelea_stigmergy",
         "babelea_research_query", "babelea_research_inspect_claim",
-        "babelea_research_compose", "babelea_research_frontier",
+        "babelea_research_compose", "babelea_research_frontier", "babelea_research_diff",
     })
 
     def __init__(
@@ -236,7 +258,10 @@ class _BabeleaRpcClient:
     ) -> None:
         if isinstance(rpc_timeout, bool):
             raise ValueError("rpc_timeout cannot be a boolean")
-        self._rpc_timeout = float(rpc_timeout)
+        try:
+            self._rpc_timeout = float(rpc_timeout)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("rpc_timeout must be a number") from exc
         if not math.isfinite(self._rpc_timeout) or not 0 < self._rpc_timeout <= threading.TIMEOUT_MAX:
             raise ValueError("rpc_timeout must be a positive finite number of seconds")
         self._binary = binary
@@ -414,11 +439,13 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._draining = False
         self._prefetch_thread: Optional[threading.Thread] = None
         self._prefetch_lock = threading.Lock()
+        self._prefetch_generation = 0
+        self._inflight: Dict[Tuple[str, str], Future] = {}
         self._state_lock = threading.Lock()
         self._prefetched: Optional[Tuple[str, str, str, Optional[RecallStatus]]] = None
         self._last_recall_status: Optional[RecallStatus] = None
-        self._checkpoint_digests: set[str] = set()
-        self._archived_msg_digests: set[str] = set()
+        self._checkpoint_digests: OrderedDict[str, None] = OrderedDict()
+        self._archived_msg_digests: OrderedDict[str, None] = OrderedDict()
         self._turn_counter: int = 0
 
     @property
@@ -428,8 +455,11 @@ class BabeleaMemoryProvider(MemoryProvider):
     def is_available(self) -> bool:
         home_env = os.environ.get("HERMES_HOME", "").strip()
         home = Path(home_env).expanduser() if home_env else (Path.home() / ".hermes")
-        cfg = load_provider_config(home)
-        return resolve_babelea_binary(cfg.get("binary_path"), home) is not None
+        try:
+            cfg = load_provider_config(home)
+            return resolve_babelea_binary(cfg.get("binary_path"), home) is not None
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def unavailable_reason(self) -> str:
         return (
@@ -453,52 +483,45 @@ class BabeleaMemoryProvider(MemoryProvider):
         self._agent_context = str(kwargs.get("agent_context") or "primary")
 
         cfg = load_provider_config(self._hermes_home)
-        raw_store = str(cfg.get("store_dir") or "").strip()
+        raw_store = _config_text(cfg.get("store_dir"), "store_dir")
+        configured_bin = _config_text(cfg.get("binary_path"), "binary_path")
         # Defaults strictly to `$HERMES_HOME/babelea` for per-profile isolation; users who
         # explicitly want cross-agent sharing with Claude Code / Cursor can set `store_dir`.
         self._store_dir = (
             Path(raw_store).expanduser() if raw_store else (self._hermes_home / "babelea")
         )
-        raw_budget = cfg.get("budget_tokens")
-        self._budget_tokens = 256 if raw_budget is None else max(0, int(raw_budget))
-        raw_mounts = cfg.get("mounts") or []
-        if isinstance(raw_mounts, str):
-            self._mounts = [_expand_mount_spec(m) for m in raw_mounts.split(",") if m.strip()]
-        elif isinstance(raw_mounts, list):
-            self._mounts = [_expand_mount_spec(str(m)) for m in raw_mounts if str(m).strip()]
-        else:
-            self._mounts = []
 
-        raw_mode = str(cfg.get("prefetch_mode") or "auto").strip().lower()
-        self._prefetch_mode = (
-            raw_mode if raw_mode in ("auto", "session_turn", "stigmergy") else "auto"
-        )
-        raw_waves = cfg.get("stigmergy_max_waves")
-        try:
-            waves_val = 3 if raw_waves is None else int(raw_waves)
-        except (TypeError, ValueError):
-            waves_val = 3
-        self._stigmergy_max_waves = max(1, min(5, waves_val))
-        raw_recall_mounts = cfg.get("recall_mounts")
-        if raw_recall_mounts is None:
-            self._recall_mounts = True
-        elif isinstance(raw_recall_mounts, str):
-            self._recall_mounts = raw_recall_mounts.strip().lower() not in (
-                "0",
-                "false",
-                "no",
-                "off",
-                "",
-            )
-        else:
-            self._recall_mounts = bool(raw_recall_mounts)
+        def integer(key: str, default: int) -> int:
+            return _integer(cfg.get(key, default), key)
 
-        binary = resolve_babelea_binary(cfg.get("binary_path"), self._hermes_home)
+        self._budget_tokens = max(0, integer("budget_tokens", 256))
+        auto_compact = max(0, integer("auto_compact", 2048))
+        self._stigmergy_max_waves = max(1, min(5, integer("stigmergy_max_waves", 3)))
+        mounts = cfg.get("mounts", [])
+        if isinstance(mounts, str):
+            mounts = mounts.split(",")
+        if not isinstance(mounts, list) or not all(isinstance(m, str) for m in mounts):
+            raise ValueError("mounts must be a string or a list of strings")
+        self._mounts = [_expand_mount_spec(_config_text(m, "mounts")) for m in mounts if m.strip()]
+
+        mode = _config_text(cfg.get("prefetch_mode"), "prefetch_mode").lower() or "auto"
+        if mode not in ("auto", "session_turn", "stigmergy"):
+            raise ValueError("invalid prefetch_mode")
+        self._prefetch_mode = mode
+        recall = cfg.get("recall_mounts")
+        if isinstance(recall, str):
+            value = recall.strip().lower()
+            if value not in ("0", "false", "no", "off", "", "1", "true", "yes", "on"):
+                raise ValueError("recall_mounts must be boolean")
+            recall = value in ("1", "true", "yes", "on")
+        if recall is not None and not isinstance(recall, bool):
+            raise ValueError("recall_mounts must be boolean")
+        self._recall_mounts = True if recall is None else recall
+
+        binary = resolve_babelea_binary(configured_bin, self._hermes_home)
         if not binary:
             raise RuntimeError(self.unavailable_reason())
 
-        raw_auto_compact = cfg.get("auto_compact")
-        auto_compact = 2048 if raw_auto_compact is None else max(0, int(raw_auto_compact))
         raw_timeout = cfg.get("rpc_timeout")
         rpc_timeout = 30.0 if raw_timeout is None else raw_timeout
 
@@ -513,16 +536,39 @@ class BabeleaMemoryProvider(MemoryProvider):
             stderr_log=self._store_dir / "serve.log",
             rpc_timeout=rpc_timeout,
         )
+        try:
+            client.call_tool("babelea_stats", {})
+        except BaseException:
+            client.close()
+            raise
         self._client = client
-        # Eagerly verify/auto-init store on startup (`babelea serve` auto-creates empty .bpack)
-        client.call_tool("babelea_stats", {})
 
     def system_prompt_block(self) -> str:
         # Unlabeled pre-existing memories arrive dynamically via `prefetch()`; no static prompt bloat.
         return ""
 
+    @staticmethod
+    def _inject(client: _BabeleaRpcClient, query: str, budget: int) -> Tuple[List[str], int]:
+        if budget <= 0:
+            return [], 0
+        nv = client.call_tool("babelea_neveremem_inject", {"query": query, "budget_tokens": budget})
+        if nv.get("passthrough", True):
+            return [], 0
+        grounded = nv.get("grounded_items")
+        items = [nv.get("core_fused")]
+        if isinstance(grounded, list):
+            items.extend(grounded)
+        parts = [s.strip() for s in items if isinstance(s, str) and s.strip()]
+        if not parts:
+            return [], 0
+        # Reserve the full allocation if an older server omits its token count.
+        used = int(nv.get("used_tokens") or budget)
+        return (parts, used) if 0 < used <= budget else ([], 0)
+
     def _compute_recall(self, query: str, sid: str) -> Tuple[str, Optional[RecallStatus]]:
-        client = self._client
+        with self._prefetch_lock:
+            client = self._client
+            generation = self._prefetch_generation
         if client is None or is_trivial_prompt(query) or self._budget_tokens <= 0:
             return "", None
 
@@ -531,28 +577,8 @@ class BabeleaMemoryProvider(MemoryProvider):
 
         # Split the configured budget between neveremem (<= 1/3) and main overlay recall
         # so combined output strictly stays within `self._budget_tokens`.
-        nv_budget = self._budget_tokens // 3
-        nv_used = 0
-        nv: Dict[str, Any] = {}
-        core_fused = ""
-        if nv_budget > 0:
-            nv = client.call_tool(
-                "babelea_neveremem_inject",
-                {"query": query, "budget_tokens": nv_budget},
-            )
-            nv_grounded = nv.get("grounded_items")
-            has_nv_hit = isinstance(nv_grounded, list) and len(nv_grounded) > 0
-            core_fused = str(nv.get("core_fused") or "").strip()
-            if has_nv_hit or core_fused:
-                raw_used = int(nv.get("used_tokens") or 0)
-                if raw_used <= 0 and core_fused:
-                    raw_used = max(1, len(core_fused.split()))
-                nv_used = min(nv_budget, raw_used)
-        else:
-            nv_grounded = []
-            has_nv_hit = False
-
-        main_budget = max(0, self._budget_tokens - nv_used)
+        nv_parts, nv_used = self._inject(client, query, self._budget_tokens // 3)
+        main_budget = self._budget_tokens - nv_used
         if main_budget > 0:
             use_stigmergy = (
                 self._prefetch_mode == "stigmergy"
@@ -574,6 +600,10 @@ class BabeleaMemoryProvider(MemoryProvider):
                         slots = stig.get("slots")
                         fact_count += len(slots) if isinstance(slots, list) else 1
             else:
+                # A reset or a newer warm-up may have arrived during injection.
+                with self._prefetch_lock:
+                    if generation != self._prefetch_generation:
+                        return "", None
                 turn = client.call_tool(
                     "babelea_session_turn",
                     {
@@ -589,15 +619,10 @@ class BabeleaMemoryProvider(MemoryProvider):
                         kf = turn.get("known_facts")
                         fact_count += len(kf) if isinstance(kf, list) and kf else 1
 
-        if parts or has_nv_hit:
-            if core_fused and core_fused not in " ".join(parts):
-                parts.append(core_fused)
-        if has_nv_hit:
-            for item in nv_grounded:
-                s = str(item).strip()
-                if s and s not in " ".join(parts):
-                    parts.append(s)
-                    fact_count += 1
+        for item in nv_parts:
+            if item not in " ".join(parts):
+                parts.append(item)
+                fact_count += 1
 
         if not parts:
             return "", None
@@ -606,49 +631,99 @@ class BabeleaMemoryProvider(MemoryProvider):
         return joined, RecallStatus(provider_label="babelea", count=fact_count)
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
-        sid = session_id or self._session_id
-        if is_trivial_prompt(query) or self._client is None:
+        with self._prefetch_lock:
+            sid = session_id or self._session_id
+            client = self._client
             self._last_recall_status = None
-            return ""
+            if is_trivial_prompt(query) or client is None:
+                return ""
+            key = (sid, query)
+            cached = self._prefetched
+            if cached is not None and cached[:2] == key:
+                self._prefetched = None
+                self._last_recall_status = cached[3]
+                return cached[2]
+            pending = self._inflight.get(key)
+            owner = pending is None
+            if pending is None:
+                self._prefetch_generation += 1
+                pending = Future()
+                self._inflight[key] = pending
+            generation = self._prefetch_generation
 
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=0.25)
+        if owner:
+            self._run_prefetch(key, pending, generation, cache=False)
+        try:
+            # A timed-out or failed turn may already have mutated the server.
+            timeout = getattr(client, "_rpc_timeout", None)
+            text, status = pending.result(timeout=timeout if isinstance(timeout, (int, float)) else 30.0)
+        except (CancelledError, FutureTimeout):
+            return ""
 
         with self._prefetch_lock:
-            cached = self._prefetched
-            self._prefetched = None
-        if cached is not None and cached[0] == sid and cached[1] == query:
-            text, status = cached[2], cached[3]
+            if generation != self._prefetch_generation:
+                return ""
+            if self._prefetched and self._prefetched[:2] == key:
+                self._prefetched = None
             self._last_recall_status = status
             return text
 
+    def _run_prefetch(
+        self, key: Tuple[str, str], pending: Future, generation: int, *, cache: bool
+    ) -> None:
+        if pending.cancelled():
+            return
+        sid, query = key
         try:
             text, status = self._compute_recall(query, sid)
-            self._last_recall_status = status
-            return text
         except Exception as exc:
             logger.warning("Babelea prefetch failed: %s", exc)
-            self._last_recall_status = None
-            return ""
+            text, status = "", None
+        with self._prefetch_lock:
+            if self._inflight.get(key) is not pending:
+                return
+            del self._inflight[key]
+            if cache and generation == self._prefetch_generation:
+                self._prefetched = (sid, query, text, status)
+            pending.set_result((text, status))
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        sid = session_id or self._session_id
-        if is_trivial_prompt(query) or self._client is None:
-            return
+        with self._prefetch_lock:
+            sid = session_id or self._session_id
+            key = (sid, query)
+            if is_trivial_prompt(query) or self._client is None or key in self._inflight:
+                return
+            if self._prefetched and self._prefetched[:2] == key:
+                return
+            self._prefetched = None
+            self._prefetch_generation += 1
+            generation = self._prefetch_generation
+            pending = Future()
+            self._inflight[key] = pending
 
-        def _warm() -> None:
+            def _warm() -> None:
+                self._run_prefetch(key, pending, generation, cache=True)
+
             try:
-                text, status = self._compute_recall(query, sid)
-                with self._prefetch_lock:
-                    self._prefetched = (sid, query, text, status)
-            except Exception as exc:
-                logger.debug("Babelea background prefetch skipped: %s", exc)
+                self._prefetch_thread = spawn_context_thread(_warm, name="babelea-prefetch")
+                self._prefetch_thread.start()
+            except Exception:
+                del self._inflight[key]
+                self._prefetch_thread = None
+                raise
 
-        self._prefetch_thread = spawn_context_thread(_warm, name="babelea-prefetch")
-        self._prefetch_thread.start()
+    def _invalidate_prefetch_locked(self) -> None:
+        self._prefetch_generation += 1
+        for pending in self._inflight.values():
+            pending.cancel()
+        self._inflight.clear()
+        self._prefetch_thread = None
+        self._prefetched = None
+        self._last_recall_status = None
 
     def recall_status(self) -> Optional[RecallStatus]:
-        return self._last_recall_status
+        with self._prefetch_lock:
+            return self._last_recall_status
 
     def _ingest_turn_sync(self, sid: str, user_content: str, assistant_content: str) -> None:
         client = self._client
@@ -778,7 +853,7 @@ class BabeleaMemoryProvider(MemoryProvider):
             today_day = _current_utc_day()
             new_user_rows: List[str] = []
             for role, txt in text_rows:
-                row = f"{role}: {txt}"
+                row = f"{role}: {txt}"[:2000]
                 msg_hash = hashlib.sha256(row.encode("utf-8")).hexdigest()[:16]
                 with self._state_lock:
                     already = msg_hash in self._archived_msg_digests
@@ -790,11 +865,11 @@ class BabeleaMemoryProvider(MemoryProvider):
                         "session_id": self._session_id,
                         "turn_id": f"ckpt-{msg_hash}",
                         "day": today_day,
-                        "text": row[:2000],
+                        "text": row,
                     },
                 )
                 with self._state_lock:
-                    self._archived_msg_digests.add(msg_hash)
+                    _remember_digest(self._archived_msg_digests, msg_hash)
                 if role == "user":
                     new_user_rows.append(txt)
 
@@ -812,7 +887,7 @@ class BabeleaMemoryProvider(MemoryProvider):
                 client.call_tool("babelea_neveremem_ingest", {"text": "\n".join(batch)})
 
             with self._state_lock:
-                self._checkpoint_digests.add(digest)
+                _remember_digest(self._checkpoint_digests, digest)
             return f"babelea-checkpoint:{digest[:12]}"
         except Exception:
             if require_checkpoint:
@@ -869,11 +944,10 @@ class BabeleaMemoryProvider(MemoryProvider):
         **kwargs: Any,
     ) -> None:
         del parent_session_id, kwargs
-        self._session_id = new_session_id or self._session_id
-        if reset or rewound:
-            with self._prefetch_lock:
-                self._prefetched = None
-            self._last_recall_status = None
+        with self._prefetch_lock:
+            if reset or rewound or (new_session_id and new_session_id != self._session_id):
+                self._invalidate_prefetch_locked()
+            self._session_id = new_session_id or self._session_id
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         del messages
@@ -881,10 +955,13 @@ class BabeleaMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         self._drain_sync_worker(timeout=5.0)
-        if self._prefetch_thread is not None and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=1.0)
-        client = self._client
-        self._client = None
+        with self._prefetch_lock:
+            worker = self._prefetch_thread
+            self._invalidate_prefetch_locked()
+            client = self._client
+            self._client = None
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=1.0)
         if client is not None:
             client.close()
 
@@ -979,19 +1056,11 @@ class BabeleaMemoryProvider(MemoryProvider):
             raw_budget = args.get("budget_tokens")
             if raw_budget is None:
                 budget = self._budget_tokens
-            elif isinstance(raw_budget, bool):
-                return json.dumps(
-                    {"error": f"invalid 'budget_tokens': {raw_budget!r}"},
-                    ensure_ascii=False,
-                )
             else:
                 try:
-                    budget = max(0, int(raw_budget))
-                except (TypeError, ValueError):
-                    return json.dumps(
-                        {"error": f"invalid 'budget_tokens': {raw_budget!r}"},
-                        ensure_ascii=False,
-                    )
+                    budget = max(0, _integer(raw_budget, "budget_tokens"))
+                except ValueError:
+                    return json.dumps({"error": "invalid 'budget_tokens'"})
 
             if budget == 0:
                 return json.dumps(
@@ -1007,6 +1076,8 @@ class BabeleaMemoryProvider(MemoryProvider):
                     ensure_ascii=False,
                 )
 
+            nv_parts, nv_used = self._inject(client, query, budget // 3)
+            budget -= nv_used
             use_mounts = bool(self._mounts and self._recall_mounts and query)
             # Pre-allocate budget between primary `babelea_reason` and `babelea_stigmergy`
             # when peer mounts are active so primary hits cannot starve mounted shards.
@@ -1014,15 +1085,6 @@ class BabeleaMemoryProvider(MemoryProvider):
             reason = client.call_tool(
                 "babelea_reason",
                 {"query": query, "budget_tokens": reason_budget},
-            )
-            ep_budget = min(budget, max(1, budget // 2))
-            ep = client.call_tool(
-                "babelea_memory_pack",
-                {
-                    "query": query,
-                    "query_day": _current_utc_day(),
-                    "budget_tokens": ep_budget,
-                },
             )
             hits: List[Dict[str, Any]] = [
                 h for h in (reason.get("hits") or []) if isinstance(h, dict)
@@ -1042,8 +1104,9 @@ class BabeleaMemoryProvider(MemoryProvider):
             # When read-only peer `.bpack` packs are mounted, also search across mounted shards
             # so `babelea_recall` stays consistent with `prefetch()`.
             mounted_slots: List[str] = []
-            reason_used = 0 if passthrough else max(0, int(reason.get("total_tokens") or 0))
+            reason_used = 0 if passthrough else max(0, int(reason.get("total_tokens") or reason_budget))
             stig_budget = max(0, budget - min(reason_budget, reason_used))
+            remaining = stig_budget
             if use_mounts and stig_budget > 0:
                 stig = client.call_tool(
                     "babelea_stigmergy",
@@ -1054,6 +1117,7 @@ class BabeleaMemoryProvider(MemoryProvider):
                     },
                 )
                 if not stig.get("passthrough", True):
+                    remaining = max(0, stig_budget - int(stig.get("total_tokens") or stig_budget))
                     passthrough = False
                     if epistemic_mode == "silent":
                         epistemic_mode = "intrinsic"
@@ -1097,6 +1161,29 @@ class BabeleaMemoryProvider(MemoryProvider):
                                 hits.append({"source": source_label, "text": s_txt})
                                 existing_norm_texts.add(norm_txt)
 
+            if nv_parts:
+                passthrough = False
+                if epistemic_mode == "silent":
+                    epistemic_mode = "intrinsic"
+                seen = {_norm_slot_text(str(h.get("text") or "")) for h in hits}
+                for item in nv_parts:
+                    if item not in " ".join(premise_parts):
+                        premise_parts.append(item)
+                    norm = _norm_slot_text(item)
+                    if norm not in seen:
+                        hits.append({"source": "neveremem", "text": item})
+                        seen.add(norm)
+
+            ep = {}
+            if remaining > 0:
+                ep = client.call_tool(
+                    "babelea_memory_pack",
+                    {
+                        "query": query,
+                        "query_day": _current_utc_day(),
+                        "budget_tokens": min(remaining, max(1, budget // 2)),
+                    },
+                )
             out_payload: Dict[str, Any] = {
                 "passthrough": passthrough,
                 "epistemic_mode": epistemic_mode,

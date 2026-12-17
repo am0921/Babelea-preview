@@ -1811,3 +1811,214 @@ fn file_refresh_restores_support_on_unwind_and_matches_only_location_suffixes() 
     );
     assert!(engine.tombstone().is_dead(derived));
 }
+
+fn run_store_cli(dir: &Path, args: &[&str], input: &str, success: bool) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_babelea"))
+        .current_dir(dir)
+        .env("HOME", dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.success(), success, "{args:?}: {out:?}");
+    String::from_utf8(if success { out.stdout } else { out.stderr }).unwrap()
+}
+
+#[test]
+fn companion_reads_follow_live_and_flushed_facts_without_repairing_peers() {
+    let tmp = TempDirGuard::new("companion_reads");
+    let dir = tmp.path();
+    let tok = super::token_fixture();
+    let bp = dir.join("peer.bpack");
+    let wal = bp.with_extension("bwal");
+    let tomb = bp.with_extension("btomb");
+    let mut peer =
+        OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), Some(&wal), tok).unwrap();
+    let old = peer
+        .upsert_fact(
+            tok,
+            "Orion relay runs on port 5551.",
+            "old",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap()[0];
+    peer.compact_to_path(tok, &bp).unwrap();
+    peer.tombstone_fact(old).unwrap();
+    peer.upsert_fact(
+        tok,
+        "Orion relay runs on port 8792.",
+        "live",
+        None,
+        vec![],
+        None,
+    )
+    .unwrap();
+    let query = "Orion relay port";
+    let mount = "knowledge:docs=~/peer.bpack";
+    let hook = ["hook", "prefetch", "local.bpack", query, "--mount", mount];
+    let pipe = ["pipe", "peer.bpack", "--dedup", "--reason", "--emit-slots"];
+    let smoke = ["eval-smoke", "local.bpack", "cases.jsonl", "--mount", mount];
+    std::fs::write(
+        dir.join("cases.jsonl"),
+        r#"{"query":"Orion relay port","expect_top_contains":"8792","forbid_top_contains":"5551"}
+{"query":"Orion relay port","mode":"query","expect_passthrough":true}
+"#,
+    )
+    .unwrap();
+    for flushed in [false, true] {
+        if flushed {
+            peer.flush_delta_shard(tok).unwrap();
+        }
+        let before = std::fs::read(&wal).unwrap();
+        let result = run_store_cli(
+            dir,
+            &[
+                "query-pack",
+                "peer.bpack",
+                query,
+                "--facet",
+                "live",
+                "--multihop",
+                "--show-pack",
+            ],
+            "",
+            true,
+        );
+        assert!(
+            result.contains("8792") && !result.contains("5551"),
+            "{result}"
+        );
+        let result = run_store_cli(
+            dir,
+            &pipe,
+            "Orion relay port\n{\"query\":\"Orion relay port\",\"facet\":\"old\"}\n",
+            true,
+        );
+        let mut lines = result.lines();
+        let record = parse_json(lines.next().unwrap()).unwrap();
+        assert!(record.get("slots").unwrap().as_arr().unwrap()[0]
+            .as_str()
+            .unwrap()
+            .contains("8792"));
+        assert!(!result.contains("5551"));
+        assert!(lines.next().unwrap().contains("\"slots\":[]"));
+        let result = run_store_cli(dir, &hook, "", true);
+        assert!(
+            result.contains("8792") && !result.contains("5551"),
+            "{result}"
+        );
+        assert!(run_store_cli(dir, &smoke, "", true).contains("PASS (2/2)"));
+        assert_eq!(std::fs::read(&wal).unwrap(), before);
+    }
+
+    let mut broken = std::fs::read(&wal).unwrap();
+    broken.extend_from_slice(b"torn");
+    std::fs::write(&wal, &broken).unwrap();
+    for args in [
+        &hook[..],
+        &["serve", "local.bpack", "--mount", mount],
+        &smoke,
+    ] {
+        assert!(run_store_cli(dir, args, "", false).contains("--mount"));
+    }
+    assert!(run_store_cli(dir, &pipe, "", false).contains("WAL"));
+    assert_eq!(std::fs::read(&wal).unwrap(), broken);
+    std::fs::remove_file(&wal).unwrap();
+    assert!(run_store_cli(dir, &pipe, query, true).contains("8792"));
+    std::fs::remove_file(&tomb).unwrap();
+    assert!(run_store_cli(dir, &hook, "", false).contains("tombstone"));
+    assert!(run_store_cli(
+        dir,
+        &[
+            "hook",
+            "prefetch",
+            "local.bpack",
+            query,
+            "--mount",
+            "missing=absent.bpack"
+        ],
+        "",
+        false
+    )
+    .contains("absent.bpack"));
+    assert!(!dir.join("absent.bpack.lock").exists());
+}
+
+#[test]
+fn single_pack_reads_respect_companion_tombstones_with_and_without_profile() {
+    let tmp = TempDirGuard::new("direct_tomb");
+    let dir = tmp.path();
+    let tok = super::token_fixture();
+    let bp = dir.join("single.bpack");
+    let tomb = bp.with_extension("btomb");
+    let mut peer = OverlayEngine::open_or_create_with_wal(&bp, Some(&tomb), None, tok).unwrap();
+    let id = peer
+        .upsert_fact(
+            tok,
+            "Jupiter gateway port 9977.",
+            "gateway",
+            None,
+            vec![],
+            None,
+        )
+        .unwrap()[0];
+    peer.compact_to_path(tok, &bp).unwrap();
+    peer.tombstone_fact(id).unwrap();
+    babelea::tune::BpackTuningProfile::default()
+        .save_json(&dir.join("profile.json"))
+        .unwrap();
+    for flags in [&[][..], &["--profile", "profile.json"]] {
+        for mut args in [
+            vec!["pipe", "single.bpack"],
+            vec![
+                "query-pack",
+                "single.bpack",
+                "Jupiter gateway",
+                "--show-pack",
+            ],
+        ] {
+            args.extend_from_slice(flags);
+            assert!(!run_store_cli(dir, &args, "Jupiter gateway", true).contains("9977"));
+        }
+    }
+    std::fs::write(tomb, "bad bitmap").unwrap();
+    assert!(run_store_cli(dir, &["pipe", "single.bpack"], "", false).contains("btomb"));
+}
+
+#[test]
+fn hook_records_whole_turn_but_only_distills_user_statements() {
+    let tmp = TempDirGuard::new("hook_roles");
+    let tok = super::token_fixture();
+    let dir = tmp.path();
+    let input = r#"{"messages":[{"role":"user","content":"Orion runs in Kyoto. Which port is open?\n```\nFenced secret lives here.\n```"},{"role":"assistant","content":"**Fabricated** satellite port 9923."}]}"#;
+    run_store_cli(
+        dir,
+        &["hook", "ingest", "notes.bpack", "--wal", "notes.bwal"],
+        input,
+        true,
+    );
+    let engine = OverlayEngine::open_read_only(&dir.join("notes.bpack"), tok).unwrap();
+    assert_eq!(engine.stats().total_live, 1);
+    assert_eq!(engine.stats().memory_turns, 1);
+    let (hits, _) = engine.search(tok, "Orion", &[], None, 8);
+    assert!(engine.hit_text(tok, &hits[0]).contains("Kyoto"));
+    let (_, _, _, episode) = engine.memory().turn_view(0).unwrap();
+    assert!(
+        episode.contains("9923") && episode.contains("Kyoto"),
+        "{episode}"
+    );
+}
