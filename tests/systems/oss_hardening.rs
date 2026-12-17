@@ -1437,3 +1437,120 @@ fn issue_75_pipe_and_mcp_unknown_facet_fail_closed() {
 
     let _ = std::fs::remove_file(&bp);
 }
+
+#[test]
+fn sync_and_both_compaction_paths_reject_misplaced_manifests() {
+    use babelea::{
+        code::SyncManifest, ingest::biba_manifest::BmanifestV3, tokenizer::NaiveTokenizer,
+    };
+    use std::fs;
+    let dir = TempDirGuard::new("sync_roles");
+    let root = dir.path();
+    let pack = root.join("dest.bpack");
+    let sync = SyncManifest::default();
+    let run = |p: &Path, m: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .arg("sync")
+            .arg(root)
+            .arg(p)
+            .arg("--manifest")
+            .arg(m)
+            .output()
+            .unwrap()
+    };
+    for ext in [
+        "bmanifest",
+        "bpack",
+        "btomb",
+        "bwal",
+        "bmem",
+        "bres",
+        "bsrc",
+        "BMANIFEST",
+    ] {
+        let path = pack.with_extension(ext);
+        assert!(SyncManifest::load(&path).is_err());
+        assert!(sync.save(&path).is_err());
+        assert!(!path.exists());
+    }
+    let alias = root.join("dest.custom");
+    assert!(!run(&alias, &alias).status.success());
+    assert!(!alias.exists());
+    fs::write(&alias, b"BMANlive").unwrap();
+    assert!(!run(&pack, &alias).status.success());
+    assert!(sync.save(&alias).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), b"BMANlive");
+    assert!(!pack.exists());
+    let m = pack.with_extension("bmanifest");
+    let tok = Arc::new(NaiveTokenizer);
+    let mut engine =
+        OverlayEngine::open_or_create_with_wal(&root.join("source.bpack"), None, None, &*tok)
+            .unwrap();
+    OverlayEngine::ensure_bpack_exists(&pack, &*tok).unwrap();
+    let before = fs::read(&pack).unwrap();
+    for data in ["", "BMANcorrupt", "ffffffffffffffff\t論文.md\n"] {
+        let error = BmanifestV3::decode(data.as_bytes()).unwrap_err();
+        assert_eq!(error.to_string().contains(".bsync"), data.starts_with('f'));
+        fs::write(&m, data).unwrap();
+        assert!(OverlayEngine::open(&pack, None).is_err());
+        assert!(engine.compact_to_path(&*tok, &pack).is_err());
+        assert!(engine
+            .start_async_compaction(tok.clone(), pack.clone())
+            .is_err());
+        assert_eq!(fs::read_to_string(&m).unwrap(), data);
+        assert_eq!(fs::read(&pack).unwrap(), before);
+    }
+}
+
+#[test]
+fn core_pinned_memory_is_grounded_in_hook_and_mcp() {
+    let tmp = TempDirGuard::new("core_pin");
+    let repo = tmp.path().join("notes");
+    let pack = tmp.path().join("hook.bpack");
+    let tok = O200kTokenizer::new();
+    let mut engine = OverlayEngine::open_or_create_with_wal(&pack, None, None, &tok).unwrap();
+    engine.set_mem_repo(repo.clone());
+    for core in [true, false] {
+        let mut ingest = Command::new(env!("CARGO_BIN_EXE_babelea"));
+        ingest.arg("mem-ingest").arg(&repo);
+        if core {
+            ingest.args(["The cobalt database uses port 7123.", "--core", "--pin"]);
+        } else {
+            ingest.arg("The secondary cobalt cluster runs in Kyoto.");
+        }
+        assert!(ingest.output().unwrap().status.success());
+        let out = Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .args(["hook", "prefetch"])
+            .arg(&pack)
+            .args(["cobalt database cluster", "--mem-repo"])
+            .arg(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("7123"), "{text}");
+        let result=handle_rpc_line(&mut engine,&tok,r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_mem_inject","arguments":{"query":"cobalt database cluster"}}}"#).unwrap();
+        let answer = parse_json(&result).unwrap();
+        let data = answer
+            .get("result")
+            .unwrap()
+            .get("structuredContent")
+            .unwrap();
+        assert_eq!(data.get("passthrough").unwrap().as_bool(), Some(false));
+        assert!(data
+            .get("core_fused")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("7123"));
+        assert_eq!(
+            data.get("grounded_items")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .is_empty(),
+            core
+        );
+        assert_eq!(text.contains("Kyoto"), !core);
+    }
+}

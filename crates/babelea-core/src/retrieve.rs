@@ -1563,6 +1563,90 @@ fn typed_veto_enabled() -> bool {
     *ON.get_or_init(|| !std::env::var("BABELEA_TYPED_VETO").is_ok_and(|v| v == "0"))
 }
 
+/// Keep graph edges available for impact analysis while diversifying search hits.
+/// Keys identify facts across all sources participating in one query.
+pub struct TestFactRanking<K> {
+    enabled: bool,
+    callers: std::collections::HashMap<K, String>,
+}
+impl<K: Eq + std::hash::Hash> TestFactRanking<K> {
+    pub fn new(query: &str) -> Self {
+        let explicit = query.contains("テスト")
+            || query
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| {
+                    matches!(
+                        word,
+                        "test" | "tests" | "testing" | "cover" | "covers" | "coverage"
+                    )
+                });
+        Self {
+            enabled: !explicit,
+            callers: Default::default(),
+        }
+    }
+
+    /// Leave room for production hits below a run of short test edges.
+    pub fn pool_size(&self, k: usize) -> usize {
+        if self.enabled && k > 0 {
+            k.max(64)
+        } else {
+            k
+        }
+    }
+
+    /// Preserve WAND pruning on ordinary searches. Only widen a full result
+    /// window when test metadata could be displacing production facts.
+    pub fn search<H, Stats>(
+        &self,
+        k: usize,
+        search: impl Fn(usize) -> (Vec<H>, Stats),
+        text: impl Fn(&H) -> String,
+    ) -> (Vec<H>, Stats) {
+        let first = search(k);
+        let wider = self.pool_size(k);
+        if wider > k
+            && first.0.len() == k
+            && first.0.iter().any(|hit| {
+                let text = text(hit);
+                text.contains(" covers ") || text.trim_end().ends_with(" as a test.")
+            })
+        {
+            search(wider)
+        } else {
+            first
+        }
+    }
+
+    pub fn adjust<S: AsRef<str>>(&mut self, key: K, score: &mut f64, text: impl FnOnce() -> S) {
+        if !self.enabled {
+            return;
+        }
+        let text = text();
+        let stmt = text.as_ref().trim();
+        if let Some((caller, _)) = stmt.split_once(" covers ") {
+            self.callers.insert(key, caller.to_owned());
+        } else if !stmt.ends_with(" as a test.") {
+            return;
+        }
+        *score *= 0.05;
+    }
+
+    /// Apply after sorting and visibility checks so the best eligible edge wins.
+    pub fn diversify<H>(&self, hits: &mut Vec<H>, key: impl Fn(&H) -> K) {
+        if self.callers.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|hit| {
+            self.callers
+                .get(&key(hit))
+                .is_none_or(|caller| seen.insert(caller))
+        });
+    }
+}
+
 /// The standard candidate set for one query: anchor-weighted seeds
 /// (top `k`; anchors from the query's typed entities plus any
 /// `extra_anchor_texts`, e.g. whole identifiers from checkpoint
@@ -1766,7 +1850,18 @@ pub fn candidates_for_query_params<T: Tokenizer>(
         _ => {}
     }
     let seed_cap = seed_subject_cap();
+    let mut ranking = TestFactRanking::new(query_text);
+    let rank = |ranking: &mut TestFactRanking<FactId>, hits: &mut Vec<(FactId, f64)>| {
+        for (id, score) in hits.iter_mut() {
+            ranking.adjust(*id, score, || {
+                tokenizer.decode(&store.get(*id).unwrap().block.tokens)
+            });
+        }
+        hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranking.diversify(hits, |h| h.0);
+    };
     let seed_pool_k = if seed_cap > 0 { k.saturating_mul(4) } else { k };
+    let seed_pool_k = ranking.pool_size(seed_pool_k);
     let mut scored = retrieve_with_anchor_weight(
         index,
         store,
@@ -1789,7 +1884,10 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             );
         }
     }
-    if seed_cap > 0 {
+    rank(&mut ranking, &mut scored);
+    if seed_cap == 0 {
+        scored.truncate(k);
+    } else {
         scored = if code_shaped_seeds(store, &scored) {
             cap_seeds_by_subject(store, scored, k, seed_cap)
         } else {
@@ -1852,7 +1950,7 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             } else {
                 params.word_hybrid_weight
             };
-            let prose_candidates = if hybrid_w > 0.0 {
+            let mut prose_candidates = if hybrid_w > 0.0 {
                 let word_pool =
                     word_channel_top(index, store, query_text, extra_anchor_texts, pool_k);
                 let bpe_top = bpe_pool.first().map(|(_, s)| *s).unwrap_or(1.0).max(1e-9);
@@ -1881,6 +1979,7 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             } else {
                 bpe_pool
             };
+            rank(&mut ranking, &mut prose_candidates);
             scored = if seed_cap > 0
                 && (was_code_shaped || code_shaped_seeds(store, &prose_candidates))
             {
@@ -1990,7 +2089,9 @@ pub fn candidates_for_query_params<T: Tokenizer>(
             });
         }
     }
+    rank(&mut ranking, &mut bridge);
     scored.extend(bridge);
+    ranking.diversify(&mut scored, |h| h.0);
     // Cycle 82 seed-side title inheritance pricing toggle
     // (SPEC §12.82): the defining purpose fact of a glossed
     // family sits at 0.45-0.49x top while member facts of the
@@ -2239,6 +2340,48 @@ mod tests {
             );
         }
         (store, index, tok)
+    }
+
+    #[test]
+    fn test_edges_are_diverse_unless_requested() {
+        let (store, index, tok) = store_with(&[
+            "suite::check covers Widget::run.",
+            "suite::check covers Widget::stop.",
+            "suite::other covers Widget::stop.",
+            "Widget is defined in widget at line 1 as a struct.",
+        ]);
+        for intent in [
+            "contest",
+            "test",
+            "TESTS",
+            "testing",
+            "cover",
+            "covers",
+            "coverage",
+            "のテスト",
+        ] {
+            let (hits, _) = candidates_for_query(
+                &store,
+                &index,
+                &tok,
+                &format!("Find Widget {intent}"),
+                &[],
+                16,
+            );
+            let texts: Vec<_> = hits
+                .iter()
+                .map(|(id, _)| tok.decode(&store.get(*id).unwrap().block.tokens))
+                .collect();
+            let ordinary = intent == "contest";
+            if ordinary {
+                assert!(texts[0].starts_with("Widget is defined"), "{texts:?}");
+            }
+            assert_eq!(
+                texts.iter().filter(|t| t.contains(" covers ")).count(),
+                if ordinary { 2 } else { 3 },
+                "{intent}: {texts:?}"
+            );
+        }
     }
 
     #[test]

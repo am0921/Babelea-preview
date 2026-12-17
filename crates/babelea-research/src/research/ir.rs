@@ -38,6 +38,14 @@ pub enum DependencyKind {
     RefersTo,
     TableCondition,
 }
+impl DependencyKind {
+    pub fn is_prerequisite(self) -> bool {
+        !matches!(
+            self,
+            Self::ProofLocal | Self::RefersTo | Self::TableCondition
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DependencyEdge {
@@ -1646,7 +1654,9 @@ fn has_import(s: &str) -> bool {
 fn import_id(arg: &str, ext: &str) -> Option<String> {
     if !key(arg)
         || arg.contains([':', '\\'])
-        || arg.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || arg.rsplit('/').enumerate().any(|(i, part)| {
+            part.is_empty() || babelea_core::skip_repository_entry(part.as_ref(), i != 0)
+        })
     {
         return None;
     }
@@ -1799,6 +1809,8 @@ fn project_plan(inputs: &BTreeMap<String, String>) -> Option<Project> {
 }
 
 pub(super) fn project_docs(inputs: BTreeMap<String, String>) -> Result<Vec<ResearchDocIR>, String> {
+    // storage::files filters the directory before constructing this map.
+    // Explicit single-file imports must not be filtered by document ID.
     let project = project_plan(&inputs).unwrap_or_default();
     let mut labels = Labels::default();
     let mut pending = Vec::new();

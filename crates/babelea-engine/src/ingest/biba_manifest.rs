@@ -333,6 +333,21 @@ impl BmanifestV3 {
     /// verification. Legacy `v1` and `v2` shard entries transparently default to
     /// [`TrustTier::L2Verified`] and `origin_domain_bloom = 0`.
     pub fn decode(buf: &[u8]) -> io::Result<Self> {
+        if !buf.is_empty()
+            && !buf.starts_with(b"BMAN")
+            && std::str::from_utf8(buf).is_ok_and(|text| {
+                text.lines().all(|line| {
+                    line.split_once('\t').is_some_and(|(hex, path)| {
+                        !path.trim().is_empty() && u64::from_str_radix(hex, 16).is_ok()
+                    })
+                })
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "found a .bsync text sync manifest where a binary .bmanifest was expected",
+            ));
+        }
         let is_v1 = buf.len() >= 40 && buf[..8] == BMAN_V1_MAGIC;
         let is_v2 = buf.len() >= 48 && buf[..8] == BMAN_V2_MAGIC;
         let is_v3 = buf.len() >= 48 && buf[..8] == BMAN_V3_MAGIC;

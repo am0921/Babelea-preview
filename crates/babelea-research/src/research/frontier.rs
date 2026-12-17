@@ -2,7 +2,7 @@
 //! Does not infer necessity from text mentions or infer that a downstream claim is false.
 use super::{
     array, closed, field, id, ids,
-    ir::{DependencyKind, UNRESOLVED_REF},
+    ir::{OccurrenceRole, UNRESOLVED_REF},
     num, ResearchView, J,
 };
 use crate::json::obj;
@@ -129,10 +129,7 @@ impl ResearchView<'_> {
         for (i, &n) in keys.iter().enumerate() {
             let (_, o) = self.index.lookup(n).unwrap();
             for edge in self.index.dependencies(n) {
-                if matches!(
-                    edge.kind,
-                    DependencyKind::Requires | DependencyKind::CaseOf | DependencyKind::Defines
-                ) {
+                if edge.kind.is_prerequisite() {
                     deps[i].push(dense.get(&edge.to_occ).ok_or("missing dependency")?.2);
                 }
             }
@@ -169,17 +166,10 @@ impl ResearchView<'_> {
         // Disabled nodes are permanent blockers, but a withdrawal is not a
         // refutation. Propagate disability separately from the two threat flags.
         let mut reverse = vec![vec![]; keys.len()];
-        let mut mark = vec![usize::MAX; keys.len()];
         for (i, row) in deps.iter().enumerate() {
             for &p in row {
                 reverse[p].push(i);
-                mark[p] = i
             }
-            unsupported[i] |= self
-                .index
-                .dependencies(keys[i])
-                .iter()
-                .any(|e| e.kind != DependencyKind::ProofLocal && mark[dense[&e.to_occ].2] != i);
             if self.index.lookup(keys[i]).unwrap().1.uncertainty_flags & UNRESOLVED_REF != 0 {
                 retired[i] = true
             }
@@ -192,6 +182,9 @@ impl ResearchView<'_> {
                     queue.push(j)
                 }
             }
+        }
+        for (i, &n) in keys.iter().enumerate() {
+            selected[i] &= self.index.lookup(n).unwrap().1.role != OccurrenceRole::TableCell;
         }
         // Count only selected, live dependents. Still detect cycles in the
         // complete input graph and preserve threats through withdrawn nodes.
@@ -245,8 +238,19 @@ impl ResearchView<'_> {
                     Challenge => "resolve",
                     _ => "check",
                 };
+                let (doc, o) = self.index.lookup(keys[i]).unwrap();
                 obj(vec![
                     ("occ_id", num(keys[i])),
+                    ("doc_id", J::Str(doc.doc_id.clone())),
+                    ("role", J::Str(format!("{:?}", o.role))),
+                    (
+                        "scope_path",
+                        J::Arr(o.scope_path.iter().cloned().map(J::Str).collect()),
+                    ),
+                    (
+                        "preview",
+                        J::Str(doc.raw(o).trim().chars().take(120).collect()),
+                    ),
                     ("action", J::Str(action.into())),
                     ("restored", J::UInt(x.restored as u64)),
                     ("newly_ready", J::UInt(x.newly_ready as u64)),

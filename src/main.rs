@@ -11,8 +11,8 @@
 //! - `babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]`
 //! - `babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]`
 //! - `babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]`
-//! - `babelea research-witness <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
-//! - `babelea research-check <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
+//! - `babelea research-witness <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]`
+//! - `babelea research-check <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail`
 //! - `babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]`
 //! - `babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]`
 //! - `babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]`
@@ -23,7 +23,7 @@
 //! - `babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]`
 //! - `babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]`
 //! - `babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]`
-//! - `babelea sync <dir> <file.bpack> [--manifest FILE]`
+//! - `babelea sync <dir> <file.bpack> [--manifest FILE.bsync]`
 //! - `babelea tune <file.bpack> --queries <bench.jsonl> [--budget N] [--rounds R] [-o|--out tuning.json]`
 //! - `babelea bench [<file.bpack>...] [--synthetic N] [--queries FILE] [--iters N] [--budget N] [--top-k N] [--profile FILE]`
 //! - `babelea mem-ingest <repo_dir> [<input_file_or_text>] [--today YYYY-MM-DD] [--subject S] [--core] [--pin]`
@@ -1041,13 +1041,25 @@ fn build_synced_file_raw_facts(
         }
         return html_raws;
     }
+    let mut edges = extract_call_edges(rel, content, known);
     let mut raws = if rel.ends_with(".rs") {
         let cf = babelea::code::atomize_rust(
             &[(rel.to_string(), content.to_string())],
             babelea::code::CodeFactOptions::default(),
         );
+        // Drop only redundant edges. The Rust scanner resolves one file
+        // at a time, so external test targets still need the fallback.
+        let covered: std::collections::HashSet<_> = cf
+            .raws
+            .iter()
+            .filter_map(|raw| {
+                let (caller, target) = raw.statement.strip_suffix('.')?.split_once(" covers ")?;
+                Some((caller.rsplit("::").next()?, target.rsplit("::").next()?))
+            })
+            .collect();
+        edges.retain(|e| !covered.contains(&(e.caller.as_str(), e.callee.as_str())));
         let mut out = cf.raws;
-        for sym in cf.symbols {
+        for sym in cf.symbols.into_iter().filter(|sym| !sym.is_test) {
             let mut aliases = vec![(sym.qualified.clone(), sym.name.clone())];
             let spaced = sym.name.replace('_', " ");
             if spaced != sym.name {
@@ -1067,7 +1079,6 @@ fn build_synced_file_raw_facts(
     } else {
         atomize_source_auto(rel, content)
     };
-    let edges = extract_call_edges(rel, content, known);
     raws.extend(call_edges_to_raw_facts(&edges));
     if raws.is_empty() {
         raws = SentenceAtomizer.atomize(content);
@@ -1089,16 +1100,29 @@ fn sync_dir_inner<T: Tokenizer>(
     let _suppress_derive = babelea::derive::suppress_derivation();
     let root = Path::new(dir_path);
     let manifest_p = Path::new(manifest_path);
-    let old_manifest = match SyncManifest::load(manifest_p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SyncManifest::default(),
-        Err(e) => return Err(format!("cannot load manifest {manifest_path}: {e}")),
-    };
+    let pack_p = Path::new(pack_path);
+    if pack_p == manifest_p
+        || (pack_p.file_name() == manifest_p.file_name()
+            && pack_p
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|dir| {
+                    manifest_p.parent().and_then(|p| p.canonicalize().ok()) == Some(dir)
+                }))
+    {
+        return Err("pack and .bsync manifest paths must differ".into());
+    }
+    let old_manifest = SyncManifest::load(manifest_p)
+        .map_err(|e| format!("cannot load manifest {manifest_path}: {e}"))?;
+    let storage_manifest = babelea::overlay::manifest_path_for(pack_p);
+    if storage_manifest.try_exists().map_err(|e| e.to_string())? {
+        babelea::ingest::biba_manifest::BmanifestV3::load_from_path(&storage_manifest)
+            .map_err(|e| format!("cannot load {}: {e}", storage_manifest.display()))?;
+    }
     let (diff, new_manifest) = old_manifest
         .diff_directory(root)
         .map_err(|e| format!("cannot scan {dir_path}: {e}"))?;
 
-    let pack_p = Path::new(pack_path);
     let rec_day = today();
 
     let needs_ingest = !pack_p.exists() || !diff.added.is_empty() || !diff.modified.is_empty();
@@ -1591,15 +1615,17 @@ fn run_hook_prefetch<T: Tokenizer>(
                     .map(|it| babelea::reasoning::clean_premise_sentence(it))
                     .filter(|it| !it.is_empty())
                     .collect();
-                if !grounded.is_empty() {
-                    if !inj.core_fused.trim().is_empty() {
-                        let cf = babelea::reasoning::clean_premise_sentence(&inj.core_fused);
-                        if !cf.is_empty() {
-                            out_parts.push(cf);
-                        }
+                if inj.core_matches(&query) {
+                    let cf = babelea::reasoning::clean_premise_sentence(&inj.core_fused);
+                    if !cf.is_empty() {
+                        out_parts.push(cf);
                     }
+                }
+                if !grounded.is_empty() {
                     out_parts.push(babelea::reasoning::join_premise_sentences(&grounded));
-                    nv_used = inj.used_tokens.min(nv_budget);
+                }
+                if !out_parts.is_empty() {
+                    nv_used = tok.encode_text(&out_parts.join(" ")).len();
                 }
             }
         }
@@ -1743,9 +1769,10 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea serve <file.bpack> [--actor FAMILY:PRINCIPAL:ROLE] [--tombstone FILE] [--wal FILE] [--auto-compact N] [--mem-repo DIR] [--mount [domain:]name=FILE] [--no-phonetic] [--phonetic-weight F] [--stigmergy-max-waves N]\n  \
      babelea research-ingest <file_or_dir> <out.bpack> [--pack NAME]\n  \
      babelea research-query <file.bpack> <query> [--ledger FILE] [--scope SCOPE] [--mode proof|explore|counterexample|ml] [--budget N] [--top-k N]\n  \
-     babelea research-witness <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
+     babelea research-witness <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:ROLE] [--action propose|challenge|accept|withdraw|report] [--subject-sha256 HEX | --subject-file PATH] [--require-review] [--answers E1,E2] [--proposal EPOCH] [--objection TEXT] [--note TEXT] [--artifact-sha256 HEX] [--outcome env_fail|inconclusive|counterexample_candidate]\n  \
      Omit --action for an observational report. Only research-check can certify proof. Serve and witness also read BABELEA_RESEARCH_ACTOR.\n  \
-     babelea research-check <ledger.jsonl> [--pack FILE.bpack] --occ ID[,ID...] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
+     babelea research-check <ledger.jsonl> (--occ ID[,ID...] | --task SLUG) [--scope SCOPE] --gate [--pack FILE.bpack] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]\n  \
+     babelea research-check <ledger.jsonl> [--pack FILE.bpack] (--occ ID[,ID...] | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome formal_pass|reproduced|check_failed|refuted|env_fail\n  \
      babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]\n  \
      babelea research-inspect-claim <file.bpack> --occ ID[,ID...] [--ledger FILE] [--scope SCOPE]\n  \
      babelea research-compose <file.bpack> [--ledger FILE] [--scope SCOPE] [--roots ID,ID] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]\n  \
@@ -1757,7 +1784,7 @@ const USAGE_TEXT: &str = "usage:\n  \
      babelea hook prefetch <file.bpack> [<query>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--mount [domain:]name=FILE] [--session S] [--budget N]\n  \
      babelea hook ingest <file.bpack> [<text>] [--wal FILE] [--tombstone FILE] [--mem-repo DIR] [--session S] [--pack NAME] [--auto-compact N]\n  \
      babelea pipe <file.bpack> [--budget N] [--top-k N] [--bsrc FILE] [--gate] [--dedup] [--multihop] [--reason] [--emit-slots] [--profile FILE]\n  \
-     babelea sync <dir> <file.bpack> [--manifest FILE]\n  \
+     babelea sync <dir> <file.bpack> [--manifest FILE.bsync]\n  \
      babelea tune <file.bpack> --queries <bench.jsonl> [--budget N] [--rounds R] [-o|--out tuning.json]\n  \
      babelea bench [<file.bpack>...] [--synthetic N] [--queries FILE] [--iters N] [--budget N] [--top-k N] [--profile FILE]\n  \
      babelea mem-ingest <repo_dir> [<input_file_or_text>] [--today YYYY-MM-DD] [--subject S] [--core] [--pin]\n  \
@@ -1868,7 +1895,7 @@ fn ignored_profile_flags(
     ignored
 }
 
-fn research_cli(args: &[String]) -> Result<(), String> {
+fn research_cli(args: &[String]) -> Result<bool, String> {
     use babelea::{
         research::{
             ingest,
@@ -1882,7 +1909,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
         "research-diff" => (1, &["--old", "--new", "--ledger", "--json"]),
         "research-ingest" => (3, &["--pack"]),
         "research-query" => (3, &["--ledger", "--mode", "--budget", "--top-k", "--scope"]),
-        "research-inspect-claim" => (2, &["--ledger", "--occ", "--scope"]),
+        "research-inspect-claim" => (2, &["--ledger", "--occ", "--scope", "--json"]),
         "research-compose" => (
             2,
             &[
@@ -1911,8 +1938,13 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             &[
                 "--pack",
                 "--occ",
+                "--task",
+                "--subject-file",
+                "--context-sha256",
+                "--json",
                 "--scope",
                 "--action",
+                "--require-review",
                 "--actor",
                 "--proposal",
                 "--answers",
@@ -1929,12 +1961,17 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             &[
                 "--pack",
                 "--occ",
+                "--task",
+                "--subject-file",
+                "--context-sha256",
+                "--json",
                 "--scope",
                 "--actor",
                 "--proposal",
                 "--subject-sha256",
                 "--plan-sha256",
                 "--result-sha256",
+                "--gate",
                 "--artifact-file",
                 "--outcome",
             ],
@@ -1956,7 +1993,11 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             return Err(format!("unknown option {key}"));
         }
         cursor += 1;
-        if cmd == "research-diff" && key == "--json" {
+        if matches!(key, "--gate" | "--require-review")
+            || key == "--json"
+                && (!matches!(cmd, "research-compose" | "research-frontier")
+                    || args.get(cursor).is_none_or(|next| next.starts_with("--")))
+        {
             if flags.insert(key, "").is_some() {
                 return Err(format!("duplicate option {key}"));
             }
@@ -1988,7 +2029,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             "{}",
             babelea::research::research_diff(&old, &new, &ledger).to_json_string()
         );
-        return Ok(());
+        return Ok(true);
     }
     let first = expand_tilde_path(&args[1]);
     let path = Path::new(&first);
@@ -2050,7 +2091,27 @@ fn research_cli(args: &[String]) -> Result<(), String> {
         }
         "research-witness" | "research-check" => {
             let check = cmd == "research-check";
-            let revision = ClaimRevision::scoped(ids(value("--occ"))?, scope)?;
+            let task = flags.contains_key("--task");
+            let revision = match (flags.get("--task"), flags.get("--occ")) {
+                (Some(slug), None) => ClaimRevision::task(slug, scope)?,
+                (None, Some(raw)) => ClaimRevision::scoped(ids(raw)?, scope)?,
+                _ => return Err("supply exactly one of --task or --occ".into()),
+            };
+            let gate = flags.contains_key("--gate");
+            if gate
+                && flags.keys().any(|k| {
+                    matches!(
+                        *k,
+                        "--actor"
+                            | "--proposal"
+                            | "--outcome"
+                            | "--result-sha256"
+                            | "--artifact-file"
+                    )
+                })
+            {
+                return Err("receipt options are invalid with --gate".into());
+            }
             let actor: Actor = match flags.get("--actor") {
                 Some(raw) => raw.parse()?,
                 None if check => "host:runner:verifier".parse()?,
@@ -2069,10 +2130,12 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             event.insert("kind".into(), J::Str(kind.into()));
             for (&key, &raw) in &flags {
                 let (name, v) = match key {
-                    "--pack" | "--occ" | "--actor" | "--scope" | "--action" => continue,
+                    "--pack" | "--occ" | "--task" | "--actor" | "--scope" | "--action"
+                    | "--gate" | "--json" => continue,
+                    "--require-review" => ("require_review".into(), J::Bool(true)),
                     "--answers" => ("answers".to_owned(), list(raw)?),
                     "--artifact" => ("artifact_sha256".into(), J::Str(raw.into())),
-                    "--artifact-file" => {
+                    "--artifact-file" | "--subject-file" => {
                         use std::io::Read;
                         let mut f = std::fs::File::open(expand_tilde_path(raw))
                             .map_err(|e| e.to_string())?;
@@ -2086,7 +2149,12 @@ fn research_cli(args: &[String]) -> Result<(), String> {
                             sha.update(&buf[..n]);
                         }
                         (
-                            "result_sha256".into(),
+                            if key == "--subject-file" {
+                                "subject_sha256"
+                            } else {
+                                "result_sha256"
+                            }
+                            .into(),
                             J::Str(babelea::crypto::hex_encode_32(&sha.finalize())),
                         )
                     }
@@ -2100,14 +2168,58 @@ fn research_cli(args: &[String]) -> Result<(), String> {
                 .get("--pack")
                 .map(|v| std::path::PathBuf::from(expand_tilde_path(v)))
                 .unwrap_or_else(|| path.with_extension("bpack"));
-            let index =
-                if check || kind == "propose" || flags.contains_key("--pack") || pack.exists() {
-                    Some(ResearchIndex::open(&pack)?)
-                } else {
-                    None
+            let index = if flags.contains_key("--pack")
+                || !task
+                    && (check
+                        || kind == "propose"
+                        || pack.try_exists().map_err(|e| e.to_string())?)
+            {
+                Some(ResearchIndex::open(&pack)?)
+            } else {
+                None
+            };
+            // Explicit packs are validated above. Task identities never
+            // denote graph occurrences, even when a pack is bound.
+            let index = index.filter(|_| !task);
+            if gate {
+                let digest = |key: &str| {
+                    event
+                        .get(key)
+                        .map(|v| {
+                            babelea::crypto::hex_decode_32(v.as_str().unwrap_or(""))
+                                .map_err(|_| format!("invalid {key}"))
+                        })
+                        .transpose()
                 };
+                let ledger = EvidenceLedger::open(path)?;
+                let context = if let Some(idx) = &index {
+                    let view = idx.view(&ledger, revision.scope.clone());
+                    let live = idx.context_sha256(&revision).filter(|_| {
+                        revision.occ_ids.iter().all(|&root| {
+                            idx.closure(root)
+                                .is_some_and(|ids| ids.iter().all(|&id| !view.dead(id)))
+                        })
+                    });
+                    if digest("context_sha256")?.is_some_and(|expected| Some(expected) != live) {
+                        None
+                    } else {
+                        live
+                    }
+                } else {
+                    digest("context_sha256")?.or(ledger.state(&revision).subject_sha256)
+                };
+                let verdict = ledger.gate(
+                    &revision,
+                    context,
+                    digest("subject_sha256")?,
+                    digest("plan_sha256")?,
+                );
+                println!("{}", verdict.to_json_string());
+                return Ok(verdict.get("ok") == Some(&J::Bool(true)));
+            }
             let action = match &index {
                 Some(idx) => idx.parse_action(&revision, J::Obj(event), check)?,
+                None if task => Action::parse_task(J::Obj(event), check)?,
                 None => Action::parse(&J::Obj(event), false)?,
             };
             let mut ledger = EvidenceLedger::default();
@@ -2134,7 +2246,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
                         .inspect_revision(&ids(value("--occ"))?)?
                         .to_json_string()
                 );
-                return Ok(());
+                return Ok(true);
             }
             let mut input = BTreeMap::new();
             use std::io::IsTerminal;
@@ -2190,7 +2302,7 @@ fn research_cli(args: &[String]) -> Result<(), String> {
             println!("{}", result.to_json_string());
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn load_tombstone(path: &str, pack: &Bpack) -> Option<babelea::bpack::Tombstone> {
@@ -2223,12 +2335,28 @@ fn main() {
         | "research-diff"
         | "research-inspect-claim"
         | "research-compose"
-        | "research-frontier" => {
-            if let Err(e) = research_cli(&args) {
+        | "research-frontier" => match research_cli(&args) {
+            Ok(true) => {}
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                if args[0] == "research-check" && args.iter().any(|a| a == "--gate") {
+                    use babelea::serve::JsonVal as J;
+                    let verdict = J::Obj(BTreeMap::from([
+                        ("ok".into(), J::Bool(false)),
+                        ("proposal".into(), J::Null),
+                        ("reviewed".into(), J::Bool(false)),
+                        ("formal".into(), J::Bool(false)),
+                        ("reproduced".into(), J::Bool(false)),
+                        ("spec_audited".into(), J::Bool(false)),
+                        ("stale_context".into(), J::Bool(true)),
+                        ("reason".into(), J::Str(e.clone())),
+                    ]));
+                    println!("{}", verdict.to_json_string());
+                }
                 eprintln!("{}: {e}", args[0]);
                 std::process::exit(1);
             }
-        }
+        },
         "init" => {
             if args.len() != 2 {
                 usage();
@@ -3471,6 +3599,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_preserves_external_test_targets_without_duplicate_local_edges() {
+        let facts = build_synced_file_raw_facts(
+            "src/sample.rs",
+            "fn local() {}\n#[test]\nfn exercise() { local(); external(); }",
+            &std::collections::HashSet::from(["external".to_owned()]),
+        );
+        let has = |line: &str| facts.iter().any(|r| r.statement == line);
+        assert!(has("sample::exercise covers sample::local."));
+        assert!(!facts
+            .iter()
+            .any(|r| r.statement.starts_with("sample::exercise is located at ")));
+        assert!(!has("exercise depends on local"));
+        assert!(has("exercise depends on external"));
+        assert!(has(
+            "sample::exercise is defined in src/sample.rs at line 3 as a test."
+        ));
     }
 
     #[test]

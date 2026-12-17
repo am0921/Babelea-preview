@@ -28,6 +28,17 @@ impl ClaimRevision {
             },
         }
     }
+    /// A stable deliverable identity independent of the changing subject bytes.
+    pub fn task(slug: &str, scope: Scope) -> Result<Self, String> {
+        let slug = slug.trim();
+        if slug.is_empty() || slug.len() > 256 {
+            return Err("expected a task slug of 1..=256 bytes".into());
+        }
+        Self::scoped(
+            vec![super::short_hash(&[b"task-v1", slug.as_bytes()])],
+            scope,
+        )
+    }
     pub fn scoped(mut occ_ids: Vec<u64>, scope: Scope) -> Result<Self, String> {
         if !(1..=128).contains(&occ_ids.len()) {
             return Err("expected 1..=128 occurrences".into());
@@ -174,8 +185,10 @@ impl EvidenceLedger {
         match action {
             Action::Propose { .. } => s.proposal == Some(e.epoch),
             Action::Challenge { .. } => s.pending.contains(&e.epoch),
-            Action::Accept { proposal } => s.reviewed && s.proposal == Some(*proposal),
-            Action::Withdraw { .. } => s.proposal.is_none(),
+            Action::Accept { proposal } | Action::AcceptWithNote { proposal, .. } => {
+                s.reviewed && s.proposal == Some(*proposal)
+            }
+            Action::Withdraw { .. } | Action::WithdrawWithNote { .. } => s.proposal.is_none(),
             Action::Report { .. } => true,
             Action::Check {
                 proposal, outcome, ..
@@ -287,6 +300,14 @@ impl EvidenceLedger {
             Challenge { objection, .. } => {
                 w.note = objection.clone();
                 CounterexampleFound
+            }
+            AcceptWithNote { note, .. } => {
+                w.note = note.clone();
+                Inconclusive
+            }
+            WithdrawWithNote { note, .. } => {
+                w.note = note.clone();
+                Revoked
             }
             Accept { .. } => Inconclusive,
             Withdraw { .. } => Revoked,

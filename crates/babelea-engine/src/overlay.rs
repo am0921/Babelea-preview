@@ -754,7 +754,7 @@ fn load_shards_for_anchor(
             Ok((std::sync::Arc::new(MappedMemoryPack::open(mp)?), sig))
         };
 
-    if mpath.exists() {
+    if mpath.try_exists()? {
         let manifest = BmanifestV3::load_from_path(&mpath)?;
         let msig = file_signature(&mpath);
         let dir = anchor_parent_dir(bpack_path);
@@ -2661,17 +2661,24 @@ impl OverlayEngine {
         } else {
             (top_k * 2).max(32)
         };
+        let mut ranking = crate::retrieve::TestFactRanking::new(query_text);
         let trusted_shards: Vec<(TrustTier, &Bpack, Option<&Tombstone>)> = self
             .shards
             .iter()
             .map(|s| (s.trust_tier, s.bpack.as_ref(), Some(s.visible_tombstone())))
             .collect();
-        let (shard_hits, mstats) = search_trusted_shards_block_max_wand(
-            &trusted_shards,
-            allowed_trust_mask,
-            &query_tokens,
-            facet_filter,
+        let (shard_hits, mstats) = ranking.search(
             base_k,
+            |limit| {
+                search_trusted_shards_block_max_wand(
+                    &trusted_shards,
+                    allowed_trust_mask,
+                    &query_tokens,
+                    facet_filter,
+                    limit,
+                )
+            },
+            |h| tokenizer.decode(&self.shards[h.shard_idx].bpack.fact_tokens(h.dense_id)),
         );
 
         let mut merged: HashMap<FactId, OverlayHit> = HashMap::new();
@@ -2953,62 +2960,62 @@ impl OverlayEngine {
 
         let q_matcher = crate::reasoning::QueryContentMatcher::new(query_text);
         let q_bloom = q_matcher.disjunctive_bloom40();
-        // Ranking is complete. Acceptance depends only on one hit and the immutable inputs.
         let mut results: Vec<OverlayHit> = merged.into_values().collect();
+        results.retain_mut(|h| {
+            if self
+                .delta_store
+                .get(h.fact_id)
+                .is_some_and(|f| f.superseded_by.is_some())
+            {
+                return false;
+            }
+            if h.anchor_matched {
+                let mut score = h.score;
+                ranking.adjust(h.fact_id, &mut score, || self.hit_text(tokenizer, h));
+                h.score = score;
+                return true;
+            }
+            if let (Some((s_idx, dense_id)), Some(qm)) = (shard_and_dense_of(h.source), q_bloom) {
+                let sh = &self.shards[s_idx];
+                if sh.bpack.has_content_bloom()
+                    && (sh.bpack.fact_content_bloom40(dense_id) & qm) == 0
+                {
+                    return false;
+                }
+            }
+            let text = decoded
+                .remove(&h.fact_id)
+                .filter(|(src, _)| *src == h.source)
+                .map_or_else(|| self.hit_text(tokenizer, h), |(_, s)| s);
+            ranking.adjust(h.fact_id, &mut h.score, || &text);
+            if q_matcher.matches_fact(&text) {
+                return true;
+            }
+            match shard_and_dense_of(h.source) {
+                Some((s_idx, dense_id)) => self.shards[s_idx]
+                    .bpack
+                    .fact_alias_token_seqs(dense_id)
+                    .into_iter()
+                    .any(|(_, seq)| q_matcher.matches_fact(&tokenizer.decode(&seq))),
+                None => self.delta_store.get(h.fact_id).is_some_and(|f| {
+                    f.entities.iter().any(|e| {
+                        e.alias_token_seqs
+                            .iter()
+                            .any(|seq| q_matcher.matches_fact(&tokenizer.decode(seq)))
+                    }) || f
+                        .predicate_token_seqs
+                        .iter()
+                        .any(|seq| q_matcher.matches_fact(&tokenizer.decode(seq)))
+                }),
+            }
+        });
         results.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.fact_id.cmp(&b.fact_id))
         });
-        let results = results
-            .into_iter()
-            .filter(|h| {
-                if self
-                    .delta_store
-                    .get(h.fact_id)
-                    .is_some_and(|f| f.superseded_by.is_some())
-                {
-                    return false;
-                }
-                if h.anchor_matched {
-                    return true;
-                }
-                if let (Some((s_idx, dense_id)), Some(qm)) = (shard_and_dense_of(h.source), q_bloom)
-                {
-                    let sh = &self.shards[s_idx];
-                    if sh.bpack.has_content_bloom()
-                        && (sh.bpack.fact_content_bloom40(dense_id) & qm) == 0
-                    {
-                        return false;
-                    }
-                }
-                let text = decoded
-                    .remove(&h.fact_id)
-                    .filter(|(src, _)| *src == h.source)
-                    .map_or_else(|| self.hit_text(tokenizer, h), |(_, s)| s);
-                if q_matcher.matches_fact(&text) {
-                    return true;
-                }
-                match shard_and_dense_of(h.source) {
-                    Some((s_idx, dense_id)) => self.shards[s_idx]
-                        .bpack
-                        .fact_alias_token_seqs(dense_id)
-                        .into_iter()
-                        .any(|(_, seq)| q_matcher.matches_fact(&tokenizer.decode(&seq))),
-                    None => self.delta_store.get(h.fact_id).is_some_and(|f| {
-                        f.entities.iter().any(|e| {
-                            e.alias_token_seqs
-                                .iter()
-                                .any(|seq| q_matcher.matches_fact(&tokenizer.decode(seq)))
-                        }) || f
-                            .predicate_token_seqs
-                            .iter()
-                            .any(|seq| q_matcher.matches_fact(&tokenizer.decode(seq)))
-                    }),
-                }
-            })
-            .take(top_k)
-            .collect();
+        ranking.diversify(&mut results, |h| h.fact_id);
+        results.truncate(top_k);
 
         let stats = OverlaySearchStats {
             base_stats: mstats.stats,
@@ -3456,6 +3463,10 @@ impl OverlayEngine {
 
     fn persist_manifest_locked(&mut self, anchor_path: &Path) -> io::Result<()> {
         let mpath = manifest_path_for(anchor_path);
+        let existing = mpath.try_exists()?;
+        if existing {
+            BmanifestV3::load_from_path(&mpath)?;
+        }
         let default_bmem = bmem_path_for(anchor_path);
         let dir = anchor_parent_dir(anchor_path);
         let single_default_bmem = self.mem_shards.is_empty()
@@ -3482,8 +3493,8 @@ impl OverlayEngine {
             && !has_non_default_tomb
             && !has_non_default_trust
         {
-            if mpath.exists() {
-                let _ = std::fs::remove_file(&mpath);
+            if existing {
+                std::fs::remove_file(&mpath)?;
             }
             self.manifest_path = Some(mpath);
             self.last_manifest_sig = None;
@@ -4212,18 +4223,17 @@ impl OverlayEngine {
         let (compacted_tier, compacted_bloom) =
             merged_shard_trust_and_bloom(&self.shards, delta_bpack.is_some());
         let target_mpath = manifest_path_for(out_path);
-        if target_mpath.exists() {
-            if let Ok(old_m) = BmanifestV3::load_from_path(&target_mpath) {
-                let tdir = anchor_parent_dir(out_path);
-                for e in old_m.entries.iter().skip(1) {
-                    retired_files.push(tdir.join(&e.bpack_rel));
-                    if !e.btomb_rel.is_empty() {
-                        retired_files.push(tdir.join(&e.btomb_rel));
-                    }
+        if target_mpath.try_exists()? {
+            let old_m = BmanifestV3::load_from_path(&target_mpath)?;
+            let tdir = anchor_parent_dir(out_path);
+            for e in old_m.entries.iter().skip(1) {
+                retired_files.push(tdir.join(&e.bpack_rel));
+                if !e.btomb_rel.is_empty() {
+                    retired_files.push(tdir.join(&e.btomb_rel));
                 }
-                for me in &old_m.mem_entries {
-                    retired_files.push(tdir.join(&me.bmem_rel));
-                }
+            }
+            for me in &old_m.mem_entries {
+                retired_files.push(tdir.join(&me.bmem_rel));
             }
         }
 
@@ -4624,18 +4634,17 @@ impl OverlayEngine {
             }
         }
         let target_mpath = manifest_path_for(&out_path);
-        if target_mpath.exists() {
-            if let Ok(old_m) = BmanifestV3::load_from_path(&target_mpath) {
-                let tdir = anchor_parent_dir(&out_path);
-                for e in old_m.entries.iter().skip(1) {
-                    retired_shard_files.push(tdir.join(&e.bpack_rel));
-                    if !e.btomb_rel.is_empty() {
-                        retired_shard_files.push(tdir.join(&e.btomb_rel));
-                    }
+        if target_mpath.try_exists()? {
+            let old_m = BmanifestV3::load_from_path(&target_mpath)?;
+            let tdir = anchor_parent_dir(&out_path);
+            for e in old_m.entries.iter().skip(1) {
+                retired_shard_files.push(tdir.join(&e.bpack_rel));
+                if !e.btomb_rel.is_empty() {
+                    retired_shard_files.push(tdir.join(&e.btomb_rel));
                 }
-                for me in &old_m.mem_entries {
-                    retired_shard_files.push(tdir.join(&me.bmem_rel));
-                }
+            }
+            for me in &old_m.mem_entries {
+                retired_shard_files.push(tdir.join(&me.bmem_rel));
             }
         }
 
@@ -4943,6 +4952,10 @@ impl OverlayEngine {
             let Some(CompactionJob::Ready(out)) = p.job.as_mut() else {
                 unreachable!();
             };
+            let mpath = manifest_path_for(&out.staged_anchor.1);
+            if !out.manifest_committed && mpath.try_exists()? {
+                BmanifestV3::load_from_path(&mpath)?;
+            }
             for (idx, (_, staged_bp, final_bp, _)) in out.staged_extra_shards.iter().enumerate() {
                 if !out.extra_renamed[idx] {
                     std::fs::rename(staged_bp, final_bp)?;
@@ -4960,10 +4973,9 @@ impl OverlayEngine {
                 out.anchor_renamed = true;
             }
             if !out.manifest_committed {
-                let mpath = manifest_path_for(&out.staged_anchor.1);
                 if let Some(ref m) = out.manifest_to_write {
                     m.save_atomic(&mpath)?;
-                } else if mpath.exists() {
+                } else if mpath.try_exists()? {
                     std::fs::remove_file(&mpath)?;
                 }
                 out.manifest_committed = true;
@@ -7506,6 +7518,65 @@ mod tests {
         assert!(has_nonassertive_ja_ending("東京じゃありませんでした。"));
         assert!(has_nonassertive_ja_ending("「東京ではない。」"));
         assert!(has_nonassertive_ja_ending("「移転したらしい」"));
+    }
+
+    #[test]
+    fn pack_and_overlay_preserve_explicit_coverage_queries() {
+        let tok = O200kTokenizer::new();
+        let dir = std::env::temp_dir().join(format!(
+            "babelea_coverage_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bp = dir.join("base.bpack");
+        let mut store = Store::new();
+        let mut index = Index::new();
+        for stmt in [
+            "Widget::verify covers Widget::run.",
+            "Widget::verify covers Widget::stop.",
+            "Widget is defined in widget at line 1 as a struct.",
+            "Widget::verify is defined in widget at line 2 as a test.",
+        ] {
+            crate::ingest::ingest(
+                &mut store,
+                &mut index,
+                &babelea_core::atomize::SentenceAtomizer,
+                &tok,
+                stmt,
+                "code",
+                10,
+            );
+        }
+        write_bpack(&bp, &store, &index, &tok, &BuildOptions::default()).unwrap();
+        let engine = OverlayEngine::open(&bp, None).unwrap();
+        let pack = &engine.shards[0].bpack;
+        for (query, expected) in [("Widget", 1), ("Widget coverage", 2)] {
+            let (hits, _) = crate::reasoning::search_bpack_extended(
+                pack, &tok, None, query, None, None, 8, false,
+            );
+            let (overlay, _) = engine.search(&tok, query, &[], None, 8);
+            for texts in [
+                hits.iter()
+                    .map(|h| tok.decode(&pack.fact_tokens(h.dense_id)))
+                    .collect::<Vec<_>>(),
+                overlay.iter().map(|h| engine.hit_text(&tok, h)).collect(),
+            ] {
+                assert_eq!(
+                    texts.iter().filter(|s| s.contains(" covers ")).count(),
+                    expected,
+                    "{texts:?}"
+                );
+                if expected == 1 {
+                    assert!(texts[0].contains("as a struct."), "{texts:?}");
+                }
+            }
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

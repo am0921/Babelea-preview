@@ -441,13 +441,16 @@ fn research_schemas() -> Vec<JsonVal> {
         vec![
             ledger,
             ("action", "string", "propose, challenge, accept, withdraw or report (default)."),
+            ("task", "string", "Deliverable slug (1..256 bytes) instead of occurrence IDs."),
+            ("context_sha256", "string", "Optional task context digest, defaulting to the subject."),
+            ("require_review", "boolean", "On propose, require an independent spec audit before proof use."),
             ("subject_sha256", "string", "SHA-256 of the proposed subject."),
             ("answers", "array", "Exact pending challenge epochs."),
             ("proposal", "string", "Target proposal epoch."),
             ("objection", "string", "Challenge text."),
             ("outcome", "string", "Reports allow env_fail, inconclusive or counterexample_candidate."),
             ("artifact_sha256", "string", "Optional report artifact digest."),
-            ("note", "string", "Report details or proposal response."),
+            ("note", "string", "Report, proposal response, acceptance or withdrawal note (up to 4096 bytes)."),
         ],
         &[],
     );
@@ -477,7 +480,11 @@ fn research_schemas() -> Vec<JsonVal> {
                 ("maxItems", JsonVal::UInt(128)),
             ]),
         );
-        let alternatives = ["occ_id", "occ_ids"]
+        let mut targets = vec!["occ_id", "occ_ids"];
+        if props.contains_key("task") {
+            targets.push("task");
+        }
+        let alternatives = targets
             .iter()
             .map(|key| {
                 obj(vec![(
@@ -684,10 +691,7 @@ fn research_rpc<T: Tokenizer>(
     method: &str,
     args: &JsonVal,
 ) -> Result<JsonVal, String> {
-    use crate::research::{
-        ledger::{Actor, Scope},
-        ClaimRevision, QueryOptions,
-    };
+    use crate::research::{ledger::Scope, ClaimRevision, QueryOptions};
     let bound = engine
         .bpack_path()
         .ok_or("research tools require a bound .bpack")?;
@@ -799,8 +803,6 @@ fn research_rpc<T: Tokenizer>(
         .ok_or("research cache unavailable")?
         .lock()
         .map_err(|_| "research cache unavailable")?;
-    let idx = cache.index(&path, &engine.shards()[0].bpack)?;
-    let ledger = &mut cache.ledger;
     let mut fields = args.as_obj().ok_or("expected arguments")?.clone();
     for key in [
         "bsrc_path",
@@ -829,8 +831,22 @@ fn research_rpc<T: Tokenizer>(
     let scope = Scope::parse(fields.remove("scope").as_ref())?;
     let expected = fields.remove("snapshot");
     if method != "record_witness" || expected.is_some() {
-        ledger.reload(&ledger_path)?
+        cache.ledger.reload(&ledger_path)?
     }
+    if method == "record_witness" && fields.remove("task").is_some() {
+        let revision = ClaimRevision::task(string("task")?, scope)?;
+        return record_witness(
+            engine,
+            &ledger_path,
+            &mut cache.ledger,
+            None,
+            revision,
+            fields,
+            expected,
+        );
+    }
+    let idx = cache.index(&path, &engine.shards()[0].bpack)?;
+    let ledger = &mut cache.ledger;
     let view = idx
         .view(ledger, scope.clone())
         .with_overlay(engine.tombstone());
@@ -896,6 +912,41 @@ fn research_rpc<T: Tokenizer>(
         }
         return view.inspect_revision(&values);
     }
+    let revision = ClaimRevision::scoped(values, scope)?;
+    record_witness(
+        engine,
+        &ledger_path,
+        ledger,
+        Some(&idx),
+        revision,
+        fields,
+        expected,
+    )
+}
+
+fn record_witness(
+    engine: &OverlayEngine,
+    ledger_path: &Path,
+    ledger: &mut crate::research::EvidenceLedger,
+    idx: Option<&crate::research::ResearchIndex>,
+    revision: crate::research::ClaimRevision,
+    mut fields: std::collections::BTreeMap<String, JsonVal>,
+    expected: Option<JsonVal>,
+) -> Result<JsonVal, String> {
+    use crate::research::{Action, Actor, EvidenceLedger};
+    let snapshot = |ledger: &EvidenceLedger| match idx {
+        Some(idx) => idx.view(ledger, revision.scope.clone()).snapshot(),
+        None => obj(vec![
+            ("shard_sha256", JsonVal::Str("0".repeat(64))),
+            (
+                "ledger_head_sha256",
+                JsonVal::Str(crate::crypto::hex_encode_32(&ledger.head())),
+            ),
+        ]),
+    };
+    if expected.as_ref().is_some_and(|v| *v != snapshot(ledger)) {
+        return Err("stale research snapshot".into());
+    }
     let nested = if matches!(fields.get("action"), Some(JsonVal::Obj(_))) {
         fields.remove("action")
     } else {
@@ -920,21 +971,26 @@ fn research_rpc<T: Tokenizer>(
         .research_actor()
         .cloned()
         .unwrap_or_else(Actor::anonymous);
-    let revision = ClaimRevision::scoped(values, scope.clone())?;
-    let event = idx.parse_action(&revision, input, false)?;
+    let event = match idx {
+        Some(idx) => idx.parse_action(&revision, input, false)?,
+        None => Action::parse_task(input, false)?,
+    };
     let expected_head = expected.map(|_| ledger.head());
-    let saved =
-        ledger.append_action(&ledger_path, revision.clone(), actor, event, expected_head)?;
+    let saved = ledger.append_action(ledger_path, revision.clone(), actor, event, expected_head)?;
     let JsonVal::Obj(mut out) = saved.json() else {
         unreachable!()
     };
     out.insert(
         "state".into(),
-        idx.view(ledger, scope.clone())
-            .with_overlay(engine.tombstone())
-            .inspect_state(&revision),
+        match idx {
+            Some(idx) => idx
+                .view(ledger, revision.scope.clone())
+                .with_overlay(engine.tombstone())
+                .inspect_state(&revision),
+            None => ledger.state(&revision).json(),
+        },
     );
-    out.insert("snapshot".into(), idx.view(ledger, scope).snapshot());
+    out.insert("snapshot".into(), snapshot(ledger));
     Ok(JsonVal::Obj(out))
 }
 

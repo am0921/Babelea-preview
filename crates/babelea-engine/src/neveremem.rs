@@ -99,6 +99,12 @@ pub struct InjectionPack {
 }
 
 impl InjectionPack {
+    /// Core facts are fused separately from scored items, even in a core-only pack.
+    pub fn core_matches(&self, query: &str) -> bool {
+        !self.core_fused.trim().is_empty()
+            && crate::reasoning::fact_has_content_match(query, &self.core_fused)
+    }
+
     pub fn to_unlabeled_prose(&self) -> String {
         let mut parts = Vec::with_capacity(self.items.len() + 1);
         if !self.core_fused.is_empty() {

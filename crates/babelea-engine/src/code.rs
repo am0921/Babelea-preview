@@ -352,7 +352,7 @@ fn doc_sentence(lines: &[String]) -> Option<String> {
 }
 
 fn module_of(file: &str) -> String {
-    let base = file.rsplit('/').next().unwrap_or(file);
+    let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
     base.strip_suffix(".rs").unwrap_or(base).to_string()
 }
 
@@ -362,7 +362,9 @@ fn scan_file(file: &str, src: &str) -> (String, FileScan) {
     let (code, docs, module_doc) = strip_source(src);
     let bytes = code.as_bytes();
     let module = module_of(file);
-    let in_tests_dir = file.starts_with("tests/") || file.contains("/tests/");
+    let in_tests_dir = file
+        .split(['/', '\\'])
+        .any(|component| component == "tests");
 
     // Line start offsets for line numbers.
     let mut line_starts = vec![0usize];
@@ -379,10 +381,12 @@ fn scan_file(file: &str, src: &str) -> (String, FileScan) {
     #[derive(Clone)]
     enum Ctx {
         Impl {
+            test: bool,
             ty: String,
             depth: usize,
         },
         Trait {
+            test: bool,
             name: String,
             depth: usize,
         },
@@ -607,9 +611,14 @@ fn scan_file(file: &str, src: &str) -> (String, FileScan) {
         doc_lines.reverse();
         let doc = doc_sentence(&doc_lines);
         let in_test_mod = in_tests_dir
-            || stack
-                .iter()
-                .any(|c| matches!(c, Ctx::Mod { test: true, .. }));
+            || stack.iter().any(|c| {
+                matches!(
+                    c,
+                    Ctx::Mod { test: true, .. }
+                        | Ctx::Impl { test: true, .. }
+                        | Ctx::Trait { test: true, .. }
+                )
+            });
         let owner = stack.iter().rev().find_map(|c| match c {
             Ctx::Impl { ty, .. } => Some(ty.clone()),
             Ctx::Trait { name, .. } => Some(name.clone()),
@@ -671,7 +680,11 @@ fn scan_file(file: &str, src: &str) -> (String, FileScan) {
                     } else {
                         format!("{module}::{mod_prefix}::{ty}")
                     };
-                    stack.push(Ctx::Impl { ty, depth });
+                    stack.push(Ctx::Impl {
+                        ty,
+                        depth,
+                        test: pending_cfg_test,
+                    });
                     i = header_end + 1;
                     pending_test = false;
                     pending_cfg_test = false;
@@ -756,7 +769,7 @@ fn scan_file(file: &str, src: &str) -> (String, FileScan) {
                             line,
                             signature: truncate(&header, 220),
                             doc,
-                            is_test: pending_test || in_test_mod,
+                            is_test: pending_test || pending_cfg_test || in_test_mod,
                         },
                         span: (start, item_end),
                         body,
@@ -765,6 +778,7 @@ fn scan_file(file: &str, src: &str) -> (String, FileScan) {
                     if kw == "trait" && has_body {
                         depth += 1;
                         stack.push(Ctx::Trait {
+                            test: pending_cfg_test,
                             name: if mod_prefix.is_empty() {
                                 name.to_string()
                             } else {
@@ -1592,7 +1606,14 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
             });
             let stmt = format!(
                 "{} is defined in {} at line {} as a {}.",
-                s.qualified, file, s.line, s.kind
+                s.qualified,
+                file,
+                s.line,
+                if s.is_test && matches!(s.kind, "function" | "method") {
+                    "test"
+                } else {
+                    s.kind
+                }
             );
             push(
                 &mut raws,
@@ -1603,7 +1624,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 file,
                 Some(s),
             );
-            if opts.signature {
+            if opts.signature && !s.is_test {
                 let stmt = format!("{} signature: {}.", s.qualified, s.signature);
                 push(
                     &mut raws,
@@ -1668,6 +1689,8 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
                 file,
                 caller_sym,
             );
+            // Coverage already represents this edge in the impact graph.
+            continue;
         }
         if opts.calls_as_depends {
             let stmt = format!("{caller} depends on {callee}.");
@@ -1723,7 +1746,7 @@ pub fn atomize_rust(files: &[(String, String)], opts: CodeFactOptions) -> CodeFa
             })
             .collect();
         for (sym, top) in symbols.iter().zip(mentions_top(&texts)) {
-            if !top.is_empty() {
+            if !sym.is_test && !top.is_empty() {
                 let stmt = format!("{} mentions {}.", sym.qualified, top.join(" "));
                 push(
                     &mut raws,
@@ -2457,22 +2480,51 @@ pub struct SyncManifest {
 
 impl SyncManifest {
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        use std::io::{Error, ErrorKind};
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "bmanifest" | "bpack" | "bwal" | "btomb" | "bmem" | "bres" | "bsrc"
+                )
+            })
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "reserved storage extension, use a .bsync sync manifest",
+            ));
         }
-        let text = std::fs::read_to_string(path)?;
+        let bytes = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        if bytes.starts_with(b"BMAN") {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "binary .bmanifest cannot be used as a .bsync sync manifest",
+            ));
+        }
+        let text =
+            std::str::from_utf8(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         let mut files = std::collections::BTreeMap::new();
         for line in text.lines() {
-            if let Some((hex, rel)) = line.split_once('\t') {
-                if let Ok(h) = u64::from_str_radix(hex.trim(), 16) {
-                    files.insert(rel.to_string(), h);
-                }
-            }
+            let (h, rel) = line
+                .split_once('\t')
+                .and_then(|(hex, rel)| Some((u64::from_str_radix(hex.trim(), 16).ok()?, rel)))
+                .filter(|(_, rel)| !rel.is_empty())
+                .ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidData, "invalid .bsync sync manifest")
+                })?;
+            files.insert(rel.to_string(), h);
         }
         Ok(Self { files })
     }
 
     pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        Self::load(path)?;
         let mut out = String::new();
         for (rel, h) in &self.files {
             out.push_str(&format!("{h:016x}\t{rel}\n"));
@@ -2518,12 +2570,8 @@ fn collect_sync_files(
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') || name_str == "target" || name_str == "node_modules" {
-            continue;
-        }
         let ft = entry.file_type()?;
-        if ft.is_symlink() {
+        if ft.is_symlink() || babelea_core::skip_repository_entry(&name, ft.is_dir()) {
             continue;
         }
         if ft.is_dir() {
@@ -2542,8 +2590,10 @@ fn collect_sync_files(
                     let rel = path
                         .strip_prefix(root)
                         .unwrap_or(&path)
-                        .to_string_lossy()
-                        .to_string();
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
                     out.insert(rel, crate::fact::fnv1a(&bytes));
                 }
             }
@@ -2583,6 +2633,41 @@ mod tests {
                 "#[test]\nfn pack_fills_budget() { babelea::pack::pack(todo!()); }\n".to_string(),
             ),
         ]
+    }
+
+    #[test]
+    fn inline_tests_keep_coverage_without_duplicate_call_facts() {
+        let src = r"
+            fn produce() {}
+            #[cfg(test)] fn helper() { produce(); }
+            #[cfg(test)] mod checks { fn nested() { produce(); } }
+            #[test] fn verify() { produce(); }
+            fn live() { produce(); }
+        ";
+        let facts = atomize_rust(
+            &[(r"src\sample.rs".into(), src.into())],
+            CodeFactOptions::default(),
+        );
+        let statements: Vec<_> = facts.raws.iter().map(|r| r.statement.as_str()).collect();
+        for caller in ["sample::helper", "sample::checks::nested", "sample::verify"] {
+            assert!(statements
+                .iter()
+                .any(|s| s.starts_with(&format!("{caller} is defined in "))
+                    && s.ends_with(" as a test.")));
+            assert!(!statements
+                .iter()
+                .any(|s| s.starts_with(&format!("{caller} signature:"))
+                    || s.starts_with(&format!("{caller} mentions "))));
+            assert!(
+                statements.contains(&format!("{caller} covers sample::produce.").as_str()),
+                "{statements:?}"
+            );
+            assert!(!statements
+                .iter()
+                .any(|s| s.contains(&format!("{caller} calls "))
+                    || s.contains(&format!("called by {caller}."))));
+        }
+        assert!(statements.contains(&"sample::live calls sample::produce."));
     }
 
     #[test]

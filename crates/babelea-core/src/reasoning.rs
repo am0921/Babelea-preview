@@ -1512,9 +1512,14 @@ pub fn search_bpack_extended<T: Tokenizer>(
     if top_k == 0 || query_text.trim().is_empty() {
         return (Vec::new(), crate::bpack::SearchStats::default());
     }
-    let search_one = |q: &str, k: usize| -> (Vec<BpackHit>, crate::bpack::SearchStats) {
+    let mut ranking = crate::retrieve::TestFactRanking::new(query_text);
+    let mut search_one = |q: &str, k: usize| -> (Vec<BpackHit>, crate::bpack::SearchStats) {
         let q_toks = tokenizer.encode_text(q);
-        let (wand_hits, st) = pack.search_block_max_wand(&q_toks, facet_filter, tombstone, k);
+        let (wand_hits, st) = ranking.search(
+            k,
+            |limit| pack.search_block_max_wand(&q_toks, facet_filter, tombstone, limit),
+            |h| tokenizer.decode(&pack.fact_tokens(h.dense_id)),
+        );
         let mut by_dense: HashMap<u32, BpackHit> = HashMap::new();
         for h in wand_hits {
             by_dense.insert(h.dense_id, h);
@@ -1533,30 +1538,31 @@ pub fn search_bpack_extended<T: Tokenizer>(
         let q_matcher = QueryContentMatcher::new(q);
         let q_bloom = q_matcher.disjunctive_bloom40();
         let has_bloom = pack.has_content_bloom();
-        let mut list: Vec<BpackHit> = by_dense
-            .into_values()
-            .filter(|h| {
-                if has_bloom {
-                    if let Some(qm) = q_bloom {
-                        if (pack.fact_content_bloom40(h.dense_id) & qm) == 0 {
-                            return false;
-                        }
+        let mut list: Vec<BpackHit> = by_dense.into_values().collect();
+        list.retain_mut(|h| {
+            if has_bloom {
+                if let Some(qm) = q_bloom {
+                    if (pack.fact_content_bloom40(h.dense_id) & qm) == 0 {
+                        return false;
                     }
                 }
-                if q_matcher.matches_fact(&tokenizer.decode(&pack.fact_tokens(h.dense_id))) {
-                    return true;
-                }
-                pack.fact_alias_token_seqs(h.dense_id)
-                    .into_iter()
-                    .any(|(_, seq)| q_matcher.matches_fact(&tokenizer.decode(&seq)))
-            })
-            .collect();
+            }
+            let text = tokenizer.decode(&pack.fact_tokens(h.dense_id));
+            ranking.adjust(h.dense_id, &mut h.score, || &text);
+            if q_matcher.matches_fact(&text) {
+                return true;
+            }
+            pack.fact_alias_token_seqs(h.dense_id)
+                .into_iter()
+                .any(|(_, seq)| q_matcher.matches_fact(&tokenizer.decode(&seq)))
+        });
         list.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.dense_id.cmp(&b.dense_id))
         });
+        ranking.diversify(&mut list, |h| h.dense_id);
         list.truncate(k);
         (list, st)
     };
@@ -1635,6 +1641,7 @@ pub fn search_bpack_extended<T: Tokenizer>(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.dense_id.cmp(&b.dense_id))
     });
+    ranking.diversify(&mut out, |h| h.dense_id);
     out.truncate(top_k);
     (out, stats)
 }

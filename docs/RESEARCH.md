@@ -35,8 +35,9 @@ With the alias, `x < 1` and `1 ≤ y` conflict. The minimal unsatisfiable core (
 babelea research-ingest INPUT PACK [--pack NAME]
 babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
-babelea research-witness LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
-babelea research-check LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-witness LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
+babelea research-check LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-check LEDGER (--occ IDS | --task SLUG) [--scope SCOPE] --gate [--pack PACK] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]
 babelea research-compose PACK [--ledger FILE] [--scope SCOPE] [--roots IDS] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]
 babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]
 babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [--requires JSON] [--limit N] [--json JSON|-]
@@ -44,11 +45,11 @@ babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [
 
 `PACK` is a `.bpack`. Ingestion defaults to pack name `research`. Single-pack read commands use the sibling `<stem>.jsonl` unless `--ledger` overrides it. A missing ledger is empty. Pass `--ledger` to include evidence in `research-diff`. Both append commands take the ledger path directly, create it as needed and print the event plus `state`.
 
-`research-witness --action propose` and `research-check` open `--pack PACK` or the ledger’s sibling `<stem>.bpack` to bind `context_sha256` to the current prerequisites. The other witness actions (`report`, `challenge`, `accept` and `withdraw`) open the pack when specified or when the sibling exists. Without a pack, `state` reflects ledger history alone and cannot verify current prerequisites.
+For `--occ`, `research-witness --action propose` and `research-check` open `--pack PACK` or the ledger’s sibling `<stem>.bpack` to bind `context_sha256` to the current prerequisites. The other witness actions (`report`, `challenge`, `accept` and `withdraw`) open the pack when specified or when the sibling exists. Without a pack, `state` reflects ledger history alone and cannot verify current prerequisites.
 
 - `IDS` contains comma-separated unsigned 64-bit IDs in decimal or `0x`/`0X` hex. A revision combines 1–128 IDs (sorted and deduplicated) with an exact `Scope`. Joint evidence cannot certify each member individually. In JSON, use decimal strings to avoid rounding above 2⁵³−1.
 - `SCOPE` accepts `run.dtype=fp32,run.seed=42` or the equivalent array below. The engine sorts up to 128 distinct `(slot, dimension)` keys. Ordinary keys and values use 1–64 ASCII letters, digits, underscores, dots or hyphens. Free text without assignment syntax becomes one exact `legacy.text` value. Omission means an empty scope. Query prose never sets the revision scope.
-- Both graph commands accept an object via `--json`, `--json -` or piped stdin (4 MiB limit) with only `--ledger` and/or `--scope` flags. Use the MCP graph fields below, pass the ledger via `--ledger` and supply each field once. CLI `--roots`, `--targets` and `--answers` also accept JSON arrays.
+- Both graph commands accept an object via `--json OBJECT`, `--json -` or piped stdin (4 MiB limit) with only `--ledger` and/or `--scope` flags. Use the MCP graph fields below, pass the ledger via `--ledger` and supply each field once. CLI `--roots`, `--targets` and `--answers` also accept JSON arrays.
 
 ```json
 [{"slot":"run","dimension":"dtype","value":"fp32"},{"slot":"run","dimension":"seed","value":"42"}]
@@ -104,25 +105,48 @@ The host must actually run and audit the check. `research-check` records a recei
 
 | `--action` / MCP `action` | Role and CLI arguments | Effect |
 |---|---|---|
-| `propose` | proposer, `--subject-sha256 HEX [--answers IDS] [--note TEXT]` | Starts a new proposal. Answer the exact pending epoch set with a nonblank explanation if any are open. Prior acceptance and positive checks reset. |
+| `propose` | proposer, `(--subject-sha256 HEX \| --subject-file PATH) [--require-review] [--answers IDS] [--note TEXT]` | Starts a new proposal. Answer the exact pending epoch set with a nonblank explanation if any are open. Prior acceptance and positive checks reset. |
 | `challenge` | auditor, `--proposal EPOCH --objection TEXT` | A nonempty objection clears acceptance and positive checks. Up to 128 pending epochs. |
-| `accept` | auditor, `--proposal EPOCH` | Requires a fresh proposal after all objections. Both family and principal must differ from the author's, ignoring case. Clears pending objections and sets `reviewed`. |
-| `withdraw` | original proposer, `--proposal EPOCH` | Removes the active proposal and its positive checks. History and unresolved objections remain. |
+| `accept` | auditor, `--proposal EPOCH [--note TEXT]` | Requires a fresh proposal after all objections. Both family and principal must differ from the author's, ignoring case. Clears pending objections and sets `reviewed`. |
+| `withdraw` | original proposer, `--proposal EPOCH [--note TEXT]` | Removes the active proposal and its positive checks. History and unresolved objections remain. |
 | `report` (default) | any actor, `--outcome env_fail\|inconclusive\|counterexample_candidate [--note TEXT] [--artifact-sha256 HEX]` | Observation only. `env_fail` marks retryable work. |
 
-Use independent review for every proposal. The state machine enforces it after a challenge or failed check. An unchallenged proposal can receive a formal pass without prior acceptance. Notes and objections are limited to 4 KiB each.
+Review is optional until requested or required by a challenge or failed check. An unchallenged proposal can receive a formal pass without prior acceptance. Notes and objections are limited to 4 KiB each.
 
 | Host receipt outcome | State change |
 |---|---|
-| `formal_pass` | Sets `formal` once all objections and required review are resolved |
+| `formal_pass` | Records a formal pass. After a challenge or failed check, resolve objections and obtain review first |
 | `reproduced` | Records empirical reproduction under this scope, without granting formal eligibility |
 | `check_failed` | Blocks the revision like a challenge. Answer this event's epoch, obtain a fresh review and rerun the check |
 | `refuted` | Marks a persistent refutation and clears positive evidence for this revision |
 | `env_fail` | Enables retry without declaring a counterexample |
 
+### Optional dual-model spec audit for deliverables
+
+A checker establishes the statement it receives. A `formal_pass` can still hide vacuous premises, a change from “for every input” to “for some input”, an altered definition or an extra axiom that assumes the conclusion. In separate subscription or ACP sessions, assign a different model family and principal to audit whether the definitions match the intent (Def ≈ Intent). Ask for a witness that satisfies the premises, check quantifier order and inspect every axiom. Record a challenge for a mismatch. On acceptance, explain the checks in `--note`. Acceptance and withdrawal notes enter the SHA-256 chain. Omitting the note or leaving review off preserves the original v3 encoding.
+
+Solo mode keeps the existing proof rules. Opt in per proposal with `--require-review` or MCP `"require_review":true`. A fresh proposal may record a formal pass before review, but it stays ineligible until independent acceptance. A challenge or failed check continues to require review on later proposals. `spec_audited` requires acceptance and either a formal pass or reproduction, with no refutation or open challenges. A solo pass can be proof-eligible with `spec_audited:false`. An audited reproduction can pass a deliverable gate without establishing a theorem.
+
+For a design or artifact use `--task` instead of `--occ`. The trimmed slug (1–256 UTF-8 bytes) and scope identify the revision. No sibling pack is opened. The context defaults to the subject digest. To bind an external specification, repeat `--context-sha256 HEX` on proposal, check and gate. Both CLI commands stream `--subject-file` or accept `--subject-sha256`. MCP takes the digest directly. The server still confines `ledger_path` to its bound directory. Task snapshots use an all-zero shard digest and the actual ledger head.
+
+This example assumes an empty ledger, a reviewed `design.md`, and a host that has run the plan with digest `$PLAN` and captured a successful reproduction in `result.log`. Use the actual proposal epoch and observed outcome.
+
+```bash
+babelea research-witness work.jsonl --task parser-v2 --actor alpha:alice:proposer \
+  --action propose --require-review --subject-file design.md
+babelea research-witness work.jsonl --task parser-v2 --actor beta:bob:auditor \
+  --action accept --proposal 1 --note 'Checked definitions, quantifiers and nonempty inputs.'
+babelea research-check work.jsonl --task parser-v2 --proposal 1 --subject-file design.md \
+  --plan-sha256 "$PLAN" --artifact-file result.log --outcome reproduced
+babelea research-check work.jsonl --task parser-v2 --gate --subject-file design.md \
+  --plan-sha256 "$PLAN"
+```
+
+The read-only `--gate` prints JSON with `ok`, `proposal`, `reviewed`, `formal`, `reproduced`, `spec_audited`, `stale_context` and `reason`. It exits 0 only for an audited current proposal with matching context and any requested subject and plan. Plan matching uses the latest passing check on that proposal. Other cases exit 1 and append nothing. Always supply the intended file and plan for release. For `--occ`, the host recomputes the prerequisite closure from `--pack` or the sibling pack. Use proof mode separately to verify premise eligibility.
+
 ## 4. Unified MCP contract
 
-Five of the six research tools operate on the bound pack. The comparison tool can also open a sibling pack. Read `result.structuredContent`. These examples are separate newline-delimited requests. The third appends an observation.
+Occurrence operations use the bound pack. Task witnesses need no research sidecars. The comparison tool can also open a sibling pack. Read `result.structuredContent`. These examples are separate newline-delimited requests. The third appends an observation.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_research_query","arguments":{"query":"upper estimate","mode":"explore","budget_tokens":600}}}
@@ -133,16 +157,16 @@ Five of the six research tools operate on the bound pack. The comparison tool ca
 The five single-pack tools accept optional `scope`, `ledger_path` and `snapshot`. The ledger must be a sibling `.jsonl` or `.bledger` in the bound directory, default `<stem>.jsonl`. Echo the returned `snapshot` object containing `shard_sha256` and `ledger_head_sha256` to detect stale requests. Refresh after each append. Snapshot matching does not freeze tombstones.
 
 - `babelea_research_query` requires a nonblank `query`. Optional `mode`, `budget_tokens` and `top_k` use CLI defaults. MCP caps the two integers at 131072 and 4096. Returns `rendered`, `total_tokens`, `ledger_epoch` and `snapshot`. Only `rendered` counts toward the budget.
-- `babelea_research_record_witness` takes exactly one of `occ_id` or `occ_ids` (1–128). Use the action table above with flat snake_case fields `subject_sha256`, `answers` (epoch array), `note`, `proposal` (epoch string), `objection`, `outcome` and `artifact_sha256` as applicable. Omit unrelated fields. Returns the event, revision `state` and new `snapshot`.
+- `babelea_research_record_witness` takes exactly one of `task`, `occ_id` or `occ_ids` (1–128). Use the action table above with flat snake_case fields `require_review`, `context_sha256`, `subject_sha256`, `answers` (epoch array), `note`, `proposal` (epoch string), `objection`, `outcome` and `artifact_sha256` as applicable. Omit unrelated fields. Returns the event, revision `state` and new `snapshot`.
 - `babelea_research_inspect_claim` takes either `occ_id` or `occ_ids`. Returns `occ_id`, `doc_id`, `source_sha256`, `extracted_sha256`, `extractor_id`, `structure_version`, `scope_path`, `role`, `text`, `byte_span`, `uncertainty_flags`, `dependencies` (each `kind` and `to_occ`), `scope`, `tombstoned`, `proof_eligible`, `state`, `ledger_epoch`, `events` and `snapshot`. History covers all events touching that occurrence. The top-level eligibility accounts for prerequisites.
 
-The append response includes `state` with nullable `proposal`, `author` and `subject_sha256`, the `pending` epoch array, `last_epoch` and boolean flags `require_review`, `reviewed`, `formal`, `reproduced`, `refuted`, `retryable` and `proof_eligible`. The proposal digest appears as `context_sha256`. If `stale_context` is true, earlier approvals and checks remain in history and cannot support the current claim.
+The append response includes `state` with nullable `proposal`, `author` and `subject_sha256`, the `pending` epoch array, `last_epoch` and boolean flags `require_review`, `reviewed`, `spec_audited`, `formal`, `reproduced`, `refuted`, `retryable` and `proof_eligible`. The proposal digest appears as `context_sha256`. If `stale_context` is true, earlier approvals and checks remain in history and cannot support the current claim.
 
 ### `research-diff` / `babelea_research_diff`
 
 Pass `old_bpack_path` and optionally `new_bpack_path` (defaulting to the bound pack). Both packs and their sidecars must be siblings in the bound directory. The read-only report lists added, removed and retained document and occurrence IDs. `retained_but_context_drifted` identifies unchanged occurrence IDs with changed prerequisites. Supply `ledger_path` to classify active proposals into `preserved_revisions` and `invalidated_revisions`. The latter also appear in `recheck_queue`. A preserved context still requires review of live challenges, refutations and tombstones.
 
-Proposals and host checks load the ledger’s sibling `.bpack` by default. Pass `--pack PACK` if their names differ. Ledger v3 requires `context_sha256` on each proposal and check. The digest binds sorted root IDs, canonical scope and the transitive mandatory graph. Adding an independent paper leaves it unchanged. Keep v2 ledgers separately and submit fresh proposals and checks to a new ledger.
+Occurrence proposals and host checks load the ledger’s sibling `.bpack` by default. Pass `--pack PACK` if their names differ. Ledger v3 requires `context_sha256` on each proposal and check. The digest binds sorted root IDs, canonical scope and the transitive mandatory graph. Adding an independent paper leaves it unchanged. Keep v2 ledgers separately and submit fresh proposals and checks to a new ledger.
 
 ### `research-compose` / `babelea_research_compose`
 
@@ -185,13 +209,13 @@ An assumption or case may join complete inline inequalities and intervals, for e
 }
 ```
 
-All fields are optional. `targets` selects claims and their ancestors (empty selects all). `requires` adds conjunctive edges from claim to premise alongside `Requires`, `CaseOf` and `Defines`. Unknown IDs or cycles anywhere invalidate the request. `limit` selects 1–100 actions, default 20.
+All fields are optional. `targets` selects claims and their ancestors (empty selects all). `requires` adds conjunctive edges from claim to premise alongside `Requires`, `CaseOf`, `ExceptionTo` and `Defines`. Unknown IDs or cycles anywhere invalidate the request. `limit` selects 1–100 actions, default 20.
 
-Each `actions` entry gives `occ_id`, `action` (`check`, `retry` or `resolve`), `restored` (already checked dependents recovered by this one action) and `newly_ready` (other dependents that become ready to check). Rank by their sum, then restored count, challenge, retry and occurrence ID. A shared prerequisite counts once along a diamond. `threatened` lists `{occ_id,reason}` with `refuted_dependency` and/or `challenged_dependency` in the reason array. A threatened conclusion needs reassessment. The response also includes `unsupported` IDs and `snapshot`.
+Resolved citations and table labels are informational. Table cells are omitted from `actions` and `unsupported`. Each `actions` entry gives `doc_id`, `role`, `scope_path`, `preview` (up to 120 Unicode characters), `occ_id`, `action` (`check`, `retry` or `resolve`), `restored` (already checked dependents recovered by this one action) and `newly_ready` (other dependents that become ready to check). Rank by their sum, then restored count, challenge, retry and occurrence ID. A shared prerequisite counts once along a diamond. `threatened` lists `{occ_id,reason}` with `refuted_dependency` and/or `challenged_dependency` in the reason array. A threatened conclusion needs reassessment. The response also includes `unsupported` IDs and `snapshot`.
 
 ## 5. Storage and resident execution
 
-- The adapter visits sorted UTF-8 files, skipping directory-entry symlinks. It supports `.md`, `.markdown`, `.tex`, `.latex`, `.txt`, `.html` and `.htm`. Import limits are 4096 documents, 64 MiB, 250000 occurrences and 1000000 edges. Scientific HTML extraction keeps KaTeX, MathJax and ar5iv TeX annotations while suppressing duplicate visual trees. Archive raw HTML separately. The adapter has no PDF layout engine or arbitrary TeX macro evaluator.
+- The adapter visits sorted UTF-8 files, skipping symlinks, hidden children and build or vendor directories before LaTeX discovery. Explicit files and hidden ancestors remain eligible. It supports `.md`, `.markdown`, `.tex`, `.latex`, `.txt`, `.html` and `.htm`. Import limits are 4096 documents, 64 MiB, 250000 occurrences and 1000000 edges. Scientific HTML extraction keeps KaTeX, MathJax and ar5iv TeX annotations while suppressing duplicate visual trees. Archive raw HTML separately. The adapter has no PDF layout engine or arbitrary TeX macro evaluator.
 - The `tex-comments/2` and `research-html/2` extractors preserve theorem, assumption and proof boundaries. A leading label names the group of hypotheses or theorem conclusions. Affirmative references such as `By \Cref{lem:1}` and ar5iv links such as “By Lemma 1” require the whole group when the target is a theorem, assumption or definition. Bare `By \ref{...}` remains informational. Citations, page references, remarks and examples do not establish prerequisites. A missing HTML fragment still raises `UNRESOLVED_REF`.
 - For a LaTeX project, import the directory containing one top-level `.tex` driver with `\begin{document}`. Put each direct `\input{section}` or `\include{section.tex}` on its own line. The adapter resolves labels and `% babelea:requires` across body files while keeping each file’s ID and extracted byte spans. Duplicate labels remain unresolved. Multiple drivers, nested, repeated, missing or out-of-tree imports trigger independent parsing.
 - The adapter shares only verified zero-argument preamble notation. Local `.sty` files count toward import limits and supply metadata only. No TeX runs. Changes to a declaration affect proof contexts in files that use it and their dependents. Keep the previous snapshot and check `research-diff` after re-ingestion.
@@ -199,3 +223,7 @@ Each `actions` entry gives `occ_id`, `action` (`check`, `retry` or `resolve`), `
 - `MathRelIndex` matches reversed comparisons and equivalent LaTeX and Unicode symbols such as `ρ₂` and `\rho_{2}`. `ColdStartIndex` uses 24-band MinHash LSH and protected conditions to down-rank echoes while preserving individual occurrences.
 - `EvidenceLedger` v3 appends canonical JSON Lines under a store lock. Each entry has `version`, `epoch`, `previous`, `revision` (`occ_ids` and `scope`), `actor`, `event` and `sha256`. Historical v1 entries remain readable as observations. They cannot supply verifier receipts. Protect the ledger and its trusted head independently.
 - The resident MCP process reuses a verified generation, refreshes changed sidecars, tracks live `.btomb` and overlay deletions and reloads ledger changes. Tombstoned occurrences remain inspectable but cannot support a proof. On a local Apple Silicon release build, 100 warm stdio calls on the two-paper example had median round trips of about 0.16 ms for query and 0.10 ms for inspection. These sub-millisecond measurements exclude startup and depend on corpus size, hardware and workload.
+
+## Development checks
+
+See the [engineering contract](../AGENTS.md). In this four-crate workspace, check the IR with `cargo check -p babelea-research`, test the shared primitives and engine with `cargo test -p babelea-core` and `cargo test -p babelea-engine`, then run `cargo test -p babelea --test research --test pbt_research`. Compare CLI and resident behavior before and after reload, vary input boundaries, verify rejected writes preserve bytes and compare equivalent runs with one changed input.

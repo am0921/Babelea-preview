@@ -9,9 +9,93 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+impl Action {
+    /// Bind packless work to an explicit context, defaulting to its subject.
+    /// Replay uses Action::parse directly and never supplies missing fields.
+    pub fn parse_task(mut input: J, allow_check: bool) -> Result<Self, String> {
+        if matches!(
+            input.get("kind").and_then(J::as_str),
+            Some("propose" | "check")
+        ) {
+            let J::Obj(ref mut fields) = input else {
+                unreachable!()
+            };
+            let subject = fields
+                .get("subject_sha256")
+                .ok_or("missing subject_sha256")?
+                .clone();
+            fields.entry("context_sha256".to_owned()).or_insert(subject);
+        }
+        Self::parse(&input, allow_check)
+    }
+}
+
+impl EvidenceLedger {
+    /// Evaluate only receipts for the current scoped proposal. A missing live
+    /// context (for instance an occurrence no longer in the graph) fails closed.
+    pub fn gate(
+        &self,
+        revision: &ClaimRevision,
+        context: Option<[u8; 32]>,
+        subject: Option<[u8; 32]>,
+        plan: Option<[u8; 32]>,
+    ) -> J {
+        use super::CheckOutcome::{FormalPass, Reproduced};
+        let s = self.state(revision);
+        let stale = s.proposal.is_some() && (context.is_none() || context != s.context_sha256);
+        let latest = || {
+            self.events()
+                .iter()
+                .rev()
+                .find_map(|e| match &e.governance {
+                    Some((
+                        _,
+                        Action::Check {
+                            proposal,
+                            plan_sha256,
+                            outcome: FormalPass | Reproduced,
+                            ..
+                        },
+                    )) if Some(*proposal) == s.proposal && e.revision == *revision => {
+                        Some(*plan_sha256)
+                    }
+                    _ => None,
+                })
+        };
+        let reason = if s.proposal.is_none() {
+            "no_proposal"
+        } else if stale {
+            "stale_context"
+        } else if subject.is_some() && subject != s.subject_sha256 {
+            "subject_mismatch"
+        } else if s.refuted {
+            "refuted"
+        } else if !s.pending.is_empty() {
+            "pending_challenge"
+        } else if !s.reviewed {
+            "review_required"
+        } else if !s.spec_audited() {
+            "passing_check_required"
+        } else if plan.is_some() && plan != latest() {
+            "plan_mismatch"
+        } else {
+            "ok"
+        };
+        obj(vec![
+            ("ok", J::Bool(reason == "ok")),
+            ("proposal", s.proposal.map_or(J::Null, num)),
+            ("reviewed", J::Bool(s.reviewed)),
+            ("formal", J::Bool(s.formal)),
+            ("reproduced", J::Bool(s.reproduced)),
+            ("spec_audited", J::Bool(s.spec_audited())),
+            ("stale_context", J::Bool(stale)),
+            ("reason", J::Str(reason.into())),
+        ])
+    }
+}
+
 impl ResearchIndex {
     pub fn context_sha256(&self, revision: &ClaimRevision) -> Option<[u8; 32]> {
-        use super::ir::DependencyKind::{ProofLocal, RefersTo};
         let roots = ClaimRevision::scoped(revision.occ_ids.clone(), revision.scope.clone())
             .ok()?
             .occ_ids;
@@ -46,7 +130,7 @@ impl ResearchIndex {
                 let mut arcs: Vec<_> = self
                     .dependencies(n)
                     .iter()
-                    .filter(|e| !matches!(e.kind, RefersTo | ProofLocal))
+                    .filter(|e| e.kind.is_prerequisite())
                     .map(|e| (e.kind as u8, e.to_occ))
                     .collect();
                 arcs.sort_unstable();
@@ -130,6 +214,7 @@ impl ResearchView<'_> {
                 Some((
                     _,
                     Action::Accept { .. }
+                        | Action::AcceptWithNote { .. }
                         | Action::Check {
                             outcome: super::CheckOutcome::FormalPass
                                 | super::CheckOutcome::Reproduced,

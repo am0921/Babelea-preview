@@ -62,6 +62,7 @@ fn propose(idx: &ResearchIndex, ledger: &mut EvidenceLedger, rev: &ClaimRevision
             rev.clone(),
             "astra:writer:proposer".parse().unwrap(),
             Action::Propose {
+                require_review: false,
                 context_sha256: idx.context_sha256(rev).unwrap(),
                 subject_sha256: [1; 32],
                 answers: Default::default(),
@@ -1338,5 +1339,252 @@ fn bare_math_variables_survive_english_stopword_filtering() {
         let out = query(&idx, q);
         assert!(out.contains(expected), "{q}: {out}");
         assert!(!out.contains("useful theorem"));
+    }
+}
+
+#[test]
+fn packless_task_receipts_match_mcp_and_gate_is_read_only() {
+    use babelea::{overlay::OverlayEngine, serve::sigma_rpc::handle_sigma_rpc_method};
+    let dir = Temp::new();
+    let path = dir.0.join("work.jsonl");
+    let ledger = path.to_str().unwrap();
+    let artifact = dir.0.join("案.txt");
+    fs::write(&artifact, "実装".repeat(15000)).unwrap();
+    let file = artifact.to_str().unwrap();
+    let subject =
+        babelea::crypto::hex_encode_32(&babelea::crypto::hash256(&fs::read(&artifact).unwrap()));
+    let writer = "alpha:writer:proposer";
+    let proposal = parse_json(&cli(&[
+        "research-witness",
+        ledger,
+        "--task",
+        "  配布  ",
+        "--action",
+        "propose",
+        "--require-review",
+        "--subject-file",
+        file,
+        "--actor",
+        writer,
+    ]))
+    .unwrap();
+    let pack = dir.0.join("plain.bpack");
+    let mut engine =
+        OverlayEngine::open_or_create_with_wal(&pack, None, None, &NaiveTokenizer).unwrap();
+    engine.bind_research_actor(writer.parse().unwrap());
+    let record = |engine: &mut OverlayEngine, fields: &str| {
+        handle_sigma_rpc_method(
+            engine,
+            &NaiveTokenizer,
+            "babelea_research_record_witness",
+            &parse_json(&format!(
+                r#"{{"ledger_path":"rpc.jsonl","task":"配布",{fields}}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    let rpc_event = record(
+        &mut engine,
+        &format!(r#""action":"propose","require_review":true,"subject_sha256":"{subject}""#),
+    )
+    .unwrap();
+    assert_eq!(rpc_event.get("sha256"), proposal.get("sha256"));
+    assert_eq!(rpc_event.get("state"), proposal.get("state"));
+    assert!(record(
+        &mut engine,
+        r#""occ_id":"1","action":"withdraw","proposal":"1""#
+    )
+    .is_err());
+    let plan = "02".repeat(32);
+    let check = |digest: &str, outcome: &str| {
+        parse_json(&cli(&[
+            "research-check",
+            ledger,
+            "--task",
+            "配布",
+            "--proposal",
+            "1",
+            "--subject-file",
+            file,
+            "--plan-sha256",
+            digest,
+            "--artifact-file",
+            file,
+            "--outcome",
+            outcome,
+        ]))
+        .unwrap()
+    };
+    let pass = check(&plan, "formal_pass");
+    let state = pass.get("state").unwrap();
+    assert_eq!(state.get("formal"), Some(&JsonVal::Bool(true)));
+    assert_eq!(state.get("proof_eligible"), Some(&JsonVal::Bool(false)));
+    let gate = |digest: &str, ok: bool, reason: &str| {
+        let before = fs::read(&path).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .args([
+                "research-check",
+                ledger,
+                "--gate",
+                "--task",
+                "配布",
+                "--subject-file",
+                file,
+                "--plan-sha256",
+                digest,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(if ok { 0 } else { 1 }));
+        let verdict = parse_json(&String::from_utf8(output.stdout).unwrap()).unwrap();
+        assert_eq!(verdict.get("ok"), Some(&JsonVal::Bool(ok)));
+        assert_eq!(verdict.get("reason").unwrap().as_str(), Some(reason));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    };
+    gate(&plan, false, "review_required");
+    let accept = parse_json(&cli(&[
+        "research-witness",
+        ledger,
+        "--task",
+        "配布",
+        "--actor",
+        "beta:reader:auditor",
+        "--action",
+        "accept",
+        "--proposal",
+        "1",
+        "--note",
+        "仕様を確認",
+    ]))
+    .unwrap();
+    assert_eq!(
+        accept.get("state").unwrap().get("proof_eligible"),
+        Some(&JsonVal::Bool(true))
+    );
+    engine.bind_research_actor("beta:reader:auditor".parse().unwrap());
+    let rpc_accept = record(
+        &mut engine,
+        r#""action":"accept","proposal":"1","note":"仕様を確認""#,
+    )
+    .unwrap();
+    assert_eq!(accept.get("event"), rpc_accept.get("event"));
+    gate(&plan, true, "ok");
+    let newer = "03".repeat(32);
+    check(&newer, "reproduced");
+    gate(&plan, false, "plan_mismatch");
+    gate(&newer, true, "ok");
+    fs::write(&artifact, "changed").unwrap();
+    gate(&newer, false, "subject_mismatch");
+    cli(&[
+        "research-witness",
+        ledger,
+        "--task",
+        "配布",
+        "--actor",
+        writer,
+        "--action",
+        "withdraw",
+        "--proposal",
+        "1",
+        "--note",
+        "superseded",
+    ]);
+    gate(&newer, false, "no_proposal");
+    let original = fs::read_to_string(&path).unwrap();
+    for field in ["仕様を確認", "superseded", r#""require_review":true"#] {
+        fs::write(&path, original.replace(field, "altered")).unwrap();
+        assert!(EvidenceLedger::open(&path).is_err());
+    }
+}
+
+#[test]
+fn legacy_v3_action_hashes_and_task_bounds() {
+    let rev = ClaimRevision::task("old", Default::default()).unwrap();
+    assert!(ClaimRevision::task(" ", Default::default()).is_err());
+    assert!(ClaimRevision::task(&"あ".repeat(86), Default::default()).is_err());
+    let writer = "alpha:writer:proposer";
+    let mut ledger = EvidenceLedger::default();
+    for (actor, action, expected) in [
+        (
+            writer,
+            Action::Propose {
+                require_review: false,
+                subject_sha256: [1; 32],
+                context_sha256: [1; 32],
+                answers: Default::default(),
+                note: String::new(),
+            },
+            "d3cd9142408ec343a72146966971a3306ad576c80c344d1096fffb4b3f2cecc7",
+        ),
+        (
+            "beta:reader:auditor",
+            Action::Accept { proposal: 1 },
+            "de1efdf4c526328c2346f1abf81d6697a8d0d94693506330896af4afbf8b795d",
+        ),
+        (
+            writer,
+            Action::Withdraw { proposal: 1 },
+            "76b425d4b1a76f51cc8cbd82c214ddc09576a0195ae0d2cd2e3426fb02948771",
+        ),
+    ] {
+        let e = ledger
+            .record_action(rev.clone(), actor.parse().unwrap(), action)
+            .unwrap();
+        assert_eq!(babelea::crypto::hex_encode_32(&e.sha256), expected);
+    }
+}
+
+#[test]
+fn repository_children_only_and_frontier_metadata() {
+    use babelea::{code::SyncManifest, research::ingest};
+    let dir = Temp::new();
+    let root = dir.0.join(".t3/corpus");
+    for name in [
+        ".git",
+        ".venv",
+        "target",
+        "node_modules",
+        "__pycache__",
+        "venv",
+        "build",
+        "dist",
+        "vendor",
+    ] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("paper.md"), "Hidden paper.").unwrap();
+        fs::write(root.join(name).join("main.tex"), r"\begin{document}").unwrap();
+    }
+    fs::write(root.join(".draft.md"), "Draft.").unwrap();
+    let text = format!("{}.", "あ".repeat(130));
+    fs::write(root.join("build.md"), &text).unwrap();
+    fs::write(
+        root.join("target.tex"),
+        "| Method | Metric |\n| --- | --- |\n| RhoFlux | precision |\n",
+    )
+    .unwrap();
+    let (_, sync) = SyncManifest::default().diff_directory(&root).unwrap();
+    assert_eq!(sync.files.keys().collect::<Vec<_>>(), ["build.md"]);
+    let pack = dir.0.join("paper.bpack");
+    let idx = ingest(&root, &pack, "paper", &NaiveTokenizer).unwrap();
+    assert_eq!(idx.docs.len(), 2);
+    let frontier = idx
+        .view(&EvidenceLedger::default(), Default::default())
+        .frontier(&parse_json("{}").unwrap())
+        .unwrap();
+    assert_eq!(frontier.get("unsupported"), Some(&JsonVal::Arr(vec![])));
+    let actions = frontier.get("actions").unwrap().as_arr().unwrap();
+    assert_eq!(actions.len(), 1);
+    let action = &actions[0];
+    assert_eq!(action.get("doc_id").unwrap().as_str(), Some("build.md"));
+    assert_eq!(
+        action.get("preview").unwrap().as_str(),
+        Some("あ".repeat(120).as_str())
+    );
+    assert!(action.get("scope_path").unwrap().as_arr().is_some());
+    assert_eq!(action.get("role").unwrap().as_str(), Some("Claim"));
+    for name in ["target/paper.md", ".draft.md"] {
+        let single = ingest(&root.join(name), &pack, "paper", &NaiveTokenizer).unwrap();
+        assert_eq!(single.docs.len(), 1);
     }
 }

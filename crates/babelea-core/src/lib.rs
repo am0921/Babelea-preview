@@ -23,3 +23,21 @@ pub mod serialize;
 pub mod store;
 pub mod text_norm;
 pub mod tokenizer;
+
+/// Filter one child name while walking a repository, never the requested root.
+pub fn skip_repository_entry(name: &std::ffi::OsStr, is_dir: bool) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
+        || is_dir
+            && matches!(
+                name.to_str(),
+                Some(
+                    "target"
+                        | "node_modules"
+                        | "__pycache__"
+                        | "venv"
+                        | "build"
+                        | "dist"
+                        | "vendor"
+                )
+            )
+}

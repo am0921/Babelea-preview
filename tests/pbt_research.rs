@@ -183,6 +183,7 @@ fn actor(s: &str) -> Actor {
 }
 fn propose(pending: BTreeSet<u64>) -> Action {
     Propose {
+        require_review: false,
         context_sha256: [4; 32],
         subject_sha256: [1; 32],
         answers: pending,
@@ -225,6 +226,7 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
                 subject_sha256,
                 answers,
                 note,
+                require_review: false,
             } if a.role == Role::Proposer
                 && *context_sha256 != [0; 32]
                 && *subject_sha256 != [0; 32]
@@ -280,11 +282,15 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
                 }
                 retry = *outcome == CheckOutcome::EnvFail;
                 match outcome {
-                    CheckOutcome::FormalPass => {
+                    CheckOutcome::FormalPass | CheckOutcome::Reproduced => {
                         if !blockers.is_empty() || ever_blocked && approval != Some(*proposal) {
                             return None;
                         }
-                        checked = Some(*proposal)
+                        if *outcome == CheckOutcome::FormalPass {
+                            checked = Some(*proposal);
+                        } else {
+                            reproduced = Some(*proposal);
+                        }
                     }
                     CheckOutcome::CheckFailed => {
                         ever_blocked = true;
@@ -298,7 +304,6 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
                         checked = None;
                         reproduced = None
                     }
-                    CheckOutcome::Reproduced => reproduced = Some(*proposal),
                     CheckOutcome::EnvFail => {}
                 }
             }
@@ -313,6 +318,7 @@ fn oracle(log: &[(u64, Actor, Action)]) -> Option<State> {
         context_sha256: current.as_ref().map(|p| p.3),
         subject_sha256: current.map(|p| p.2),
         pending: blockers,
+        ever_challenged: ever_blocked,
         require_review: ever_blocked,
         reviewed: proposal.is_some() && approval == proposal,
         formal: proposal.is_some() && checked == proposal,
@@ -419,6 +425,47 @@ fn history(bytes: &[u8]) -> pbt::Check {
 fn heterogeneous_history() {
     pbt::check("heterogeneous governance", 31803, 25000, 80, history)
 }
+#[test]
+fn reproduction_requires_review_only_after_a_challenge() {
+    let mut state = State::default();
+    let writer = actor("Astra:p:proposer");
+    let reviewer = actor("Carbon:q:auditor");
+    let host = actor("host:runner:verifier");
+    let mut proposal = propose(BTreeSet::new());
+    if let Propose { require_review, .. } = &mut proposal {
+        *require_review = true;
+    }
+    state.apply(1, &writer, &proposal).unwrap();
+    let reproduced = |id| receipt(id, CheckOutcome::Reproduced);
+    state.apply(2, &host, &reproduced(1)).unwrap();
+    assert!(state.reproduced && !state.spec_audited());
+    state
+        .apply(
+            3,
+            &reviewer,
+            &Challenge {
+                proposal: 1,
+                objection: "gap".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        state.apply(4, &host, &reproduced(1)).unwrap_err(),
+        "pending challenge or review"
+    );
+    state
+        .apply(4, &writer, &propose(BTreeSet::from([3])))
+        .unwrap();
+    assert_eq!(
+        state.apply(5, &host, &reproduced(4)).unwrap_err(),
+        "pending challenge or review"
+    );
+    assert!(!state.reproduced);
+    state.apply(5, &reviewer, &Accept { proposal: 4 }).unwrap();
+    state.apply(6, &host, &reproduced(4)).unwrap();
+    assert!(state.spec_audited() && !state.proof_eligible());
+}
+
 #[test]
 fn blocked_revision_requires_fresh_review_and_check() {
     use CheckOutcome::*;
@@ -1216,10 +1263,13 @@ fn frontier_threats_targets_and_explicit_edges() {
         .unwrap();
     let view = idx.view(&ledger, Default::default());
     let empty = view.frontier(&parse_json("{}").unwrap()).unwrap();
-    assert_eq!(
-        empty.get("unsupported").unwrap().as_arr().unwrap(),
-        [J::Str(citation.to_string())]
-    );
+    // A resolved citation is informational until explicitly required.
+    assert!(empty
+        .get("unsupported")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .is_empty());
     let actions = empty.get("actions").unwrap().as_arr().unwrap();
     assert_eq!(actions[0].get("action").unwrap().as_str(), Some("resolve"));
     assert_eq!(actions[1].get("action").unwrap().as_str(), Some("retry"));
@@ -1511,6 +1561,38 @@ fn research_diff_cli_and_mcp_are_read_only_and_reject_stale_check() {
     assert!(!check("new.bpack").status.success());
     assert_eq!(fs::read(&log).unwrap(), original);
     assert!(check("old.bpack").status.success());
+    let gate = |pack: &str, ok: bool, stale: bool| {
+        let before = fs::read(&log).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_babelea"))
+            .current_dir(&tmp.0)
+            .args([
+                "research-check",
+                "old.jsonl",
+                "--occ",
+                &root.to_string(),
+                "--gate",
+                "--pack",
+                pack,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(if ok { 0 } else { 1 }));
+        let verdict = parse_json(std::str::from_utf8(&output.stdout).unwrap()).unwrap();
+        assert_eq!(verdict.get("stale_context"), Some(&J::Bool(stale)));
+        assert_eq!(fs::read(&log).unwrap(), before);
+    };
+    gate("old.bpack", false, false);
+    engine.bind_research_actor(actor("reviewer:q:auditor"));
+    rpc(
+        &mut engine,
+        "record_witness",
+        &format!(
+            r#"{{"occ_id":"{root}","action":"accept","proposal":"1","note":"Definitions match"}}"#
+        ),
+    )
+    .unwrap();
+    gate("old.bpack", true, false);
+    gate("new.bpack", false, true);
     let before = fs::read(&log).unwrap();
     let cli = Command::new(env!("CARGO_BIN_EXE_babelea"))
         .current_dir(&tmp.0)

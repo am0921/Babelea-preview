@@ -1238,7 +1238,7 @@ fn dispatch_tool<T: Tokenizer>(
                 .filter(|it| crate::reasoning::fact_has_content_match(query, it))
                 .cloned()
                 .collect();
-            let nv_passthrough = grounded_items.is_empty();
+            let nv_passthrough = grounded_items.is_empty() && !inj.core_matches(query);
             Ok(obj(vec![
                 ("passthrough", JsonVal::Bool(nv_passthrough)),
                 ("pack_text", JsonVal::Str(pack_text)),

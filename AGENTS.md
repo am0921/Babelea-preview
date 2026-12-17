@@ -1,9 +1,41 @@
 # Babelea development
 
-Keep Rust 1.85 compatibility and the single direct dependency on `tiktoken-rs`. Run formatting, Clippy, rustdoc, release tests and both debug property suites when changing retrieval or storage.
+## Fast workspace checks
 
-## Research revisions
+Keep Rust 1.85 compatibility. The only external dependency declared by the workspace is `tiktoken-rs = "0.7"` in `babelea-core`. Run one Cargo command at a time with `export CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`. Start with the smallest relevant package.
 
-The CLI has 25 top-level subcommands, including eight research commands. MCP exposes 29 tools, including six research tools. Keep the CLI help, tool schemas and [research guide](docs/RESEARCH.md) in sync.
+| Package | Responsibility | Fast feedback |
+|---|---|---|
+| `babelea-core` | Tokenization, storage primitives, retrieval, shared filters | `cargo test -p babelea-core` |
+| `babelea-engine` | Overlay, sync, code graphs, memory | `cargo test -p babelea-engine` |
+| `babelea-research` | Document IR, prerequisite closure, evidence ledger | `cargo check -p babelea-research` |
+| `babelea` | CLI, MCP, cross-crate tests | `cargo test -p babelea --test research --test pbt_research` |
 
-Use `babelea research-diff --old old.bpack --new new.bpack --ledger library.jsonl --json` or `babelea_research_diff` with sibling `old_bpack_path`, `new_bpack_path` and `ledger_path` values. Both compare snapshots without appending evidence. Review `recheck_queue` and use `ResearchView` for proof eligibility. A retained occurrence ID alone cannot establish that the prerequisites match the checked revision.
+## Engineering contract
+
+1. **Surface & Lifecycle Symmetry.** Trace the same invariant through library calls, CLI and resident MCP. Test fresh opens, reloads and synchronous and asynchronous publication. A core-only memory must work in both hook prefetch and MCP injection.
+2. **Input & Boundary Invariance.** Filter children relative to the requested root. Preserve explicit imports, normalize path separators and slice previews on Unicode character boundaries. Exercise flags at the end and before another flag.
+3. **Non-Destructive Fail-Closed I/O.** Check path roles, existing headers and checksums before any write or retirement. Reject collisions between a text `.bsync` and binary `.bmanifest`. Compare destination bytes after failure. Keep historical event encoding and hashes stable.
+4. **Metamorphic Verification.** Vary one input at a time. Compare CLI and MCP hashes, solo and audited receipts, ASCII and multilingual files, and old and changed prerequisite graphs. Run the regression cases in `tests/research/research_mode.rs`, `tests/pbt_research.rs` and `tests/systems/oss_hardening.rs`.
+
+For code retrieval changes, sync `crates/` to a fresh temporary pack, then run `babelea query-pack "$PACK" "OverlayEngine write-order inversion async compaction" --top-k 5 --show-pack`. Check for production symbols and verify that test coverage remains traversable by `what_if`. Fresh packs exercise extraction even when source hashes are unchanged.
+
+Before handing back storage, governance or retrieval changes, run the workspace checks in order.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo +1.85.0 check --workspace --all-targets
+cargo test --workspace --release --all-targets
+cargo test --test pbt_core --test pbt_research
+BABELEA_BIN="$PWD/target/release/babelea" python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+## Research revisions and optional spec audit
+
+The CLI has 25 top-level subcommands, including eight research commands. MCP exposes 29 tools, including six research tools. Keep CLI help, MCP schemas and the [research guide](docs/RESEARCH.md) aligned. Run `babelea research-diff --old old.bpack --new new.bpack --ledger library.jsonl --json` or `babelea_research_diff` with sibling pack and ledger paths. Inspect `recheck_queue` and use `ResearchView` for proof eligibility. A retained ID can have different prerequisites.
+
+Solo proposals retain the default policy. For an independent specification audit, use separate subscription or ACP sessions with distinct model families and principals. Bind roles at the host. The proposer opts in with `--require-review` or MCP `"require_review":true`. A mechanical `formal_pass` can certify a vacuous premise, a shifted definition or quantifier order, or a smuggled axiom. The auditor checks the actual definitions against intent, seeks counterexamples, then records `challenge` or `accept` with a reason.
+
+For a deliverable use `--task SLUG --subject-file PATH` on the proposal and host check. Only the host runs the real plan and records its receipt. Before release run `babelea research-check work.jsonl --task SLUG --gate --subject-file PATH --plan-sha256 "$PLAN"` with the same scope and any explicit context digest. Require exit 0. An audited reproduction can pass this gate while remaining ineligible as a formal premise.

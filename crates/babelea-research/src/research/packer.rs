@@ -170,8 +170,12 @@ fn event_text(e: &EvidenceEvent) -> String {
             Action::Report { outcome, .. } => format!("Report({outcome:?})"),
             Action::Propose { .. } => format!("Proposal #{}", e.epoch),
             Action::Challenge { proposal, .. } => format!("Challenge to #{proposal}"),
-            Action::Accept { proposal } => format!("Accepted #{proposal}"),
-            Action::Withdraw { proposal } => format!("Withdrawn #{proposal}"),
+            Action::Accept { proposal } | Action::AcceptWithNote { proposal, .. } => {
+                format!("Accepted #{proposal}")
+            }
+            Action::Withdraw { proposal } | Action::WithdrawWithNote { proposal, .. } => {
+                format!("Withdrawn #{proposal}")
+            }
         },
     };
     if e.revision.occ_ids.len() > 1 {
@@ -370,10 +374,7 @@ impl ResearchIndex {
             }
             stack.push((x, true));
             for edge in self.dependencies(x).iter().rev() {
-                if !matches!(
-                    edge.kind,
-                    DependencyKind::ProofLocal | DependencyKind::RefersTo
-                ) {
+                if edge.kind.is_prerequisite() {
                     stack.push((edge.to_occ, false))
                 }
             }
@@ -425,13 +426,28 @@ impl ResearchIndex {
     fn bundle(&self, c: Candidate, view: &ResearchView, mode: ResearchMode) -> Option<Bundle> {
         use OccurrenceRole::*;
         let mut ids = self.closure(c.occ_id)?;
+        // Display row/column labels alongside a value without treating them
+        // as proof obligations or hashing them as prerequisite arcs.
+        let mut shown: HashSet<_> = ids.iter().copied().collect();
+        let mut cursor = 0;
+        while cursor < ids.len() {
+            for edge in self.dependencies(ids[cursor]) {
+                if edge.kind == DependencyKind::TableCondition
+                    && shown.insert(edge.to_occ)
+                    && !view.dead(edge.to_occ)
+                {
+                    ids.push(edge.to_occ);
+                }
+            }
+            cursor += 1;
+        }
         // Proof-mode ranking already checked this immutable view and closure.
         if ids.iter().any(|&id| view.dead(id)) {
             return None;
         }
         let direct = ids.len();
         let leads = self.related(&ids, view);
-        let mut unique: HashSet<_> = ids.iter().copied().collect();
+        let mut unique = shown;
         for id in leads {
             if let Some(chain) = self
                 .closure(id)

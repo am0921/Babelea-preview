@@ -35,8 +35,9 @@ babelea research-inspect-claim library.bpack --occ "$A"
 babelea research-ingest INPUT PACK [--pack NAME]
 babelea research-query PACK [--] QUERY [--ledger FILE] [--scope SCOPE] [--mode MODE] [--budget N] [--top-k N]
 babelea research-inspect-claim PACK --occ IDS [--ledger FILE] [--scope SCOPE]
-babelea research-witness LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
-babelea research-check LEDGER [--pack PACK] --occ IDS [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH --subject-sha256 HEX --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-witness LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor ACTOR] [--action ACTION] [ACTION_FLAGS]
+babelea research-check LEDGER [--pack PACK] (--occ IDS | --task SLUG) [--context-sha256 HEX] [--scope SCOPE] [--actor FAMILY:PRINCIPAL:verifier] --proposal EPOCH (--subject-sha256 HEX | --subject-file PATH) --plan-sha256 HEX (--result-sha256 HEX | --artifact-file PATH) --outcome OUTCOME
+babelea research-check LEDGER (--occ IDS | --task SLUG) [--scope SCOPE] --gate [--pack PACK] [--context-sha256 HEX] [--subject-sha256 HEX | --subject-file PATH] [--plan-sha256 HEX]
 babelea research-compose PACK [--ledger FILE] [--scope SCOPE] [--roots IDS] [--aliases JSON] [--confirmed-atoms JSON] [--scopes JSON] [--json JSON|-]
 babelea research-diff --old OLD.bpack --new NEW.bpack [--ledger FILE] [--json]
 babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [--requires JSON] [--limit N] [--json JSON|-]
@@ -44,11 +45,11 @@ babelea research-frontier PACK [--ledger FILE] [--scope SCOPE] [--targets IDS] [
 
 `PACK` は `.bpack` ファイルです。取り込み時のパック名は既定で `research` です。単一のパックを読み取るコマンドは `--ledger` を省略すると同じディレクトリの `<stem>.jsonl` を参照し、ファイルがなければ空の台帳として扱います。`research-diff` で証拠も比較する場合は `--ledger` を指定します。追記用の 2 コマンドは台帳パスを直接受け取り、必要なら新規作成し、イベントと `state` を出力します。
 
-`research-witness --action propose` と `research-check` は、`--pack PACK` で指定したパックか、台帳と同じディレクトリにある同名の `<stem>.bpack` を開き、現在の前提条件を `context_sha256` に反映します。その他の操作（`report`、`challenge`、`accept`、`withdraw`）では、パックを指定した場合か、同名のパックが存在する場合に開きます。パックがない場合の `state` は台帳の履歴だけに基づくため、現在の前提条件は検証できません。
+`--occ` の場合、`research-witness --action propose` と `research-check` は、`--pack PACK` で指定したパックか、台帳と同じディレクトリにある同名の `<stem>.bpack` を開き、現在の前提条件を `context_sha256` に反映します。その他の操作（`report`、`challenge`、`accept`、`withdraw`）では、パックを指定した場合か、同名のパックが存在する場合に開きます。パックがない場合の `state` は台帳の履歴だけに基づくため、現在の前提条件は検証できません。
 
 - `IDS` は符号なし 64 ビット ID のカンマ区切りで、10 進数と `0x` / `0X` 付き 16 進数が使えます。1〜128 個の ID を整列して重複を除き、厳密な `Scope` と組み合わせたものがリビジョンです。複数 ID をまとめた証拠は個々の主張を証明しません。JSON では 2⁵³−1 を超える値の丸めを防ぐため、10 進文字列を使います。
 - `SCOPE` には `run.dtype=fp32,run.seed=42` または次の等価な配列を指定します。`(slot, dimension)` の組は最大 128 個で、重複は許されず、保存前に整列されます。通常のキーと値には英数字、アンダースコア、ピリオド、ハイフンを 1〜64 文字使えます。代入式を含まない自由文は `legacy.text` の完全一致条件 1 件になります。省略時は空です。検索文からスコープは推測しません。
-- グラフ用の 2 コマンドは `--json` または `--json -` でオブジェクトを受け取ります。オプションが `--ledger` と `--scope` のみの場合は標準入力からも読み取れます（上限 4 MiB）。後述の MCP と同じグラフ項目を使い、台帳は `--ledger` で指定します。同じ項目の重複指定はできません。`--roots`、`--targets`、`--answers` には JSON 配列も使えます。
+- グラフ用の 2 コマンドは `--json OBJECT` または `--json -` でオブジェクトを受け取ります。オプションが `--ledger` と `--scope` のみの場合は標準入力からも読み取れます（上限 4 MiB）。後述の MCP と同じグラフ項目を使い、台帳は `--ledger` で指定します。同じ項目の重複指定はできません。`--roots`、`--targets`、`--answers` には JSON 配列も使えます。
 
 ```json
 [{"slot":"run","dimension":"dtype","value":"fp32"},{"slot":"run","dimension":"seed","value":"42"}]
@@ -104,25 +105,48 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 
 | `--action` / MCP `action` | 役割と CLI 引数 | 効果 |
 |---|---|---|
-| `propose` | proposer、`--subject-sha256 HEX [--answers IDS] [--note TEXT]` | 新しい提案を開始。未解決の異議があれば、該当するエポックの集合を過不足なく指定し、説明を添える。以前の承認と検証成功は解除される |
+| `propose` | proposer、`(--subject-sha256 HEX \| --subject-file PATH) [--require-review] [--answers IDS] [--note TEXT]` | 新しい提案を開始。未解決の異議があれば、該当するエポックの集合を過不足なく指定し、説明を添える。以前の承認と検証成功は解除される |
 | `challenge` | auditor、`--proposal EPOCH --objection TEXT` | 空でない異議を記録し、承認と検証成功を解除。保留は最大 128 件 |
-| `accept` | auditor、`--proposal EPOCH` | 全異議の後に提出された新しい提案が対象。大文字小文字を区別せず、family と principal の両方が提案者と異なることが必要。保留を解消し `reviewed` にする |
-| `withdraw` | 元の提案者、`--proposal EPOCH` | 現在の提案と検証成功を取り消す。履歴と未解決の異議は残る |
+| `accept` | auditor、`--proposal EPOCH [--note TEXT]` | 全異議の後に提出された新しい提案が対象。大文字小文字を区別せず、family と principal の両方が提案者と異なることが必要。保留を解消し `reviewed` にする |
+| `withdraw` | 元の提案者、`--proposal EPOCH [--note TEXT]` | 現在の提案と検証成功を取り消す。履歴と未解決の異議は残る |
 | `report`（既定） | 全員、`--outcome env_fail\|inconclusive\|counterexample_candidate [--note TEXT] [--artifact-sha256 HEX]` | 観察報告のみ。`env_fail` なら再試行可能にする |
 
-すべての提案に独立した査読を推奨します。状態遷移の規則で査読が必須になるのは、異議または検証失敗の後です。異議のない提案は承認前でも形式検証の成功を記録できます。注記と異議はそれぞれ最大 4 KiB です。
+査読は提案者が指定した場合と、異議または検証失敗の後に必須となります。異議のない提案は承認前でも形式検証の成功を記録できます。注記と異議はそれぞれ最大 4 KiB です。
 
 | ホストの検証結果 | 状態の変化 |
 |---|---|
-| `formal_pass` | 異議解消と必要な査読の完了後に `formal` を設定 |
+| `formal_pass` | 形式検証の成功を記録。異議や検証失敗の後は先に異議解消と査読が必要 |
 | `reproduced` | この条件での実験再現を記録。形式証明の資格は付与しない |
 | `check_failed` | 異議と同様に保留。失敗イベントのエポックに回答し、再査読と再検証を行う |
 | `refuted` | このリビジョンに持続する反証を記録し、検証成功を解除 |
 | `env_fail` | 反例と区別して再試行可能にする |
 
+### 成果物に対する任意の二モデル仕様監査
+
+機械検証が確認するのは入力された命題です。前提を満たす例が一つもない場合、全称と存在の量化順序が変わった場合、定義が意図からずれた場合、結論を公理として紛れ込ませた場合にも `formal_pass` になることがあります。サブスクリプションまたは ACP のセッションを分け、提案者とモデル系列も主体も異なる監査者が、定義と意図の一致（Def ≈ Intent）、前提を満たす具体例、量化順序、追加公理を調べます。不一致には異議を出し、承認時は確認内容を `--note` に残します。承認と撤回の注記は SHA-256 連鎖に含まれます。注記を省略した場合や査読を指定しない提案では従来の v3 形式を保ちます。
+
+単独利用の既定動作は従来どおりです。提案時に `--require-review` または MCP の `"require_review":true` を指定すると、初回の形式検証が先に成功しても独立した承認まで証明の前提には使えません。異議や検証失敗の後は後続の提案でも査読が必須です。`spec_audited` は、承認済みで形式検証または再現に成功し、反証も保留中の異議もない場合に真になります。単独の形式検証では証明に使えても `spec_audited:false` の場合があります。査読済みの再現結果は成果物のゲートを通過できますが、形式証明の資格は得られません。
+
+設計書などには `--occ` の代わりに `--task` を使います。前後の空白を除いた名前（UTF-8 で 1〜256 バイト）とスコープでリビジョンを識別します。同名のパックは不要です。既定のコンテキストは対象のダイジェストです。外部仕様に結び付ける場合は提案、検証、ゲートで同じ `--context-sha256 HEX` を指定します。両 CLI コマンドは `--subject-file` を逐次読み込みできます。`--subject-sha256` との併用はできません。MCP ではダイジェストを渡します。`ledger_path` はサーバーに設定したディレクトリ内に限定されます。タスクのスナップショットではシャードのダイジェストは全桁ゼロ、台帳の先頭ハッシュは実際の値です。
+
+以下は空の台帳から始め、監査者が `design.md` を確認し、ホストがダイジェスト `$PLAN` に対応する計画を実行して再現成功の記録を `result.log` に保存した場合の例です。実際の提案エポックと検証結果を使ってください。
+
+```bash
+babelea research-witness work.jsonl --task parser-v2 --actor alpha:alice:proposer \
+  --action propose --require-review --subject-file design.md
+babelea research-witness work.jsonl --task parser-v2 --actor beta:bob:auditor \
+  --action accept --proposal 1 --note 'Checked definitions, quantifiers and nonempty inputs.'
+babelea research-check work.jsonl --task parser-v2 --proposal 1 --subject-file design.md \
+  --plan-sha256 "$PLAN" --artifact-file result.log --outcome reproduced
+babelea research-check work.jsonl --task parser-v2 --gate --subject-file design.md \
+  --plan-sha256 "$PLAN"
+```
+
+読み取り専用の `--gate` は `ok`、`proposal`、`reviewed`、`formal`、`reproduced`、`spec_audited`、`stale_context`、`reason` を JSON で返します。現在の提案が監査済みで、コンテキストと指定した対象・計画が一致した場合だけ終了コード 0 となります。計画は現在の提案に対する最後の成功レシートと照合します。それ以外は終了コード 1 で、台帳への追記はありません。公開時には対象ファイルと計画を指定してください。`--occ` では `--pack` または同名のパックから前提の閉包を再計算します。証明に使えるかどうかは別途 proof モードで確認してください。
+
 ## 4. 統合 MCP の仕様
 
-研究用の 6 ツールのうち、差分比較以外の 5 ツールは起動時に指定した研究パックを参照します。応答は `result.structuredContent` から取得します。以下は 1 行 1 リクエストで、3 行目は観察報告を追記します。
+出現の操作には起動時の研究パックを使います。タスクの記録には研究用の付随ファイルは不要です。応答は `result.structuredContent` から取得します。以下は 1 行 1 リクエストで、3 行目は観察報告を追記します。
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"babelea_research_query","arguments":{"query":"upper estimate","mode":"explore","budget_tokens":600}}}
@@ -133,16 +157,16 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 差分比較以外の共通の任意項目は `scope`、`ledger_path`、`snapshot` です。台帳は同じディレクトリ内の `.jsonl` または `.bledger` に限られ、既定は `<stem>.jsonl` です。返された `shard_sha256` と `ledger_head_sha256` を含む `snapshot` を次回の引数に渡すと古い状態での要求を検出できます。追記のたびに更新してください。スナップショットを指定しても削除状態は固定されません。
 
 - `babelea_research_query` は空白だけでない `query` が必須です。任意の `mode`、`budget_tokens`、`top_k` は CLI と同じ既定値です。MCP での数値の上限は順に 131072 と 4096 です。応答は `rendered`、`total_tokens`、`ledger_epoch`、`snapshot` で、予算の対象は `rendered` だけです。
-- `babelea_research_record_witness` は `occ_id` または `occ_ids`（1〜128 件）の片方だけを指定します。上のアクション表に従い `subject_sha256`、`answers`（エポックの配列）、`note`、`proposal`（エポック文字列）、`objection`、`outcome`、`artifact_sha256` のうち必要な項目だけを同じ階層に並べます。イベント、リビジョンの `state`、新しい `snapshot` が返ります。
+- `babelea_research_record_witness` は `task`、`occ_id`、`occ_ids`（1〜128 件）のいずれか一つだけを指定します。上のアクション表に従い `require_review`、`context_sha256`、`subject_sha256`、`answers`（エポックの配列）、`note`、`proposal`（エポック文字列）、`objection`、`outcome`、`artifact_sha256` のうち必要な項目だけを同じ階層に並べます。イベント、リビジョンの `state`、新しい `snapshot` が返ります。
 - `babelea_research_inspect_claim`  は `occ_id` または `occ_ids` を受け取ります。応答は `occ_id`、`doc_id`、`source_sha256`、`extracted_sha256`、`extractor_id`、`structure_version`、`scope_path`、`role`、`text`、`byte_span`、`uncertainty_flags`、`dependencies`（各要素に `kind`、`to_occ`）、`scope`、`tombstoned`、`proof_eligible`、`state`、`ledger_epoch`、`events`、`snapshot` です。履歴には対象の出現に関係する全イベントを含みます。最上位の適格性判定には前提条件も反映されます。
 
-追記時の `state` には、値がない場合に null となる `proposal`、`author`、`subject_sha256`、保留エポックの配列 `pending`、`last_epoch`、真偽値 `require_review`、`reviewed`、`formal`、`reproduced`、`refuted`、`retryable`、`proof_eligible` が含まれます。`context_sha256` は提案時の証明の前提を表し、現在の前提と異なる場合は `stale_context` が真になります。
+追記時の `state` には、値がない場合に null となる `proposal`、`author`、`subject_sha256`、保留エポックの配列 `pending`、`last_epoch`、真偽値 `require_review`、`reviewed`、`spec_audited`、`formal`、`reproduced`、`refuted`、`retryable`、`proof_eligible` が含まれます。`context_sha256` は提案時の証明の前提を表し、現在の前提と異なる場合は `stale_context` が真になります。
 
 ### `research-diff` / `babelea_research_diff`
 
 `old_bpack_path` に旧版を、`new_bpack_path` に新版（既定は起動時のパック）を指定します。両方のパックと付随ファイルは同じディレクトリ内に置きます。文書と出現の追加・削除・維持に加え、同一 ID で必須の前提が変化した出現を `retained_but_context_drifted` に表示します。任意の `ledger_path` を指定すると提案を `preserved_revisions` と `invalidated_revisions` に分類します。後者は `recheck_queue` と同じ内容です。比較では台帳を更新しません。
 
-提案と検証では台帳と同名の `.bpack` を読み込みます。名前が異なる場合は `--pack PACK` で指定します。v3 の提案と検証には、整列済みの出現 ID、スコープ、推移的に必要な前提を含む `context_sha256` が必須です。無関係な論文の追加では変わりません。v2 の台帳は保管し、別の台帳で改めて提案と検証を行ってください。
+出現に対する提案と検証では台帳と同名の `.bpack` を読み込みます。名前が異なる場合は `--pack PACK` で指定します。v3 の提案と検証には、整列済みの出現 ID、スコープ、推移的に必要な前提を含む `context_sha256` が必須です。無関係な論文の追加では変わりません。v2 の台帳は保管し、別の台帳で改めて提案と検証を行ってください。
 
 ### `research-compose` / `babelea_research_compose`
 
@@ -185,17 +209,22 @@ babelea research-query library.bpack 'upper estimate' --mode proof --ledger libr
 }
 ```
 
-全項目が任意です。`targets` は対象とその前提を選択します（空なら全件）。`requires` は `Requires`、`CaseOf`、`Defines` に加えて主張から必須の前提への辺を追加します。未知の ID や循環がグラフ内のどこかにあればエラーです。`limit` は 1〜100 件で既定は 20 件です。
+全項目が任意です。`targets` は対象とその前提を選択します（空なら全件）。`requires` は `Requires`、`CaseOf`、`ExceptionTo`、`Defines` に加えて主張から必須の前提への辺を追加します。未知の ID や循環がグラフ内のどこかにあればエラーです。`limit` は 1〜100 件で既定は 20 件です。
 
-`actions` の各項目は `occ_id`、`action`（`check`、`retry`、`resolve`）、`restored`（その 1 件の解決で再び使える検証済みの依存先の数）、`newly_ready`（新たに検証可能になる他の主張の数）を含みます。両件数の合計、復帰件数、異議、再試行、出現 ID の順で優先順位を決めます。ひし形の依存関係で前提を共有しても重複計上しません。`threatened` は `{occ_id,reason}` の配列で、理由の配列には `refuted_dependency` や `challenged_dependency` が入ります。影響を受けた結論は再評価が必要です。`unsupported` の ID と `snapshot` も返ります。
+解決済みの参照と表の見出しは前提に含めません。表のセルは `actions` と `unsupported` から除きます。`actions` の各項目は `doc_id`、`role`、`scope_path`、`preview`（最大 120 文字）、`occ_id`、`action`（`check`、`retry`、`resolve`）、`restored`（その 1 件の解決で再び使える検証済みの依存先の数）、`newly_ready`（新たに検証可能になる他の主張の数）を含みます。両件数の合計、復帰件数、異議、再試行、出現 ID の順で優先順位を決めます。ひし形の依存関係で前提を共有しても重複計上しません。`threatened` は `{occ_id,reason}` の配列で、理由の配列には `refuted_dependency` や `challenged_dependency` が入ります。影響を受けた結論は再評価が必要です。`unsupported` の ID と `snapshot` も返ります。
 
 ## 5. 保存形式と常駐処理
 
 - ディレクトリ内の UTF-8 ファイルをパス順に読み、シンボリックリンクはスキップします。対応拡張子は `.md`、`.markdown`、`.tex`、`.latex`、`.txt`、`.html`、`.htm` です。上限は 4096 文書、64 MiB、250000 出現、1000000 辺です。科学論文 HTML では KaTeX、MathJax、ar5iv の TeX 注釈を保持し、重複表示用の部分を取り除きます。元の HTML は別途保存してください。PDF のレイアウト復元や任意の TeX マクロ実行は行いません。
 - `tex-comments/2` と `research-html/2` は定理、仮定、証明の境界を保持します。環境の先頭にあるラベルは仮定または定理の結論のまとまりを指します。定理、仮定、定義を明示的に前提とする参照（例 `By \Cref{lem:1}` や ar5iv の「By Lemma 1」リンク）はグループ全体に依存します。種別のない `By \ref{...}` は通常の参照として扱います。文献の引用、ページ参照、注記、例は必須の前提にはなりません。HTML の参照先が存在しない場合は `UNRESOLVED_REF` が付きます。
+- ディレクトリ内の隠し項目やビルド・依存ライブラリ用のディレクトリは走査対象外です。明示したファイルや親ディレクトリが隠し項目でも読み込めます。
 - LaTeX プロジェクトは、直下に `\begin{document}` を含むメインの `.tex` ファイルが 1 つあるディレクトリを指定します。`\input{section}` や `\include{section.tex}` はメインファイルに 1 行ずつ記述します。各ファイルの ID と抽出テキスト内のバイト範囲を保持し、本文のファイル間でラベルと `% babelea:requires` を解決します。重複ラベルは未解決のままです。メインファイルが複数ある場合や、入れ子、重複、欠落、ディレクトリ外への読み込みがある場合は各ファイルを個別に解析します。
 - 共有するのはプリアンブルで安全性を確認できた引数なしの記号定義だけです。ローカルの `.sty` は取り込み上限に含め、メタデータとしてのみ読みます。TeX は実行しません。定義を変更すると、その記号を使うファイルとそれに依存する主張の証明コンテキストが変わります。旧版を保存し、再取り込み後に `research-diff` で再検証キューを確認してください。
 - `.bpack` v2、`.bsrc`、`.bres` v1 は一緒に再構築します。`FactId` と `occ_id` は同じです。`.bsrc` は抽出した UTF-8 文書を改行 2 個で連結します。`ResearchDocIR` のバイト範囲は文書内の半開区間で、パックのオフセットは全体基準です。`.bres` は `BRES 01 00 00 00` で始まり、パックとコーパスのダイジェスト、構造、依存辺、複製判定用のスケッチ、型付き索引を保持し、末尾に SHA-256 を付けて最後に公開します。
 - `MathRelIndex` は比較の向きの違いや、`ρ₂` と `\rho_{2}` のような Unicode と LaTeX の表記差を吸収します。`ColdStartIndex` は 24 バンドの MinHash LSH と保護対象の条件を使い、各出現を残したまま反復引用の順位を下げます。
 - `EvidenceLedger` v3 はストアのロック下で正規化した JSON Lines を追記します。各行に `version`、`epoch`、`previous`、`revision`（`occ_ids` と `scope`）、`actor`、`event`、`sha256` を格納します。v1 の履歴は観察記録として読み取れますが、検証レシートには使えません。台帳と信頼できる最新ハッシュを別々に保護してください。
 - 常駐 MCP は検証済みの世代を再利用し、サイドカーの変更、`.btomb` とオーバーレイでの削除、台帳の更新を反映します。削除済みの出現は詳細を確認できますが証明の前提から外れます。上記 2 文書の例で Apple Silicon 上のリリースビルドを使い、起動後に標準入出力で各 100 回測定した往復時間の中央値は検索が約 0.16 ms、詳細確認が約 0.10 ms でした。起動時間を除くこの測定値はコーパスの規模、機器、処理内容に依存します。
+
+## 開発時の確認
+
+4 クレートの[開発指針](../AGENTS.md)に従います。`cargo check -p babelea-research` で中間表現を確認し、`cargo test -p babelea-core` と `cargo test -p babelea-engine` で共通処理とエンジンを検証します。統合テストは `cargo test -p babelea --test research --test pbt_research` です。再読込前後の CLI と常駐 MCP の一致、入力境界での安定性、拒否時のデータ保全、入力条件を一つ変えた場合の結果を確認します。

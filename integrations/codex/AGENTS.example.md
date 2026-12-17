@@ -1,6 +1,6 @@
 # Babelea routing for Codex CLI and T3 Code
 
-Copy either or both sections into `AGENTS.md`. They assume the unified `babelea serve` server is named `babelea`. If the client prefixes tool names, use its advertised name, for example `mcp__babelea__babelea_codex_locate`. See [configuration](../README.md) for isolated proposer and auditor processes.
+Copy the relevant sections into `AGENTS.md`. They assume the unified `babelea serve` server is named `babelea`. If the client prefixes tool names, use its advertised name, for example `mcp__babelea__babelea_codex_locate`. See [configuration](../README.md) for isolated proposer and auditor processes.
 
 ```markdown
 ## Code/Ops Sigma Routing
@@ -25,3 +25,14 @@ Copy either or both sections into `AGENTS.md`. They assume the unified `babelea 
 - Report observations with `action` set to `report` and `outcome` set to `env_fail`, `inconclusive` or `counterexample_candidate`. Leave formal and empirical receipts to the trusted host.
 - Call `babelea_research_frontier` with `targets` and known `requires` edges. Examine `threatened` before relying on downstream results. Use `restored` and `newly_ready` to prioritize work. After a host receipt, recheck `proof_eligible` and query in `proof` mode before using a premise. State the assumptions and cite the occurrence IDs.
 ```
+
+```markdown
+## Optional subscription or ACP specification audit
+
+- In solo mode leave review at its default. For a dual-model audit, the host assigns the proposer and auditor to separate sessions with distinct families and principals. Only the host records verifier receipts.
+- For a deliverable the proposer calls `babelea_research_record_witness` with `task`, `ledger_path`, `action` set to `propose`, `subject_sha256` and `require_review` set to true. Use the same trimmed slug, scope and optional context digest throughout. For a paper use `occ_id` or `occ_ids` instead of `task`.
+- The auditor compares definitions with the intended claim, checks quantifier order and added axioms, and finds a concrete input satisfying the premises. A mechanical `formal_pass` can still certify a vacuous or weakened statement. Challenge a mismatch. On acceptance record the proposal epoch and a short `note` describing the audit.
+- The host uses `research-witness --action propose --require-review` for CLI proposals and `research-check` for actual check results. Both accept `--task SLUG --subject-file PATH`. For release the host runs `babelea research-check work.jsonl --task SLUG --gate --subject-file PATH --plan-sha256 "$PLAN"` and requires exit 0. Include any scope and explicit context. The gate requires `spec_audited` and appends no event.
+```
+
+For work on Babelea itself, follow the [workspace contract](../../AGENTS.md). Start with `cargo check -p babelea-research` or `cargo test -p babelea-engine`. Check shared primitives in `babelea-core` and CLI/MCP integration in `babelea`. Exercise the same invariant across surfaces and lifecycles, vary input boundaries, verify rejected writes preserve bytes and compare equivalent runs.

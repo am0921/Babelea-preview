@@ -166,6 +166,7 @@ pub enum CheckOutcome {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum Action {
     Propose {
+        require_review: bool,
         context_sha256: Hash,
         subject_sha256: Hash,
         answers: BTreeSet<u64>,
@@ -180,6 +181,14 @@ pub enum Action {
     },
     Withdraw {
         proposal: u64,
+    },
+    AcceptWithNote {
+        proposal: u64,
+        note: String,
+    },
+    WithdrawWithNote {
+        proposal: u64,
+        note: String,
     },
     Report {
         outcome: ReportOutcome,
@@ -201,6 +210,7 @@ impl Action {
         let mut fields = vec![];
         let kind = match self {
             Propose {
+                require_review,
                 context_sha256,
                 subject_sha256,
                 answers,
@@ -212,6 +222,9 @@ impl Action {
                     ("answers", ids(answers.iter().copied())),
                     ("note", J::Str(note.clone())),
                 ]);
+                if *require_review {
+                    fields.push(("require_review", J::Bool(true)));
+                }
                 "propose"
             }
             Challenge {
@@ -223,6 +236,15 @@ impl Action {
                     ("objection", J::Str(objection.clone())),
                 ]);
                 "challenge"
+            }
+            AcceptWithNote { proposal, note } | WithdrawWithNote { proposal, note } => {
+                fields.push(("proposal", num(*proposal)));
+                fields.push(("note", J::Str(note.clone())));
+                if matches!(self, AcceptWithNote { .. }) {
+                    "accept"
+                } else {
+                    "withdraw"
+                }
             }
             Accept { proposal } => {
                 fields.push(("proposal", num(*proposal)));
@@ -296,6 +318,7 @@ impl Action {
                     &[
                         "kind",
                         "answers",
+                        "require_review",
                         "context_sha256",
                         "subject_sha256",
                         "note",
@@ -307,6 +330,11 @@ impl Action {
                     return Err("duplicate answer".into());
                 }
                 Propose {
+                    require_review: match v.get("require_review") {
+                        Some(J::Bool(value)) => *value,
+                        None => false,
+                        _ => return Err("require_review must be boolean".into()),
+                    },
                     context_sha256: hash(v, "context_sha256")?,
                     subject_sha256: hash(v, "subject_sha256")?,
                     answers,
@@ -321,15 +349,21 @@ impl Action {
                 }
             }
             "accept" | "withdraw" => {
-                closed(v, &["kind", "proposal"])?;
-                if string(v, "kind")? == "accept" {
-                    Accept {
-                        proposal: proposal()?,
+                closed(v, &["kind", "proposal", "note"])?;
+                let proposal = proposal()?;
+                let accept = string(v, "kind")? == "accept";
+                if v.get("note").is_some() {
+                    let note = note()?;
+                    bounded(&note)?;
+                    if accept {
+                        AcceptWithNote { proposal, note }
+                    } else {
+                        WithdrawWithNote { proposal, note }
                     }
+                } else if accept {
+                    Accept { proposal }
                 } else {
-                    Withdraw {
-                        proposal: proposal()?,
-                    }
+                    Withdraw { proposal }
                 }
             }
             "report" => {
@@ -398,6 +432,8 @@ pub struct State {
     pub subject_sha256: Option<Hash>,
     pub pending: BTreeSet<u64>,
     pub require_review: bool,
+    /// Challenges and failed checks impose review on all later proposals.
+    pub ever_challenged: bool,
     pub reviewed: bool,
     pub formal: bool,
     pub reproduced: bool,
@@ -406,6 +442,12 @@ pub struct State {
     pub last_epoch: u64,
 }
 impl State {
+    pub fn spec_audited(&self) -> bool {
+        self.reviewed
+            && (self.formal || self.reproduced)
+            && !self.refuted
+            && self.pending.is_empty()
+    }
     pub fn proof_eligible(&self) -> bool {
         self.proposal.is_some()
             && self.context_sha256.is_some()
@@ -429,6 +471,7 @@ impl State {
             ("pending", ids(self.pending.iter().copied())),
             ("require_review", J::Bool(self.require_review)),
             ("reviewed", J::Bool(self.reviewed)),
+            ("spec_audited", J::Bool(self.spec_audited())),
             ("formal", J::Bool(self.formal)),
             ("reproduced", J::Bool(self.reproduced)),
             ("refuted", J::Bool(self.refuted)),
@@ -441,6 +484,7 @@ impl State {
         if self.pending.len() >= 128 {
             return Err("too many pending challenges".into());
         }
+        self.ever_challenged = true;
         self.require_review = true;
         self.pending.insert(epoch);
         self.reviewed = false;
@@ -454,9 +498,13 @@ impl State {
         if epoch <= self.last_epoch {
             return Err("stale epoch".into());
         }
+        if let AcceptWithNote { note, .. } | WithdrawWithNote { note, .. } = event {
+            bounded(note)?;
+        }
         let current = |p: &u64| Some(*p) == self.proposal;
         match event {
             Propose {
+                require_review,
                 context_sha256,
                 subject_sha256,
                 answers,
@@ -470,6 +518,7 @@ impl State {
                 {
                     return Err("expected subject and exact answers with explanation".into());
                 }
+                self.require_review = self.ever_challenged || *require_review;
                 self.proposal = Some(epoch);
                 self.author = Some(actor.clone());
                 self.context_sha256 = Some(*context_sha256);
@@ -489,7 +538,9 @@ impl State {
                 }
                 self.block(epoch)?;
             }
-            Accept { proposal } if actor.role == Role::Auditor && current(proposal) => {
+            Accept { proposal } | AcceptWithNote { proposal, .. }
+                if actor.role == Role::Auditor && current(proposal) =>
+            {
                 let author = self.author.as_ref().ok_or("missing author")?;
                 if actor.family.eq_ignore_ascii_case(&author.family)
                     || actor.principal.eq_ignore_ascii_case(&author.principal)
@@ -500,7 +551,7 @@ impl State {
                 self.reviewed = true;
                 self.pending.clear()
             }
-            Withdraw { proposal }
+            Withdraw { proposal } | WithdrawWithNote { proposal, .. }
                 if actor.role == Role::Proposer
                     && current(proposal)
                     && self.author.as_ref() == Some(actor) =>
@@ -535,13 +586,16 @@ impl State {
                 && *result_sha256 != [0; 32] =>
             {
                 match outcome {
-                    CheckOutcome::FormalPass => {
-                        if !self.pending.is_empty() || self.require_review && !self.reviewed {
+                    CheckOutcome::FormalPass | CheckOutcome::Reproduced => {
+                        if !self.pending.is_empty() || self.ever_challenged && !self.reviewed {
                             return Err("pending challenge or review".into());
                         }
-                        self.formal = true;
+                        if *outcome == CheckOutcome::FormalPass {
+                            self.formal = true;
+                        } else {
+                            self.reproduced = true;
+                        }
                     }
-                    CheckOutcome::Reproduced => self.reproduced = true,
                     CheckOutcome::CheckFailed => self.block(epoch)?,
                     CheckOutcome::Refuted => {
                         self.refuted = true;

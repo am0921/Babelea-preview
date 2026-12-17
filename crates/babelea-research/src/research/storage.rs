@@ -48,12 +48,7 @@ impl ResearchIndex {
                 let guards = idx
                     .dependencies(id)
                     .iter()
-                    .filter(|edge| {
-                        !matches!(
-                            edge.kind,
-                            DependencyKind::ProofLocal | DependencyKind::RefersTo
-                        )
-                    })
+                    .filter(|edge| edge.kind.is_prerequisite())
                     .map(|edge| {
                         let (doc, guard) = idx.lookup(edge.to_occ).unwrap();
                         remaining_guards = remaining_guards
@@ -490,6 +485,9 @@ fn files(input: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
     for entry in fs::read_dir(input).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let typ = entry.file_type().map_err(|e| e.to_string())?;
+        if babelea_core::skip_repository_entry(&entry.file_name(), typ.is_dir()) {
+            continue;
+        }
         let path = entry.path();
         if typ.is_dir() {
             files(&path, out)?
